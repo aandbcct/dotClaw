@@ -24,7 +24,7 @@ from .events import (
     ToolBatchFailed,
 )
 from .context import ContextVersion
-from .facts import AgentRun, ContextCompactionScope
+from .facts import AgentRun, ContextCompactionScope, RunOrigin, RunOriginKind
 from .state import (
     AgentRunState,
     Created,
@@ -61,6 +61,8 @@ __all__ = [
     "LLMResponseProduced",
     "RunEvent",
     "RunEventType",
+    "RunOrigin",
+    "RunOriginKind",
     "RunMode",
     "RunOutcome",
     "RunStage",

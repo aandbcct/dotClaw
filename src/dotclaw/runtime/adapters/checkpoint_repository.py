@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from ..domain.control import AgentAction
-from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, get_integer, get_string
+from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, RunOrigin, get_integer, get_string
 from ..application.ports import RunPersistenceError
 from ._file_support import StorageFormatVersion
 from ._file_support import RunStorageFileName, load_json_map, validate_path_segment, write_json_atomic
@@ -169,10 +169,11 @@ def _validate_checkpoint_payload(checkpoint: RunCheckpoint) -> None:
 
 def _validate_prepared_request(checkpoint: RunCheckpoint, value: JSONValue) -> None:
     """准备期仅允许固定结构的冻结输入；Created 状态由 Engine 保存入口校验。"""
-    expected = {"session_id", "lease_id", "agent_id", "user_message", "conversation",
-                "parent_run_id", "root_run_id", "run_id", "model_id", "delegation_task_id"}
+    old = {"session_id", "lease_id", "agent_id", "user_message", "conversation",
+           "parent_run_id", "root_run_id", "run_id", "model_id", "delegation_task_id"}
+    expected = old | {"origin"}
     if (checkpoint.action is not AgentAction.INVOKE_LLM or checkpoint.active_context_version is not None
-            or not isinstance(value, dict) or set(value) != expected
+            or not isinstance(value, dict) or set(value) not in (old, expected)
             or value.get("run_id") != checkpoint.run_id or value.get("session_id") != checkpoint.session_id):
         raise ValueError("准备请求结构或运行归属不一致")
     for key in ("session_id", "lease_id", "agent_id", "run_id", "model_id"):
@@ -181,6 +182,8 @@ def _validate_prepared_request(checkpoint: RunCheckpoint, value: JSONValue) -> N
     for key in ("parent_run_id", "root_run_id", "delegation_task_id"):
         if value[key] is not None and not isinstance(value[key], str):
             raise ValueError("准备请求可选标识必须为字符串或空")
+    if "origin" in value:
+        RunOrigin.from_value(value["origin"])
     conversation = value["conversation"]
     if (not isinstance(conversation, dict)
             or set(conversation) != {"session_id", "messages", "version", "compressed_history"}

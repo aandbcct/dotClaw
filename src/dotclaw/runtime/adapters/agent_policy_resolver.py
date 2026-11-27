@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 from ...agent.identity import AgentIdentity
+from ...assistant.followup_prompt import FOLLOWUP_SYSTEM_PROMPT
 from ...config.settings import Config
 from ...config.settings import RouterConfig
 from ...orchestration.registry import AgentRegistry
@@ -13,7 +14,7 @@ from ...tools.base import ToolDefinition as LegacyToolDefinition
 from ...tools.executor import ToolExecutor
 from ..application.dto import RunRequest, ToolDefinition
 from ..application.ports import RunPolicyPort
-from ..domain.facts import AgentPolicySnapshot
+from ..domain.facts import AgentPolicySnapshot, RunOriginKind
 
 
 class AgentPolicyResolver(RunPolicyPort):
@@ -39,7 +40,7 @@ class AgentPolicyResolver(RunPolicyPort):
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         """冻结身份、模型、工具定义、提示词和上下文预算。"""
         identity: AgentIdentity = self._resolve_identity(request.agent_id)
-        tools: tuple[ToolDefinition, ...] = tuple(
+        tools: tuple[ToolDefinition, ...] = () if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else tuple(
             ToolDefinition(definition.name, definition.description, definition.parameters)
             for definition in self._allowed_definitions(identity)
         )
@@ -52,12 +53,15 @@ class AgentPolicyResolver(RunPolicyPort):
             model_name, self._router_config
         )
         system_prompt = identity.resolve_system_prompt() or self._config.agent.system_prompt
-        system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
+        if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
+            system_prompt = FOLLOWUP_SYSTEM_PROMPT
+        else:
+            system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
         return AgentPolicySnapshot(
             agent_id=identity.agent_id,
             identity_version=identity_version,
             model_id=model_name,
-            max_iterations=identity.max_loop_steps,
+            max_iterations=1 if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else identity.max_loop_steps,
             policy_data={
                 "system_prompt": system_prompt,
                 "tool_correction": {"version": 1, "repeat_failure_limit": identity.tool_repeat_failure_limit},

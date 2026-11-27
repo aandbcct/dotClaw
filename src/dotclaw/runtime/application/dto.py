@@ -18,7 +18,9 @@ from ..domain.facts import (
     RunCheckpoint,
     RunError,
     RunMessage,
+    RunOrigin,
     ToolCall,
+    require_json_map,
 )
 from ..domain.state import AgentRunState, Ended, RunOutcome
 from ..domain.context import ContextOwner, ContextRefreshReason, ContextSlotSnapshot
@@ -80,6 +82,7 @@ class RunRequest:
     run_id: str = ""
     model_id: str = ""
     delegation_task_id: str | None = None
+    origin: RunOrigin = field(default_factory=RunOrigin)
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典，供执行期诊断使用。"""
@@ -94,7 +97,85 @@ class RunRequest:
             "run_id": self.run_id,
             "model_id": self.model_id,
             "delegation_task_id": self.delegation_task_id,
+            "origin": self.origin.to_dict(),
         }
+
+
+def run_request_from_dict(data: JSONMap) -> RunRequest:
+    """以旧完整键集或新增来源键集严格恢复冻结请求。"""
+    old_keys = {
+        "session_id", "lease_id", "agent_id", "user_message", "conversation",
+        "parent_run_id", "root_run_id", "run_id", "model_id", "delegation_task_id",
+    }
+    if set(data) not in (old_keys, old_keys | {"origin"}):
+        raise ValueError("冻结请求字段不匹配")
+
+    def string(value: object, name: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"冻结请求 {name} 必须为字符串")
+        return value
+
+    def optional_string(value: object, name: str) -> str | None:
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"冻结请求 {name} 必须为字符串或 null")
+        return value
+
+    def message(value: object) -> ConversationMessage:
+        item = require_json_map(value)
+        if set(item) != {"id", "role", "content", "created_at"}:
+            raise ValueError("冻结请求消息字段不匹配")
+        return ConversationMessage(
+            string(item["id"], "message.id"),
+            MessageRole(string(item["role"], "message.role")),
+            string(item["content"], "message.content"),
+            string(item["created_at"], "message.created_at"),
+        )
+
+    raw_conversation = require_json_map(data["conversation"])
+    if set(raw_conversation) != {"session_id", "messages", "version", "compressed_history"}:
+        raise ValueError("冻结请求会话字段不匹配")
+    raw_messages = raw_conversation["messages"]
+    version = raw_conversation["version"]
+    if not isinstance(raw_messages, list) or not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError("冻结请求会话 messages 或 version 类型无效")
+    raw_history = raw_conversation["compressed_history"]
+    history = None
+    if raw_history is not None:
+        item = require_json_map(raw_history)
+        keys = {"compression_version", "covered_through_conversation_id", "content", "content_hash"}
+        compression_version = item.get("compression_version")
+        if (
+            set(item) != keys
+            or not isinstance(compression_version, int)
+            or isinstance(compression_version, bool)
+            or compression_version <= 0
+        ):
+            raise ValueError("冻结请求压缩历史字段不匹配")
+        history = HistoryCompressionSnapshot(
+            compression_version,
+            string(item["covered_through_conversation_id"], "history.covered_through_conversation_id"),
+            string(item["content"], "history.content"),
+            string(item["content_hash"], "history.content_hash"),
+        )
+    origin = RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"])
+    return RunRequest(
+        string(data["session_id"], "session_id"),
+        string(data["lease_id"], "lease_id"),
+        string(data["agent_id"], "agent_id"),
+        message(data["user_message"]),
+        ConversationSnapshot(
+            string(raw_conversation["session_id"], "conversation.session_id"),
+            tuple(message(item) for item in raw_messages),
+            version,
+            history,
+        ),
+        optional_string(data["parent_run_id"], "parent_run_id"),
+        optional_string(data["root_run_id"], "root_run_id"),
+        string(data["run_id"], "run_id"),
+        string(data["model_id"], "model_id"),
+        optional_string(data["delegation_task_id"], "delegation_task_id"),
+        origin,
+    )
 
 
 @dataclass(frozen=True)

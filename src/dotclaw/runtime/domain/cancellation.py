@@ -17,6 +17,7 @@ class CancellationOrigin(StrEnum):
     USER = "user"
     PARENT = "parent"
     HOST_SHUTDOWN = "host_shutdown"
+    RUNTIME_TIMEOUT = "runtime_timeout"
 
 
 class CancellationPhase(StrEnum):
