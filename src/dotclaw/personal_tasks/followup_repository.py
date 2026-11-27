@@ -266,7 +266,10 @@ class SqliteFollowupRepository:
             check=c.execute("SELECT * FROM followup_checks WHERE id=?",(check_id,)).fetchone()
             if check is None: raise PersonalTaskNotFound(check_id)
             if check["state"] == "stale": return FollowupSkip("stale")
-            if check["state"] != "pending" or check["attempt"] != attempt:
+            active_state = check["state"] == "pending" or (
+                check["state"] == "running" and check["request_json"] is not None
+            )
+            if not active_state or check["attempt"] != attempt:
                 raise ValueError("检查 attempt 或状态与请求绑定不匹配")
             task=c.execute("SELECT version FROM personal_tasks WHERE id=?",(check["task_id"],)).fetchone()
             f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(check["task_id"],)).fetchone()

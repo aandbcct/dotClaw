@@ -126,10 +126,10 @@ class RuntimeFollowupRunner:
             raise ValueError("固定助理 Session 尚未选择模型")
         request = RunRequest(
             session_id=ASSISTANT_SESSION_ID,
-            lease_id=f"followup-lease:{check.check_id}:{run_id.rsplit(':', 1)[-1]}",
+            lease_id=f"followup-lease:{check.check_id}:{_attempt_from_run_id(run_id)}",
             agent_id=ASSISTANT_AGENT_ID,
             user_message=ConversationMessage(
-                message_id=f"followup-input:{check.check_id}:{run_id.rsplit(':', 1)[-1]}",
+                message_id=f"followup-input:{check.check_id}:{_attempt_from_run_id(run_id)}",
                 role=MessageRole.SYSTEM,
                 content=_snapshot_json(check),
                 created_at=check.now.isoformat(),
@@ -201,7 +201,7 @@ class RuntimeFollowupRunner:
     @staticmethod
     def _validate_runtime_run(run, check, run_id: str) -> None:
         check_id, attempt = _check_attempt_from_run_id(run_id)
-        expected_run_id = f"followup:{check_id}:{attempt}"
+        expected_run_id = f"followup-{check_id}-{attempt}"
         if (
             run is None
             or run.run_id != expected_run_id
@@ -225,10 +225,13 @@ def _attempt_from_run_id(run_id: str) -> int:
 
 
 def _check_attempt_from_run_id(run_id: str) -> tuple[str, int]:
-    pieces = run_id.split(":")
-    if len(pieces) != 3 or pieces[0] != "followup":
+    prefix = "followup-"
+    if not run_id.startswith(prefix):
         raise ValueError("Runtime run_id 不符合跟进检查格式")
-    return pieces[1], int(pieces[2])
+    check_id, separator, attempt_text = run_id[len(prefix):].rpartition("-")
+    if not separator or not check_id:
+        raise ValueError("Runtime run_id 不符合跟进检查格式")
+    return check_id, int(attempt_text)
 
 
 def _json_default(value: object) -> str:

@@ -104,6 +104,12 @@ async def test_followup_check_freezes_binds_applies_and_deduplicates_contacts(tm
     frozen_request = {"run_id": check.run_id, "prompt": "完整冻结请求"}
     bound = await followups.bind_request(check.id, check.attempt, frozen_request, now)
     assert bound.request == frozen_request
+    validated = await followups.validate_check(check.id, check.attempt, now)
+    assert validated == bound
+    with pytest.raises(ValueError, match="可绑定完整请求"):
+        await followups.bind_request(check.id, check.attempt,
+            {"run_id": "different", "prompt": "覆盖请求"}, now)
+    assert (await followups.load_check(check.id)).request == frozen_request
     completed = await followups.mark_run_completed(check.id, check.attempt, now)
     assert completed.attempts[-1].outcome == "completed"
     node = check.input.due_checkpoints[0]

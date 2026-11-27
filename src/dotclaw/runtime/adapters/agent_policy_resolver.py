@@ -72,6 +72,11 @@ class AgentPolicyResolver(RunPolicyPort):
                 "tokenizer_encoding": tokenizer_encoding,
                 "context_compaction_model": compaction_model,
                 "context_compaction_tokenizer_encoding": compaction_tokenizer,
+                **(
+                    {"allow_model_fallback": False}
+                    if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP
+                    else {}
+                ),
             },
         )
 

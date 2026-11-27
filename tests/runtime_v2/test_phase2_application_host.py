@@ -127,7 +127,13 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
     memory = None
     llm = types.SimpleNamespace()
     debug = types.SimpleNamespace(level="INFO", log_file="logs/test.log")
-    personal_tasks = types.SimpleNamespace(database_path="./data/personal-assistant.sqlite3", timezone="Asia/Shanghai")
+    personal_tasks = types.SimpleNamespace(
+        database_path="./data/personal-assistant.sqlite3",
+        timezone="Asia/Shanghai",
+        followup_enabled=False,
+        native_notifications_enabled=False,
+        web_origin="http://127.0.0.1:8765",
+    )
     scheduler = types.SimpleNamespace(enabled=False)
     return types.SimpleNamespace(session=session, skills=skills, tools=tools, memory=memory, llm=llm, debug=debug,
                                  eval=types.SimpleNamespace(dataset_directory="./data/datasets"), personal_tasks=personal_tasks,

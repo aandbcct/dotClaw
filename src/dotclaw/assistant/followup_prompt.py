@@ -12,7 +12,7 @@ FOLLOWUP_SYSTEM_PROMPT = (
     '"outcome":"contact|wait|defer","reason":"string","next_at":"ISO-8601|null"}]}。'
     "逐一覆盖全部到期节点，不得重复或遗漏；只有非明确时间的 progress 节点可 defer；"
     "user_time 节点必须 contact；action 与是否存在 contact 结果一致，contact 时 message 必须是面向用户的联系内容，否则为 null。"
-    "evidence_refs 只能引用冻结快照中实际出现的标识，不得创造或引用快照外事实。"
+    "evidence_refs 必须逐字复制冻结快照 due_checkpoints[].id 或 basis_ref 的完整原值，不得添加前缀、拼接新标识或引用快照外事实。"
 )
 
 

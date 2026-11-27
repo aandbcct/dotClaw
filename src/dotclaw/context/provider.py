@@ -46,6 +46,7 @@ class ContextProvider:
             messages = (
                 _context_message(execution.run_id, 1, MessageRole.SYSTEM, system_prompt),
                 _context_message(execution.run_id, 2, MessageRole.SYSTEM, request.user_message.content),
+                _context_message(execution.run_id, 3, MessageRole.ASSISTANT, "开始本次后台检查，仅依据系统提供的快照输出结构化决定。"),
             )
             return ContextBundle(messages, (), ContextMetadata(0, ("followup_snapshot",)))
         if execution.replay_active_context and execution.active_context_version is not None:

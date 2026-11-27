@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 
 import pytest
 
@@ -24,12 +25,14 @@ class StreamingProxy:
         self.messages = []
         self.tools = []
         self.model = ""
+        self.allow_fallback = True
 
-    async def chat(self, messages, tools, model, stream) -> AsyncIterator[ChatChunk]:
+    async def chat(self, messages, tools, model, stream, allow_fallback=True) -> AsyncIterator[ChatChunk]:
         """模拟旧 LLMProxy.chat 的流式输出。"""
         self.messages = messages
         self.tools = tools
         self.model = model
+        self.allow_fallback = allow_fallback
         yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, "你好，"),))
         yield ChatChunk(tool_calls=(LegacyToolCall("call-1", "weather", '{"city":"上海"}'),))
         yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, "请稍候"),), finish_reason="stop", usage=TokenUsage(12, 4))
@@ -89,6 +92,15 @@ def _make_context() -> ContextBundle:
         tools=(ToolDefinition("weather", "查询天气", {"type": "object"}),),
         metadata=ContextMetadata(1),
     )
+
+
+async def test_frozen_background_policy_disables_model_fallback() -> None:
+    """受限检查把冻结选路要求传给代理，普通调用保持原默认行为。"""
+    proxy = StreamingProxy()
+    execution = _make_execution("background")
+    execution = replace(execution, policy=replace(execution.policy, policy_data={"allow_model_fallback": False}))
+    await LLMProxyAdapter(proxy).complete(_make_context(), execution)
+    assert proxy.allow_fallback is False
 
 
 async def test_llm_proxy_adapter_converts_context_and_aggregates_chunks() -> None:

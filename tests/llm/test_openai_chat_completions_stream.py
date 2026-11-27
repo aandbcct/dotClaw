@@ -629,6 +629,34 @@ async def test_proxy_no_visible_output_falls_back():
     assert router.succeeded == ["fallback"]
 
 
+async def test_proxy_frozen_model_failure_does_not_call_fallback():
+    """后台冻结模型失败时不能借其他模型的结果冒充成功。"""
+    router = _DowngradeRouter()
+    proxy = LLMProxy(router)
+    with pytest.raises(RuntimeError, match="所有候选模型"):
+        async for _ in proxy.chat(
+            [Message(role="system", content="执行后台检查")],
+            model="primary", allow_fallback=False,
+        ):
+            pass
+    assert router.failed == ["primary"]
+    assert router.succeeded == []
+
+
+async def test_proxy_missing_frozen_model_does_not_select_another():
+    """冻结模型已不可用时直接失败，不按用途重新选模型。"""
+    router = _DowngradeRouter()
+    proxy = LLMProxy(router)
+    with pytest.raises(RuntimeError, match="没有可调用模型"):
+        async for _ in proxy.chat(
+            [Message(role="system", content="执行后台检查")],
+            model="missing", allow_fallback=False,
+        ):
+            pass
+    assert router.failed == []
+    assert router.succeeded == []
+
+
 async def test_proxy_visible_output_no_fallback():
     """已展示 reasoning/response 后失败：Proxy 不可降级，直接抛出。"""
     router = _SpyRouter()
