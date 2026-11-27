@@ -26,6 +26,9 @@ class FollowupService:
     async def get(self, task_id: str) -> FollowupDetail:
         return await self._repository.get(task_id)
 
+    async def get_preferences(self) -> FollowupContactPreferenceSnapshot:
+        return await self._repository.get_preferences()
+
     async def set(self, value: FollowupSetInput, source: FollowupSource, operation_key: str) -> FollowupDetail:
         detail = await self._repository.get(value.task_id)
         if detail.task.version != value.expected_task_version:
@@ -47,6 +50,8 @@ class FollowupService:
             raise InvalidPersonalTaskInput("约定、来源引用或联系频率无效")
         first = value.first_checkpoint
         if first is not None:
+            if first.at.tzinfo is None or first.at.utcoffset() is None:
+                raise InvalidPersonalTaskInput("跟进节点时间必须包含时区")
             if first.kind not in (FollowupNodeKind.PROGRESS, FollowupNodeKind.USER_TIME):
                 raise InvalidPersonalTaskInput("first_checkpoint 仅支持 progress 或 user_time")
             if first.kind == FollowupNodeKind.USER_TIME and not first.explicit_time:
@@ -108,6 +113,8 @@ class FollowupService:
         blocker = value.blocker if "blocker" in fields else (detail.progress.blocker if detail.progress else None)
         if not summary or len(summary) > 2000 or (blocker is not None and len(blocker) > 1000) or len(value.source_quote) > 1000:
             raise InvalidPersonalTaskInput("进展摘要、阻碍或来源引用长度无效")
+        if value.contact_after is not None and (value.contact_after.tzinfo is None or value.contact_after.utcoffset() is None):
+            raise InvalidPersonalTaskInput("contact_after 必须包含时区")
         now = self._clock().astimezone(UTC)
         progress = FollowupProgress(str(uuid4()), 0, summary, blocker, value.report, source, value.source_quote, now, operation_key)
         await self._repository.record_feedback(value.task_id, progress,
@@ -151,6 +158,9 @@ class FollowupService:
 
     async def retry_check(self, check_id: str, now: datetime) -> FollowupCheck:
         return await self._repository.retry_check(check_id, now=now)
+
+    async def retry_latest(self, task_id: str, expected_task_version: int, expected_followup_version: int, now: datetime) -> FollowupCheck:
+        return await self._repository.retry_latest(task_id, expected_task_version, expected_followup_version, now)
 
     async def apply_check(self, check_id: str, decision: FollowupDecision, now: datetime) -> AppliedFollowupCheck:
         return await self._repository.apply_check(check_id, decision, now)

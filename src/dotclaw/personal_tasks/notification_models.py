@@ -59,3 +59,27 @@ class NotificationChanges:
     has_more: bool
     unread_count: int
     watermark: int
+
+
+@dataclass(frozen=True)
+class NotificationCapabilities:
+    system_channel: Literal["windows", "browser"]
+    native_enabled: bool
+    native_error: str | None = None
+
+
+@dataclass(frozen=True)
+class NotificationInputLink:
+    input_message_id: str
+    session_id: str
+    notification_id: int | None
+    created_at: datetime
+    notification: Notification | None
+
+
+@dataclass(frozen=True)
+class FollowupNotificationPage:
+    items: tuple[Notification, ...]
+    next_after_id: int
+    next_before_id: int | None
+    has_more: bool

@@ -1,17 +1,26 @@
 """站内通知及浏览器投递认领服务。"""
 
-from datetime import UTC, datetime
-from typing import Callable, Literal
+from datetime import UTC, datetime, timedelta
+from typing import Awaitable, Callable, Literal
 from uuid import uuid4
 
-from .notification_models import Notification, NotificationChanges, NotificationDelivery, NotificationPage
-from .repository import InvalidReminderInput, NotificationDeliveryConflict, PersonalTaskRepository
+from .notification_models import FollowupNotificationPage, Notification, NotificationCapabilities, NotificationChanges, NotificationDelivery, NotificationInputLink, NotificationPage
+from .repository import InvalidReminderInput, PersonalTaskRepository
 
 
 class NotificationService:
-    def __init__(self, repository: PersonalTaskRepository, *, clock: Callable[[], datetime] | None = None):
+    def __init__(self, repository: PersonalTaskRepository, *, clock: Callable[[], datetime] | None = None, native_enabled: bool = False, native_error: str | None = None):
         self._repository = repository
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._native_enabled = native_enabled
+        self._native_error = native_error
+        self._native_retry_handler: Callable[[int], Awaitable[NotificationDelivery]] | None = None
+
+    def bind_native_retry_handler(self, handler: Callable[[int], Awaitable[NotificationDelivery]]) -> None:
+        self._native_retry_handler = handler
+
+    def capabilities(self) -> NotificationCapabilities:
+        return NotificationCapabilities("windows" if self._native_enabled else "browser", self._native_enabled, self._native_error)
 
     async def list(self, *, unread_only: bool = False, before_id: int | None = None, limit: int = 50) -> NotificationPage:
         return await self._repository.list_notifications(unread_only=unread_only, before_id=before_id, limit=limit)
@@ -28,9 +37,58 @@ class NotificationService:
     async def claim_delivery(self, notification_id: int, *, channel: str) -> NotificationDelivery | None:
         if channel != "browser":
             raise InvalidReminderInput("仅支持 browser 投递")
+        if self._native_enabled:
+            raise InvalidReminderInput("Windows 原生投递已启用，浏览器不再认领系统通知")
         return await self._repository.claim_notification_delivery(notification_id, channel=channel, claim_id=str(uuid4()), now=self._clock().astimezone(UTC))
 
     async def report_delivery(self, notification_id: int, *, claim_id: str, status: Literal["accepted", "failed"], error: str | None = None) -> NotificationDelivery:
         if status == "accepted" and error:
             raise InvalidReminderInput("accepted 不能包含 error")
-        return await self._repository.report_notification_delivery(notification_id, claim_id=claim_id, status=status, error=error[:500] if error else None, now=self._clock().astimezone(UTC))
+        return await self._repository.report_notification_delivery(notification_id, claim_id=claim_id, status=status, error=error[:500] if error else None, now=self._clock().astimezone(UTC), expected_channel="browser")
+
+    async def list_native_pending(self, *, limit: int = 10) -> tuple[Notification, ...]:
+        if not self._native_enabled:
+            return ()
+        return await self._repository.list_native_pending(limit=limit)
+
+    async def reconcile_native_startup(self) -> int:
+        if not self._native_enabled:
+            return 0
+        now = self._clock().astimezone(UTC)
+        return await self._repository.reconcile_native_startup(expired_before=now - timedelta(minutes=5), now=now)
+
+    async def claim_native_delivery(self, notification_id: int) -> NotificationDelivery | None:
+        if not self._native_enabled:
+            raise InvalidReminderInput("Windows 原生投递未启用")
+        return await self._repository.claim_native_delivery(notification_id, claim_id=str(uuid4()), now=self._clock().astimezone(UTC))
+
+    async def _report_native_delivery(self, notification_id: int, *, claim_id: str, status: Literal["accepted", "failed", "skipped"], error: str | None = None) -> NotificationDelivery:
+        if not self._native_enabled:
+            raise InvalidReminderInput("Windows 原生投递未启用")
+        return await self._repository.report_notification_delivery(notification_id, claim_id=claim_id, status=status, error=error[:500] if error else None, now=self._clock().astimezone(UTC), expected_channel="windows")
+
+    async def retry_native(self, notification_id: int) -> NotificationDelivery:
+        if not self._native_enabled:
+            raise InvalidReminderInput("Windows 原生投递未启用")
+        if self._native_retry_handler is None:
+            raise InvalidReminderInput("原生通知派发器尚未启动，不能重试")
+        return await self._native_retry_handler(notification_id)
+
+    async def _retry_native_claim(self, notification_id: int) -> NotificationDelivery:
+        return await self._repository.retry_native_delivery(notification_id, claim_id=str(uuid4()), now=self._clock().astimezone(UTC))
+
+    async def bind_input_link(self, input_message_id: str, session_id: str, notification_id: int) -> NotificationInputLink:
+        return await self._repository.bind_input_link(input_message_id, session_id, notification_id, now=self._clock().astimezone(UTC))
+
+    async def get_input_link(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
+        return await self._repository.get_input_link(input_message_id, session_id)
+
+    async def query_followup_messages(self, *, after_id: int | None = None, before_id: int | None = None, limit: int = 50) -> FollowupNotificationPage:
+        if after_id is not None and before_id is not None:
+            raise InvalidReminderInput("after_id 与 before_id 不能同时提供")
+        if limit < 1 or limit > 50:
+            raise InvalidReminderInput("跟进消息 limit 必须在 1..50")
+        return await self._repository.query_followup_messages(after_id=after_id, before_id=before_id, limit=limit)
+
+    async def get_followup_message(self, notification_id: int) -> Notification:
+        return await self._repository.get_followup_message(notification_id)

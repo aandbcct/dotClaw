@@ -36,9 +36,11 @@ def migrate_assistant_schema(connection: sqlite3.Connection) -> None:
             proposal_hash TEXT, proposal_run_id TEXT, result_refs_json TEXT NOT NULL DEFAULT '[]',
             version INTEGER NOT NULL CHECK(version>=1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
         connection.execute("""CREATE TABLE IF NOT EXISTS assistant_operations (
-            operation_key TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
-            call_id TEXT NOT NULL, tool_name TEXT NOT NULL, arguments_hash TEXT NOT NULL,
-            request_id TEXT, result_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            operation_key TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'tool' CHECK(origin IN ('tool','web')),
+            run_id TEXT, call_id TEXT, tool_name TEXT NOT NULL, arguments_hash TEXT NOT NULL,
+            request_id TEXT, result_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            CHECK((origin='tool' AND run_id IS NOT NULL AND call_id IS NOT NULL) OR
+                  (origin='web' AND request_id IS NOT NULL AND run_id IS NULL AND call_id IS NULL)))""")
         connection.execute("""CREATE TABLE IF NOT EXISTS assistant_result_sets (
             id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
             call_id TEXT NOT NULL, items_json TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -64,6 +66,16 @@ def validate_assistant_schema(connection: sqlite3.Connection) -> None:
     indexes = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     if not {"idx_assistant_requests_session_status_updated", "idx_assistant_operations_session_run_created", "idx_assistant_result_sets_session_created"}.issubset(indexes):
         raise AssistantStorageError("v3助理数据库索引缺失")
+    operation_columns = {row[1] for row in connection.execute("PRAGMA table_info(assistant_operations)")}
+    if "origin" in operation_columns:
+        try:
+            connection.execute("SELECT operation_key,session_id,origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations LIMIT 0")
+        except sqlite3.Error as error:
+            raise AssistantStorageError("v5助理操作回执结构不兼容") from error
+        operation_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_operations'").fetchone()[0]
+        normalized_sql = "".join(operation_sql.lower().split())
+        if "origin='tool'andrun_idisnotnullandcall_idisnotnull" not in normalized_sql or "origin='web'andrequest_idisnotnullandrun_idisnullandcall_idisnull" not in normalized_sql:
+            raise AssistantStorageError("v5助理操作回执来源约束缺失")
 
 
 def migrate_followup_request_kind(connection: sqlite3.Connection) -> None:
@@ -132,6 +144,11 @@ class SqliteAssistantRepository:
     def __init__(self, db_path: Path):
         self._db_path = db_path
 
+    @property
+    def db_path(self) -> Path:
+        """返回本仓储使用的数据库路径，供同一数据库的只读组件显式装配。"""
+        return self._db_path
+
     def _connect(self) -> sqlite3.Connection:
         connection = None
         try:
@@ -166,6 +183,7 @@ class SqliteAssistantRepository:
             result = json.loads(row["result_json"])
             data = {
                 "operation_key": row["operation_key"], "session_id": row["session_id"],
+                "origin": row["origin"] if "origin" in row.keys() else "tool",
                 "run_id": row["run_id"], "call_id": row["call_id"], "tool_name": row["tool_name"],
                 "arguments_hash": row["arguments_hash"], "request_id": row["request_id"],
                 "result": result, "created_at": row["created_at"],
@@ -279,9 +297,12 @@ class SqliteAssistantRepository:
 
     def _insert_operation_sync(self, operation: AssistantOperation, connection: sqlite3.Connection) -> None:
         try:
-            connection.execute("INSERT INTO assistant_operations VALUES(?,?,?,?,?,?,?,?,?)", (
-                operation.operation_key, operation.session_id, operation.run_id, operation.call_id, operation.tool_name,
-                operation.arguments_hash, operation.request_id, operation.result.model_dump_json(), _stamp(operation.created_at)))
+            connection.execute("""INSERT INTO assistant_operations
+                (operation_key,session_id,origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""", (
+                operation.operation_key, operation.session_id, operation.origin, operation.run_id, operation.call_id,
+                operation.tool_name, operation.arguments_hash, operation.request_id,
+                operation.result.model_dump_json(), _stamp(operation.created_at)))
         except sqlite3.IntegrityError as error:
             raise AssistantRequestConflict(operation.operation_key) from error
         except sqlite3.Error as error:

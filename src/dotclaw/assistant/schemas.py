@@ -2,11 +2,13 @@
 
 from typing import Annotated, Literal
 from datetime import date, datetime
+from enum import StrEnum
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupSetInput, FollowupStopInput
 from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
 
 
@@ -55,12 +57,20 @@ class TaskGetInput(StrictInput):
     task_id: str
 
 
+class TaskCreateFollowupInput(StrictInput):
+    agreement: str
+    first_checkpoint: FollowupCheckpointInput | None = None
+    min_contact_interval_minutes: int | None = Field(default=None, ge=1)
+    source_quote: str
+
+
 class TaskCreateInput(StrictInput):
     title: str
     description: str = ""
     deadline: date | datetime | None = None
     reminders: list[ReminderRule] = Field(default_factory=list)
     planning: TaskPlanningInput | None = None
+    followup: TaskCreateFollowupInput | None = None
     request_id: str | None = Field(default=None, description="关联已有请求时必须与 expected_request_version 同时提供。")
     expected_request_version: int | None = Field(default=None, ge=1, description="关联已有请求时必须与 request_id 同时提供；取自 requests.get 返回的 data.request.version。")
 
@@ -74,6 +84,69 @@ class TaskCreateInput(StrictInput):
         if (self.request_id is None) != (self.expected_request_version is None):
             raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
         return self
+
+
+class FollowupSetToolInput(FollowupSetInput):
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupFeedbackToolInput(FollowupFeedbackInput):
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupStopToolInput(FollowupStopInput):
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupGetInput(StrictInput):
+    task_id: str
+
+
+class FollowupPreferencesGetInput(StrictInput):
+    pass
+
+
+class FollowupPreferencesUpdateInput(StrictInput):
+    window_start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    window_end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    expected_version: int = Field(ge=1)
+
+
+class FollowupWebOperation(StrEnum):
+    """AssistantService 网页写操作的受限操作类型。"""
+
+    SET = "set"
+    FEEDBACK = "feedback"
+    STOP = "stop"
+    RETRY = "retry"
+    PREFERENCES_UPDATE = "preferences_update"
+
+
+class FollowupRetryInput(StrictInput):
+    task_id: str
+    expected_task_version: int = Field(ge=1)
+    expected_followup_version: int = Field(ge=1)
 
 
 class TaskPatch(StrictInput):
@@ -190,7 +263,7 @@ class RequestSourceInput(StrictInput):
 class RequestSaveInput(StrictInput):
     id: str | None = Field(default=None, description="更新已有请求时必须与 expected_version 同时提供。")
     expected_version: int | None = Field(default=None, ge=1, description="更新已有请求时必须与 id 同时提供；取自 requests.get 返回的 data.request.version。")
-    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch"]
+    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch", "followup"]
     summary: str = Field(max_length=200)
     payload: AssistantRequestPayload
     source_refs: list[RequestSourceInput] = Field(max_length=20)

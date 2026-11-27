@@ -17,6 +17,7 @@ from .followup_models import (AppliedFollowupCheck, FollowupArrangementSnapshot,
     FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, JSONValue)
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
+from .service import InvalidPersonalTaskInput
 from .followup_rules import task_checkpoints
 
 
@@ -24,6 +25,13 @@ def migrate_followup_schema(connection: sqlite3.Connection) -> None:
     """在外层数据库事务中创建 v5 表并扩展通知历史。"""
     from ..assistant.sqlite_repository import migrate_followup_request_kind
     migrate_followup_request_kind(connection)
+    operation_rows = connection.execute("SELECT operation_key,session_id,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations").fetchall()
+    connection.execute("DROP INDEX IF EXISTS idx_assistant_operations_session_run_created")
+    connection.execute("ALTER TABLE assistant_operations RENAME TO assistant_operations_v4")
+    connection.execute("CREATE TABLE assistant_operations(operation_key TEXT PRIMARY KEY NOT NULL,session_id TEXT NOT NULL,run_id TEXT,call_id TEXT,tool_name TEXT NOT NULL,arguments_hash TEXT NOT NULL,request_id TEXT,result_json TEXT NOT NULL,created_at TEXT NOT NULL,origin TEXT NOT NULL CHECK((origin='tool' AND run_id IS NOT NULL AND call_id IS NOT NULL) OR (origin='web' AND request_id IS NOT NULL AND run_id IS NULL AND call_id IS NULL)))")
+    connection.executemany("INSERT INTO assistant_operations(operation_key,session_id,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at,origin) VALUES(?,?,?,?,?,?,?,?,?,'tool')", [tuple(row) for row in operation_rows])
+    connection.execute("DROP TABLE assistant_operations_v4")
+    connection.execute("CREATE INDEX idx_assistant_operations_session_run_created ON assistant_operations(session_id,run_id,created_at,operation_key)")
     for statement in (
         "CREATE TABLE task_progress(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES personal_tasks(id) ON DELETE CASCADE,sequence INTEGER NOT NULL CHECK(sequence>0),summary TEXT NOT NULL CHECK(length(summary)<=2000),blocker TEXT CHECK(blocker IS NULL OR length(blocker)<=1000),report TEXT NOT NULL CHECK(report IN ('updated','not_done','completed','cancelled')),source_json TEXT NOT NULL,quote TEXT NOT NULL CHECK(length(quote)<=1000),operation_key TEXT NOT NULL UNIQUE,operation_hash TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(task_id,sequence))",
         "CREATE TABLE task_followups(task_id TEXT PRIMARY KEY REFERENCES personal_tasks(id) ON DELETE CASCADE,status TEXT NOT NULL CHECK(status IN ('active','stopped')),stop_reason TEXT,agreement TEXT NOT NULL,source_json TEXT NOT NULL,waiting TEXT NOT NULL CHECK(waiting IN ('checkpoint','user','none')),checkpoints_json TEXT NOT NULL,next_check_at TEXT,contact_after TEXT,min_contact_interval_minutes INTEGER CHECK(min_contact_interval_minutes IS NULL OR min_contact_interval_minutes>0),consecutive_not_done INTEGER NOT NULL CHECK(consecutive_not_done>=0),version INTEGER NOT NULL CHECK(version>0),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,CHECK((status='stopped' AND waiting='none' AND checkpoints_json='[]' AND next_check_at IS NULL) OR status='active'))",
@@ -207,30 +215,45 @@ class SqliteFollowupRepository:
             row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
-            if row["state"] != "failed":
-                raise ValueError("只有 failed 检查可以人工重试")
-            old_nodes = set(json.loads(row["due_node_ids_json"]))
-            followup = c.execute("SELECT * FROM task_followups WHERE task_id=?", (row["task_id"],)).fetchone()
-            if followup is None or followup["status"] != "active":
-                raise ValueError("跟进已停止，不能重试")
-            nodes = json.loads(followup["checkpoints_json"])
-            replacements = {}
-            for node in nodes:
-                if node["id"] in old_nodes:
-                    replacements[node["id"]] = str(uuid4())
-            if not replacements:
-                raise ValueError("失败检查没有仍有效的候选节点")
-            for node in nodes:
-                if node["id"] in replacements:
-                    node["id"] = replacements[node["id"]]
-            c.execute("UPDATE task_followups SET checkpoints_json=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), self._stamp(now), row["task_id"]))
-            c.execute("UPDATE followup_checks SET state='stale',error_code='manual_retry',updated_at=? WHERE id=?", (self._stamp(now), check_id))
-            candidates = [node for node in nodes if node["id"] in replacements.values()]
-            candidates.sort(key=lambda node: (node["at"], node["id"]))
-            new_id = str(uuid4())
-            task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (row["task_id"],)).fetchone()
-            c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',1,?,NULL,NULL,'[]',?,?)", (new_id,row["task_id"],candidates[0]["id"],json.dumps([node["id"] for node in candidates]),candidates[0]["at"],task["version"],followup["version"]+1,row["progress_sequence"],f"followup:{new_id}:1",self._stamp(now),self._stamp(now)))
-            return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (new_id,)).fetchone())
+            return self._retry_check_sync(c, row, now)
+
+    async def retry_latest(self, task_id: str, expected_task_version: int, expected_followup_version: int, now: datetime) -> FollowupCheck:
+        return await asyncio.to_thread(self._retry_latest, task_id, expected_task_version, expected_followup_version, now)
+
+    def _retry_latest(self, task_id, expected_task_version, expected_followup_version, now):
+        with self._scope(True) as c:
+            task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
+            followup = c.execute("SELECT version FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise PersonalTaskNotFound(task_id)
+            if task["version"] != expected_task_version or followup is None or followup["version"] != expected_followup_version:
+                raise PersonalTaskVersionConflict(task_id)
+            row = c.execute("SELECT * FROM followup_checks WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1", (task_id,)).fetchone()
+            if row is None or row["state"] != "failed":
+                raise InvalidPersonalTaskInput("最新跟进检查不是可重试的 failed 状态")
+            return self._retry_check_sync(c, row, now)
+
+    def _retry_check_sync(self, c, row, now):
+        if row["state"] != "failed":
+            raise InvalidPersonalTaskInput("只有 failed 检查可以人工重试")
+        old_nodes = set(json.loads(row["due_node_ids_json"]))
+        followup = c.execute("SELECT * FROM task_followups WHERE task_id=?", (row["task_id"],)).fetchone()
+        if followup is None or followup["status"] != "active":
+            raise InvalidPersonalTaskInput("跟进已停止，不能重试")
+        nodes = json.loads(followup["checkpoints_json"])
+        replacements = {node["id"]: str(uuid4()) for node in nodes if node["id"] in old_nodes}
+        if not replacements:
+            raise InvalidPersonalTaskInput("失败检查没有仍有效的候选节点")
+        for node in nodes:
+            if node["id"] in replacements:
+                node["id"] = replacements[node["id"]]
+        c.execute("UPDATE task_followups SET checkpoints_json=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), self._stamp(now), row["task_id"]))
+        c.execute("UPDATE followup_checks SET state='stale',error_code='manual_retry',updated_at=? WHERE id=?", (self._stamp(now), row["id"]))
+        candidates = sorted((node for node in nodes if node["id"] in replacements.values()), key=lambda node: (node["at"], node["id"]))
+        new_id = str(uuid4())
+        task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (row["task_id"],)).fetchone()
+        c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',1,?,NULL,NULL,'[]',?,?)", (new_id,row["task_id"],candidates[0]["id"],json.dumps([node["id"] for node in candidates]),candidates[0]["at"],task["version"],followup["version"]+1,row["progress_sequence"],f"followup:{new_id}:1",self._stamp(now),self._stamp(now)))
+        return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (new_id,)).fetchone())
 
     async def load_check(self, check_id: str) -> FollowupCheck:
         return await asyncio.to_thread(self._load_check, check_id)
@@ -600,7 +623,7 @@ class SqliteFollowupRepository:
             from .sqlite_repository import SqlitePersonalTaskRepository
             before=SqlitePersonalTaskRepository._row_to_task(task_row)
             if scheduled_time_supplied and before.planning.kind.value == "event":
-                raise ValueError("事件不能设置任务执行时间")
+                raise InvalidPersonalTaskInput("事件不能设置任务执行时间")
             planning=replace(before.planning, scheduled_time=scheduled_time if scheduled_time_supplied else before.planning.scheduled_time)
             new_deadline=deadline if deadline_supplied else before.deadline
             status=before.status
@@ -644,7 +667,7 @@ class SqliteFollowupRepository:
                         adjusted=eligible if node["explicit_time"] else _windowed(eligible,timezone,preferences)
                         node["at"]=self._stamp(adjusted)
                         node["id"]=str(uuid4())
-            if len(nodes)>8: raise ValueError("跟进节点最多 8 个")
+            if len(nodes)>8: raise InvalidPersonalTaskInput("跟进节点最多 8 个")
             for node in nodes:
                 if node["id"] in invalidated_ids:
                     node["id"]=str(uuid4())
@@ -681,11 +704,11 @@ class SqliteFollowupRepository:
             old=c.execute("SELECT version,created_at,status FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
             if (old["version"] if old else None) != expected_followup_version: raise PersonalTaskVersionConflict(task_id)
             if len(arrangement.checkpoints)>8:
-                raise ValueError("跟进节点最多 8 个")
+                raise InvalidPersonalTaskInput("跟进节点最多 8 个")
             if arrangement.status == FollowupStatus.STOPPED and (arrangement.checkpoints or arrangement.waiting != FollowupWaiting.NONE):
-                raise ValueError("stopped 跟进必须无节点并等待 none")
+                raise InvalidPersonalTaskInput("stopped 跟进必须无节点并等待 none")
             if arrangement.status == FollowupStatus.ACTIVE and not arrangement.checkpoints and arrangement.waiting != FollowupWaiting.USER:
-                raise ValueError("active 无节点时必须等待 user")
+                raise InvalidPersonalTaskInput("active 无节点时必须等待 user")
             nodes=[{"id":n.id,"kind":n.kind.value,"at":self._stamp(n.at),"purpose":n.purpose,"basis_ref":n.basis_ref,"explicit_time":n.explicit_time} for n in arrangement.checkpoints]
             used={row[0] for row in c.execute("SELECT node_id FROM followup_checks WHERE task_id=?",(task_id,)).fetchall()}
             for node in nodes:
@@ -741,7 +764,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
         if checkpoint["id"] in active_due or checkpoint["kind"] in changed_kinds:
             checkpoint["id"]=str(uuid4())
     if len(checkpoints)>8:
-        raise ValueError("跟进节点最多 8 个")
+        raise InvalidPersonalTaskInput("跟进节点最多 8 个")
     checkpoints.sort(key=lambda node: (node["at"], node["id"]))
     next_at = min((node["at"] for node in checkpoints), default=None)
     connection.execute("UPDATE task_followups SET source_json=?,checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(asdict(source), default=lambda value: value.value if hasattr(value, "value") else value.isoformat()), json.dumps(checkpoints), next_at, "checkpoint" if checkpoints else "user", SqliteFollowupRepository._stamp(now), after.id))

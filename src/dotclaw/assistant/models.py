@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..personal_tasks.followup_models import FollowupCheck, FollowupContactPreferenceSnapshot, FollowupDetail
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -225,8 +227,13 @@ class RequestBatchIntent(StrictModel):
     items: list[AssistantBatchCommand] | None = Field(default=None, min_length=2, max_length=20)
 
 
+class RequestFollowupIntent(StrictModel):
+    action: Literal["followup"]
+    task_id: str | None = None
+
+
 AssistantRequestIntent = Annotated[
-    RequestCreateIntent | RequestUpdateIntent | RequestStatusIntent | RequestReminderIntent | RequestBatchIntent,
+    RequestCreateIntent | RequestUpdateIntent | RequestStatusIntent | RequestReminderIntent | RequestBatchIntent | RequestFollowupIntent,
     Field(discriminator="action"),
 ]
 
@@ -342,7 +349,7 @@ class AssistantProposal(StrictModel):
 class AssistantRequest(StrictModel):
     id: str
     session_id: str
-    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch"]
+    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch", "followup"]
     summary: str = Field(max_length=200)
     status: Literal["awaiting_input", "awaiting_confirmation", "resolved", "abandoned"]
     payload: AssistantRequestPayload
@@ -357,7 +364,7 @@ class AssistantRequest(StrictModel):
 
     @model_validator(mode="after")
     def kind_matches_payload(self):
-        action_kind = {"create_task": "create_task", "update_task": "update_task", "change_status": "change_status", "reminder": "reminder", "batch": "batch"}
+        action_kind = {"create_task": "create_task", "update_task": "update_task", "change_status": "change_status", "reminder": "reminder", "batch": "batch", "followup": "followup"}
         if action_kind[self.kind] != self.payload.intent_args.action:
             raise ValueError("请求kind与草案动作不匹配")
         if self.status == "awaiting_input" and any(value is not None for value in (self.proposal, self.proposal_hash, self.proposal_run_id)):
@@ -401,8 +408,23 @@ class ResultSetData(StrictModel):
     result_set: "AssistantResultSet"
 
 
+class FollowupDetailData(StrictModel):
+    kind: Literal["followup_detail"]
+    detail: FollowupDetail
+
+
+class FollowupPreferencesData(StrictModel):
+    kind: Literal["followup_preferences"]
+    preferences: FollowupContactPreferenceSnapshot
+
+
+class FollowupCheckData(StrictModel):
+    kind: Literal["followup_check"]
+    check: FollowupCheck
+
+
 AssistantOperationData = Annotated[
-    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData,
+    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData,
     Field(discriminator="kind"),
 ]
 
@@ -427,6 +449,8 @@ class AssistantOperationResult(StrictModel):
         "reminders.create", "reminders.update", "reminders.status", "requests.list",
         "requests.get", "requests.save", "requests.abandon", "results.get",
         "batch.prepare", "batch.apply", "plans.save", "plans.apply",
+        "followups.get", "followups.set", "followups.feedback", "followups.stop",
+        "followups.preferences.get", "followups.preferences.update", "followups.retry",
     ]
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None
@@ -442,13 +466,22 @@ class AssistantOperationResult(StrictModel):
 class AssistantOperation(StrictModel):
     operation_key: str
     session_id: str
-    run_id: str
-    call_id: str
+    origin: Literal["tool", "web"] = "tool"
+    run_id: str | None
+    call_id: str | None
     tool_name: str
     arguments_hash: str
     request_id: str | None
     result: AssistantOperationResult
     created_at: datetime
+
+    @model_validator(mode="after")
+    def validate_origin(self) -> "AssistantOperation":
+        if self.origin == "tool" and (self.run_id is None or self.call_id is None):
+            raise ValueError("工具回执必须包含 Runtime 运行和调用标识")
+        if self.origin == "web" and (self.request_id is None or self.run_id is not None or self.call_id is not None):
+            raise ValueError("Web 回执必须关联请求且不能包含 Runtime 标识")
+        return self
 
 
 class AssistantResultItem(StrictModel):

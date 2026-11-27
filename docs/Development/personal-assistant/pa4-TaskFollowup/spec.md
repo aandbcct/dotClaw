@@ -241,6 +241,8 @@ flowchart TD
 
 服务装配固定为 `FollowupService(repository, timezone, clock)`，仓储构造 `SqliteFollowupRepository(db_path, *, connection=None)`。前台已有外层连接时临时构造借用连接服务，禁止 BEGIN/COMMIT/close；后台领取和应用由自有连接开启短事务。业务 service 不把数据库连接挂到全局共享对象上。Web 结构化写操作由 AssistantService 的非模型入口复用 `_execute_once`，不直接伪造工具执行上下文；新增 `execute_web_followup(operation,request_id,payload)`，使用固定助理归属及独立 web 幂等命名空间。
 
+为准确区分模型工具与非模型 Web 操作，v5 同步扩展 `assistant_operations`：新增 `origin=tool|web`，保留既有可空 `request_id`，`run_id/call_id` 改为可空。旧回执保持 origin=tool 与原运行/调用标识；tool 必须保留这两个标识，request_id 沿用既有未结请求关联语义，web 必须保存 request_id 且 run_id/call_id 为空，以 CHECK 约束两分支。Web 沿用独立幂等键，不构造虚假的 Runtime 运行或工具执行上下文。
+
 原事务仓储 `replace_with_effects` 的提交前调用确定性 followup 联动；这样前台助理、事务页面、其他业务入口行为一致。只改 description/title 时不重算节点，但任务版本冲突会使旧判断失效。
 
 新增工具前缀仍为 `builtin.assistant.`：`followups.get/set/feedback/stop`、`followups.preferences.get/update`；输入模型分别为对应 `*Input（操作入参）`，extra=forbid。工具不能直接指定 check 状态、来源 ID、notification ID 或 run ID。

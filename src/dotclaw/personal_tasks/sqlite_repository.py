@@ -14,9 +14,9 @@ from zoneinfo import ZoneInfo
 from .models import PersonalTask, PersonalTaskStatus, ReminderChange, ReminderSummary, TaskDeadline, TaskPlanning, PersonalTaskKind
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
-from .notification_models import Notification, NotificationMember, NotificationDelivery, NotificationPage, NotificationChanges
+from .notification_models import FollowupNotificationPage, Notification, NotificationMember, NotificationDelivery, NotificationPage, NotificationChanges, NotificationInputLink
 from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKind
-from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict
+from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
 from .reminder_rules import next_fire_at, reschedule_relative
 from .models import is_overdue, PersonalTaskStatus
 
@@ -659,14 +659,213 @@ class SqlitePersonalTaskRepository:
             connection.rollback(); raise
         finally: connection.close()
 
-    async def report_notification_delivery(self, notification_id: int, *, claim_id: str, status: str, error: str | None, now: datetime) -> NotificationDelivery:
-        return await asyncio.to_thread(self._report_notification_delivery_sync, notification_id, claim_id, status, error, now)
+    async def list_native_pending(self, *, limit: int) -> tuple[Notification, ...]:
+        return await asyncio.to_thread(self._list_native_pending_sync, limit)
 
-    def _report_notification_delivery_sync(self, notification_id: int, claim_id: str, status: str, error: str | None, now: datetime) -> NotificationDelivery:
+    def _list_native_pending_sync(self, limit: int) -> tuple[Notification, ...]:
+        connection = self._connect()
+        try:
+            rows = connection.execute("SELECT n.* FROM notifications n WHERE NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows') ORDER BY n.created_at,n.id LIMIT ?", (limit,)).fetchall()
+            return tuple(self._row_to_notification(connection, row) for row in rows)
+        finally:
+            connection.close()
+
+    async def reconcile_native_startup(self, *, expired_before: datetime, now: datetime) -> int:
+        return await asyncio.to_thread(self._reconcile_native_startup_sync, expired_before, now)
+
+    def _reconcile_native_startup_sync(self, expired_before: datetime, now: datetime) -> int:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=?", (notification_id, claim_id)).fetchone()
+            rows = connection.execute("SELECT n.* FROM notifications n WHERE n.created_at<? AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows')", (self._stamp(expired_before),)).fetchall()
+            for row in rows:
+                reason = self._native_skip_reason(connection, row) or "startup_expired"
+                connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,'windows',?,'skipped',?,?,?,1)", (row["id"], str(uuid4()), self._stamp(now), self._stamp(now), reason))
+            connection.execute("COMMIT")
+            return len(rows)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    async def claim_native_delivery(self, notification_id: int, *, claim_id: str, now: datetime) -> NotificationDelivery | None:
+        return await asyncio.to_thread(self._claim_native_delivery_sync, notification_id, claim_id, now)
+
+    def _claim_native_delivery_sync(self, notification_id: int, claim_id: str, now: datetime) -> NotificationDelivery | None:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            if notification is None:
+                raise NotificationNotFound(notification_id)
+            existing = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
+            if existing is not None:
+                connection.execute("COMMIT")
+                return None
+            reason = self._native_skip_reason(connection, notification)
+            status = "skipped" if reason else "attempted"
+            connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,'windows',?,?,?, ?,?,1)", (notification_id, claim_id, status, self._stamp(now), self._stamp(now) if reason else None, reason))
+            row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
+            connection.execute("COMMIT")
+            return NotificationDelivery(notification_id, "windows", claim_id, row["status"], self._date(row["attempted_at"]), self._date(row["reported_at"]), row["error"], row["attempt_count"])
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _native_skip_reason(connection: sqlite3.Connection, notification: sqlite3.Row) -> str | None:
+        if notification["read_at"] is not None:
+            return "read"
+        if notification["superseded_at"] is not None:
+            return "superseded"
+        if notification["kind"] == "followup":
+            row = connection.execute("SELECT t.status AS task_status,f.status AS followup_status FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id LEFT JOIN task_followups f ON f.task_id=t.id WHERE m.notification_id=?", (notification["id"],)).fetchone()
+            if row is None or row["task_status"] not in ("pending", "in_progress") or row["followup_status"] != "active":
+                return "superseded"
+        return None
+
+    async def retry_native_delivery(self, notification_id: int, *, claim_id: str, now: datetime) -> NotificationDelivery:
+        return await asyncio.to_thread(self._retry_native_delivery_sync, notification_id, claim_id, now)
+
+    def _retry_native_delivery_sync(self, notification_id: int, claim_id: str, now: datetime) -> NotificationDelivery:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            if notification is None:
+                raise NotificationNotFound(notification_id)
+            row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
+            if row is None or row["status"] != "failed":
+                raise NotificationDeliveryConflict(str(notification_id))
+            reason = self._native_skip_reason(connection, notification)
+            if reason:
+                connection.execute("UPDATE notification_deliveries SET status='skipped',reported_at=?,error=? WHERE notification_id=? AND channel='windows' AND claim_id=?", (self._stamp(now), reason, notification_id, row["claim_id"]))
+                new_claim_id, status, error, attempt_count = row["claim_id"], "skipped", reason, row["attempt_count"]
+            else:
+                connection.execute("UPDATE notification_deliveries SET claim_id=?,status='attempted',attempted_at=?,reported_at=NULL,error=NULL,attempt_count=attempt_count+1 WHERE notification_id=? AND channel='windows' AND claim_id=? AND status='failed'", (claim_id, self._stamp(now), notification_id, row["claim_id"]))
+                new_claim_id, status, error, attempt_count = claim_id, "attempted", None, row["attempt_count"] + 1
+            connection.execute("COMMIT")
+            attempted_at = self._date(row["attempted_at"]) if status == "skipped" else now
+            return NotificationDelivery(notification_id, "windows", new_claim_id, status, attempted_at, now if status == "skipped" else None, error, attempt_count)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    async def bind_input_link(self, input_message_id: str, session_id: str, notification_id: int, *, now: datetime) -> NotificationInputLink:
+        return await asyncio.to_thread(self._bind_input_link_sync, input_message_id, session_id, notification_id, now)
+
+    def _bind_input_link_sync(self, input_message_id: str, session_id: str, notification_id: int, now: datetime) -> NotificationInputLink:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            notification = connection.execute("SELECT n.* FROM notifications n WHERE n.id=? AND n.kind='followup' AND EXISTS(SELECT 1 FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id WHERE m.notification_id=n.id)", (notification_id,)).fetchone()
+            if notification is None:
+                raise NotificationNotFound(notification_id)
+            existing = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
+            if existing is not None:
+                if existing["session_id"] != session_id or existing["notification_id"] != notification_id:
+                    raise NotificationInputLinkConflict(input_message_id)
+                result = self._input_link_from_row(connection, existing)
+                connection.execute("COMMIT")
+                return result
+            connection.execute("INSERT INTO assistant_input_links(input_message_id,session_id,notification_id,created_at) VALUES(?,?,?,?)", (input_message_id, session_id, notification_id, self._stamp(now)))
+            row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
+            result = self._input_link_from_row(connection, row)
+            connection.execute("COMMIT")
+            return result
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    async def get_input_link(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
+        return await asyncio.to_thread(self._get_input_link_sync, input_message_id, session_id)
+
+    def _get_input_link_sync(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=? AND session_id=?", (input_message_id, session_id)).fetchone()
+            result = self._input_link_from_row(connection, row) if row is not None else None
+            connection.execute("COMMIT")
+            return result
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _input_link_from_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> NotificationInputLink:
+        notification_row = connection.execute("SELECT * FROM notifications WHERE id=?", (row["notification_id"],)).fetchone() if row["notification_id"] is not None else None
+        notification = self._row_to_notification(connection, notification_row) if notification_row is not None else None
+        return NotificationInputLink(row["input_message_id"], row["session_id"], row["notification_id"], self._date(row["created_at"]), notification)
+
+    async def query_followup_messages(self, *, after_id: int | None, before_id: int | None, limit: int) -> FollowupNotificationPage:
+        return await asyncio.to_thread(self._query_followup_messages_sync, after_id, before_id, limit)
+
+    def _query_followup_messages_sync(self, after_id: int | None, before_id: int | None, limit: int) -> FollowupNotificationPage:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            if before_id is not None:
+                rows = connection.execute("SELECT * FROM notifications WHERE kind='followup' AND id<? ORDER BY id DESC LIMIT ?", (before_id, limit + 1)).fetchall()
+                has_more = len(rows) > limit
+                rows = rows[:limit]
+            elif after_id is not None and after_id > 0:
+                rows = connection.execute("SELECT * FROM notifications WHERE kind='followup' AND id>? ORDER BY id ASC LIMIT ?", (after_id, limit + 1)).fetchall()
+                has_more = len(rows) > limit
+                rows = rows[:limit]
+            else:
+                rows = connection.execute("SELECT * FROM notifications WHERE kind='followup' ORDER BY id DESC LIMIT ?", (limit + 1,)).fetchall()
+                has_more = len(rows) > limit
+                rows = rows[:limit]
+            items = tuple(self._row_to_notification(connection, row) for row in sorted(rows, key=lambda item: (item["created_at"], item["id"])))
+            next_after_id = max((item.id for item in items), default=after_id or 0)
+            next_before_id = min((item.id for item in items), default=0) if has_more else None
+            connection.execute("COMMIT")
+            return FollowupNotificationPage(items, next_after_id, next_before_id, has_more)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    async def get_followup_message(self, notification_id: int) -> Notification:
+        return await asyncio.to_thread(self._get_followup_message_sync, notification_id)
+
+    def _get_followup_message_sync(self, notification_id: int) -> Notification:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            row = connection.execute("SELECT * FROM notifications WHERE id=? AND kind='followup'", (notification_id,)).fetchone()
+            if row is None:
+                raise NotificationNotFound(notification_id)
+            result = self._row_to_notification(connection, row)
+            connection.execute("COMMIT")
+            return result
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    async def report_notification_delivery(self, notification_id: int, *, claim_id: str, status: str, error: str | None, now: datetime, expected_channel: str | None = None) -> NotificationDelivery:
+        return await asyncio.to_thread(self._report_notification_delivery_sync, notification_id, claim_id, status, error, now, expected_channel)
+
+    def _report_notification_delivery_sync(self, notification_id: int, claim_id: str, status: str, error: str | None, now: datetime, expected_channel: str | None) -> NotificationDelivery:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if expected_channel is None:
+                row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=?", (notification_id, claim_id)).fetchone()
+            else:
+                row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=? AND channel=?", (notification_id, claim_id, expected_channel)).fetchone()
             if row is None:
                 if not connection.execute("SELECT 1 FROM notifications WHERE id=?", (notification_id,)).fetchone(): raise NotificationNotFound(notification_id)
                 raise NotificationDeliveryConflict(claim_id)

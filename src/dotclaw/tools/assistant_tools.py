@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 from ..personal_tasks.repository import PersonalTaskStorageError
@@ -29,6 +29,12 @@ from ..assistant.schemas import (
     TaskUpdateInput,
     PlanSaveInput,
     PlanApplyInput,
+    FollowupFeedbackToolInput,
+    FollowupGetInput,
+    FollowupPreferencesGetInput,
+    FollowupPreferencesUpdateInput,
+    FollowupSetToolInput,
+    FollowupStopToolInput,
 )
 from ..assistant.service import (
     ASSISTANT_AGENT_ID,
@@ -49,7 +55,7 @@ from .base import (
 from .decorator import ToolPolicy
 from .handler import ToolHandler
 from .registry import ToolRegistry
-from .schema import ToolValidationError, to_json_schema, validate_args
+from .schema import ToolValidationError, to_json_schema
 from ..assistant.sqlite_repository import AssistantRequestConflict
 
 
@@ -125,7 +131,21 @@ class AssistantToolHandler(ToolHandler, Generic[InputT]):
                 ToolErrorType.CONFIGURATION,
             )
         try:
-            validated = arguments if isinstance(arguments, self._args_model) else validate_args(self._args_model, arguments)
+            if isinstance(arguments, self._args_model):
+                validated = arguments
+            else:
+                try:
+                    encoded_arguments = json.dumps(arguments, ensure_ascii=False)
+                except TypeError:
+                    encoded_arguments = None
+                try:
+                    validated = (
+                        self._args_model.model_validate_json(encoded_arguments)
+                        if encoded_arguments is not None
+                        else self._args_model.model_validate(arguments)
+                    )
+                except ValidationError as error:
+                    raise ToolValidationError("参数格式不正确") from error
         except ToolValidationError as error:
             return self._failure(
                 "invalid_arguments",
@@ -246,7 +266,7 @@ def register_assistant_tools(registry: ToolRegistry, service: AssistantService) 
     no_effect = ToolSideEffect.NONE
     register("builtin.assistant.tasks.query", "按条件查询事务并保留有序结果快照。记录已明确的个人事件前，先用此工具按关键词查重；可使用 filter=all 与 plan_filter=all。plan_filter 另可筛 unscheduled、scheduled、ended；查询 ended 时必须设置 filter=all 才包含已结束事务。", TaskQueryInput, read, service.query_tasks)
     register("builtin.assistant.tasks.get", "读取指定事务、安排和全部提醒详情。planning 内 datetime 按业务时区返回带显式偏移的本地 RFC3339；date 仍是日期，不补午夜。更新前先读取真实事务 ID、version 和完整 planning。", TaskGetInput, read, service.get_task)
-    register("builtin.assistant.tasks.create", "创建个人事务及其初始提醒。明确的本人面试、考试等事件先查询去重，再用 planning={\"kind\":\"event\",\"event_time\":{\"kind\":\"date\",\"value\":\"YYYY-MM-DD\"},\"time_text\":\"晚上\"} 记录；已能确定的日期从服务端输入时间和业务时区推导，模糊时段保留原文，不猜钟点，也不要因缺钟点推迟登记。创建成功后用返回的真实事务 ID 填入 plans.save.event_ids。只有普通非规划请求才可传 request_id/expected_request_version；规划事件必须独立创建，不传规划 request_id。", TaskCreateInput, write, service.create_task)
+    register("builtin.assistant.tasks.create", "创建个人事务及其初始提醒。主动跟进仅能通过可选 followup 在同一事务内开启，并必须有用户明确授权与当前输入原文 source_quote。明确的本人面试、考试等事件先查询去重，再用 planning={\"kind\":\"event\",\"event_time\":{\"kind\":\"date\",\"value\":\"YYYY-MM-DD\"},\"time_text\":\"晚上\"} 记录；已能确定的日期从服务端输入时间和业务时区推导，模糊时段保留原文，不猜钟点，也不要因缺钟点推迟登记。创建成功后用返回的真实事务 ID 填入 plans.save.event_ids。只有普通非规划请求才可传 request_id/expected_request_version；规划事件必须独立创建，不传规划 request_id。", TaskCreateInput, write, service.create_task)
     register("builtin.assistant.tasks.update", "按指定字段局部修改个人事务。修改已有事件先 tasks.get 并使用真实 ID/version；planning 是完整安排对象，须保留未变字段。精确时刻直接传业务当地 RFC3339 显式偏移（Asia/Shanghai 用 +08:00），不要转换为 Z；event_time=null 可清除事件时间。成功后按回执核对新 version 和本地时间，再报告变更。规划事件必须独立更新，不要传规划 request_id；计划变更使用 plans.save。普通非规划请求才可通过 request_id/expected_request_version 关联。", TaskUpdateInput, write, service.update_task)
     register("builtin.assistant.tasks.status", "仅完成或取消事务状态，不会移除安排时间。用户同时要求取消事件并移除时间时，先 tasks.get，再 tasks.update 提交完整 planning（event_time=null，保留其余安排字段），再用 update 回执的新 version 调用本工具取消，并核对两个成功回执。", TaskStatusInput, write, service.change_task_status)
     register("builtin.assistant.reminders.create", "为个人事务创建提醒。", ReminderCreateInput, write, service.create_reminder)
@@ -254,10 +274,16 @@ def register_assistant_tools(registry: ToolRegistry, service: AssistantService) 
     register("builtin.assistant.reminders.status", "暂停、恢复或取消指定提醒。", ReminderStatusInput, write, service.change_reminder_status)
     register("builtin.assistant.requests.list", "分页读取当前助理会话的未结请求。", RequestListInput, read, service.list_requests, replay_policy=safe_retry, side_effect=no_effect)
     register("builtin.assistant.requests.get", "读取指定助理请求及来源。", RequestGetInput, read, service.get_request, replay_policy=safe_retry, side_effect=no_effect)
-    register("builtin.assistant.requests.save", "保存或更新等待澄清的请求草案。payload必须包含intent_args、missing_fields、candidate_task_ids、selected_task_ids和temporal_values；没有已解析时间时在payload.temporal_values传[]。source_refs可传[]，由服务自动关联当前用户输入，不要自行填写运行或消息ID。", RequestSaveInput, write, service.save_request)
+    register("builtin.assistant.requests.save", "保存或更新等待澄清的请求草案。kind=followup 用于保存跨轮跟进澄清，并在 intent_args 中保留任务关联。payload必须包含intent_args、missing_fields、candidate_task_ids、selected_task_ids和temporal_values；没有已解析时间时在payload.temporal_values传[]。source_refs可传[]，由服务自动关联当前用户输入，不要自行填写运行或消息ID。", RequestSaveInput, write, service.save_request)
     register("builtin.assistant.requests.abandon", "放弃等待处理的请求草案。", RequestAbandonInput, write, service.abandon_request)
     register("builtin.assistant.results.get", "读取已保存的有序查询结果快照。", ResultSetGetInput, read, service.get_result_set, replay_policy=safe_retry, side_effect=no_effect)
     register("builtin.assistant.batch.prepare", "准备并保存批量提案。若关联已有请求，request_id 与 expected_request_version 必须同时提供；expected_request_version 取自 requests.get 返回的 data.request.version。随后用返回的顶层 request_id、data.request.version、data.request.proposal_hash 调用 batch.apply，分别填入 request_id、expected_version、proposal_hash；apply 会自动执行当前有效提案，不请求结构化审批。", BatchPrepareInput, write, service.prepare_batch)
     register("builtin.assistant.batch.apply", "自动执行已保存的当前批量提案；使用 batch.prepare 返回的顶层 request_id 与 data.request.version、data.request.proposal_hash，分别填入 request_id、expected_version、proposal_hash。", BatchApplyInput, write, service.apply_batch)
     register("builtin.assistant.plans.save", "保存或更新个人计划草案，不创建正式事务或提醒。先用 tasks.create 登记明确的本人事件，再把成功回执中的真实事件 ID 放入 event_ids；items 只放准备任务，不能用任务 description 代替事件登记。每个 item 必须提供 planning 对象；已安排日期/时段写 planning.scheduled_time（开始时刻用业务本地带偏移RFC3339），确未安排才显式设 scheduled_time=null；不能只在 description 描述排期。event_ids 非空且 stage=proposed 时，每项 planning.related_task_id 都必须指向 event_ids 中的事件。新草案结果顶层含 request_id，data.request.id 与 data.request.version；更新前调用 requests.get 取最新 data.request.id 和 data.request.version，分别填入 request_id、expected_version；事务 version 不可代替计划 version。", PlanSaveInput, write, service.save_plan)
     register("builtin.assistant.plans.apply", "仅执行当前版本且 stage=proposed、没有 missing_fields 的已保存计划。只有用户在当前对话明确接受该版本后才调用；将 plans.save 或 requests.get 返回的 data.request.id 与 data.request.version 填入 request_id、expected_version。", PlanApplyInput, write, service.apply_plan)
+    register("builtin.assistant.followups.get", "读取事务当前跟进约定、进展、联系摘要和最近失败状态。", FollowupGetInput, read, service.get_followup, replay_policy=safe_retry, side_effect=no_effect)
+    register("builtin.assistant.followups.set", "依据当前用户输入中的原文摘录，设置或调整事务的主动跟进约定。写入前使用真实事务版本及当前跟进版本；来源 ID 由服务端记录。", FollowupSetToolInput, write, service.set_followup)
+    register("builtin.assistant.followups.feedback", "记录用户对事务进展的真实反馈；只提交有来源摘录支持的事实，未提供的字段保持原值。", FollowupFeedbackToolInput, write, service.record_followup_feedback)
+    register("builtin.assistant.followups.stop", "停止主动跟进但保留普通提醒；使用最新事务与跟进版本。", FollowupStopToolInput, write, service.stop_followup)
+    register("builtin.assistant.followups.preferences.get", "读取主动跟进的联系时间窗口。", FollowupPreferencesGetInput, read, service.get_followup_preferences, replay_policy=safe_retry, side_effect=no_effect)
+    register("builtin.assistant.followups.preferences.update", "更新主动跟进联系窗口；必须使用 preferences.get 返回的版本。", FollowupPreferencesUpdateInput, write, service.update_followup_preferences)
