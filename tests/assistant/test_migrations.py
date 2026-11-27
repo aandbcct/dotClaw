@@ -166,3 +166,27 @@ async def test_unknown_database_version_is_rejected_without_rewriting_version(tm
         await SqlitePersonalTaskRepository(path).initialize()
     with sqlite3.connect(path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+
+
+@pytest.mark.asyncio
+async def test_v4_migration_failure_rolls_back_every_prior_schema_change(tmp_path):
+    path = tmp_path / "v4-conflict.sqlite3"
+    _create_v2_database(path)
+    with sqlite3.connect(path) as connection:
+        _add_v3_assistant_schema(connection)
+        connection.execute("ALTER TABLE personal_tasks ADD COLUMN planning_json TEXT NOT NULL DEFAULT '{}'")
+        connection.execute("CREATE TABLE task_followups(task_id TEXT PRIMARY KEY, legacy_value TEXT NOT NULL)")
+        connection.execute("INSERT INTO task_followups VALUES('legacy-task','preserve')")
+        connection.execute("PRAGMA user_version=4")
+
+    with pytest.raises(PersonalTaskStorageError, match="初始化事务数据库失败"):
+        await SqlitePersonalTaskRepository(path).initialize()
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("SELECT legacy_value FROM task_followups WHERE task_id='legacy-task'").fetchone() == ("preserve",)
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "task_progress" not in tables
+        assert "assistant_requests_v4" not in tables
+        request_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_requests'").fetchone()[0]
+        assert "'followup'" not in request_sql
