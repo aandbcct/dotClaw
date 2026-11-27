@@ -400,7 +400,8 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       { id: `local-user-${crypto.randomUUID()}`, requestId, role: "user", content, created_at: createdAt },
       { id: messageId, requestId, role: "assistant", content: "", reasoning: "", created_at: createdAt, pending: true, execution: { ...newExecution(content), stage: "sending" } },
     ] }));
-    onAccepted?.(await runStream(id, messageId, (callback, signal) => submitMessage(id, content, callback, signal, replyToNotificationId)));
+    const accepted = await runStream(id, messageId, (callback, signal) => submitMessage(id, content, callback, signal, replyToNotificationId));
+    onAccepted?.(accepted);
   }
   async function control(id: string, targetMessageId: string, runId: string, operation: (callback: (event: StreamEvent) => void, signal: AbortSignal) => Promise<void>): Promise<void> {
     if (streams.current.has(id) || viewsRef.current[id]?.activity?.committing || viewsRef.current[id]?.abandoningRunId || viewsRef.current[id]?.runId !== runId || !["suspended", "recoverable"].includes(viewsRef.current[id]?.phase)) return;

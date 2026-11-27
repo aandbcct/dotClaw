@@ -27,7 +27,8 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
   const [keywordDraft, setKeywordDraft] = useState("");
   const [taskSuccess, setTaskSuccess] = useState("");
   const [schedulerEnabled, setSchedulerEnabled] = useState<boolean | null>(null);
-  useEffect(() => { void getRuntimeSettings().then((settings) => setSchedulerEnabled(settings.general.scheduler_enabled)); }, []);
+  const [schedulerStatusError, setSchedulerStatusError] = useState("");
+  useEffect(() => { void getRuntimeSettings().then((settings) => setSchedulerEnabled(settings.general.scheduler_enabled)).catch((error: unknown) => setSchedulerStatusError(error instanceof Error ? error.message : "读取调度器状态失败")); }, []);
   const visibleTasks = tasks.items;
   useEffect(() => { setKeywordDraft(tasks.keyword); }, [tasks.keyword]);
   useEffect(() => {
@@ -99,6 +100,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     {tasks.error && <p role="alert">{tasks.error} <button disabled={tasks.pending} onClick={() => void tasks.reload(true)}>重试</button></p>}
     {!deleting && actionError && <p role="alert">{actionError}</p>}
     {taskSuccess && <p role="status" className="reminder-success">{taskSuccess}</p>}
+    {schedulerStatusError && <p role="status">无法确认后台调度器状态：{schedulerStatusError}</p>}
     {(focusResult || focusLoading || focusError) && <section className="task-focus-results" aria-label={(focusResult?.kind || (focusTarget?.notificationId ? "summary" : "task")) === "summary" ? "摘要关联事务" : "定位事务"}>
       <header><h2>{(focusResult?.kind || (focusTarget?.notificationId ? "summary" : "task")) === "summary" ? "摘要关联事务" : "定位事务"}</h2><button onClick={() => { setFocusResult(null); setFocusError(""); setFocusTarget(null); setFocusLoading(false); }}>清除定位</button></header>
       {focusLoading && <p>正在读取关联事务…</p>}

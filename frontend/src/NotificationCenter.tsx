@@ -37,7 +37,7 @@ function taskStatus(status: string | null) {
   return "事务已删除";
 }
 
-export function NotificationCenter({ onOpenTask, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities = null, onEnableSystemNotifications }: {
+export function NotificationCenter({ onOpenTask, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
   onOpenNavigation: () => void;
   onOpenTask: (taskId: string) => void;
   onOpenSummary: (notificationId: number) => void;
@@ -169,7 +169,7 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onReplyToFollowu
     <aside className="notification-workspace__status" aria-label="通知状态">
       <span>{connectionError ? `通知连接中断：${connectionError}` : capabilities?.native_enabled ? "Windows 原生通知已启用；站内列表持续更新。" : permissionText[permission]}</span>
       {capabilities?.native_error && <span role="alert">原生通知配置错误：{capabilities.native_error}</span>}
-      {capabilities && !capabilities.native_enabled && permission === "default" && <button type="button" onClick={onEnableSystemNotifications} disabled={permissionPending}>{permissionPending ? "正在请求权限…" : "启用系统通知"}</button>}
+      {(capabilities === undefined || (capabilities !== null && !capabilities.native_enabled)) && permission === "default" && <button type="button" onClick={onEnableSystemNotifications} disabled={permissionPending}>{permissionPending ? "正在请求权限…" : "启用系统通知"}</button>}
       {permissionError && <span role="alert">{permissionError}</span>}
       {connectionError && <button type="button" onClick={() => void loadLatest(true)}>重试读取</button>}
     </aside>
@@ -201,7 +201,7 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onReplyToFollowu
           {selected.kind === "reminder" && selected.members.length === 1 && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenTask(selected.members[0].task_id)}>查看事务：{selected.members[0].title_snapshot}</button>}
           {selected.members.length === 1 && <section className="notification-workspace__related"><h3>提醒事项</h3><p>{selected.members[0].missed ? "错过提醒" : "提醒"}{selected.members[0].overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(selected.members[0].current_status)}</p></section>}
           {selected.members.length > 1 && <details className="notification-workspace__more-members"><summary>查看相关事务（{selected.members.length}）</summary><ul>{selected.members.map((member) => <li key={member.task_id}><button type="button" onClick={() => onOpenTask(member.task_id)}>{member.title_snapshot}</button><span>{member.missed ? "错过提醒" : "提醒"}{member.overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(member.current_status)}</span></li>)}</ul></details>}
-          {selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}>{entry.channel === "windows" ? "Windows 原生通知" : "浏览器通知"}：{entry.status === "accepted" ? "系统已接受" : entry.status === "failed" ? `投递失败：${entry.error}` : entry.status === "attempted" ? "投递结果未知，不会自动重发" : "已跳过"}{entry.channel === "windows" && entry.status === "failed" && <button type="button" disabled={actionPending === selected.id} onClick={() => void retryNative(selected.id)}>手动重试</button>}</li>)}</ul></details>}
+          {selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}><span>{entry.channel === "windows" ? "Windows 原生通知" : "浏览器通知"}</span><span>{entry.status === "accepted" ? "系统已接受" : entry.status === "failed" ? `投递失败：${entry.error}` : entry.status === "attempted" ? "结果未确认" : "已跳过"}</span>{entry.status === "attempted" && <small>不会自动重发。</small>}{entry.channel === "windows" && entry.status === "failed" && <button type="button" disabled={actionPending === selected.id} onClick={() => void retryNative(selected.id)}>手动重试</button>}</li>)}</ul></details>}
         </> : <p className="notification-workspace__placeholder">选择一条通知查看详情</p>}
       </article>
     </div>

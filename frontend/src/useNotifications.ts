@@ -11,11 +11,13 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
   const [permissionError, setPermissionError] = useState("");
   const [revision, setRevision] = useState(0);
   const [capabilities, setCapabilities] = useState<NotificationCapabilities | null>(null);
+  const capabilitiesRef = useRef(capabilities);
   const cursor = useRef(0);
   const started = useRef(false);
   const navigating = useRef(onNavigate);
   const busy = useRef(false);
   navigating.current = onNavigate;
+  capabilitiesRef.current = capabilities;
   const refresh = useCallback(async () => { const page = await listNotifications({ limit: 1 }); setUnreadCount(page.unread_count); return page; }, []);
   const enableSystemNotifications = useCallback(async () => {
     if (capabilities === null || capabilities.native_enabled) return;
@@ -37,7 +39,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     let wasDisconnected = false;
     const controller = new AbortController();
     async function deliverNew(item: NotificationItem) {
-      if (capabilities === null || capabilities.native_enabled) return;
+      if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled) return;
       if (delivery.permission() !== "granted") return;
       const claim = await claimNotificationDelivery(item.id);
       if (!claim) return;
@@ -68,6 +70,6 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     }
     void poll(); timer = window.setInterval(() => void poll(), 5000);
     return () => { disposed = true; controller.abort(); window.clearInterval(timer); };
-  }, [delivery, capabilities]);
+  }, [delivery]);
   return { unreadCount, connectionError, permission, permissionPending, permissionError, revision, capabilities, enableSystemNotifications, refresh };
 }

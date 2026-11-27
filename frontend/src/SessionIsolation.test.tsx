@@ -9,6 +9,7 @@ const b = { ...a, id: "b", title: "会话 B" };
 const encoder = new TextEncoder();
 const block = (name: string, data: Record<string, unknown>) => encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
 const json = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+const emptyFollowups = { items: [], next_after_id: null, next_before_id: null };
 const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
 
@@ -18,6 +19,8 @@ it("两会话流、错误、停止和完成回填相互隔离，不抢走当前�
   let aDone = false;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a, b]);
     if (url.includes("/activity")) return json(null);
     if (url.endsWith("/messages")) {
@@ -70,6 +73,9 @@ it("上翻阅读不跟随流更新，回到底部后继续跟随", async () => {
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a]);
     if (url.includes("/activity")) return json(null);
     if (url.endsWith("/messages")) return sse(new ReadableStream<Uint8Array>({ start(value) { controller = value; } }));
@@ -92,6 +98,8 @@ it("刷新后只轮询已知运行并回填最终结果，不重复发送", asyn
   let done = false;
   const mock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a]);
     if (url.includes("/activity")) return json({ run_id: "ra", status: done ? "completed" : "running", tools: [], approval_id: null, child_run_id: null });
     return json({ ...a, messages: done ? [{ id: "saved", role: "assistant", content: "后台最终结果", created_at: a.updated_at }] : [] });
@@ -107,6 +115,8 @@ it("待审批入口显式展示，展开参数后才能决定并继续消费恢�
   let resolved = false;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a]);
     if (url.includes("/activity")) return json({ run_id: "ra", status: resolved ? "cancelled" : "waiting_approval", approval_id: "approve-a", approval_call_id: "c", child_run_id: null, tools: [{ call_id: "c", name: "write", status: "approval_required", arguments: { path: "demo.txt" }, result: "", error: "", started_at: "", completed_at: "" }] });
     if (url.includes("/approvals/")) { resolved = true; return sse(block("run.cancelled", { run_id: "ra" })); }
@@ -126,6 +136,8 @@ it("恢复检查点调用原运行接口，失败消息只显示在所属会话"
   const calls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input); calls.push(url);
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a, b]);
     if (url.includes("/b/activity")) return json(null);
     if (url.includes("/activity")) return json({ run_id: "ra", status: restored ? "failed" : "recoverable", tools: [], approval_id: null, child_run_id: null });
@@ -153,6 +165,9 @@ it("终态历史尚未回填时保留下一条草稿，不静默吞掉提交", a
   let finishHistory: (response: Response) => void = () => undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
+    if (url.includes("/assistant/followup-messages")) return json(emptyFollowups);
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 0, watermark: 0 });
     if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [], next_after_id: 0, has_more: false, unread_count: 0, watermark: 0 });
     if (url.endsWith("/sessions")) return json([a]);

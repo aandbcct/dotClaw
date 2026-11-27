@@ -38,6 +38,7 @@ describe("全局通知轮询", () => {
     const reports: Record<string, unknown>[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
       if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 1, watermark: 1 });
       if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [item], next_after_id: 2, has_more: false, unread_count: 1, watermark: 2 });
       if (url === "/api/v1/notifications/2/deliveries/claim") return json({ notification_id: 2, channel: "browser", claim_id: "claim-2", status: "attempted", attempted_at: "2026-11-20T01:00:01Z", reported_at: null, error: null });
@@ -62,6 +63,7 @@ describe("全局通知轮询", () => {
     const reports: Record<string, unknown>[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
       if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 1, watermark: 1 });
       if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [item], next_after_id: 2, has_more: false, unread_count: 1, watermark: 2 });
       if (url === "/api/v1/notifications/2/deliveries/claim") return json({ notification_id: 2, channel: "browser", claim_id: "claim-2", status: "attempted", attempted_at: "2026-11-20T01:00:01Z", reported_at: null, error: null });
@@ -80,5 +82,25 @@ describe("全局通知轮询", () => {
 
     expect(reports).toEqual([{ claim_id: "claim-2", status: "accepted", error: null }]);
     expect(screen.getByRole("alert").textContent).toContain("回报暂时失败");
+  });
+
+  it("原生通知已启用时不申请浏览器权限、不认领浏览器投递", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "windows", native_enabled: true, native_error: null });
+      if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 0, watermark: 3 });
+      if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [], next_after_id: 3, has_more: false, unread_count: 0, watermark: 3 });
+      throw new Error(`不应调用浏览器投递端点：${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const delivery: NotificationDeliveryPort = { permission: () => "default", requestPermission: vi.fn(async () => "granted" as const), deliver: vi.fn(async () => undefined) };
+    render(<Harness delivery={delivery} />);
+    await settlePromises();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+
+    expect(delivery.requestPermission).not.toHaveBeenCalled();
+    expect(delivery.deliver).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/deliveries/claim"))).toBe(false);
   });
 });
