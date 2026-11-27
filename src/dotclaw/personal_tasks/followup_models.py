@@ -10,7 +10,7 @@ from .models import TaskDeadline
 
 
 JSONPrimitive: TypeAlias = str | int | float | bool | None
-JSONValue: TypeAlias = JSONPrimitive | list["JSONValue"] | dict[str, "JSONValue"]
+type JSONValue = JSONPrimitive | list[JSONValue] | dict[str, JSONValue]
 
 
 class FollowupSourceKind(StrEnum):

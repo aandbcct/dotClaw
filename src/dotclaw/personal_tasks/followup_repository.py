@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from .followup_models import (AppliedFollowupCheck, FollowupArrangementSnapshot, FollowupCheck,
     FollowupCheckAttempt, FollowupCheckContext, FollowupCheckState, FollowupContactPreferenceSnapshot,
-    FollowupDecision, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
+    FollowupContactSnapshot, FollowupDecision, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
     FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, JSONValue)
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
@@ -252,7 +252,7 @@ class SqliteFollowupRepository:
         candidates = sorted((node for node in nodes if node["id"] in replacements.values()), key=lambda node: (node["at"], node["id"]))
         new_id = str(uuid4())
         task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (row["task_id"],)).fetchone()
-        c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',1,?,NULL,NULL,'[]',?,?)", (new_id,row["task_id"],candidates[0]["id"],json.dumps([node["id"] for node in candidates]),candidates[0]["at"],task["version"],followup["version"]+1,row["progress_sequence"],f"followup:{new_id}:1",self._stamp(now),self._stamp(now)))
+        c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',1,?,NULL,NULL,'[]',?,?)", (new_id,row["task_id"],candidates[0]["id"],json.dumps([node["id"] for node in candidates]),candidates[0]["at"],task["version"],followup["version"]+1,row["progress_sequence"],f"followup-{new_id}-1",self._stamp(now),self._stamp(now)))
         return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (new_id,)).fetchone())
 
     async def load_check(self, check_id: str) -> FollowupCheck:
@@ -431,7 +431,7 @@ class SqliteFollowupRepository:
             retry = c.execute("SELECT * FROM followup_checks WHERE task_id=? AND node_id=? AND state='failed' AND attempt<3 AND retry_at<=? ORDER BY updated_at DESC LIMIT 1", (task_id, due[0]["id"], self._stamp(now))).fetchone()
             check_id = retry["id"] if retry else str(uuid4())
             attempt = retry["attempt"] + 1 if retry else 1
-            run_id = f"followup:{check_id}:{attempt}"
+            run_id = f"followup-{check_id}-{attempt}"
             from .sqlite_repository import SqlitePersonalTaskRepository
             task_obj=SqlitePersonalTaskRepository._row_to_task(task_row)
             event=task_obj.planning.event_time; scheduled=task_obj.planning.scheduled_time
