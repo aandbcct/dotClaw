@@ -405,7 +405,7 @@ resume_delegation(child_run_id)
 | Journal | 未接入主链 | 代码和配置存在，不作为 Runtime 恢复事实源 |
 | Scheduler | 已接入 Web 宿主 | APScheduler 每秒扫描 SQLite 提醒；启动与长间隔恢复生成汇总 |
 | 个人事务与提醒 | 已接入 Web 工作区 | 独立 SQLite 持久化；事务操作不依赖会话或模型 |
-| 通知 | 已接入 Web 工作区 | 站内历史、已读和浏览器系统通知；网页关闭时只保存站内通知 |
+| 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；原生投递的真实弹窗和点击尚未验收 |
 
 ---
 
@@ -545,7 +545,19 @@ Web 工作区提供固定的“个人助理”入口，用于通过对话查询�
 
 助理会记录明确属于用户的事件，分别保存事件发生时间、任务安排时间和截止时间；时间不完整时保留原文并追问，不默认创建提醒。备考等规划先保存为草案，通过对话接受后再生成关联任务，无需确认按钮。现有事务列表支持待安排、已安排及已结束筛选。内部助理工具默认自动执行，用户显式配置的 `ask`、`deny` 策略仍生效；事件和计划的具体契约见 [计划增量规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/planning-extension.md)。
 
-本期不包含 #65 的主动跟进、自动提醒建议或快捷录入；自然语言解释仍需用户核对关键对象和时间。提醒通知继续受现有调度和浏览器条件限制：`scheduler.enabled` 控制后端扫描；站内通知可在网页关闭时保存，浏览器系统通知要求页面打开且已授予权限。SQLite 升级及 Docker 身份配置步骤见 [Docker 开发与部署](docs/docker.md)；设计及本次验证边界见 [PA-03 计划](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/plan.md)、[规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/spec.md) 与 [验证记录](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/verification.md)。
+上述 #64 能力的设计及验证边界见 [PA-03 计划](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/plan.md)、[规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/spec.md) 与 [验证记录](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/verification.md)。自然语言解释仍需用户核对关键对象和时间。
+
+### 事务持续跟进（#65）
+
+用户明确授权后，助理按事务计划、截止及约定时刻检查进展，必要时通过主动消息联系用户。回复可以更新进展、阻碍、处理安排或截止；“明天再问”只调整联系下限。完成、取消或明确停止会结束跟进；没有回复不会被写成未完成事实，也不会自动停止责任。后台检查使用现有运行时的无工具模式，不向普通聊天写入内部判断 JSON。
+
+跟进详情沿用事务页面，主动消息沿用助理入口。网页写入与助理工具共用版本检查和幂等事务；旧通知保留原事务引用，点击时读取最新状态。原提醒业务继续保留，快捷录入、每日汇总、执行委派及其他连接器不属于本阶段。
+
+默认 `personal_tasks.followup_enabled: true`、`personal_tasks.native_notifications_enabled: false`，主动扫描仍受 `scheduler.enabled` 总开关控制。Windows 原生后端可用项目解释器安装可选依赖：`.venv\Scripts\python.exe -m pip install -e ".[windows]"`，并在配置中明确开启原生投递，设置可信本机 `personal_tasks.web_origin`（默认 `http://127.0.0.1:8765`）。原生开启后浏览器停止认领系统弹窗；原生关闭时，浏览器系统通知仍要求网页打开且已授权。Docker/Linux 可继续运行普通功能，不提供宿主通知桥。
+
+原生后端须在当前 Windows 用户环境中保持运行；本期没有安装器、托盘或开机自启。系统接受通知不等于用户已看到；崩溃留下的投递未知记录不自动重发，明确失败可手动重试。SQLite 升级到 v5 前应备份个人事务数据库，旧程序不能直接读取 v5，回退需恢复备份。
+
+本次按用户要求只做静态检查，未运行测试、真实模型或 Windows 弹窗/点击验收，运行行为尚未验证。详细范围、验收项及人工验证入口见 [PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [验证记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
 
 实施范围、测试、前后截图及限制见[前端补齐与视觉改造开发说明](docs/Development/gui/前端与ChatGPT差距及补齐建议.md#9-实施结果与验收记录2026-10-23)。当前入口面向本地使用。
 
