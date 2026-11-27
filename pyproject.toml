@@ -39,6 +39,9 @@ gui = [
     "fastapi>=0.141.1,<1.0",
     "uvicorn>=0.52.4,<1.0",
 ]
+windows = [
+    "Windows-Toasts==1.4.0; sys_platform == 'win32'",
+]
 
 [project.scripts]
 dotclaw = "dotclaw.main:main"
