@@ -23,6 +23,9 @@ session:
 personal_tasks:
   database_path: /app/data/personal-assistant.sqlite3
   timezone: Asia/Shanghai
+  followup_enabled: true
+  native_notifications_enabled: false
+  web_origin: http://127.0.0.1:8765
 scheduler:
   enabled: true
 debug:

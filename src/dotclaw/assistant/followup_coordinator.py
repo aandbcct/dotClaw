@@ -37,14 +37,29 @@ class FollowupCoordinator:
         self._accepting_wakeups = False
         self._driver_task: asyncio.Task[None] | None = None
         self._wake_lock = asyncio.Lock()
+        self._startup_recoverable: tuple[FollowupCheck, ...] = ()
 
     async def start(self) -> None:
-        """接受唤醒并异步启动一轮持久化检查恢复。"""
+        """先读取持久恢复清单，再启动受跟踪驱动，不在 Host 启动中运行模型。"""
         if self._started:
             return
+        recoverable = await self._service.list_recoverable()
+        now = self._now()
+        self._startup_recoverable = tuple(
+            check
+            for check in recoverable
+            if check.state in (FollowupCheckState.PENDING, FollowupCheckState.RUNNING)
+            or (
+                check.state is FollowupCheckState.FAILED
+                and check.retry_at is not None
+                and check.retry_at <= now
+                and check.attempt < 3
+            )
+        )
         self._started = True
         self._accepting_wakeups = True
-        await self.wake()
+        async with self._wake_lock:
+            self._driver_task = asyncio.create_task(self._run_cycle())
 
     async def wake(self) -> None:
         """有活动驱动时忽略唤醒；否则启动一个受跟踪检查任务。"""
@@ -78,6 +93,14 @@ class FollowupCoordinator:
     async def _run_cycle(self) -> None:
         current = asyncio.current_task()
         try:
+            if self._startup_recoverable:
+                check = self._startup_recoverable[0]
+                self._startup_recoverable = self._startup_recoverable[1:]
+                if check.state is FollowupCheckState.FAILED:
+                    await self._prepare_and_process(check.task_id, self._now())
+                else:
+                    await self._process(check)
+                return
             now = self._now()
             recoverable = await self._service.list_recoverable()
             for check in recoverable:
@@ -98,6 +121,8 @@ class FollowupCoordinator:
         finally:
             if self._driver_task is current:
                 self._driver_task = None
+                if self._startup_recoverable and self._started and self._accepting_wakeups:
+                    self._driver_task = asyncio.create_task(self._run_cycle())
 
     async def _prepare_and_process(self, task_id: str, now: datetime) -> None:
         check = await self._service.prepare_check(task_id, now)

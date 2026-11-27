@@ -25,6 +25,8 @@ def main() -> int:
         parser.error("--cleanup 不接受 origin 或 notification_id")
     if not args.cleanup and (args.origin is None or args.notification_id is None):
         parser.error("发送通知时必须提供 origin 和 notification_id")
+    if not args.cleanup and args.notification_id <= 0:
+        parser.error("notification_id 必须是正整数")
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dotclaw-toast-verification") as executor:
         if args.cleanup:
@@ -35,7 +37,8 @@ def main() -> int:
 
 
 def _send_verification_toast(origin: str, notification_id: int) -> None:
-    from windows_toasts import InteractableWindowsToaster, Toast, register_hkey
+    from windows_toasts import InteractableWindowsToaster, Toast
+    from windows_toasts.register_hkey_aumid import register_hkey
 
     parsed = urlsplit(origin)
     if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
@@ -52,15 +55,10 @@ def _send_verification_toast(origin: str, notification_id: int) -> None:
 
 
 def _cleanup_verification_aumid() -> None:
-    import winreg
+    from windows_toasts.register_hkey_aumid import unregister_hkey
 
-    key_path = rf"Software\Classes\AppUserModelId\{VERIFICATION_AUMID}"
-    try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
-    except FileNotFoundError:
-        print("独立验证 AUMID 不存在，无需清理。")
-    else:
-        print("已清理独立验证 AUMID；正式 dotClaw AUMID 未触碰。")
+    unregister_hkey(VERIFICATION_AUMID)
+    print("已清理独立验证 AUMID；正式 dotClaw AUMID 未触碰。")
 
 
 if __name__ == "__main__":
