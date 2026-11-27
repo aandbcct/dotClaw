@@ -162,7 +162,6 @@ ASSISTANT_TOOL_OPERATIONS: dict[str, str] = {
     "builtin.assistant.followups.stop": "followups.stop",
     "builtin.assistant.followups.preferences.get": "followups.preferences.get",
     "builtin.assistant.followups.preferences.update": "followups.preferences.update",
-    "builtin.assistant.followups.retry": "followups.retry",
 }
 _T = TypeVar("_T")
 _TransactionAction = Callable[
@@ -279,15 +278,28 @@ class AssistantService:
         )
 
     @classmethod
-    def _error_result(cls, tool_name: str, code: str, message: str) -> AssistantOperationResult:
+    def _error_result(
+        cls,
+        tool_name: str,
+        code: str,
+        message: str,
+        *,
+        operation: str | None = None,
+    ) -> AssistantOperationResult:
         return cls._result(
-            ASSISTANT_TOOL_OPERATIONS[tool_name],
+            operation or ASSISTANT_TOOL_OPERATIONS[tool_name],
             outcome="failed",
             error=AssistantError(code=code, message=message),
         )
 
     @classmethod
-    def _domain_error_result(cls, tool_name: str, error: Exception) -> AssistantOperationResult:
+    def _domain_error_result(
+        cls,
+        tool_name: str,
+        error: Exception,
+        *,
+        operation: str | None = None,
+    ) -> AssistantOperationResult:
         if isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
             code = "not_found"
         elif isinstance(error, (PersonalTaskVersionConflict, ReminderVersionConflict)):
@@ -304,7 +316,7 @@ class AssistantService:
             code = "invalid_arguments"
         else:
             raise TypeError(f"未映射的助理领域错误：{type(error).__name__}")
-        return cls._error_result(tool_name, code, str(error))
+        return cls._error_result(tool_name, code, str(error), operation=operation)
 
     def _assert_context(self, context: ToolExecutionContext) -> None:
         if context.agent_id != ASSISTANT_AGENT_ID or context.session_id != ASSISTANT_SESSION_ID:
@@ -368,6 +380,7 @@ class AssistantService:
         action: _TransactionAction[AssistantOperationResult],
         *,
         web_request_id: str | None = None,
+        error_operation: str | None = None,
     ) -> AssistantOperationResult:
         if context is not None:
             self._assert_context(context)
@@ -390,7 +403,7 @@ class AssistantService:
             existing = await self._repository.get_operation(operation_key, connection=connection)
             if existing is not None:
                 if existing.arguments_hash != arguments_hash:
-                    return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数")
+                    return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数", operation=error_operation)
                 return existing.result
 
             await asyncio.to_thread(connection.execute, "SAVEPOINT effect")
@@ -399,7 +412,7 @@ class AssistantService:
             except _DOMAIN_ERRORS as error:
                 await asyncio.to_thread(connection.execute, "ROLLBACK TO effect")
                 await asyncio.to_thread(connection.execute, "RELEASE effect")
-                result = self._domain_error_result(tool_name, error)
+                result = self._domain_error_result(tool_name, error, operation=error_operation)
             else:
                 await asyncio.to_thread(connection.execute, "RELEASE effect")
             record = AssistantOperation(
@@ -930,6 +943,13 @@ class AssistantService:
             FollowupWebOperation.RETRY: "builtin.assistant.followups.retry",
             FollowupWebOperation.PREFERENCES_UPDATE: "builtin.assistant.followups.preferences.update",
         }[operation]
+        error_operation = {
+            FollowupWebOperation.SET: "followups.set",
+            FollowupWebOperation.FEEDBACK: "followups.feedback",
+            FollowupWebOperation.STOP: "followups.stop",
+            FollowupWebOperation.RETRY: "followups.retry",
+            FollowupWebOperation.PREFERENCES_UPDATE: "followups.preferences.update",
+        }[operation]
 
         async def action(connection, task_service, reminder_service, now):
             service = self._followup_service(connection, now)
@@ -953,7 +973,8 @@ class AssistantService:
             return self._result("followups.preferences.update", data=FollowupPreferencesData(kind="followup_preferences", preferences=saved))
 
         return await self._execute_once(
-            f"web-followup:{request_id}", tool_name, value, None, action, web_request_id=request_id,
+            f"web-followup:{request_id}", tool_name, value, None, action,
+            web_request_id=request_id, error_operation=error_operation,
         )
 
     def _current_input_ref(self, context: ToolExecutionContext) -> AssistantInputRef:
