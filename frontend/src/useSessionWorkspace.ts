@@ -340,12 +340,13 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       messages: view.messages.map((item) => item.id === messageId ? { ...item, pending: false, content: item.content || finalText, run_ids: runId ? Array.from(new Set([...(item.run_ids || []), runId])) : item.run_ids } : item),
     }; });
   }
-  async function runStream(id: string, messageId: string, operation: (onEvent: (event: StreamEvent) => void, signal: AbortSignal) => Promise<void>): Promise<void> {
-    if (streams.current.has(id)) return;
+  async function runStream(id: string, messageId: string, operation: (onEvent: (event: StreamEvent) => void, signal: AbortSignal) => Promise<void>): Promise<boolean> {
+    if (streams.current.has(id)) return false;
     const controller = new AbortController();
     streams.current.set(id, controller);
     patch(id, { phase: "running", error: "", errorCode: "", retryable: false, statusError: "", detached: false });
     let receivedTerminal = false;
+    let receivedAccepted = false;
     let completed = false;
     let queryStatus = false;
     try {
@@ -357,6 +358,8 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
         receivedTerminal ||= matchesRequest && terminalEvents.has(event.event);
         completed ||= matchesRequest && event.event === "run.completed";
         receive(id, messageId, event);
+        if (matchesRequest && event.event === "run.accepted" && typeof event.data.run_id === "string"
+          && viewsRef.current[id]?.runId === event.data.run_id && !viewsRef.current[id]?.detached) receivedAccepted = true;
       }, controller.signal);
       receivedTerminal ||= terminal.current.has(viewsRef.current[id]?.runId || "");
       if (!receivedTerminal && !viewsRef.current[id]?.detached) patch(id, { phase: "running", detached: true, submissionStage: "idle", errorCode: "result_unknown", error: "消息连接已结束，结果待确认。请查询运行状态，不要重复发送。" });
@@ -383,9 +386,10 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       patch(id, (view) => ({ ...view, messages: view.messages.map((message) => message.id === messageId ? { ...message, pending: false } : message) }));
       if (queryStatus) await readActivity(id, viewsRef.current[id]?.runId || undefined);
     }
+    return receivedAccepted;
   }
-  async function send(id: string, content: string): Promise<void> {
-    if (activePhase(viewsRef.current[id]?.phase || "idle") || streams.current.has(id) || viewsRef.current[id]?.abandoningRunId) return;
+  async function send(id: string, content: string, replyToNotificationId?: number, onAccepted?: (accepted: boolean) => void): Promise<void> {
+    if (activePhase(viewsRef.current[id]?.phase || "idle") || streams.current.has(id) || viewsRef.current[id]?.abandoningRunId) { onAccepted?.(false); return; }
     revisions.current.set(id, (revisions.current.get(id) || 0) + 1);
     const createdAt = new Date().toISOString();
     const messageId = `local-assistant-${crypto.randomUUID()}`;
@@ -396,7 +400,7 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       { id: `local-user-${crypto.randomUUID()}`, requestId, role: "user", content, created_at: createdAt },
       { id: messageId, requestId, role: "assistant", content: "", reasoning: "", created_at: createdAt, pending: true, execution: { ...newExecution(content), stage: "sending" } },
     ] }));
-    await runStream(id, messageId, (callback, signal) => submitMessage(id, content, callback, signal));
+    onAccepted?.(await runStream(id, messageId, (callback, signal) => submitMessage(id, content, callback, signal, replyToNotificationId)));
   }
   async function control(id: string, targetMessageId: string, runId: string, operation: (callback: (event: StreamEvent) => void, signal: AbortSignal) => Promise<void>): Promise<void> {
     if (streams.current.has(id) || viewsRef.current[id]?.activity?.committing || viewsRef.current[id]?.abandoningRunId || viewsRef.current[id]?.runId !== runId || !["suspended", "recoverable"].includes(viewsRef.current[id]?.phase)) return;

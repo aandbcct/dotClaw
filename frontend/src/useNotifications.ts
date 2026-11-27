@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { claimNotificationDelivery, getNotificationChanges, listNotifications, reportNotificationDelivery } from "./api";
+import { claimNotificationDelivery, getNotificationCapabilities, getNotificationChanges, listNotifications, reportNotificationDelivery } from "./api";
 import type { NotificationDeliveryPort } from "./notificationDelivery";
-import type { NotificationItem } from "./types";
+import type { NotificationCapabilities, NotificationItem } from "./types";
 
 export function useNotifications(delivery: NotificationDeliveryPort, onNavigate: (item: NotificationItem) => void) {
   const [unreadCount, setUnreadCount] = useState(0);
@@ -10,6 +10,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
   const [permissionPending, setPermissionPending] = useState(false);
   const [permissionError, setPermissionError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [capabilities, setCapabilities] = useState<NotificationCapabilities | null>(null);
   const cursor = useRef(0);
   const started = useRef(false);
   const navigating = useRef(onNavigate);
@@ -17,11 +18,18 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
   navigating.current = onNavigate;
   const refresh = useCallback(async () => { const page = await listNotifications({ limit: 1 }); setUnreadCount(page.unread_count); return page; }, []);
   const enableSystemNotifications = useCallback(async () => {
+    if (capabilities === null || capabilities.native_enabled) return;
     setPermissionPending(true); setPermissionError("");
     try { const value = await delivery.requestPermission(); setPermission(value); if (value === "granted") { const page = await refresh(); cursor.current = page.watermark; started.current = true; } }
     catch (error) { setPermissionError(error instanceof Error ? error.message : "无法启用系统通知"); }
     finally { setPermissionPending(false); }
-  }, [delivery, refresh]);
+  }, [capabilities, delivery, refresh]);
+  useEffect(() => {
+    let active = true;
+    void getNotificationCapabilities().then((value) => { if (active) setCapabilities(value); })
+      .catch((error) => { if (active) setConnectionError(error instanceof Error ? error.message : "读取通知能力失败"); });
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     let disposed = false;
     let timer = 0;
@@ -29,6 +37,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     let wasDisconnected = false;
     const controller = new AbortController();
     async function deliverNew(item: NotificationItem) {
+      if (capabilities === null || capabilities.native_enabled) return;
       if (delivery.permission() !== "granted") return;
       const claim = await claimNotificationDelivery(item.id);
       if (!claim) return;
@@ -59,6 +68,6 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     }
     void poll(); timer = window.setInterval(() => void poll(), 5000);
     return () => { disposed = true; controller.abort(); window.clearInterval(timer); };
-  }, [delivery]);
-  return { unreadCount, connectionError, permission, permissionPending, permissionError, revision, enableSystemNotifications, refresh };
+  }, [delivery, capabilities]);
+  return { unreadCount, connectionError, permission, permissionPending, permissionError, revision, capabilities, enableSystemNotifications, refresh };
 }

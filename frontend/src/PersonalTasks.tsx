@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import "./reminder-workspace.css";
-import { ApiError, getNotification, getPersonalTask } from "./api";
+import { ApiError, getNotification, getPersonalTask, getRuntimeSettings } from "./api";
 import { Dialog } from "./Dialog";
 import { PersonalTaskEditor } from "./PersonalTaskEditor";
 import { usePersonalTasks } from "./usePersonalTasks";
 import { TaskReminders } from "./TaskReminders";
+import { FollowupDetails } from "./FollowupDetails";
 import type { PersonalTask, PersonalTaskFilter, PersonalTaskInput, PersonalTaskStatus, ReminderChange, ReminderRule } from "./types";
 
 const labels: Record<PersonalTaskStatus, string> = { pending: "待办", in_progress: "进行中", completed: "已完成", cancelled: "已取消" };
@@ -25,6 +26,8 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
   const [focusTarget, setFocusTarget] = useState<{ taskId?: string; notificationId?: number } | null>(null);
   const [keywordDraft, setKeywordDraft] = useState("");
   const [taskSuccess, setTaskSuccess] = useState("");
+  const [schedulerEnabled, setSchedulerEnabled] = useState<boolean | null>(null);
+  useEffect(() => { void getRuntimeSettings().then((settings) => setSchedulerEnabled(settings.general.scheduler_enabled)); }, []);
   const visibleTasks = tasks.items;
   useEffect(() => { setKeywordDraft(tasks.keyword); }, [tasks.keyword]);
   useEffect(() => {
@@ -117,6 +120,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
         <div className="task-reminder-summary" aria-live="polite">
           {summary.active_count > 0 && summary.next_fire_at ? <span>下次提醒：{new Date(summary.next_fire_at).toLocaleString("zh-CN", { timeZone: tasks.timezone })} · {tasks.timezone}{summary.active_count > 1 ? `（另有 ${summary.active_count - 1} 条）` : ""}</span> : <span>无待触发提醒</span>}
         </div>
+        <FollowupDetails taskId={task.id} taskVersion={task.version} taskStatus={task.status} timezone={tasks.timezone} schedulerEnabled={schedulerEnabled} onChanged={() => void tasks.reload(true)} />
         <div className="task-row-actions">
           <button className="task-primary-action" disabled={tasks.pending} onClick={() => changeTaskStatus(task, primaryStatus)}>{primaryStatus === "completed" ? "完成" : "重新打开"}</button>
           <button onClick={() => setReminding(task)}>{task.status === "pending" || task.status === "in_progress" ? "提醒" : "查看提醒"}</button>

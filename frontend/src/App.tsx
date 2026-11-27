@@ -31,15 +31,26 @@ export function App() {
   const [focusNotificationId, setFocusNotificationId] = useState<number | null>(null);
   const [taskRefreshRevision, setTaskRefreshRevision] = useState(0);
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
+  const [followupTargetId, setFollowupTargetId] = useState<number | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
   const handleTargetMessageHandled = useCallback(() => setTargetMessage(null), []);
   const handleHighlighted = useCallback((id: string) => setHighlight(id || null), []);
   const delivery = useMemo(() => new BrowserNotificationDelivery(), []);
   const notifications = useNotifications(delivery, (item) => {
+    if (item.kind === "followup") { setActiveWorkspace("assistant"); setFollowupTargetId(item.id); return; }
     setActiveWorkspace("tasks");
     if (item.kind === "reminder" && item.members[0]) setFocusTaskId(item.members[0].task_id);
     if (item.kind === "recovery_summary") setFocusNotificationId(item.id);
   });
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("workspace") !== "assistant") return;
+    const rawId = url.searchParams.get("notification");
+    if (!rawId || !/^\d+$/.test(rawId) || Number(rawId) < 1) return;
+    setActiveWorkspace("assistant"); setFollowupTargetId(Number(rawId));
+    url.searchParams.delete("notification"); url.searchParams.delete("workspace");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }, []);
   const [pinned, setPinned] = useState<string[]>(() => {
     const value = readPreference<unknown>("dotclaw.pins.v1", []);
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
@@ -143,7 +154,7 @@ export function App() {
     {mobileNav && <Dialog title="会话导航" className="mobile-navigation" onClose={() => setMobileNav(false)}>{navigation}</Dialog>}
     <main className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
       {activeWorkspace === "tasks" && <PersonalTasks onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} />}
-      {activeWorkspace === "notifications" && <NotificationCenter onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onRefresh={notifications.refresh} onOpenTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
+      {activeWorkspace === "notifications" && <NotificationCenter onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
       <div className="workspace-panel" hidden={activeWorkspace !== "chat"}>
         <ChatWorkspace workspace={workspace} active={activeWorkspace === "chat"} resetErrorKey={chatResetKey} draft={draft} setDraft={setDraft} storageFailed={storageFailed} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onOpenSessionMenu={(session) => { setActionError(""); setMenu(session); }} externalError={searchError} targetMessage={targetMessage} highlight={highlight}
@@ -152,7 +163,7 @@ export function App() {
       <div className="workspace-panel" hidden={activeWorkspace !== "assistant"}>
         <AssistantWorkspace workspace={assistantWorkspace} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onFocusTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }}
-          onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} />
+          onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} notificationRevision={notifications.revision} targetNotificationId={followupTargetId} onTargetNotificationHandled={() => setFollowupTargetId(null)} />
       </div>
     </main>
     {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} onSelect={(hit) => void selectSearch(hit)} />}

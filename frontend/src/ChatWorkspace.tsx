@@ -8,7 +8,9 @@ import { SearchSources } from "./SearchSources";
 import { useConversationScroll } from "./useConversationScroll";
 import { useSessionWorkspace } from "./useSessionWorkspace";
 import { AssistantResults } from "./AssistantResults";
+import { AssistantFollowupMessage } from "./AssistantFollowupMessage";
 import type { AssistantRunResults, SessionSummary, WorkspaceOptions } from "./types";
+import type { FollowupMessage } from "./types";
 import type { AssistantPreviewState } from "./useAssistantResults";
 
 type Workspace = ReturnType<typeof useSessionWorkspace>;
@@ -40,6 +42,15 @@ interface ChatWorkspaceProps {
   onRetryEntry?: () => void;
   showRetryEntry?: boolean;
   externalError?: string;
+  followupMessages?: FollowupMessage[];
+  replyReference?: { notificationId: number; title: string } | null;
+  onReplyToFollowup?: (notificationId: number, title: string) => void;
+  onClearReplyReference?: () => void;
+  onReplyReferenceAccepted?: (notificationId: number) => void;
+  onOpenFollowupSettings?: () => void;
+  onLoadOlderFollowups?: () => void;
+  canLoadOlderFollowups?: boolean;
+  loadingFollowups?: boolean;
 }
 
 function errorText(error: unknown): string { return error instanceof ApiError || error instanceof Error ? error.message : "请求失败，请稍后再试"; }
@@ -51,7 +62,8 @@ export function ChatWorkspace({
   theme, onToggleTheme, onOpenNavigation, onOpenSessionMenu, onFocusTask,
   results = [], resultErrors = [], resultsLoading = false, onRetryResults,
   assistantPreviewFor, onRetryAssistantPreview, targetMessage, highlight, onTargetMessageHandled, onHighlighted, onRetryEntry, showRetryEntry = false,
-  externalError = "",
+  externalError = "", followupMessages = [], replyReference = null, onReplyToFollowup, onClearReplyReference,
+  onReplyReferenceAccepted, onOpenFollowupSettings, onLoadOlderFollowups, canLoadOlderFollowups = false, loadingFollowups = false,
 }: ChatWorkspaceProps) {
   const { selected, selectedId, view } = workspace;
   const [options, setOptions] = useState<WorkspaceOptions | null>(null);
@@ -69,6 +81,11 @@ export function ChatWorkspace({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const { conversationRef, onScroll, scrollToBottom, awayFromBottom, hasNewContent } = useConversationScroll(selectedId || undefined, view.messages);
   const busy = Boolean(view.abandoningRunId) || workspace.isStreaming(selectedId) || ["running", "stopping", "suspended", "recoverable"].includes(view.phase);
+  const timeline = assistantMode ? [
+    ...view.messages.map((message) => ({ kind: "conversation" as const, createdAt: message.created_at, stableId: `0:${message.id}`, message })),
+    ...followupMessages.map((message) => ({ kind: "followup" as const, createdAt: message.created_at, stableId: `1:${String(message.id).padStart(16, "0")}`, message })),
+  ].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.stableId.localeCompare(right.stableId)) :
+    view.messages.map((message) => ({ kind: "conversation" as const, createdAt: message.created_at, stableId: message.id, message }));
   useEffect(() => { setNewError(""); setModelError(""); }, [selectedId, resetErrorKey]);
   useEffect(() => { if (active && !selectedId) inputRef.current?.focus(); }, [active, selectedId]);
   useEffect(() => {
@@ -81,12 +98,12 @@ export function ChatWorkspace({
   }, [assistantMode, active, detailsOpen, modelOpen]);
   useEffect(() => {
     if (!targetMessage || view.loading) return;
-    const element = document.getElementById(`message-${targetMessage}`);
+    const element = document.getElementById(targetMessage) || document.getElementById(`message-${targetMessage}`);
     if (!element) return;
     element.scrollIntoView({ block: "center" });
     onHighlighted?.(targetMessage);
     onTargetMessageHandled?.();
-  }, [targetMessage, view.loading, view.messages, onHighlighted, onTargetMessageHandled]);
+  }, [targetMessage, view.loading, view.messages, followupMessages, onHighlighted, onTargetMessageHandled]);
   useEffect(() => {
     if (!highlight) return;
     const timer = window.setTimeout(() => onHighlighted?.(""), 2400);
@@ -104,6 +121,7 @@ export function ChatWorkspace({
     const content = draft.trim();
     const submissionKey = selectedId || "new";
     if (!content || busy || !ready || submitting.current.has(submissionKey)) return;
+    const replyToNotificationId = assistantMode ? replyReference?.notificationId : undefined;
     submitting.current.add(submissionKey);
     let id = selectedId;
     setNewError("");
@@ -119,10 +137,17 @@ export function ChatWorkspace({
         await workspace.open(created);
         setDraft("", "new");
       }
-      setDraft("", id);
+      if (!id) throw new Error("会话尚未准备好");
+      const submittedSessionId = id;
+      setDraft("", submittedSessionId);
       scrollToBottom();
-      await workspace.send(id, content);
+      await workspace.send(submittedSessionId, content, replyToNotificationId, (accepted) => {
+        if (replyToNotificationId === undefined) return;
+        if (accepted) onReplyReferenceAccepted?.(replyToNotificationId);
+        else setDraft(content, submittedSessionId);
+      });
     } catch (error) {
+      if (replyToNotificationId !== undefined && id) setDraft(content, id);
       if (id) workspace.patch(id, { error: errorText(error) });
       else setNewError(errorText(error));
     } finally {
@@ -174,15 +199,23 @@ export function ChatWorkspace({
         {modelError && !modelOpen && <span className="inline-error" role="alert">{modelError}</span>}
       </div>
       <span className="header-title" title={selected?.title}>{selected?.title || (assistantMode ? "个人助理" : "新对话")}</span>
-      {assistantMode && <button ref={detailsButtonRef} className="assistant-details-toggle" type="button" aria-expanded={detailsOpen} aria-controls="assistant-details" onClick={() => setDetailsOpen((open) => !open)}>事务结果</button>}
+      {assistantMode && <>
+        {onOpenFollowupSettings && <button className="assistant-followup-settings-toggle" type="button" onClick={onOpenFollowupSettings}>跟进设置</button>}
+        <button ref={detailsButtonRef} className="assistant-details-toggle" type="button" aria-expanded={detailsOpen} aria-controls="assistant-details" onClick={() => setDetailsOpen((open) => !open)}>事务结果</button>
+      </>}
       <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>
       {!assistantMode && selected && onOpenSessionMenu && <button className="icon-button" type="button" aria-label="当前会话更多操作" onClick={() => onOpenSessionMenu(selected)}>⋯</button>}
     </header>
     <section className="conversation" aria-label={assistantMode ? "助理对话内容" : "对话内容"} ref={conversationRef} onScroll={onScroll}>
+      {assistantMode && canLoadOlderFollowups && <button className="assistant-followup-older" type="button" disabled={loadingFollowups} onClick={onLoadOlderFollowups}>{loadingFollowups ? "正在读取跟进…" : "加载更早跟进"}</button>}
       {statusMessage && <p className="assistant-entry-status" role={ready ? "status" : "alert"}>{statusMessage}{showRetryEntry && onRetryEntry && <button type="button" onClick={onRetryEntry}>重试加载</button>}</p>}
       {workspace.loading || view.loading ? <p className="empty-note muted">正在读取会话…</p> : <div className="message-column">
-        {!view.messages.length && !view.activity && <h1 className="welcome-title">{assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
-        {view.messages.map((message) => <article id={`message-${message.id}`} className={`message message--${message.role} ${highlight === message.id ? "message--highlight" : ""}`} key={message.id}>
+        {!timeline.length && !view.activity && <h1 className="welcome-title">{assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
+        {timeline.map((entry) => {
+          if (entry.kind === "followup") return <AssistantFollowupMessage key={`followup-${entry.message.id}`} message={entry.message}
+            onReply={onReplyToFollowup || (() => undefined)} onOpenTask={onFocusTask || (() => undefined)} />;
+          const message = entry.message;
+          return <article id={`message-${message.id}`} className={`message message--${message.role} ${highlight === message.id ? "message--highlight" : ""}`} key={`conversation-${message.id}`}>
           <span className="sr-only">{message.role === "user" ? "你" : "dotClaw"}</span>
           <div className="message-body" title={message.created_at}>
             {message.role === "assistant" ? <RunActivityPanel
@@ -208,13 +241,18 @@ export function ChatWorkspace({
             {message.content && <button type="button" onClick={() => { setDraft(message.content); inputRef.current?.focus(); }}>引用到输入框</button>}
           </div>}
           {message.role === "assistant" && !message.pending && Boolean(message.run_ids?.length) && selectedId && <SearchSources sessionId={selectedId} runIds={message.run_ids!} />}
-        </article>)}
+          </article>;
+        })}
         {creating && !selectedId && <article className="message message--assistant"><div className="execution-status" role="status"><span className="execution-spinner" aria-hidden="true" />正在发送</div></article>}
       </div>}
     </section>
     {assistantMode && active && detailsOpen && <aside id="assistant-details" className="assistant-details" aria-label="事务结果"><header><h2>事务结果</h2><button type="button" onClick={() => { setDetailsOpen(false); detailsButtonRef.current?.focus(); }}>关闭</button></header><div className="assistant-details-content"><AssistantResults results={results} errors={resultErrors} loading={resultsLoading} onRetry={onRetryResults || (() => undefined)} onOpenTask={onFocusTask || (() => undefined)} /></div></aside>}
     <div className="composer-region">
       {(externalError || newError || workspace.loadError || (!view.activeMessageId && view.error)) && <div className="error-strip" role="alert"><p>{externalError || newError || workspace.loadError || view.error}</p></div>}
+      {assistantMode && replyReference && <div className="assistant-reply-reference" role="status">
+        <span>回复跟进：{replyReference.title}</span>
+        <button type="button" onClick={onClearReplyReference}>清除引用</button>
+      </div>}
       <form className="composer" onSubmit={(event) => void submit(event)}>
         <label className="sr-only" htmlFor={assistantMode ? "assistant-message-input" : "message-input"}>{assistantMode ? "输入助理消息" : "输入消息"}</label>
         <textarea ref={inputRef} id={assistantMode ? "assistant-message-input" : "message-input"} value={draft} placeholder={assistantMode ? "描述要处理的事务…" : "输入消息…"} rows={2} disabled={!ready} onChange={(event) => setDraft(event.target.value)} onKeyDown={keyDown} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
