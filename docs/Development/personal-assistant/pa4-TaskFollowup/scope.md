@@ -1,6 +1,6 @@
 # #65 事务持续跟进：阶段方案基线
 
-更新日期：2026-11-27。阶段：按规格分阶段实施；本轮只做静态检查，未进行运行验收，结果见 [verification.md](verification.md)。
+更新日期：2026-11-27。阶段：按规格分阶段实施，并完成核心动态验收及必要修复，实际覆盖和限制见 [verification.md](verification.md)。
 
 本文是本阶段唯一的范围与行为基线；数据表、接口和技术默认策略统一在 [spec.md](spec.md) 定义，实施顺序与交付门槛统一在 [plan.md](plan.md) 定义。产品决定与工程选择分别记录，后续修改原地收敛，不叠加平行方案。
 
@@ -75,7 +75,7 @@
 
 不以“新增两张跟进表”或“仅扩展提醒规则”作为实施前提。数据模型由以上职责及真实调用链决定，避免平行调度、通知和执行记录体系。
 
-## 5. 当前代码事实
+## 5. 规划时的代码事实（实现前）
 
 - `src/dotclaw/personal_tasks/models.py`：事务已有状态、截止、事件时间和计划执行时间；尚无专门的进展、阻碍和跟进安排字段。
 - `src/dotclaw/personal_tasks/reminder_models.py`：已有提醒规则、状态、下次触发时间、版本和执行记录。
@@ -84,7 +84,7 @@
 - `src/dotclaw/assistant/`：已有自然语言业务工具、写入回执和版本约束，可承载跟进交代与反馈。
 - `frontend/src/useNotifications.ts` 与 `notificationDelivery.ts`：当前系统弹窗依赖网页运行；不能据此承诺关闭网页后仍主动触达。
 
-规划时仅做了只读核对和方案整理。后续实现及静态检查结果见 [verification.md](verification.md)，没有运行测试。
+规划时仅做了只读核对和方案整理，没有运行测试。后续实现、静态检查及动态验收结果见 [verification.md](verification.md)。
 
 ## 6. 实施顺序与验证
 

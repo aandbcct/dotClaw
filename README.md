@@ -405,7 +405,7 @@ resume_delegation(child_run_id)
 | Journal | 未接入主链 | 代码和配置存在，不作为 Runtime 恢复事实源 |
 | Scheduler | 已接入 Web 宿主 | APScheduler 每秒扫描 SQLite 提醒；启动与长间隔恢复生成汇总 |
 | 个人事务与提醒 | 已接入 Web 工作区 | 独立 SQLite 持久化；事务操作不依赖会话或模型 |
-| 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；原生投递的真实弹窗和点击尚未验收 |
+| 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；开发验证通知的显示和点击已由用户确认 |
 
 ---
 
@@ -557,7 +557,7 @@ Web 工作区提供固定的“个人助理”入口，用于通过对话查询�
 
 原生后端须在当前 Windows 用户环境中保持运行；本期没有安装器、托盘或开机自启。系统接受通知不等于用户已看到；崩溃留下的投递未知记录不自动重发，明确失败可手动重试。SQLite 升级到 v5 前应备份个人事务数据库，旧程序不能直接读取 v5，回退需恢复备份。
 
-本次按用户要求只做静态检查，未运行测试、真实模型或 Windows 弹窗/点击验收，运行行为尚未验证。详细范围、验收项及人工验证入口见 [PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [验证记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
+已在独立数据中动态验证真实模型的授权跟进、主动联系、引用反馈、延后联系、改期与完成停止，并通过前端测试和构建；Windows 开发验证通知的实际显示与点击由用户确认。扩大 Runtime 回归中仍有在 #65 实现前基线可复现的旧失败，不能将核心场景通过表述为全仓库测试全绿。详细范围、验收结果及人工验证入口见 [PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [验证记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
 
 实施范围、测试、前后截图及限制见[前端补齐与视觉改造开发说明](docs/Development/gui/前端与ChatGPT差距及补齐建议.md#9-实施结果与验收记录2026-10-23)。当前入口面向本地使用。
 

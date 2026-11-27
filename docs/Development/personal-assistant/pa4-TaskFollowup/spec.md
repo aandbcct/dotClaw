@@ -1,6 +1,6 @@
 # PA4 / #65 事务持续跟进技术规格
 
-日期：2026-11-27。状态：已按分阶段方案实施并进行静态检查，未进行运行验收。用户本轮明确禁止动态测试；运行验收项保留为未执行，具体结果见 [verification.md](verification.md)。
+日期：2026-11-27。状态：已按分阶段方案实施，完成静态检查与核心动态验收并修复发现的问题；实际覆盖、旧回归失败及未验证范围见 [verification.md](verification.md)。
 
 产品决定以 [scope.md](scope.md) 为准；开发任务以 [plan.md](plan.md) 为准。本文明确实现选择，不把候选分支留给开发者自行决定。若实测否定某项技术前提，应回到本文修改相应契约，不另建平行方案。
 
@@ -10,7 +10,7 @@
 
 业务链路固定为：接下交代、主动检查、接住反馈、同步变化。日常主动提点发生在当前助理对话内，不后台扫描任意历史会话。
 
-已核对的代码事实：
+规划时已核对的代码事实（以下描述实现前基线）：
 
 - 事务、提醒、通知与助理操作回执使用同一个个人事务 SQLite 文件，当前 `PRAGMA user_version=4`。
 - `personal_tasks/models.py` 有事务状态、截止和计划时间；没有专门的进展、等待原因及后台检查记录。
@@ -257,6 +257,8 @@ flowchart TD
 
 原生服务的停止/偏好修改不需要额外模型运行。前台助理自然语言使用工具；页面确定性按钮直接调用同一业务服务。
 
+动态验收确认部分模型调用会把未修改的可选字段填为 null，因此仅模型工具边界增加必填 `update_fields`：set 可列出 first_checkpoint、remove_checkpoint_ids、min_contact_interval_minutes；feedback 可列出 summary、blocker、scheduled_time、deadline、contact_after。清单不得重复，列出的字段必须显式提供；服务只把清单内的可选字段交给领域输入。空清单保留所有可选事实，清单内的 null 仍按原清空或不可空约束处理，summary 不支持清空。必需字段及请求关联不受此掩码影响。Web/领域接口仍保持原有“缺省保持、显式 null 清空”的契约，不接受模型工具的掩码字段。
+
 ### 5.2 apply_check 的固定顺序
 
 1. BEGIN IMMEDIATE；读取 check。已经 applied 返回原结果；stale 返回过时；只有当前 attempt 的 completed Runtime 结果可进入业务应用。
@@ -325,7 +327,7 @@ FollowupCheckContext（检查上下文）包含：check ID、全部本次到期�
 1. RunRequest（冻结运行请求）和 AgentRun（运行事实）新增 `origin`，严格值对象 `{kind: user|assistant_followup, reference_id: str|null}`，旧记录缺失默认 user。assistant_followup 只由受信适配器创建，reference_id=check ID；公开 submit body 不接受 origin。
 2. 后台仍使用固定助理 agent/session、该会话选择的模型，但 conversation.messages=空、compressed_history=null，conversation.version 取创建时固定会话实际版本。创建输入 role=SYSTEM、新增 RunMessageKind.SYSTEM_INPUT（系统触发输入类型）；user origin 保持 USER/USER_INPUT。更新 prepare、恢复构造、成功输入校验等所有入口，不修改普通消息角色。
 3. `agent_policy_resolver.py` 对后台 origin 冻结 `tools=[]`、max_iterations=1、专用检查提示词与 JSON schema 文本。恢复沿用冻结策略，不重新取得正常助理写工具。测试伪造 tool call 也不能执行任何工具。
-4. `context/provider.py` 对后台 origin 只提供冻结检查快照与专用 system prompt，不调用普通 AssistantContextReader；保留 Runtime 上下文预算和运行记录，不创建另一套 LLM 客户端。
+4. `context/provider.py` 对后台 origin 提供专用 SYSTEM prompt、SYSTEM 冻结检查快照和固定 ASSISTANT 执行标记，不调用普通 AssistantContextReader；保留 Runtime 上下文预算和运行记录，不创建另一套 LLM 客户端。固定标记仅用于兼容拒绝纯 SYSTEM 消息的模型网关，不表示用户输入或新增事务事实，不投影到普通会话。真实模型已验证这条角色序列可调用，不能以纯 SYSTEM 请求的语法正确代替供应商兼容性验证。
 5. 成功投影对后台 origin 跳过 SessionConversationProjector（会话成功投影器）及 standalone conversation 追加，但仍完成 Runtime 的成功提交、事件和 checkpoint 清理。后台 JSON 不进入聊天、搜索、压缩输入。
 6. 修改 request.to_dict/from_dict、run 序列化、prepared checkpoint 严格键校验、tool_recovery 的运行重建、恢复输入 role、所有重新构造 AgentRun 的位置；旧 user 数据可读，未知 origin 失败，不静默改为 user。
 7. 前台 submit 增加可选 reply_to_notification_id；在服务端查询通知与成员、分配 input ID 后写 assistant_input_links；正常上下文 reader 据 input ID 读取引用和最新事实。失败重试不得把引用串到另一次输入。
@@ -356,7 +358,7 @@ FollowupCheckContext（检查上下文）包含：check ID、全部本次到期�
 3. Runtime 尚未落盘便崩溃：启动 inspect 返回不存在，重新获取同一会话租约，重查业务版本及固定助理身份；仍有效则反序列化原请求提交。请求中的 lease_id 为冻结运行关联值，锁仍必须由协调器实际重新取得，不把旧字符串当锁。不能以当前 conversation.version/model_id/时间替换冻结字段。
 4. Run 已存在：以 Runtime 持久化的策略与请求为准，校验 check/run/attempt 关联，禁止再次 prepare 覆盖。completed 读取原结果再 apply；非终态按 §6.4 等待或收尾；failed/cancelled 记录错误后按技术次数进入下一 attempt。
 5. 进入下一 attempt 才生成新的 run/input/lease ID 与完整请求，旧 run 必须终态；重新读取业务版本。版本变化走 stale，不用重试掩盖过时决定。attempts_json 保留旧 ID 及终态；当前 request_json 只代表当前 attempt。
-6. 原请求未创建 Run 时，模型驱动配置可能已改变：保留冻结 model_id，模型不存在则明确 failed，不切换模型。运行策略在 Runtime 首次 prepare 时冻结；此之前不承诺恢复旧配置中的所有生成参数。无工具、固定后台提示词和受限上下文属于强制 origin 契约，任何时候都不能恢复为普通助理策略。
+6. 原请求未创建 Run 时，模型驱动配置可能已改变：保留冻结 model_id，模型不存在则明确 failed，不切换模型。后台策略冻结 `allow_model_fallback=false`，LLM 代理实际调用只保留该模型候选；失败不能在冻结策略仍声称原模型时静默使用别的模型。运行策略在 Runtime 首次 prepare 时冻结；此之前不承诺恢复旧配置中的所有生成参数。无工具、固定后台提示词和受限上下文属于强制 origin 契约，任何时候都不能恢复为普通助理策略。
 
 禁止持锁调用前端 SSE 入口、拿另一个 active run 当返回值、恢复时生成新 input ID 却沿用旧 run ID。测试逐字段比较恢复前后 request.to_dict()；配置变化场景同时断言不获得正常助理工具。
 
@@ -460,7 +462,7 @@ sequenceDiagram
 - 重建顺序：创建新通知及依赖临时表，复制数据；移除旧依赖表再移除旧通知表；重命名新表并重建索引，验证 foreign_key_check 和旧行数/ID，再设置 user_version=5。SQLite 自动提交风险：使用逐条 execute，不用 executescript。
 - v5 初始化只校验结构，不自动修补损坏数据库；新建空库也走相同最终结构。新增来源和节点 JSON 必须严格读取，未知结构明确存储错误。
 - Runtime 旧记录没有 origin 按 user 兼容，新增 origin 的请求/运行/checkpoint roundtrip 测试覆盖。缺失字段兼容只在旧格式读取边界，不把未知值静默默认。
-- SQLite 与 Runtime 文件不是一个原子事务。预分配 run ID、保存输入快照、启动 reconcile、提交幂等共同覆盖中断点，禁止宣称跨库原子。
+- SQLite 与 Runtime 文件不是一个原子事务。预分配 Windows 文件名安全的 run ID（`followup-<check UUID>-<attempt>`）、保存输入快照、启动 reconcile、提交幂等共同覆盖中断点，禁止宣称跨库原子。
 - 出现业务版本变化只拒绝过时结果，不回滚用户最新操作。技术失败记录可见，不让异常自动关闭责任。
 - 新版本回退不能直接用旧程序读 v5；部署前备份数据库，回退使用备份并明确会丢失升级后新增数据，不自动降级。
 
@@ -504,4 +506,4 @@ sequenceDiagram
 - [通知发送器源码](https://github.com/DatGuy1/Windows-Toasts/blob/main/src/windows_toasts/toasters.py)：launch_action 协议激活路径，阶段一必须在选定版本验证。
 - Due、Super Productivity 等调研只用于业务模式参考，不视为 dotClaw 已验证实现。
 
-本轮没有安装包、修改注册表、发通知或运行测试。Windows 包已做一手源码核对；SYSTEM 触发接入、数据库迁移和系统触达仅有实现及静态检查，不能宣称已通过实际运行验收。
+Windows-Toasts 1.4.0 已在项目解释器安装并使用独立验证 AUMID 发送开发通知，用户确认实际看到并点击打开助理页；验证标识已清理。SYSTEM 触发、独立 SQLite 迁移及核心业务已有动态证据，实际覆盖及限制见验证记录，不扩大为生产数据和所有渠道均已验收。
