@@ -23,6 +23,13 @@ class NotificationDeliveryResponse(BaseModel):
     attempted_at: datetime
     reported_at: datetime | None
     error: str | None
+    attempt_count: int = 1
+
+
+class NotificationCapabilitiesResponse(BaseModel):
+    system_channel: Literal["windows", "browser"]
+    native_enabled: bool
+    native_error: str | None
 
 
 class NotificationResponse(BaseModel):

@@ -171,6 +171,7 @@ class SubmitMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str
+    reply_to_notification_id: int | None = Field(default=None, ge=1, strict=True)
 
     @field_validator("content")
     @classmethod
