@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from ..common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 from ..personal_tasks.repository import PersonalTaskStorageError
@@ -55,7 +55,7 @@ from .base import (
 from .decorator import ToolPolicy
 from .handler import ToolHandler
 from .registry import ToolRegistry
-from .schema import ToolValidationError, to_json_schema
+from .schema import ToolValidationError, to_json_schema, validate_args
 from ..assistant.sqlite_repository import AssistantRequestConflict
 
 
@@ -134,18 +134,7 @@ class AssistantToolHandler(ToolHandler, Generic[InputT]):
             if isinstance(arguments, self._args_model):
                 validated = arguments
             else:
-                try:
-                    encoded_arguments = json.dumps(arguments, ensure_ascii=False)
-                except TypeError:
-                    encoded_arguments = None
-                try:
-                    validated = (
-                        self._args_model.model_validate_json(encoded_arguments)
-                        if encoded_arguments is not None
-                        else self._args_model.model_validate(arguments)
-                    )
-                except ValidationError as error:
-                    raise ToolValidationError("参数格式不正确") from error
+                validated = validate_args(self._args_model, arguments)
         except ToolValidationError as error:
             return self._failure(
                 "invalid_arguments",
@@ -282,8 +271,8 @@ def register_assistant_tools(registry: ToolRegistry, service: AssistantService) 
     register("builtin.assistant.plans.save", "保存或更新个人计划草案，不创建正式事务或提醒。先用 tasks.create 登记明确的本人事件，再把成功回执中的真实事件 ID 放入 event_ids；items 只放准备任务，不能用任务 description 代替事件登记。每个 item 必须提供 planning 对象；已安排日期/时段写 planning.scheduled_time（开始时刻用业务本地带偏移RFC3339），确未安排才显式设 scheduled_time=null；不能只在 description 描述排期。event_ids 非空且 stage=proposed 时，每项 planning.related_task_id 都必须指向 event_ids 中的事件。新草案结果顶层含 request_id，data.request.id 与 data.request.version；更新前调用 requests.get 取最新 data.request.id 和 data.request.version，分别填入 request_id、expected_version；事务 version 不可代替计划 version。", PlanSaveInput, write, service.save_plan)
     register("builtin.assistant.plans.apply", "仅执行当前版本且 stage=proposed、没有 missing_fields 的已保存计划。只有用户在当前对话明确接受该版本后才调用；将 plans.save 或 requests.get 返回的 data.request.id 与 data.request.version 填入 request_id、expected_version。", PlanApplyInput, write, service.apply_plan)
     register("builtin.assistant.followups.get", "读取事务当前跟进约定、进展、联系摘要和最近失败状态。", FollowupGetInput, read, service.get_followup, replay_policy=safe_retry, side_effect=no_effect)
-    register("builtin.assistant.followups.set", "依据当前用户输入中的原文摘录，设置或调整事务的主动跟进约定。写入前使用真实事务版本及当前跟进版本；来源 ID 由服务端记录。", FollowupSetToolInput, write, service.set_followup)
-    register("builtin.assistant.followups.feedback", "记录用户对事务进展的真实反馈；只提交有来源摘录支持的事实，未提供的字段保持原值。", FollowupFeedbackToolInput, write, service.record_followup_feedback)
+    register("builtin.assistant.followups.set", "依据当前用户输入中的原文摘录，设置或调整事务的主动跟进约定。写入前使用真实事务版本及当前跟进版本；来源 ID 由服务端记录。update_fields 必须列出本次要修改的可选设置；空列表表示都保持不变，清除设置时列出字段并传 null 或空数组。", FollowupSetToolInput, write, service.set_followup)
+    register("builtin.assistant.followups.feedback", "记录用户对事务进展的真实反馈；update_fields 必须列出本次要修改的可选事实；空列表表示都保持不变。掩码内的 null 才会清除对应事实，未列字段忽略模型输出。not_done 仅用于用户确认未完成，新增进展或阻碍通常用 updated。", FollowupFeedbackToolInput, write, service.record_followup_feedback)
     register("builtin.assistant.followups.stop", "停止主动跟进但保留普通提醒；使用最新事务与跟进版本。", FollowupStopToolInput, write, service.stop_followup)
     register("builtin.assistant.followups.preferences.get", "读取主动跟进的联系时间窗口。", FollowupPreferencesGetInput, read, service.get_followup_preferences, replay_policy=safe_retry, side_effect=no_effect)
     register("builtin.assistant.followups.preferences.update", "更新主动跟进联系窗口；必须使用 preferences.get 返回的版本。", FollowupPreferencesUpdateInput, write, service.update_followup_preferences)

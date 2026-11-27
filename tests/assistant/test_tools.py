@@ -1,4 +1,6 @@
 import json
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -6,8 +8,13 @@ from dotclaw.tools.assistant_tools import register_assistant_tools
 from dotclaw.tools.registry import ToolRegistry
 from dotclaw.assistant.schemas import TaskCreateInput
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
+from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
+from dotclaw.personal_tasks.followup_service import FollowupService
+from dotclaw.personal_tasks.models import TaskDeadline, TaskPlanning
+from dotclaw.personal_tasks.service import PersonalTaskService
+from dotclaw.tools.executor import ToolExecutor
 
-from .test_service import add_user_run, make_context, make_service
+from .test_service import NOW, add_user_run, make_context, make_service
 
 
 @pytest.mark.asyncio
@@ -225,3 +232,125 @@ async def test_task_create_request_reference_requires_version_before_side_effect
     )
     assert json.loads(resolved.output)["data"]["request"]["status"] == "resolved"
     assert len(await task_repository.list(None)) == 1
+
+
+@pytest.mark.asyncio
+async def test_feedback_update_mask_ignores_provider_nulls_and_applies_explicit_clear(tmp_path):
+    """真实工具执行按 update_fields 修改可选事实，屏蔽未列出的 provider null。"""
+    service, task_repository, run_repository = await make_service(tmp_path / "feedback-mask.sqlite3")
+    created = await service.create_task(
+        TaskCreateInput(title="验收事项", deadline=date(2032, 4, 10)),
+        make_context(call_id="create-mask", key="create-mask"),
+    )
+    task_id = created.task_refs[0].id
+    tasks = PersonalTaskService(task_repository, timezone=ZoneInfo("UTC"), clock=lambda: NOW)
+    task = await task_repository.get(task_id)
+    scheduled = TaskDeadline("datetime", NOW + timedelta(days=1))
+    task = await tasks.update(
+        task_id,
+        title=task.title,
+        description=task.description,
+        deadline=TaskDeadline("date", date(2032, 4, 10)),
+        expected_version=task.version,
+        planning=TaskPlanning(scheduled_time=scheduled),
+    )
+    registry = ToolRegistry()
+    register_assistant_tools(registry, service)
+    executor = ToolExecutor(registry)
+
+    add_user_run(run_repository, run_id="set-mask", message_id="input-set")
+    set_result = await executor.execute_approved(
+        "builtin.assistant.followups.set",
+        {
+            "task_id": task_id,
+            "expected_task_version": task.task.version,
+            "expected_followup_version": None,
+            "agreement": "完成后确认",
+            "source_quote": "请记录一个事项",
+            "update_fields": ["min_contact_interval_minutes"],
+            "first_checkpoint": None,
+            "min_contact_interval_minutes": 60,
+        },
+        make_context(run_id="set-mask", call_id="set-mask", key="set-mask", message_id="input-set"),
+    )
+    assert not set_result.is_error, set_result.output
+    followups = FollowupService(
+        SqliteFollowupRepository(service._db_path), timezone=ZoneInfo("UTC"), clock=lambda: NOW
+    )
+    detail = await followups.get(task_id)
+    original_deadline = detail.task.deadline
+    original_scheduled = detail.task.scheduled_time
+    original_checkpoints = detail.arrangement.checkpoints
+
+    add_user_run(run_repository, run_id="set-mask-empty", message_id="input-set-empty")
+    retained = await executor.execute_approved(
+        "builtin.assistant.followups.set",
+        {
+            "task_id": task_id,
+            "expected_task_version": detail.task.version,
+            "expected_followup_version": detail.arrangement.version,
+            "agreement": "完成后确认",
+            "source_quote": "请记录一个事项",
+            "update_fields": [],
+            "first_checkpoint": None,
+            "remove_checkpoint_ids": [],
+            "min_contact_interval_minutes": None,
+        },
+        make_context(run_id="set-mask-empty", call_id="set-mask-empty", key="set-mask-empty", message_id="input-set-empty"),
+    )
+    assert not retained.is_error, retained.output
+    detail = await followups.get(task_id)
+    assert detail.arrangement.min_contact_interval_minutes == 60
+    assert detail.arrangement.checkpoints == original_checkpoints
+
+    add_user_run(run_repository, run_id="feedback-mask", message_id="input-feedback")
+    feedback = await executor.execute_approved(
+        "builtin.assistant.followups.feedback",
+        {
+            "task_id": task_id,
+            "expected_task_version": detail.task.version,
+            "expected_followup_version": detail.arrangement.version,
+            "report": "updated",
+            "source_quote": "请记录一个事项",
+            "update_fields": ["blocker", "contact_after"],
+            "blocker": "等待材料",
+            "contact_after": (NOW + timedelta(days=2)).isoformat(),
+            "summary": None,
+            "deadline": None,
+            "scheduled_time": None,
+        },
+        make_context(run_id="feedback-mask", call_id="feedback-mask", key="feedback-mask", message_id="input-feedback"),
+    )
+    assert not feedback.is_error, feedback.output
+    after_feedback = await FollowupService(
+        SqliteFollowupRepository(service._db_path), timezone=ZoneInfo("UTC"), clock=lambda: NOW
+    ).get(task_id)
+    assert after_feedback.task.deadline == original_deadline
+    assert after_feedback.task.scheduled_time == original_scheduled
+    assert after_feedback.progress.blocker == "等待材料"
+
+    add_user_run(run_repository, run_id="feedback-clear", message_id="input-clear")
+    cleared = await executor.execute_approved(
+        "builtin.assistant.followups.feedback",
+        {
+            "task_id": task_id,
+            "expected_task_version": after_feedback.task.version,
+            "expected_followup_version": after_feedback.arrangement.version,
+            "report": "updated",
+            "source_quote": "请记录一个事项",
+            "update_fields": ["deadline"],
+            "deadline": None,
+            "summary": None,
+            "scheduled_time": None,
+            "blocker": None,
+            "contact_after": None,
+        },
+        make_context(run_id="feedback-clear", call_id="feedback-clear", key="feedback-clear", message_id="input-clear"),
+    )
+    assert not cleared.is_error, cleared.output
+    final = await FollowupService(
+        SqliteFollowupRepository(service._db_path), timezone=ZoneInfo("UTC"), clock=lambda: NOW
+    ).get(task_id)
+    assert final.task.deadline is None
+    assert final.task.scheduled_time == original_scheduled
+    assert final.progress.blocker == "等待材料"

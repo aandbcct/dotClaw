@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -119,7 +120,13 @@ def validate_args(model: type[ModelT], raw_args: dict[str, Any]) -> ModelT:
         raise ToolValidationError("参数必须是对象")
     _reject_unknown_fields(model, raw_args)
     try:
-        return model.model_validate(raw_args)
+        try:
+            # Runtime 收到的工具参数来自 JSON；JSON 校验允许严格模型接收合法的枚举、日期和数组值。
+            encoded = json.dumps(raw_args, ensure_ascii=False)
+        except (TypeError, ValueError):
+            # 保留调用方直接传入 Python 日期等原生值时的既有兼容行为。
+            return model.model_validate(raw_args)
+        return model.model_validate_json(encoded)
     except ValidationError as exc:
         raise _safe_validation_error(exc) from exc
 

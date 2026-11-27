@@ -882,10 +882,18 @@ class AssistantService:
             source = await self._followup_source(context, value.source_quote, now, value.request_id)
             service = self._followup_service(connection, now)
             if operation == "set":
-                plain = FollowupSetInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
+                payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
+                for field in ("first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"):
+                    if field not in value.update_fields:
+                        payload.pop(field, None)
+                plain = FollowupSetInput.model_validate_json(json.dumps(payload, ensure_ascii=False))
                 detail = await service.set(plain, source, context.idempotency_key)
             elif operation == "feedback":
-                plain = FollowupFeedbackInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
+                payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
+                for field in ("summary", "blocker", "scheduled_time", "deadline", "contact_after"):
+                    if field not in value.update_fields:
+                        payload.pop(field, None)
+                plain = FollowupFeedbackInput.model_validate_json(json.dumps(payload, ensure_ascii=False))
                 detail = await service.record_feedback(plain, source, context.idempotency_key)
             else:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))

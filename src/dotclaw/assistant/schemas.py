@@ -8,7 +8,8 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupReportKind, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.models import TaskDeadline
 from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
 
 
@@ -87,8 +88,17 @@ class TaskCreateInput(StrictInput):
 
 
 class FollowupSetToolInput(FollowupSetInput):
+    update_fields: list[Literal["first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"]] = Field(description="列出本次确实要修改的可选字段；空列表表示保留所有可选设置。清除设置时也必须列出字段并显式传 null 或空数组。")
     request_id: str | None = None
     expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def masked_fields_are_present(self):
+        if len(self.update_fields) != len(set(self.update_fields)):
+            raise PydanticCustomError("duplicate_update_field", "update_fields 不能重复")
+        if any(field not in self.model_fields_set for field in self.update_fields):
+            raise PydanticCustomError("missing_masked_field", "update_fields 中的每个字段都必须显式提供")
+        return self
 
     @model_validator(mode="after")
     def request_reference_is_paired(self):
@@ -98,8 +108,23 @@ class FollowupSetToolInput(FollowupSetInput):
 
 
 class FollowupFeedbackToolInput(FollowupFeedbackInput):
+    update_fields: list[Literal["summary", "blocker", "scheduled_time", "deadline", "contact_after"]] = Field(description="列出本次确实要修改的可选事实；空列表表示保留所有可选事实。清除时须列出字段并显式传 null。")
+    report: FollowupReportKind = Field(description="not_done 仅用于用户确认事务尚未完成；新增进展或阻碍通常使用 updated。")
+    summary: str | None = Field(default=None, description="摘要不可通过 null 清除；不修改时不要将 summary 列入 update_fields，修改时提供非空摘要。")
+    blocker: str | None = Field(default=None, description="未修改时省略；只有用户明确要求清除阻碍时才传 null。")
+    contact_after: datetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
+    scheduled_time: TaskDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
+    deadline: TaskDeadline | None = Field(default=None, description="未修改截止时间时省略；只有用户明确要求清除时才传 null。")
     request_id: str | None = None
     expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def masked_fields_are_present(self):
+        if len(self.update_fields) != len(set(self.update_fields)):
+            raise PydanticCustomError("duplicate_update_field", "update_fields 不能重复")
+        if any(field not in self.model_fields_set for field in self.update_fields):
+            raise PydanticCustomError("missing_masked_field", "update_fields 中的每个字段都必须显式提供")
+        return self
 
     @model_validator(mode="after")
     def request_reference_is_paired(self):
