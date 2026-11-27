@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, model_validator
+from .models import TaskDeadline
 
 
 JSONPrimitive: TypeAlias = str | int | float | bool | None
@@ -127,6 +128,7 @@ class FollowupProgress:
     source: FollowupSource
     quote: str
     created_at: datetime
+    operation_key: str
 
 
 @dataclass(frozen=True)
@@ -223,6 +225,44 @@ class StrictFollowupModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+class FollowupCheckpointInput(StrictFollowupModel):
+    kind: FollowupNodeKind
+    at: datetime
+    purpose: str
+    explicit_time: bool
+
+
+class FollowupSetInput(StrictFollowupModel):
+    task_id: str
+    expected_task_version: int
+    expected_followup_version: int | None
+    agreement: str
+    first_checkpoint: FollowupCheckpointInput | None = None
+    remove_checkpoint_ids: tuple[str, ...] = ()
+    min_contact_interval_minutes: int | None = None
+    source_quote: str
+
+
+class FollowupStopInput(StrictFollowupModel):
+    task_id: str
+    expected_task_version: int
+    expected_followup_version: int
+    source_quote: str
+
+
+class FollowupFeedbackInput(StrictFollowupModel):
+    task_id: str
+    expected_task_version: int
+    expected_followup_version: int
+    report: FollowupReportKind
+    source_quote: str
+    summary: str | None = None
+    blocker: str | None = None
+    contact_after: datetime | None = None
+    scheduled_time: TaskDeadline | None = None
+    deadline: TaskDeadline | None = None
+
+
 class FollowupNodeDecision(StrictFollowupModel):
     """一个到期节点的完整决定。"""
 
@@ -315,3 +355,24 @@ class FollowupCheck:
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class FollowupDetail:
+    task: FollowupTaskSnapshot
+    progress: FollowupProgress | None
+    arrangement: FollowupArrangementSnapshot | None
+    recent_contacts: tuple[FollowupContactSnapshot, ...]
+    recent_error: tuple[str, str] | None
+
+
+@dataclass(frozen=True)
+class FollowupSkip:
+    reason: Literal["not_due", "already_running", "inactive", "not_found", "covered", "stale"]
+
+
+@dataclass(frozen=True)
+class AppliedFollowupCheck:
+    check: FollowupCheck
+    notification_id: int | None
+    consumed_node_ids: tuple[str, ...]

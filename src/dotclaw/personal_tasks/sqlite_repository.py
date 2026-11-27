@@ -15,6 +15,7 @@ from .models import PersonalTask, PersonalTaskStatus, ReminderChange, ReminderSu
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
 from .notification_models import Notification, NotificationMember, NotificationDelivery, NotificationPage, NotificationChanges
+from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKind
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict
 from .reminder_rules import next_fire_at, reschedule_relative
 from .models import is_overdue, PersonalTaskStatus
@@ -104,13 +105,14 @@ class SqlitePersonalTaskRepository:
             task_row = connection.execute("SELECT * FROM personal_tasks WHERE id=?", (member["task_id"],)).fetchone()
             task = self._row_to_task(task_row)
             members.append(NotificationMember(member["task_id"], member["title_snapshot"], bool(member["missed"]), bool(member["overdue"]), task.status.value, is_overdue(task, now, self._timezone)))
-        deliveries = tuple(NotificationDelivery(d["notification_id"], d["channel"], d["claim_id"], d["status"], self._date(d["attempted_at"]), self._date(d["reported_at"]), d["error"]) for d in connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=?", (row["id"],)).fetchall())
+        deliveries = tuple(NotificationDelivery(d["notification_id"], d["channel"], d["claim_id"], d["status"], self._date(d["attempted_at"]), self._date(d["reported_at"]), d["error"], d["attempt_count"]) for d in connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=?", (row["id"],)).fetchall())
         body = row["body"]
         if row["kind"] == "recovery_summary":
             missed_count = sum(member.missed for member in members)
             overdue_count = sum(member.overdue for member in members)
             body = f"离线期间有 {missed_count} 件事务错过提醒，目前有 {overdue_count} 件事务已逾期"
-        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries)
+        contact_keys = tuple((FollowupNodeKind(item["kind"]), item["basis_ref"]) for item in json.loads(row["contact_keys_json"])) if row["contact_keys_json"] else ()
+        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]))
 
     @staticmethod
     def _encode(task: PersonalTask) -> tuple:
@@ -230,6 +232,17 @@ class SqlitePersonalTaskRepository:
                 connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
+                from .followup_repository import migrate_followup_schema, validate_followup_schema
+                migrate_followup_schema(connection)
+                validate_followup_schema(connection)
+                connection.execute("PRAGMA user_version=5")
+                version = 5
+            if version == 5:
+                from .followup_repository import validate_followup_schema
+                validate_followup_schema(connection)
+                from ..assistant.sqlite_repository import validate_assistant_schema
+                validate_assistant_schema(connection)
+                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
             else:
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             connection.execute("COMMIT")
@@ -349,6 +362,9 @@ class SqlitePersonalTaskRepository:
                 if cursor.rowcount == 0:
                     exists = connection.execute("SELECT 1 FROM personal_tasks WHERE id=?", (task.id,)).fetchone()
                     raise PersonalTaskVersionConflict(task.id) if exists else PersonalTaskNotFound(task.id)
+                if old_task is not None:
+                    from .followup_repository import apply_task_change_sync
+                    apply_task_change_sync(connection, old_task, task, FollowupSource(FollowupSourceKind.TASK_CHANGE, now, task_version=task.version), now=now, timezone=timezone or self._timezone)
                 if task.status not in (PersonalTaskStatus.PENDING, PersonalTaskStatus.IN_PROGRESS):
                     rows = connection.execute("SELECT id,reason,next_fire_at,version FROM task_reminders WHERE task_id=? AND status IN ('active','paused')", (task.id,)).fetchall()
                     connection.execute("UPDATE task_reminders SET status='cancelled',reason='task_ended',next_fire_at=NULL,version=version+1,updated_at=? WHERE task_id=? AND status IN ('active','paused')", (self._stamp(now), task.id))
@@ -634,11 +650,11 @@ class SqlitePersonalTaskRepository:
             connection.execute("BEGIN IMMEDIATE")
             if not connection.execute("SELECT 1 FROM notifications WHERE id=?", (notification_id,)).fetchone(): raise NotificationNotFound(notification_id)
             try:
-                connection.execute("INSERT INTO notification_deliveries VALUES(?,?,?,'attempted',?,NULL,NULL)", (notification_id, channel, claim_id, self._stamp(now)))
+                connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,?,?,'attempted',?,NULL,NULL,1)", (notification_id, channel, claim_id, self._stamp(now)))
             except sqlite3.IntegrityError:
                 connection.execute("COMMIT"); return None
             connection.execute("COMMIT")
-            return NotificationDelivery(notification_id, channel, claim_id, "attempted", now, None, None)
+            return NotificationDelivery(notification_id, channel, claim_id, "attempted", now, None, None, 1)
         except Exception:
             connection.rollback(); raise
         finally: connection.close()
@@ -657,11 +673,11 @@ class SqlitePersonalTaskRepository:
             if row["status"] != "attempted" and (row["status"] != status or row["error"] != error): raise NotificationDeliveryConflict(claim_id)
             if row["status"] != "attempted":
                 connection.execute("COMMIT")
-                return NotificationDelivery(notification_id, row["channel"], claim_id, row["status"], self._date(row["attempted_at"]), self._date(row["reported_at"]), row["error"])
+                return NotificationDelivery(notification_id, row["channel"], claim_id, row["status"], self._date(row["attempted_at"]), self._date(row["reported_at"]), row["error"], row["attempt_count"])
             connection.execute("UPDATE notification_deliveries SET status=?,reported_at=?,error=? WHERE notification_id=? AND claim_id=?", (status, self._stamp(now), error, notification_id, claim_id))
             updated = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=?", (notification_id, claim_id)).fetchone()
             connection.execute("COMMIT")
-            return NotificationDelivery(notification_id, updated["channel"], claim_id, updated["status"], self._date(updated["attempted_at"]), self._date(updated["reported_at"]), updated["error"])
+            return NotificationDelivery(notification_id, updated["channel"], claim_id, updated["status"], self._date(updated["attempted_at"]), self._date(updated["reported_at"]), updated["error"], updated["attempt_count"])
         except Exception:
             connection.rollback(); raise
         finally: connection.close()

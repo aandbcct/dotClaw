@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from .followup_models import FollowupNodeKind
 
 
 @dataclass(frozen=True)
@@ -20,16 +21,17 @@ class NotificationDelivery:
     notification_id: int
     channel: str
     claim_id: str
-    status: Literal["attempted", "accepted", "failed"]
+    status: Literal["attempted", "accepted", "failed", "skipped"]
     attempted_at: datetime
     reported_at: datetime | None
     error: str | None
+    attempt_count: int = 1
 
 
 @dataclass(frozen=True)
 class Notification:
     id: int
-    kind: Literal["reminder", "recovery_summary"]
+    kind: Literal["reminder", "recovery_summary", "followup"]
     occurrence_id: str | None
     created_at: datetime
     read_at: datetime | None
@@ -37,6 +39,9 @@ class Notification:
     body: str
     members: tuple[NotificationMember, ...]
     deliveries: tuple[NotificationDelivery, ...] = ()
+    followup_check_id: str | None = None
+    contact_keys: tuple[tuple[FollowupNodeKind, str], ...] = ()
+    superseded_at: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -66,6 +66,26 @@ def validate_assistant_schema(connection: sqlite3.Connection) -> None:
         raise AssistantStorageError("v3助理数据库索引缺失")
 
 
+def migrate_followup_request_kind(connection: sqlite3.Connection) -> None:
+    """在 v5 事务中仅扩展未结请求类型约束。"""
+    sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_requests'").fetchone()[0]
+    if "'followup'" in sql:
+        return
+    connection.execute("DROP INDEX IF EXISTS idx_assistant_requests_session_status_updated")
+    connection.execute("ALTER TABLE assistant_requests RENAME TO assistant_requests_v4")
+    connection.execute("""CREATE TABLE assistant_requests (
+        id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('create_task','update_task','change_status','reminder','batch','followup')),
+        summary TEXT NOT NULL CHECK(length(summary)<=200),
+        status TEXT NOT NULL CHECK(status IN ('awaiting_input','awaiting_confirmation','resolved','abandoned')),
+        payload_json TEXT NOT NULL, source_refs_json TEXT NOT NULL, proposal_json TEXT,
+        proposal_hash TEXT, proposal_run_id TEXT, result_refs_json TEXT NOT NULL DEFAULT '[]',
+        version INTEGER NOT NULL CHECK(version>=1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    connection.execute("INSERT INTO assistant_requests SELECT * FROM assistant_requests_v4")
+    connection.execute("DROP TABLE assistant_requests_v4")
+    connection.execute("CREATE INDEX idx_assistant_requests_session_status_updated ON assistant_requests(session_id,status,updated_at DESC,id ASC)")
+
+
 class SqliteAssistantTransaction:
     """每次助理操作专用的串行写事务。"""
 
