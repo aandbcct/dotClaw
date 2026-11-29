@@ -33,7 +33,7 @@ def _context(version: int) -> FollowupCheckContext:
     task = FollowupTaskSnapshot("task-1", "面试", "", "pending", None, None, "date", "2030-01-01", None, None, "", 1)
     return FollowupCheckContext(
         "check-1", (checkpoint,), now, "UTC", task, None, (), arrangement,
-        FollowupContactPreferenceSnapshot("09:00", "20:00", 1), (), (), (), 0, 1, version,
+        FollowupContactPreferenceSnapshot("09:00", "20:00", 1), (), (), (), 0, 1, version, now if version == 2 else None,
     )
 
 

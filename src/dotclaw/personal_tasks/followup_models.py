@@ -231,6 +231,7 @@ class FollowupCheckContext:
     progress_sequence: int
     preference_version: int
     schema_version: Literal[1, 2] = 1
+    contact_allowed_at: datetime | None = None
 
 
 class StrictFollowupModel(BaseModel):
@@ -264,6 +265,21 @@ class FollowupStopInput(StrictFollowupModel):
     source_quote: str
 
 
+class FollowupNextContact(StrictFollowupModel):
+    """用户明确约定的下一次联系时间及目的。"""
+
+    at: datetime
+    purpose: str
+
+    @model_validator(mode="after")
+    def validate_contact(self) -> "FollowupNextContact":
+        if self.at.tzinfo is None or self.at.utcoffset() is None:
+            raise ValueError("next_contact.at 必须带时区")
+        if not self.purpose or len(self.purpose) > 200:
+            raise ValueError("next_contact.purpose 长度必须为 1 至 200 字")
+        return self
+
+
 class FollowupFeedbackInput(StrictFollowupModel):
     task_id: str
     expected_task_version: int
@@ -273,6 +289,7 @@ class FollowupFeedbackInput(StrictFollowupModel):
     summary: str | None = None
     blocker: str | None = None
     contact_after: datetime | None = None
+    next_contact: FollowupNextContact | None = None
     scheduled_time: TaskDeadline | None = None
     deadline: TaskDeadline | None = None
 
@@ -335,6 +352,10 @@ class FollowupDecision(StrictFollowupModel):
 
 
 FollowupDecisionV1 = FollowupDecision
+
+
+class InvalidFollowupDecision(ValueError):
+    """检查结果违反跟进业务契约，Runtime 应按 invalid_decision 记录。"""
 
 
 class FollowupNodeOutcomeV2(StrEnum):
@@ -411,8 +432,18 @@ class FollowupDecisionV2(StrictFollowupModel):
                 for node_id, result in actual.items()
                 if result.outcome == FollowupNodeOutcomeV2.CONTACT
             }
-            if context.arrangement.mode == FollowupMode.OBSERVED and self.next_plan.basis_ref in contacted_bases:
-                raise ValueError("observed 联系后不得为同一依据安排再次审视")
+            if self.next_plan.basis_ref in contacted_bases:
+                raise ValueError("联系后不得为同一依据安排再次审视")
+            explicit_contacts = [
+                node for node in context.arrangement.checkpoints
+                if node.kind == FollowupNodeKind.USER_TIME and node.basis_ref.startswith("next-contact:")
+            ]
+            deadline_bases = {
+                node.basis_ref for node in (*context.due_checkpoints, *context.arrangement.checkpoints)
+                if node.kind in (FollowupNodeKind.DEADLINE_RISK, FollowupNodeKind.DEADLINE_RESULT)
+            }
+            if explicit_contacts and self.next_plan.at < min(node.at for node in explicit_contacts) and self.next_plan.basis_ref not in deadline_bases:
+                raise ValueError("next_plan 不得早于明确联系时间重复安排进展询问")
         return self
 
 @dataclass(frozen=True)

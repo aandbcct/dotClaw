@@ -249,6 +249,12 @@ async def test_followup_stale_snapshot_v2_wait_and_preferences(tmp_path):
         _source(now), "feedback-stale-check")
     assert stale_feedback.progress.sequence == 1
     assert await followups.validate_check(check.id, check.attempt, now) == FollowupSkip("stale")
+    stale_decision = FollowupDecisionV2(action=FollowupAction.WAIT, reason="旧检查已失效", evidence_refs=(),
+        node_results=tuple(FollowupNodeDecisionV2(node_id=node.id, outcome=FollowupNodeOutcomeV2.WAIT,
+            reason="反馈版本更新") for node in check.input.due_checkpoints), next_plan=None, waiting_reason="采用新事实")
+    stale_apply = await followups.apply_check(check.id, stale_decision, now)
+    assert stale_apply.check.state.value == "stale"
+    assert stale_apply.notification_id is None
 
     refreshed = await followups.set(FollowupSetInput(task_id=task.task.id,
         expected_task_version=stale_feedback.task.version,

@@ -55,6 +55,27 @@ def recompute_next(nodes: tuple[FollowupCheckpoint, ...]) -> datetime | None:
     return min((node.at for node in nodes), default=None)
 
 
+def earliest_contact_at(
+    now: datetime,
+    *,
+    timezone: ZoneInfo,
+    preferences: FollowupContactPreferenceSnapshot,
+    contact_after: datetime | None,
+    last_contact: datetime | None,
+    min_contact_interval_minutes: int | None,
+    explicit_user_time_due: bool,
+) -> datetime:
+    """计算当前最早可联系时刻；明确 user_time 仅覆盖默认时段。"""
+    allowed_at = now.astimezone(UTC)
+    if contact_after is not None:
+        allowed_at = max(allowed_at, contact_after.astimezone(UTC))
+    if last_contact is not None and min_contact_interval_minutes is not None:
+        allowed_at = max(allowed_at, last_contact.astimezone(UTC) + timedelta(minutes=min_contact_interval_minutes))
+    if explicit_user_time_due:
+        return allowed_at
+    return _windowed(allowed_at, timezone, preferences)
+
+
 def followup_evidence_ids(context: FollowupCheckContext) -> set[str]:
     """返回模型可引用的冻结依据标识白名单。"""
     values = {context.check_id, context.task.id}

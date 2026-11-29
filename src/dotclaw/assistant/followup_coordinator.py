@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Callable
 
 from ..personal_tasks.followup_models import (
     FollowupCheck,
     FollowupCheckState,
+    InvalidFollowupDecision,
     FollowupSkip,
 )
 from ..personal_tasks.followup_service import FollowupService
@@ -29,15 +31,19 @@ class FollowupCoordinator:
         runner: FollowupRunPort,
         *,
         clock: Callable[[], datetime] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self._service = service
         self._runner = runner
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._monotonic_clock = monotonic_clock or time.monotonic
         self._started = False
         self._accepting_wakeups = False
         self._driver_task: asyncio.Task[None] | None = None
         self._wake_lock = asyncio.Lock()
         self._startup_recoverable: tuple[FollowupCheck, ...] = ()
+        self._last_discovery: float | None = None
+        self._continue_after_discovery = False
 
     async def start(self) -> None:
         """先读取持久恢复清单，再启动受跟踪驱动，不在 Host 启动中运行模型。"""
@@ -58,6 +64,7 @@ class FollowupCoordinator:
         )
         self._started = True
         self._accepting_wakeups = True
+        self._continue_after_discovery = False
         async with self._wake_lock:
             self._driver_task = asyncio.create_task(self._run_cycle())
 
@@ -74,6 +81,7 @@ class FollowupCoordinator:
         """停止领取检查并等待被取消的后台 Runtime 完成收尾。"""
         self._accepting_wakeups = False
         self._started = False
+        self._continue_after_discovery = False
         task = self._driver_task
         if task is not None:
             if not task.done():
@@ -100,7 +108,11 @@ class FollowupCoordinator:
                     await self._prepare_and_process(check.task_id, self._now())
                 else:
                     await self._process(check)
+                if not self._startup_recoverable:
+                    await self._discover_if_due()
+                    self._continue_after_discovery = True
                 return
+            await self._discover_if_due()
             now = self._now()
             recoverable = await self._service.list_recoverable()
             for check in recoverable:
@@ -121,8 +133,17 @@ class FollowupCoordinator:
         finally:
             if self._driver_task is current:
                 self._driver_task = None
-                if self._startup_recoverable and self._started and self._accepting_wakeups:
+                should_continue = self._startup_recoverable or self._continue_after_discovery
+                if should_continue and self._started and self._accepting_wakeups:
+                    self._continue_after_discovery = False
                     self._driver_task = asyncio.create_task(self._run_cycle())
+
+    async def _discover_if_due(self) -> None:
+        monotonic_now = self._monotonic_clock()
+        if self._last_discovery is not None and monotonic_now - self._last_discovery < 60:
+            return
+        await self._service.discover_observations(now=self._now(), limit=20)
+        self._last_discovery = monotonic_now
 
     async def _prepare_and_process(self, task_id: str, now: datetime) -> None:
         check = await self._service.prepare_check(task_id, now)
@@ -156,6 +177,9 @@ class FollowupCoordinator:
                 return
             try:
                 await self._service.apply_check(check.id, decision, self._now())
+            except InvalidFollowupDecision as error:
+                logger.warning("跟进检查决定提交时违反业务契约 check_id=%s: %s", check.id, error)
+                await self._service.fail_check(check.id, "invalid_decision", str(error), self._now())
             except Exception as error:
                 logger.exception("跟进检查提交失败 check_id=%s run_id=%s", check.id, check.run_id)
                 await self._service.fail_check(check.id, "apply_failed", str(error), self._now())

@@ -9,6 +9,7 @@ import pytest
 
 from dotclaw.assistant.followup_runner import RuntimeFollowupRunner
 from dotclaw.assistant.followup_coordinator import FollowupCoordinator
+from dotclaw.assistant.followup_prompt import followup_system_prompt
 from dotclaw.assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 from dotclaw.agent.identity import AgentIdentity
 from dotclaw.config.settings import Config
@@ -52,22 +53,30 @@ class _SessionModelPolicy(RunPolicyPort):
 class _WaitDecisionLLM(LLMPort):
     """Fake 模型给出只引用冻结节点的等待决定。"""
 
-    def __init__(self, node_id: str) -> None:
+    def __init__(self, node_id: str, schema_version: int = 1) -> None:
         self.node_id = node_id
+        self.schema_version = schema_version
         self.calls = 0
 
     async def complete(self, context: ContextBundle, execution, output_port: LLMOutputPort | None = None) -> RunMessage:
         self.calls += 1
+        decision = (
+            '{"action":"wait","reason":"暂不联系","evidence_refs":[],"message":null,'
+            f'"node_results":[{{"node_id":"{self.node_id}","outcome":"wait",'
+            '"reason":"暂不联系","next_at":null}]}'
+        )
+        if self.schema_version == 2:
+            decision = (
+                '{"action":"wait","reason":"暂不联系","evidence_refs":[],"message":null,'
+                f'"node_results":[{{"node_id":"{self.node_id}","outcome":"wait",'
+                '"reason":"暂不联系"}],"next_plan":null,"waiting_reason":"等待用户提供进展"}'
+            )
         return RunMessage(
             "followup-final",
             1,
             RunMessageKind.LLM_RESPONSE,
             MessageRole.ASSISTANT,
-            (
-                '{"action":"wait","reason":"暂不联系","evidence_refs":[],"message":null,'
-                f'"node_results":[{{"node_id":"{self.node_id}","outcome":"wait",'
-                '"reason":"暂不联系","next_at":null}]}'
-            ),
+            decision,
         )
 
 
@@ -116,7 +125,7 @@ async def test_followup_policy_disables_model_fallback_without_changing_user_pol
         ASSISTANT_SESSION_ID,
         "lease-background",
         ASSISTANT_AGENT_ID,
-        ConversationMessage("background-input", MessageRole.SYSTEM, "snapshot", "2030-01-02T10:00:00Z"),
+        ConversationMessage("background-input", MessageRole.SYSTEM, '{"schema_version":1}', "2030-01-02T10:00:00Z"),
         ConversationSnapshot(ASSISTANT_SESSION_ID, (), 0),
         run_id="followup-check-id-1",
         model_id="test-model",
@@ -134,8 +143,21 @@ async def test_followup_policy_disables_model_fallback_without_changing_user_pol
 
     background_policy = await resolver.resolve(background)
     regular_policy = await resolver.resolve(regular)
+    background_v2 = RunRequest(
+        ASSISTANT_SESSION_ID,
+        "lease-background-v2",
+        ASSISTANT_AGENT_ID,
+        ConversationMessage("background-input-v2", MessageRole.SYSTEM, '{"schema_version":2}', "2030-01-02T10:00:00Z"),
+        ConversationSnapshot(ASSISTANT_SESSION_ID, (), 0),
+        run_id="followup-check-v2-1",
+        model_id="test-model",
+        origin=RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, "check-v2"),
+    )
+    background_v2_policy = await resolver.resolve(background_v2)
 
     assert background_policy.policy_data["allow_model_fallback"] is False
+    assert background_policy.policy_data["system_prompt"] == followup_system_prompt(1)
+    assert background_v2_policy.policy_data["system_prompt"] == followup_system_prompt(2)
     assert "allow_model_fallback" not in regular_policy.policy_data
 
 
@@ -234,7 +256,7 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     check = await followup_service.prepare_check(task.task.id, now)
 
     run_repository = RunRepositoryAdapter(tmp_path / "runtime")
-    llm = _WaitDecisionLLM(check.input.due_checkpoints[0].id)
+    llm = _WaitDecisionLLM(check.input.due_checkpoints[0].id, check.input.schema_version)
     engine, _ = _engine(
         tmp_path / "runtime",
         ScriptedCounter(0),
@@ -258,12 +280,23 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     captured_engine = _CapturingEngine(engine)
     runtime = SessionRunCoordinator(captured_engine, run_change_notifier=RunChangeNotifier())
     sessions = SessionManager(tmp_path / "sessions")
+    waiting_runner = RuntimeFollowupRunner(runtime, sessions, followup_service, clock=lambda: now)
+    waiting = await waiting_runner.run(check.input, check.run_id)
+    assert waiting.status.value == "busy"
+    assert (await followup_service.load_check(check.id)).state.value == "pending"
     await sessions.create(
         agent_id=ASSISTANT_AGENT_ID,
         title="个人助理",
-        model="test-model",
+        model="",
         session_id=ASSISTANT_SESSION_ID,
     )
+    unconfigured_session = await sessions.load(ASSISTANT_SESSION_ID)
+    assert unconfigured_session is not None
+    waiting_for_model = await waiting_runner.run(check.input, check.run_id)
+    assert waiting_for_model.status.value == "busy"
+    assert (await followup_service.load_check(check.id)).state.value == "pending"
+    unconfigured_session.model = "test-model"
+    await sessions.save(unconfigured_session)
     runner = RuntimeFollowupRunner(
         runtime, sessions, followup_service, clock=lambda: now
     )

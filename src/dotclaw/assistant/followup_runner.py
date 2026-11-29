@@ -41,11 +41,13 @@ class RuntimeFollowupRunner:
             raise ValueError("跟进检查快照与运行标识不匹配")
         if stored.state not in (FollowupCheckState.PENDING, FollowupCheckState.RUNNING):
             raise ValueError("跟进检查当前状态不允许提交运行")
+        session = await self._sessions.load(ASSISTANT_SESSION_ID)
+        if session is None:
+            return self._busy(check.check_id)
+        if session.id != ASSISTANT_SESSION_ID or session.agent_id != ASSISTANT_AGENT_ID:
+            raise ValueError("固定助理 Session 身份不匹配")
         frozen = None if stored.request is None else run_request_from_dict(stored.request)
         if frozen is not None:
-            session = await self._sessions.load(ASSISTANT_SESSION_ID)
-            if session is None or session.id != ASSISTANT_SESSION_ID or session.agent_id != ASSISTANT_AGENT_ID:
-                raise ValueError("固定助理 Session 不存在或身份不匹配")
             self._validate_frozen_request(frozen, check, run_id)
             existing_session_id = await self._runtime.get_run_session_id(run_id)
             if existing_session_id is not None:
@@ -79,6 +81,8 @@ class RuntimeFollowupRunner:
                     frozen_request_factory,
                 )
         else:
+            if not session.model:
+                return self._busy(check.check_id)
             result = await self._runtime.try_submit_background(
                 ASSISTANT_SESSION_ID,
                 lambda: self._prepare_and_bind(check, run_id),
@@ -120,10 +124,12 @@ class RuntimeFollowupRunner:
 
     async def _prepare_and_bind(self, check: FollowupCheckContext, run_id: str) -> RunRequest | None:
         session = await self._sessions.load(ASSISTANT_SESSION_ID)
-        if session is None or session.id != ASSISTANT_SESSION_ID or session.agent_id != ASSISTANT_AGENT_ID:
-            raise ValueError("固定助理 Session 不存在或身份不匹配")
+        if session is None:
+            return None
+        if session.id != ASSISTANT_SESSION_ID or session.agent_id != ASSISTANT_AGENT_ID:
+            raise ValueError("固定助理 Session 身份不匹配")
         if not session.model:
-            raise ValueError("固定助理 Session 尚未选择模型")
+            return None
         request = RunRequest(
             session_id=ASSISTANT_SESSION_ID,
             lease_id=f"followup-lease:{check.check_id}:{_attempt_from_run_id(run_id)}",

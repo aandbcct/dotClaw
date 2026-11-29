@@ -11,7 +11,7 @@ from .service import InvalidPersonalTaskInput
 from .followup_models import (FollowupArrangementSnapshot, FollowupContactPreferenceSnapshot, FollowupMode,
     FollowupFeedbackInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupStatus,
     FollowupStopInput, FollowupStopReason, FollowupWaiting, FollowupProgress, FollowupReportKind,
-    FollowupDetail, FollowupCheck, FollowupSkip, AppliedFollowupCheck, FollowupDecision, JSONValue)
+    FollowupDetail, FollowupCheck, FollowupSkip, AppliedFollowupCheck, FollowupDecision, FollowupDecisionV2, JSONValue)
 from .followup_rules import make_checkpoint, task_checkpoints
 
 
@@ -120,6 +120,8 @@ class FollowupService:
         if value.contact_after is not None and (value.contact_after.tzinfo is None or value.contact_after.utcoffset() is None):
             raise InvalidPersonalTaskInput("contact_after 必须包含时区")
         now = self._clock().astimezone(UTC)
+        if value.next_contact is not None and value.next_contact.at.astimezone(UTC) <= now:
+            raise InvalidPersonalTaskInput("next_contact.at 必须是未来时间")
         progress = FollowupProgress(str(uuid4()), 0, summary, blocker, value.report, source, value.source_quote, now, operation_key)
         await self._repository.record_feedback(value.task_id, progress,
             expected_task_version=value.expected_task_version, expected_followup_version=value.expected_followup_version,
@@ -169,7 +171,7 @@ class FollowupService:
     async def retry_latest(self, task_id: str, expected_task_version: int, expected_followup_version: int, now: datetime) -> FollowupCheck:
         return await self._repository.retry_latest(task_id, expected_task_version, expected_followup_version, now)
 
-    async def apply_check(self, check_id: str, decision: FollowupDecision, now: datetime) -> AppliedFollowupCheck:
+    async def apply_check(self, check_id: str, decision: FollowupDecision | FollowupDecisionV2, now: datetime) -> AppliedFollowupCheck:
         return await self._repository.apply_check(check_id, decision, now)
 
     async def fail_check(self, check_id: str, error_code: str, error_message: str, now: datetime) -> FollowupCheck:
