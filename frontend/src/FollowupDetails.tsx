@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import { ApiError, getTaskFollowup, recordTaskFollowupFeedback, retryTaskFollowup, setTaskFollowup, stopTaskFollowup } from "./api";
+import { dateTimeInputValue, dateTimeToRfc3339 } from "./reminderTime";
 import type { AssistantOperationResult, FollowupDetail, FollowupFeedbackRequest, FollowupRetryRequest, FollowupSetRequest, FollowupStopRequest, PersonalTaskStatus } from "./types";
 
 interface PendingAction { requestId: string; label: string; send: () => Promise<AssistantOperationResult>; }
@@ -25,14 +26,34 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
   const [report, setReport] = useState<FollowupFeedbackRequest["report"]>("updated");
   const [summary, setSummary] = useState("");
   const [blocker, setBlocker] = useState("");
+  const [nextContactDate, setNextContactDate] = useState("");
+  const [nextContactTime, setNextContactTime] = useState("09:00");
+  const [nextContactPurpose, setNextContactPurpose] = useState("");
+  const [contactAfterDate, setContactAfterDate] = useState("");
+  const [contactAfterTime, setContactAfterTime] = useState("");
+  const [contactAfterChanged, setContactAfterChanged] = useState(false);
+  const [clearContactAfter, setClearContactAfter] = useState(false);
 
-  const reload = useCallback(async (resetPending = true) => {
+  const reload = useCallback(async (resetPending = true, updateDrafts = true) => {
     setLoading(true);
     setError("");
     try {
       const response = await getTaskFollowup(taskId);
       setDetail(response.followup);
-      setAgreement(response.followup?.arrangement?.agreement || "");
+      if (updateDrafts) {
+        setAgreement(response.followup?.arrangement?.agreement || "");
+        const nextContact = response.followup?.arrangement?.next_contact;
+        const local = nextContact ? dateTimeInputValue(nextContact.at, timezone) : { date: "", time: "09:00" };
+        setNextContactDate(local.date);
+        setNextContactTime(local.time);
+        setNextContactPurpose(nextContact?.purpose || "");
+        const contactAfter = response.followup?.arrangement?.contact_after;
+        const contactAfterLocal = contactAfter ? dateTimeInputValue(contactAfter, timezone) : { date: "", time: "" };
+        setContactAfterDate(contactAfterLocal.date);
+        setContactAfterTime(contactAfterLocal.time);
+        setContactAfterChanged(false);
+        setClearContactAfter(false);
+      }
       setLoaded(true);
       setConflict(false);
       if (resetPending) setRetryAction(null);
@@ -41,9 +62,12 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
     } finally {
       setLoading(false);
     }
-  }, [taskId]);
+  }, [taskId, timezone]);
 
   useEffect(() => { if (expanded && !loaded) void reload(); }, [expanded, loaded, reload]);
+  useEffect(() => {
+    if (expanded && loaded && detail && detail.task.version !== taskVersion) void reload(false, false);
+  }, [expanded, loaded, detail?.task.version, taskVersion, reload]);
 
   async function runAction(action: PendingAction): Promise<void> {
     setBusy(true);
@@ -59,9 +83,11 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
       }
       setRetryAction(null);
       setEditingAgreement(false);
-      setSummary("");
-      setBlocker("");
-      await reload(false);
+      if (action.label === "记录进展") {
+        setSummary("");
+        setBlocker("");
+      }
+      await reload(false, true);
       onChanged();
     } catch (reason) {
       const apiError = reason instanceof ApiError ? reason : null;
@@ -135,6 +161,68 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
     });
   }
 
+  function saveNextContact(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    if (!detail?.arrangement) return;
+    const purpose = nextContactPurpose.trim();
+    if (!purpose) return;
+    let at: string;
+    let lowerBound: { contact_after?: string | null } = {};
+    try {
+      at = dateTimeToRfc3339(nextContactDate, nextContactTime, timezone);
+      const contactAfterExists = detail.arrangement.contact_after !== null;
+      if (clearContactAfter) lowerBound = { contact_after: null };
+      else if (contactAfterExists || contactAfterChanged) {
+        lowerBound = { contact_after: dateTimeToRfc3339(contactAfterDate, contactAfterTime, timezone) };
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "联系时间无效");
+      return;
+    }
+    const quote = `明确下一次联系时间为 ${at}，目的：${purpose}`;
+    submitAction("保存下次联系", (requestId) => recordTaskFollowupFeedback(taskId, {
+      task_id: taskId,
+      expected_task_version: detail.task.version,
+      expected_followup_version: detail.arrangement!.version,
+      report: "updated",
+      source_quote: quote,
+      ...(detail.progress ? { summary: detail.progress.summary } : {}),
+      next_contact: { at, purpose },
+      ...lowerBound,
+      request_id: requestId,
+    }));
+  }
+
+  function cancelNextContact(): void {
+    if (!detail?.arrangement?.next_contact) return;
+    const quote = "取消已约定的下一次联系";
+    submitAction("取消下次联系", (requestId) => recordTaskFollowupFeedback(taskId, {
+      task_id: taskId,
+      expected_task_version: detail.task.version,
+      expected_followup_version: detail.arrangement!.version,
+      report: "updated",
+      source_quote: quote,
+      ...(detail.progress ? { summary: detail.progress.summary } : {}),
+      next_contact: null,
+      request_id: requestId,
+    }));
+  }
+
+  function clearBlocker(): void {
+    if (!detail?.arrangement || !detail.progress?.blocker) return;
+    const quote = "用户确认阻碍已解除";
+    submitAction("解除阻碍", (requestId) => recordTaskFollowupFeedback(taskId, {
+      task_id: taskId,
+      expected_task_version: detail.task.version,
+      expected_followup_version: detail.arrangement!.version,
+      report: "updated",
+      source_quote: quote,
+      summary: detail.progress!.summary,
+      blocker: null,
+      request_id: requestId,
+    }));
+  }
+
   function retryFailed(): void {
     if (!detail?.arrangement) return;
     submitAction("重试检查", (requestId) => {
@@ -161,27 +249,44 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
       {schedulerEnabled === false && <p className="followup-details__notice" role="status">调度器已关闭。当前可读取和修改跟进，但后台检查暂不会运行。</p>}
       {loading && !loaded && <p role="status">正在读取跟进…</p>}
       {error && <p className="followup-details__error" role="alert">{error}{conflict && <span> 请刷新后按最新版本重试。</span>}</p>}
-      {conflict && <button type="button" disabled={busy} onClick={() => void reload()}>刷新最新状态</button>}
+      {conflict && <button type="button" disabled={busy} onClick={() => void reload(false, false)}>刷新最新状态</button>}
       {loaded && detail && <>
         {arrangement ? <>
-          <p className="followup-details__status">{arrangement.status === "active" ? "主动跟进已开启" : "主动跟进已停止"}{arrangement.status === "stopped" && arrangement.stop_reason === "task_ended" ? "（事务已结束）" : ""}</p>
-          <p><strong>约定：</strong>{arrangement.agreement}</p>
-          {detail.progress && <div className="followup-details__fact"><strong>最近进展</strong><p>{detail.progress.summary}</p>{detail.progress.blocker && <p><strong>阻碍：</strong>{detail.progress.blocker}</p>}</div>}
+          <p className="followup-details__status">{arrangement.mode === "observed" ? "事件后主动关注" : "已委托持续跟进"} · {arrangement.status === "active" ? "进行中" : "已停止"}{arrangement.status === "stopped" && arrangement.stop_reason === "task_ended" ? "（事务已结束）" : ""}</p>
+          {arrangement.mode === "observed" && <p className="followup-details__hint">这是一次事件后主动关心，不代表你已委托持续跟进。</p>}
+          <p><strong>跟进说明：</strong>{arrangement.agreement}</p>
+          {detail.progress && <div className="followup-details__fact"><strong>最近进展</strong><p>{detail.progress.summary}</p>{detail.progress.blocker && <><p><strong>阻碍：</strong>{detail.progress.blocker}</p>{arrangement.status === "active" && <button type="button" disabled={busy} onClick={clearBlocker}>已解除阻碍</button>}</>}</div>}
           {next && <p><strong>下次检查：</strong>{new Date(next.at).toLocaleString("zh-CN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" })} · {next.purpose}</p>}
-          {!next && arrangement.status === "active" && <p>当前没有排定的下一次检查，等待新的进展或安排。</p>}
+          {arrangement.next_action_reason && <p><strong>下一步：</strong>{arrangement.next_action_reason}</p>}
+          {!next && arrangement.status === "active" && !arrangement.next_action_reason && <p>{arrangement.waiting === "user" ? "等待你的进展反馈。" : "当前没有排定下一次检查。"}</p>}
+          {arrangement.next_contact && <p><strong>约定联系：</strong>{new Date(arrangement.next_contact.at).toLocaleString("zh-CN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" })} · {arrangement.next_contact.purpose}</p>}
+          {arrangement.contact_after && <p><strong>最早可联系：</strong>{new Date(arrangement.contact_after).toLocaleString("zh-CN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" })}</p>}
           {detail.recent_contacts[0] && <p className="followup-details__fact"><strong>最近联系：</strong>{new Date(detail.recent_contacts[0].created_at).toLocaleString("zh-CN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" })} · {detail.recent_contacts[0].body}</p>}
           {detail.recent_error && <div className="followup-details__error"><strong>最近检查错误：</strong>{detail.recent_error[1]}{arrangement.status === "active" && <button type="button" disabled={busy || isEnded} onClick={retryFailed}>{busy && !retrying ? "正在处理…" : "重试最近检查"}</button>}</div>}
           {!isEnded && arrangement.status === "active" && <div className="followup-details__actions">
-            <button type="button" disabled={busy} onClick={() => setEditingAgreement((value) => !value)}>{editingAgreement ? "取消修改" : "修改约定"}</button>
+            <button type="button" disabled={busy} onClick={() => setEditingAgreement((value) => !value)}>{editingAgreement ? "取消修改" : arrangement.mode === "observed" ? "委托持续跟进" : "修改跟进说明"}</button>
             <button type="button" disabled={busy} onClick={stop}>停止跟进</button>
           </div>}
-          {!isEnded && arrangement.status === "stopped" && arrangement.stop_reason !== "task_ended" && <button type="button" disabled={busy} onClick={() => setEditingAgreement(true)}>恢复并设置</button>}
+          {!isEnded && arrangement.status === "stopped" && arrangement.stop_reason !== "task_ended" && <button type="button" disabled={busy} onClick={() => setEditingAgreement(true)}>{arrangement.mode === "observed" ? "恢复并委托持续跟进" : "恢复并设置"}</button>}
         </> : <p>尚未设置主动跟进。</p>}
         {!isEnded && (!arrangement || editingAgreement) && <form className="followup-details__form" onSubmit={saveAgreement}>
-          <label>跟进约定<textarea required maxLength={2000} value={agreement} onChange={(event) => setAgreement(event.target.value)} disabled={busy || retrying} /></label>
-          <p className="followup-details__hint">约定必须由用户明确授权。若事务没有截止或安排时间，请先在助理对话中补充检查时间。</p>
-          <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>{arrangement?.status === "stopped" ? "恢复跟进" : arrangement ? "保存约定" : "开启跟进"}</button>
+          <label>{arrangement?.mode === "observed" ? "持续跟进约定" : arrangement ? "跟进说明" : "跟进约定"}<textarea required maxLength={2000} value={agreement} onChange={(event) => setAgreement(event.target.value)} disabled={busy || retrying} /></label>
+          <p className="followup-details__hint">{arrangement?.mode === "observed" ? "此操作将从事件后主动关注改为委托持续跟进，现有联系时间保持。" : arrangement ? "只修改跟进说明，不会调整检查或联系时间。" : "持续跟进需要你明确委托。若事务没有截止或安排时间，请先补充检查时间。"}</p>
+          <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>{arrangement?.mode === "observed" ? "确认委托持续跟进" : arrangement?.status === "stopped" ? "恢复跟进" : arrangement ? "保存说明" : "开启跟进"}</button>
         </form>}
+        {!isEnded && arrangement?.status === "active" && <details className="followup-details__feedback">
+          <summary>调整下次联系</summary>
+          <p className="followup-details__hint">这是明确约定的联系时间；联系下限和时间冲突时，系统会要求核对。</p>
+          <form className="followup-details__form" onSubmit={saveNextContact}>
+            <label>联系日期与时刻 · {timezone}<span className="followup-date-fields"><input type="date" aria-label="下次联系日期" required value={nextContactDate} onChange={(event) => setNextContactDate(event.target.value)} disabled={busy || retrying} /><input type="time" aria-label="下次联系时刻" required value={nextContactTime} onChange={(event) => setNextContactTime(event.target.value)} disabled={busy || retrying} /></span></label>
+            <label>联系目的<input maxLength={200} required value={nextContactPurpose} onChange={(event) => setNextContactPurpose(event.target.value)} disabled={busy || retrying} /></label>
+            <label>最早可联系 · {timezone}<span className="followup-date-fields"><input type="date" aria-label="最早可联系日期" value={contactAfterDate} onChange={(event) => { setContactAfterDate(event.target.value); setContactAfterChanged(true); setClearContactAfter(false); }} disabled={busy || retrying} /><input type="time" aria-label="最早可联系时刻" value={contactAfterTime} onChange={(event) => { setContactAfterTime(event.target.value); setContactAfterChanged(true); setClearContactAfter(false); }} disabled={busy || retrying} /></span></label>
+            <p className="followup-details__hint">联系下限与明确联系时间冲突时，可在本次提交中一起调整。空输入不会自动清除已有下限。</p>
+            {arrangement.contact_after && <button type="button" disabled={busy || retrying} onClick={() => { setContactAfterDate(""); setContactAfterTime(""); setContactAfterChanged(false); setClearContactAfter(true); }}>{clearContactAfter ? "本次会清除联系下限" : "清除最早可联系下限"}</button>}
+            <button type="submit" disabled={busy || !nextContactPurpose.trim()}>保存联系时间</button>
+            {arrangement.next_contact && <button type="button" disabled={busy || retrying} onClick={cancelNextContact}>取消这次联系</button>}
+          </form>
+        </details>}
         {!isEnded && arrangement?.status === "active" && <details className="followup-details__feedback">
           <summary>记录进展</summary>
           <form className="followup-details__form" onSubmit={sendFeedback}>
@@ -200,7 +305,7 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
         <p className="followup-details__hint">约定必须由用户明确授权。若事务没有截止或安排时间，请先在助理对话中补充检查时间。</p>
         <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>开启跟进</button>
       </form>}
-      {loaded && <button type="button" className="followup-details__refresh" disabled={busy || loading} onClick={() => void reload()}>{loading ? "正在刷新…" : "刷新跟进"}</button>}
+      {loaded && <button type="button" className="followup-details__refresh" disabled={busy || loading} onClick={() => void reload(false, false)}>{loading ? "正在刷新…" : "刷新跟进"}</button>}
     </div>}
   </section>;
 }

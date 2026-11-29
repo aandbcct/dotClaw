@@ -32,7 +32,11 @@ export function AssistantFollowupMessage({
     {message.task_refs.length ? <div className="followup-message__tasks">
       {message.task_refs.map((task) => <button key={task.id} type="button" onClick={() => onOpenTask(task.id)}>查看事务：{task.title}</button>)}
     </div> : <p className="followup-message__unavailable">关联事务已删除或不可用。</p>}
-    {deliveryText && <p className="followup-message__delivery">{deliveryText}</p>}
+    <details className="followup-message__delivery-details">
+      <summary>投递详情</summary>
+      <p>尝试 {delivery.attempted} · 已接受 {delivery.accepted} · 失败 {delivery.failed} · 跳过 {delivery.skipped}</p>
+      {deliveryText && <p className="followup-message__delivery">{deliveryText}</p>}
+    </details>
     <div className="message-actions"><button type="button" disabled={!message.task_refs.length} onClick={() => onReply(message.id, title)}>回复这条跟进</button></div>
   </article>;
 }

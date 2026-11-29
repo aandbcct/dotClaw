@@ -54,6 +54,13 @@ class FollowupSetRequest(StrictFollowupRequest):
     source_quote: str
 
 
+class FollowupNextContactRequest(StrictFollowupRequest):
+    """明确下一次联系的时刻与目的。"""
+
+    at: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+    purpose: str = Field(min_length=1, max_length=200)
+
+
 class FollowupFeedbackRequest(StrictFollowupRequest):
     """提交进展时保留未提供字段与显式空值的区别。"""
 
@@ -66,6 +73,7 @@ class FollowupFeedbackRequest(StrictFollowupRequest):
     summary: str | None = None
     blocker: str | None = None
     contact_after: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+    next_contact: FollowupNextContactRequest | None = None
     scheduled_time: TaskDeadlineRequest | None = None
     deadline: TaskDeadlineRequest | None = None
 

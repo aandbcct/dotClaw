@@ -108,7 +108,16 @@ def _message_response(notification: Notification) -> FollowupMessageResponse:
 async def get_followup(request: Request, task_id: str):
     try:
         detail = await request.app.state.host.followup_service.get(task_id)
-        return jsonable_encoder({"followup": detail if detail.arrangement is not None else None})
+        if detail.arrangement is None:
+            return {"followup": None}
+        next_contact = next((
+            {"at": node.at, "purpose": node.purpose}
+            for node in detail.arrangement.checkpoints
+            if node.kind.value == "user_time" and node.basis_ref.startswith(f"next-contact:{task_id}:")
+        ), None)
+        followup = jsonable_encoder(detail)
+        followup["arrangement"]["next_contact"] = jsonable_encoder(next_contact)
+        return {"followup": followup}
     except Exception as error:
         return _mapped_error(error)
 

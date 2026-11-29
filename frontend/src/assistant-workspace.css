@@ -29,6 +29,9 @@
 .followup-message__heading { display:flex; align-items:baseline; gap:12px; margin-bottom:8px; color:var(--muted); font-size:12px; }
 .followup-message__heading strong { color:var(--accent); font-size:13px; }
 .followup-message__stale,.followup-message__unavailable,.followup-message__delivery { color:var(--muted); font-size:12px; }
+.followup-message__delivery-details { margin-top:8px; color:var(--muted); font-size:12px; }
+.followup-message__delivery-details summary { min-height:36px; padding:8px 0; cursor:pointer; }
+.followup-message__delivery-details p { margin:4px 0; }
 .followup-message__tasks { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .followup-message__tasks button,.followup-message .message-actions button { min-height:38px; padding:6px 9px; color:var(--accent); }
 .followup-preferences { display:grid; gap:12px; }
