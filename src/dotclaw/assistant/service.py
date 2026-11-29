@@ -890,7 +890,7 @@ class AssistantService:
                 detail = await service.set(plain, source, context.idempotency_key)
             elif operation == "feedback":
                 payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
-                for field in ("summary", "blocker", "scheduled_time", "deadline", "contact_after"):
+                for field in ("summary", "blocker", "scheduled_time", "deadline", "contact_after", "next_contact"):
                     if field not in value.update_fields:
                         payload.pop(field, None)
                 plain = FollowupFeedbackInput.model_validate_json(json.dumps(payload, ensure_ascii=False))

@@ -10,8 +10,8 @@ from .repository import FollowupRepository, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
 from .followup_models import (FollowupArrangementSnapshot, FollowupContactPreferenceSnapshot, FollowupMode,
     FollowupFeedbackInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupStatus,
-    FollowupStopInput, FollowupStopReason, FollowupWaiting, FollowupProgress, FollowupReportKind,
-    FollowupDetail, FollowupCheck, FollowupSkip, AppliedFollowupCheck, FollowupDecision, FollowupDecisionV2, JSONValue)
+    FollowupStopInput, FollowupStopReason, FollowupWaiting, FollowupProgress, FollowupReportKind, FollowupSourceKind,
+    FollowupDetail, FollowupCheck, FollowupSkip, AppliedFollowupCheck, FollowupDecision, FollowupDecisionV2, FollowupNextContact, JSONValue)
 from .followup_rules import make_checkpoint, task_checkpoints
 
 
@@ -120,14 +120,15 @@ class FollowupService:
         if value.contact_after is not None and (value.contact_after.tzinfo is None or value.contact_after.utcoffset() is None):
             raise InvalidPersonalTaskInput("contact_after 必须包含时区")
         now = self._clock().astimezone(UTC)
-        if value.next_contact is not None and value.next_contact.at.astimezone(UTC) <= now:
-            raise InvalidPersonalTaskInput("next_contact.at 必须是未来时间")
+        if "next_contact" in fields and (source.kind not in (FollowupSourceKind.ASSISTANT_INPUT, FollowupSourceKind.WEB_INPUT) or not (source.input_message_id or source.request_id)):
+            raise InvalidPersonalTaskInput("next_contact 必须来自当前真实用户输入")
         progress = FollowupProgress(str(uuid4()), 0, summary, blocker, value.report, source, value.source_quote, now, operation_key)
         await self._repository.record_feedback(value.task_id, progress,
             expected_task_version=value.expected_task_version, expected_followup_version=value.expected_followup_version,
             deadline_supplied="deadline" in fields, deadline=value.deadline,
             scheduled_time_supplied="scheduled_time" in fields, scheduled_time=value.scheduled_time,
             contact_after_supplied="contact_after" in fields, contact_after=value.contact_after,
+            next_contact_supplied="next_contact" in fields, next_contact=value.next_contact,
             now=now, timezone=self._timezone)
         return await self._repository.get(value.task_id)
 

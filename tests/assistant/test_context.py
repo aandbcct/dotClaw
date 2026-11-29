@@ -9,10 +9,10 @@ from dotclaw.assistant.models import AssistantInputRef
 from dotclaw.personal_tasks.followup_models import (
     FollowupAction,
     FollowupCheckpointInput,
-    FollowupDecision,
-    FollowupNodeDecision,
+    FollowupDecisionV2,
+    FollowupNodeDecisionV2,
     FollowupNodeKind,
-    FollowupNodeOutcome,
+    FollowupNodeOutcomeV2,
     FollowupSetInput,
     FollowupSource,
     FollowupSourceKind,
@@ -82,16 +82,18 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
     node = check.input.due_checkpoints[0]
     applied = await followups.apply_check(
         check.id,
-        FollowupDecision(
+        FollowupDecisionV2(
             action=FollowupAction.CONTACT,
             reason="节点到期",
             evidence_refs=(task.task.id,),
             message="请更新进展",
-            node_results=(FollowupNodeDecision(
+            node_results=(FollowupNodeDecisionV2(
                 node_id=node.id,
-                outcome=FollowupNodeOutcome.CONTACT,
+                outcome=FollowupNodeOutcomeV2.CONTACT,
                 reason="节点到期",
             ),),
+            next_plan=None,
+            waiting_reason="等待用户反馈",
         ),
         now,
     )
@@ -116,5 +118,9 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
     assert current["input_notification"]["id"] == applied.notification_id
     assert current["input_notification"]["task_ids"] == [task.task.id]
     assert [item["task_id"] for item in current["followups"]["items"]] == [task.task.id]
+    assert current["pending_contacts"] == []
     assert previous["input_notification"] is None
-    assert previous["followups"]["items"] == []
+    assert [item["task_id"] for item in previous["followups"]["items"]] == [task.task.id]
+    assert previous["pending_contacts"][0]["notification_id"] == applied.notification_id
+    assert previous["pending_contacts"][0]["members"][0]["task_version"] == task.task.version
+    assert previous["pending_contacts"][0]["members"][0]["progress_sequence"] == 0

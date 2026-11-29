@@ -424,15 +424,21 @@ class FollowupDecisionV2(StrictFollowupModel):
         if self.next_plan is not None:
             if self.next_plan.at < context.now + timedelta(seconds=60):
                 raise ValueError("next_plan.at 必须至少晚于快照 now 60 秒")
-            from .followup_rules import followup_next_plan_basis_ids
-            if self.next_plan.basis_ref not in followup_next_plan_basis_ids(context):
+            from .followup_rules import followup_next_plan_basis_ids, normalize_progress_basis_ref
+            progress_ids = {progress.id for progress in context.recent_progress}
+            if context.progress is not None:
+                progress_ids.add(context.progress.id)
+            plan_basis = normalize_progress_basis_ref(self.next_plan.basis_ref, progress_ids)
+            allowed_bases = {normalize_progress_basis_ref(value, progress_ids)
+                for value in followup_next_plan_basis_ids(context)}
+            if plan_basis not in allowed_bases:
                 raise ValueError("next_plan.basis_ref 不在当前检查快照的允许依据中")
             contacted_bases = {
-                expected[node_id].basis_ref
+                normalize_progress_basis_ref(expected[node_id].basis_ref, progress_ids)
                 for node_id, result in actual.items()
                 if result.outcome == FollowupNodeOutcomeV2.CONTACT
             }
-            if self.next_plan.basis_ref in contacted_bases:
+            if plan_basis in contacted_bases:
                 raise ValueError("联系后不得为同一依据安排再次审视")
             explicit_contacts = [
                 node for node in context.arrangement.checkpoints

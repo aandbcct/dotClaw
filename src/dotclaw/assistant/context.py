@@ -47,7 +47,17 @@ class AssistantContextReader:
             else None
         )
         input_notification = input_link.notification if input_link is not None else None
+        pending_contacts = ()
+        if self._notification_service is not None:
+            pending_contacts = await self._notification_service.list_pending_followup_contacts(
+                session_id=session_id,
+                created_after=input_ref.created_at - timedelta(days=7),
+                limit=3,
+            )
+        if input_notification is not None:
+            pending_contacts = tuple(item for item in pending_contacts if item.id != input_notification.id)
         linked_task_ids: list[str] = [member.task_id for member in input_notification.members] if input_notification is not None else []
+        linked_task_ids.extend(member.task_id for item in pending_contacts for member in item.members)
         for request in requests:
             if request.kind != "followup":
                 continue
@@ -70,10 +80,14 @@ class AssistantContextReader:
                 "task_id": detail.task.id,
                 "title": detail.task.title,
                 "status": detail.task.status,
+                "task_version": detail.task.version,
                 "progress_summary": detail.progress.summary if detail.progress else None,
                 "blocker": detail.progress.blocker if detail.progress else None,
+                "progress_sequence": detail.progress.sequence if detail.progress else 0,
                 "agreement": arrangement.agreement if arrangement else None,
                 "followup_status": arrangement.status.value if arrangement else None,
+                "followup_version": arrangement.version if arrangement else None,
+                "followup_mode": arrangement.mode.value if hasattr(arrangement.mode, "value") else arrangement.mode if arrangement else None,
                 "waiting": arrangement.waiting.value if arrangement else None,
                 "next_check_at": _timestamp(arrangement.next_check_at) if arrangement and arrangement.next_check_at else None,
                 "recent_error": detail.recent_error,
@@ -127,6 +141,21 @@ class AssistantContextReader:
                 "task_ids": [member.task_id for member in input_notification.members],
                 "contact_keys": [[kind.value, basis] for kind, basis in input_notification.contact_keys],
             } if input_notification is not None else None,
+            "pending_contacts": [
+                {
+                    "notification_id": notification.id,
+                    "created_at": _timestamp(notification.created_at),
+                    "title": notification.title,
+                    "body": notification.body,
+                    "read_at": _timestamp(notification.read_at) if notification.read_at else None,
+                    "members": [
+                        next(item for item in followup_items if item["task_id"] == member.task_id)
+                        for member in notification.members
+                        if any(item["task_id"] == member.task_id for item in followup_items)
+                    ],
+                }
+                for notification in pending_contacts
+            ],
             "result_sets": [
                 {
                     "id": result_set.id,

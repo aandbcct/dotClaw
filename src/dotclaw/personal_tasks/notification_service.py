@@ -92,3 +92,10 @@ class NotificationService:
 
     async def get_followup_message(self, notification_id: int) -> Notification:
         return await self._repository.get_followup_message(notification_id)
+
+    async def list_pending_followup_contacts(self, *, session_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
+        return await self._repository.list_pending_followup_contacts(
+            session_id=session_id,
+            created_after=created_after,
+            limit=limit,
+        )

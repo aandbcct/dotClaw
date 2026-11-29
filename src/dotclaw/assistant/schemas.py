@@ -8,7 +8,7 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupReportKind, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
 from ..personal_tasks.models import TaskDeadline
 from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
 
@@ -108,8 +108,9 @@ class FollowupSetToolInput(FollowupSetInput):
 
 
 class FollowupFeedbackToolInput(FollowupFeedbackInput):
-    update_fields: list[Literal["summary", "blocker", "scheduled_time", "deadline", "contact_after"]] = Field(description="列出本次确实要修改的可选事实；空列表表示保留所有可选事实。清除时须列出字段并显式传 null。")
+    update_fields: list[Literal["summary", "blocker", "scheduled_time", "deadline", "contact_after", "next_contact"]] = Field(description="列出本次确实要修改的可选事实；空列表表示保留所有可选事实。清除时须列出字段并显式传 null。next_contact 是明确的下一次联系时间和目的，不是最早联系时间下限。")
     report: FollowupReportKind = Field(description="not_done 仅用于用户确认事务尚未完成；新增进展或阻碍通常使用 updated。")
+    next_contact: FollowupNextContact | None = Field(default=None, description="用户明确约定的下一次联系时刻与目的；仅在 update_fields 列入 next_contact 时修改，null 表示明确撤销约定。")
     summary: str | None = Field(default=None, description="摘要不可通过 null 清除；不修改时不要将 summary 列入 update_fields，修改时提供非空摘要。")
     blocker: str | None = Field(default=None, description="未修改时省略；只有用户明确要求清除阻碍时才传 null。")
     contact_after: datetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")

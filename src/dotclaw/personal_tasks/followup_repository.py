@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from .followup_models import (AppliedFollowupCheck, FollowupArrangementSnapshot, FollowupCheck, InvalidFollowupDecision,
     FollowupCheckAttempt, FollowupCheckContext, FollowupCheckState, FollowupContactPreferenceSnapshot,
     FollowupContactSnapshot, FollowupDecision, FollowupDecisionV2, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
-    FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, FollowupMode, JSONValue)
+    FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, FollowupMode, FollowupNextContact, JSONValue)
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
@@ -490,7 +490,6 @@ class SqliteFollowupRepository:
             progress = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             recent_progress_rows = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 5", (task_id,)).fetchall()
             recent_contact_rows = c.execute("SELECT n.* FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='followup' ORDER BY n.id DESC LIMIT 10", (task_id,)).fetchall()
-            contacted = tuple(sorted(covered))
             reminder_rows = c.execute("SELECT n.id AS notification_id,ro.id AS occurrence_id,ro.task_id,r.id AS reminder_id,r.rule_json,ro.scheduled_at FROM notifications n JOIN reminder_occurrences ro ON ro.id=n.occurrence_id JOIN task_reminders r ON r.id=ro.reminder_id JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='reminder'", (task_id,)).fetchall()
             reminder_coverage=[]
             for node in tuple(due):
@@ -529,6 +528,12 @@ class SqliteFollowupRepository:
             recent_contacts=[{"notification_id":item["id"],"created_at":item["created_at"],"title":item["title"],"body":item["body"],"contact_keys":[[entry["kind"],entry["basis_ref"]] for entry in json.loads(item["contact_keys_json"])],"read_at":item["read_at"]} for item in recent_contact_rows]
             contact_allowed = earliest_contact_at(now, timezone=zone, preferences=prefs, contact_after=self._dt(f["contact_after"]), last_contact=self._dt(contact) if contact else None, min_contact_interval_minutes=f["min_contact_interval_minutes"], explicit_user_time_due=any(n["kind"] == FollowupNodeKind.USER_TIME.value for n in due))
             snapshot_version = json.loads(retry["input_json"]).get("schema_version", 1) if retry else 2
+            if snapshot_version == 2:
+                from .followup_rules import normalize_followup_contact_key
+                progress_ids = {item[0] for item in c.execute("SELECT id FROM task_progress WHERE task_id=?", (task_id,)).fetchall()}
+                contacted = tuple(sorted({normalize_followup_contact_key(kind, basis, task_id, progress_ids) for kind, basis in covered}))
+            else:
+                contacted = tuple(sorted(covered))
             context = {"schema_version":snapshot_version,"contact_allowed_at":contact_allowed.isoformat() if snapshot_version == 2 else None,"check_id": check_id, "due_checkpoints": due, "now": now.isoformat(), "timezone": timezone, "task": task_snapshot, "progress": progress_json(progress) if progress else None, "recent_progress": [progress_json(item) for item in recent_progress_rows], "arrangement": {"status":f["status"],"stop_reason":f["stop_reason"],"agreement":f["agreement"],"source":json.loads(f["source_json"]),"waiting":f["waiting"],"checkpoints":nodes,"next_check_at":f["next_check_at"],"contact_after":f["contact_after"],"min_contact_interval_minutes":f["min_contact_interval_minutes"],"consecutive_not_done":f["consecutive_not_done"],"version":f["version"],"mode":f["mode"],"discovery_basis":f["discovery_basis"],"next_action_reason":f["next_action_reason"],"review_basis":f["review_basis"],"review_count":f["review_count"]},"contact_preferences":{"window_start":prefs.window_start,"window_end":prefs.window_end,"version":prefs.version},"recent_contacts":recent_contacts,"already_contacted":[list(item) for item in contacted],"reminder_coverage":reminder_coverage,"progress_sequence":progress["sequence"] if progress else 0,"preference_version":prefs.version}
             encoded = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             if len(encoded.encode("utf-8")) > 32 * 1024:
@@ -646,21 +651,23 @@ class SqliteFollowupRepository:
         if has_contact and now < current_allowed:
             return self._stale_check(c, row, now, "contact_not_yet_allowed")
         context_nodes = {node.id: node for node in context.due_checkpoints}
+        from .followup_rules import normalize_followup_contact_key, normalize_progress_basis_ref
+        progress_ids = {item[0] for item in c.execute("SELECT id FROM task_progress WHERE task_id=?", (row["task_id"],)).fetchall()}
         requested = {
-            normalize_event_contact_key(context_nodes[result.node_id].kind.value, context_nodes[result.node_id].basis_ref, row["task_id"])
+            normalize_followup_contact_key(context_nodes[result.node_id].kind.value, context_nodes[result.node_id].basis_ref, row["task_id"], progress_ids)
             for result in decision.node_results if result.outcome.value == "contact"
         }
-        risk_nodes = [node for node in context.due_checkpoints if node.kind == FollowupNodeKind.DEADLINE_RISK and normalize_event_contact_key(node.kind.value, node.basis_ref, row["task_id"]) in requested]
+        risk_nodes = [node for node in context.due_checkpoints if node.kind == FollowupNodeKind.DEADLINE_RISK and normalize_followup_contact_key(node.kind.value, node.basis_ref, row["task_id"], progress_ids) in requested]
         if risk_nodes:
             reminders = c.execute("SELECT r.rule_json,ro.scheduled_at FROM notifications n JOIN reminder_occurrences ro ON ro.id=n.occurrence_id JOIN task_reminders r ON r.id=ro.reminder_id JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='reminder'", (row["task_id"],)).fetchall()
             if any(json.loads(reminder["rule_json"])["kind"] in ("before_deadline", "before_date") and abs((self._dt(reminder["scheduled_at"]) - node.at).total_seconds()) <= 1800 for node in risk_nodes for reminder in reminders):
                 return self._stale_check(c, row, now, "reminder_covered")
         contacted = {
-            normalize_event_contact_key(context_nodes[result.node_id].kind.value, context_nodes[result.node_id].basis_ref, row["task_id"])
+            normalize_followup_contact_key(context_nodes[result.node_id].kind.value, context_nodes[result.node_id].basis_ref, row["task_id"], progress_ids)
             for result in decision.node_results if result.outcome.value == "contact"
         }
         historical = {
-            normalize_event_contact_key(item["kind"], item["basis_ref"], row["task_id"])
+            normalize_followup_contact_key(item["kind"], item["basis_ref"], row["task_id"], progress_ids)
             for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='followup'", (row["task_id"],)).fetchall()
             for item in json.loads(record[0])
         }
@@ -674,28 +681,39 @@ class SqliteFollowupRepository:
                 result = next(value for value in decision.node_results if value.node_id == node["id"])
                 if result.outcome.value != "contact":
                     raise InvalidFollowupDecision("到期的 user_time 必须联系")
-        review_basis = f["review_basis"]
+        review_basis = normalize_progress_basis_ref(f["review_basis"], progress_ids) if f["review_basis"] else None
         review_count = f["review_count"]
         reviewed_nodes = [context_nodes[r.node_id] for r in decision.node_results if context_nodes[r.node_id].kind == FollowupNodeKind.REVIEW]
         if reviewed_nodes:
-            basis = reviewed_nodes[0].basis_ref
+            basis = normalize_progress_basis_ref(reviewed_nodes[0].basis_ref, progress_ids)
             review_count = review_count + 1 if review_basis == basis else 1
             review_basis = basis
         plan = decision.next_plan
         reason = decision.waiting_reason
-        if plan and review_count >= 3 and plan.basis_ref == review_basis:
+        plan_basis = normalize_progress_basis_ref(plan.basis_ref, progress_ids) if plan else None
+        if plan and review_count >= 3 and plan_basis == review_basis:
             plan = None
+            plan_basis = None
             reason = "暂未形成新的联系依据，等待新信息"
         if plan:
-            existing_review = next((n for n in replacement if n["kind"] == FollowupNodeKind.REVIEW.value and n["basis_ref"] == plan.basis_ref and self._dt(n["at"]) == plan.at), None)
+            existing_review = next((n for n in replacement if n["kind"] == FollowupNodeKind.REVIEW.value and normalize_progress_basis_ref(n["basis_ref"], progress_ids) == plan_basis and self._dt(n["at"]) == plan.at), None)
             replacement = [n for n in replacement if n["kind"] != FollowupNodeKind.REVIEW.value]
             if existing_review:
+                existing_review["basis_ref"] = plan_basis
                 replacement.append(existing_review)
             else:
-                replacement.append({"id":str(uuid4()),"kind":FollowupNodeKind.REVIEW.value,"at":self._stamp(plan.at),"purpose":plan.purpose,"basis_ref":plan.basis_ref,"explicit_time":False})
+                replacement.append({"id":str(uuid4()),"kind":FollowupNodeKind.REVIEW.value,"at":self._stamp(plan.at),"purpose":plan.purpose,"basis_ref":plan_basis,"explicit_time":False})
+        for node in replacement:
+            if node["kind"] == FollowupNodeKind.REVIEW.value:
+                node["basis_ref"] = normalize_progress_basis_ref(node["basis_ref"], progress_ids)
         if sum(n["kind"] == FollowupNodeKind.REVIEW.value for n in replacement) > 1 or len(replacement) > 8:
             raise InvalidFollowupDecision("安排节点总数不能超过 8 个")
-        contact_keys = [{"kind": context_nodes[r.node_id].kind.value, "basis_ref": context_nodes[r.node_id].basis_ref} for r in decision.node_results if r.outcome.value == "contact"]
+        contact_keys = []
+        for result in decision.node_results:
+            if result.outcome.value == "contact":
+                key_kind, key_basis = normalize_followup_contact_key(context_nodes[result.node_id].kind.value,
+                    context_nodes[result.node_id].basis_ref, row["task_id"], progress_ids)
+                contact_keys.append({"kind":key_kind,"basis_ref":key_basis})
         notification_id = None
         if contact_keys:
             contact_keys.sort(key=lambda k:(k["kind"],k["basis_ref"]))
@@ -781,80 +799,121 @@ class SqliteFollowupRepository:
     async def append_progress(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int | None) -> None:
         return await asyncio.to_thread(self._append_progress, task_id, progress, expected_task_version, expected_followup_version)
 
-    async def record_feedback(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int, deadline_supplied: bool, deadline: TaskDeadline | None, scheduled_time_supplied: bool, scheduled_time: TaskDeadline | None, contact_after_supplied: bool, contact_after: datetime | None, now: datetime, timezone: ZoneInfo):
-        return await asyncio.to_thread(self._record_feedback, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, now, timezone)
+    async def record_feedback(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int, deadline_supplied: bool, deadline: TaskDeadline | None, scheduled_time_supplied: bool, scheduled_time: TaskDeadline | None, contact_after_supplied: bool, contact_after: datetime | None, next_contact_supplied: bool, next_contact: FollowupNextContact | None, now: datetime, timezone: ZoneInfo):
+        return await asyncio.to_thread(self._record_feedback, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, next_contact_supplied, next_contact, now, timezone)
 
-    def _record_feedback(self, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, now, timezone):
+    def _record_feedback(self, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, next_contact_supplied, next_contact, now, timezone):
         with self._scope(True) as c:
-            task_row=c.execute("SELECT * FROM personal_tasks WHERE id=?",(task_id,)).fetchone()
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
-            source=json.dumps(asdict(progress.source),default=lambda value:value.value if hasattr(value,"value") else value.isoformat())
-            digest=hashlib.sha256(json.dumps([task_id,expected_task_version,expected_followup_version,progress.summary,progress.blocker,progress.report.value,progress.quote,source,deadline_supplied,deadline,scheduled_time_supplied,scheduled_time,contact_after_supplied,contact_after],ensure_ascii=False,sort_keys=True,default=lambda value:value.value.isoformat() if hasattr(value,"value") else value.isoformat()).encode()).hexdigest()
-            duplicate=c.execute("SELECT operation_hash FROM task_progress WHERE operation_key=?",(progress.operation_key,)).fetchone()
+            task_row = c.execute("SELECT * FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            if task_row is None:
+                raise PersonalTaskNotFound(task_id)
+            source_data = asdict(progress.source)
+            source_json = json.dumps(source_data, default=lambda value: value.value if hasattr(value, "value") else value.isoformat())
+            source_identity = {key: value for key, value in source_data.items() if key != "recorded_at"}
+            next_contact_data = next_contact.model_dump(mode="json") if next_contact is not None else None
+            digest_values = [task_id, expected_task_version, expected_followup_version, progress.summary, progress.blocker,
+                progress.report.value, progress.quote, source_identity, deadline_supplied, deadline,
+                scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after,
+                next_contact_supplied, next_contact_data]
+            digest = hashlib.sha256(json.dumps(digest_values, ensure_ascii=False, sort_keys=True,
+                default=lambda value: value.value.isoformat() if hasattr(value, "value") else value.isoformat()).encode()).hexdigest()
+            duplicate = c.execute("SELECT operation_hash FROM task_progress WHERE operation_key=?", (progress.operation_key,)).fetchone()
             if duplicate:
-                if duplicate[0] != digest: raise ValueError("幂等键参数不一致")
+                if duplicate[0] != digest:
+                    raise ValueError("幂等键参数不一致")
                 return
-            if task_row is None: raise PersonalTaskNotFound(task_id)
-            if task_row["version"] != expected_task_version or f is None or f["version"] != expected_followup_version: raise PersonalTaskVersionConflict(task_id)
-            invalidated_ids=set()
-            for check_row in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE task_id=? AND state IN ('pending','running','failed')",(task_id,)).fetchall():
+            if f is None or task_row["version"] != expected_task_version or f["version"] != expected_followup_version:
+                raise PersonalTaskVersionConflict(task_id)
+            if next_contact is not None and next_contact.at.astimezone(UTC) <= now.astimezone(UTC):
+                raise InvalidPersonalTaskInput("next_contact.at 必须是未来时间")
+            if f["status"] == "stopped" and next_contact_supplied and next_contact is not None:
+                raise InvalidPersonalTaskInput("已停止的跟进需先明确重新启用，不能通过反馈安排联系")
+            invalidated_ids = set()
+            for check_row in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE task_id=? AND state IN ('pending','running','failed')", (task_id,)).fetchall():
                 invalidated_ids.update(json.loads(check_row[0]))
             from .sqlite_repository import SqlitePersonalTaskRepository
-            before=SqlitePersonalTaskRepository._row_to_task(task_row)
+            before = SqlitePersonalTaskRepository._row_to_task(task_row)
             if scheduled_time_supplied and before.planning.kind.value == "event":
                 raise InvalidPersonalTaskInput("事件不能设置任务执行时间")
-            planning=replace(before.planning, scheduled_time=scheduled_time if scheduled_time_supplied else before.planning.scheduled_time)
-            new_deadline=deadline if deadline_supplied else before.deadline
-            status=before.status
-            completed_at=before.completed_at
+            planning = replace(before.planning, scheduled_time=scheduled_time if scheduled_time_supplied else before.planning.scheduled_time)
+            new_deadline = deadline if deadline_supplied else before.deadline
+            status = before.status
+            completed_at = before.completed_at
             if progress.report == FollowupReportKind.COMPLETED:
-                status=PersonalTaskStatus.COMPLETED; completed_at=now
+                status = PersonalTaskStatus.COMPLETED
+                completed_at = now
             elif progress.report == FollowupReportKind.CANCELLED:
-                status=PersonalTaskStatus.CANCELLED; completed_at=None
-            task_changed=(new_deadline != before.deadline or planning != before.planning or status != before.status)
-            if task_changed:
-                updated=replace(before,deadline=new_deadline,planning=planning,status=status,completed_at=completed_at,updated_at=now,version=before.version+1)
-                task_repo=SqlitePersonalTaskRepository(self._db_path,timezone,connection=c)
-                task_repo._replace_sync(updated,expected_task_version,now,timezone)
-            sequence=c.execute("SELECT coalesce(max(sequence),0)+1 FROM task_progress WHERE task_id=?",(task_id,)).fetchone()[0]
-            c.execute("INSERT INTO task_progress(id,task_id,sequence,summary,blocker,report,source_json,quote,operation_key,operation_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",(progress.id,task_id,sequence,progress.summary,progress.blocker,progress.report.value,source,progress.quote,progress.operation_key,digest,self._stamp(progress.created_at)))
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
-            if progress.report in (FollowupReportKind.COMPLETED,FollowupReportKind.CANCELLED):
+                status = PersonalTaskStatus.CANCELLED
+                completed_at = None
+            if new_deadline != before.deadline or planning != before.planning or status != before.status:
+                updated = replace(before, deadline=new_deadline, planning=planning, status=status, completed_at=completed_at,
+                    updated_at=now, version=before.version + 1)
+                task_repo = SqlitePersonalTaskRepository(self._db_path, timezone, connection=c)
+                task_repo._replace_sync(updated, expected_task_version, now, timezone)
+            sequence = c.execute("SELECT coalesce(max(sequence),0)+1 FROM task_progress WHERE task_id=?", (task_id,)).fetchone()[0]
+            c.execute("INSERT INTO task_progress(id,task_id,sequence,summary,blocker,report,source_json,quote,operation_key,operation_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (progress.id, task_id, sequence, progress.summary, progress.blocker, progress.report.value, source_json,
+                    progress.quote, progress.operation_key, digest, self._stamp(progress.created_at)))
+            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            if progress.report in (FollowupReportKind.COMPLETED, FollowupReportKind.CANCELLED):
                 return
-            nodes=json.loads(f["checkpoints_json"])
-            nodes=[node for node in nodes if node["kind"] != "progress"]
-            count=f["consecutive_not_done"]
+            new_contact_after = contact_after if contact_after_supplied else self._dt(f["contact_after"])
+            last_contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?", (task_id,)).fetchone()[0]
+            lower_bound = new_contact_after
+            if f["min_contact_interval_minutes"] is not None and last_contact:
+                interval_at = self._dt(last_contact) + timedelta(minutes=f["min_contact_interval_minutes"])
+                lower_bound = max(lower_bound, interval_at) if lower_bound else interval_at
+            if next_contact is not None and lower_bound is not None and next_contact.at.astimezone(UTC) < lower_bound:
+                raise InvalidPersonalTaskInput("明确联系时间早于已有联系下限；请同时调整 contact_after")
+            count = f["consecutive_not_done"] + (progress.report == FollowupReportKind.NOT_DONE)
             if progress.report == FollowupReportKind.UPDATED:
-                count=0
-            elif progress.report == FollowupReportKind.NOT_DONE:
-                count+=1
-                delay=(1,2,4,7)[min(count-1,3)]
-                from .followup_rules import make_checkpoint
-                checkpoint=make_checkpoint(FollowupNodeKind.PROGRESS,now+timedelta(days=delay),"再次确认事务进展",progress.id,False)
-                nodes.append({"id":checkpoint.id,"kind":checkpoint.kind.value,"at":self._stamp(checkpoint.at),"purpose":checkpoint.purpose,"basis_ref":checkpoint.basis_ref,"explicit_time":checkpoint.explicit_time})
-            new_contact_after=contact_after if contact_after_supplied else self._dt(f["contact_after"])
-            eligible=new_contact_after
-            last_contact=c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?",(task_id,)).fetchone()[0]
-            if f["min_contact_interval_minutes"] and last_contact:
-                interval=self._dt(last_contact)+timedelta(minutes=f["min_contact_interval_minutes"])
-                eligible=max(eligible,interval) if eligible else interval
-            if eligible:
-                preferences=self._get_preferences_sync(c)
-                from .followup_rules import _windowed
+                count = 0
+            if f["status"] == "stopped":
+                waiting = "none"
+                nodes = []
+                next_action_reason = f["next_action_reason"]
+                review_basis = f["review_basis"]
+                review_count = f["review_count"]
+            else:
+                nodes = [node for node in json.loads(f["checkpoints_json"])
+                    if node["kind"] not in (FollowupNodeKind.PROGRESS.value, FollowupNodeKind.REVIEW.value)]
+                slot_prefix = f"next-contact:{task_id}:"
+                if next_contact_supplied:
+                    nodes = [node for node in nodes if not (
+                        node["kind"] == FollowupNodeKind.USER_TIME.value and node["basis_ref"].startswith(slot_prefix))]
+                    if next_contact is not None:
+                        source_id = progress.source.input_message_id or progress.source.request_id
+                        checkpoint = make_checkpoint(FollowupNodeKind.USER_TIME, next_contact.at,
+                            next_contact.purpose, f"{slot_prefix}{source_id}", True)
+                        nodes.append({"id":checkpoint.id,"kind":checkpoint.kind.value,"at":self._stamp(checkpoint.at),
+                            "purpose":checkpoint.purpose,"basis_ref":checkpoint.basis_ref,"explicit_time":checkpoint.explicit_time})
                 for node in nodes:
-                    if self._dt(node["at"]) < eligible:
-                        adjusted=eligible if node["explicit_time"] else _windowed(eligible,timezone,preferences)
-                        node["at"]=self._stamp(adjusted)
-                        node["id"]=str(uuid4())
-            if len(nodes)>8: raise InvalidPersonalTaskInput("跟进节点最多 8 个")
+                    if node["kind"] == FollowupNodeKind.USER_TIME.value and node["basis_ref"].startswith(slot_prefix):
+                        if lower_bound is not None and self._dt(node["at"]) < lower_bound:
+                            raise InvalidPersonalTaskInput("明确联系时间早于已有联系下限；请同时调整 contact_after")
+                review_basis = f"progress:{progress.id}"
+                review = make_checkpoint(FollowupNodeKind.REVIEW, now, "根据最新进展判断下一步", review_basis, False)
+                nodes.append({"id":review.id,"kind":review.kind.value,"at":self._stamp(review.at),
+                    "purpose":review.purpose,"basis_ref":review.basis_ref,"explicit_time":review.explicit_time})
+                if len(nodes) > 8:
+                    raise InvalidPersonalTaskInput("跟进节点最多 8 个")
+                waiting = "checkpoint"
+                next_action_reason = "已记录，正在安排下一步"
+                review_count = 0
             for node in nodes:
                 if node["id"] in invalidated_ids:
-                    node["id"]=str(uuid4())
-            nodes.sort(key=lambda node:(node["at"],node["id"]))
-            waiting="checkpoint" if nodes else "user"
-            c.execute("UPDATE task_followups SET source_json=?,waiting=?,checkpoints_json=?,next_check_at=?,contact_after=?,consecutive_not_done=?,version=?,updated_at=? WHERE task_id=?",(source,waiting,json.dumps(nodes),self._stamp(min((self._dt(n["at"]) for n in nodes),default=None)),self._stamp(new_contact_after),count,expected_followup_version+1,self._stamp(now),task_id))
-            c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE task_id=? AND state IN ('pending','running')",(self._stamp(now),task_id))
-            c.execute("UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL AND id IN (SELECT notification_id FROM notification_members WHERE task_id=?)",(self._stamp(now),task_id))
+                    node["id"] = str(uuid4())
+            nodes.sort(key=lambda node: (node["at"], node["id"]))
+            c.execute("UPDATE task_followups SET source_json=?,waiting=?,checkpoints_json=?,next_check_at=?,contact_after=?,consecutive_not_done=?,review_basis=?,review_count=?,next_action_reason=?,version=?,updated_at=? WHERE task_id=?",
+                (source_json, waiting, json.dumps(nodes), self._stamp(min((self._dt(n["at"]) for n in nodes), default=None)),
+                    self._stamp(new_contact_after), count, review_basis, review_count, next_action_reason,
+                    expected_followup_version + 1, self._stamp(now), task_id))
+            c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')", (self._stamp(now), task_id))
+            c.execute("""UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL AND id IN (
+                SELECT m.notification_id FROM notification_members m WHERE m.task_id=? AND NOT EXISTS (
+                    SELECT 1 FROM notification_deliveries d WHERE d.notification_id=m.notification_id AND d.status='accepted'))""",
+                (self._stamp(now), task_id))
 
     def _append_progress(self, task_id, progress, expected_task_version, expected_followup_version):
         with self._scope(True) as c:

@@ -5,6 +5,7 @@ import calendar
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
+from dataclasses import replace
 from pathlib import Path
 import json
 import re
@@ -852,6 +853,54 @@ class SqlitePersonalTaskRepository:
 
     async def get_followup_message(self, notification_id: int) -> Notification:
         return await asyncio.to_thread(self._get_followup_message_sync, notification_id)
+
+    async def list_pending_followup_contacts(self, *, session_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
+        return await asyncio.to_thread(
+            self._list_pending_followup_contacts_sync,
+            created_after,
+            limit,
+        )
+
+    def _list_pending_followup_contacts_sync(self, created_after: datetime, limit: int) -> tuple[Notification, ...]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT n.* FROM notifications n WHERE n.kind='followup' AND n.superseded_at IS NULL "
+                "AND n.created_at>=? AND EXISTS ("
+                "SELECT 1 FROM followup_checks q JOIN notification_members m ON m.notification_id=n.id AND m.task_id=q.task_id "
+                "JOIN personal_tasks t ON t.id=m.task_id JOIN task_followups f ON f.task_id=t.id "
+                "WHERE q.id=n.followup_check_id "
+                "AND t.status IN ('pending','in_progress') AND f.status='active' "
+                "AND coalesce((SELECT max(p.sequence) FROM task_progress p WHERE p.task_id=t.id),0)=q.progress_sequence"
+                ") ORDER BY n.created_at DESC,n.id DESC LIMIT ?",
+                (self._stamp(created_after), limit),
+            ).fetchall()
+            notifications = []
+            for row in rows:
+                notification = self._row_to_notification(connection, row)
+                eligible = {
+                    item[0]
+                    for item in connection.execute(
+                        "SELECT m.task_id FROM followup_checks q JOIN notification_members m ON m.notification_id=? AND m.task_id=q.task_id "
+                        "JOIN personal_tasks t ON t.id=m.task_id JOIN task_followups f ON f.task_id=t.id "
+                        "WHERE q.id=? "
+                        "AND t.status IN ('pending','in_progress') AND f.status='active' "
+                        "AND coalesce((SELECT max(p.sequence) FROM task_progress p WHERE p.task_id=t.id),0)=q.progress_sequence",
+                        (row["id"], row["followup_check_id"]),
+                    ).fetchall()
+                }
+                notifications.append(replace(
+                    notification,
+                    members=tuple(member for member in notification.members if member.task_id in eligible),
+                ))
+            connection.execute("COMMIT")
+            return tuple(notifications)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _get_followup_message_sync(self, notification_id: int) -> Notification:
         connection = self._connect()

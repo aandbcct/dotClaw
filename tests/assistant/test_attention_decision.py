@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from dotclaw.assistant.followup_prompt import parse_followup_decision
+from dotclaw.assistant.followup_prompt import followup_system_prompt, parse_followup_decision
+from dotclaw.assistant.followup_runner import _snapshot_json
 from dotclaw.personal_tasks.followup_models import (
     FollowupArrangementSnapshot,
     FollowupCheckpoint,
@@ -19,6 +20,7 @@ from dotclaw.personal_tasks.followup_models import (
     FollowupWaiting,
 )
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
+from dotclaw.personal_tasks.followup_rules import followup_evidence_ids
 
 
 def _context(version: int) -> FollowupCheckContext:
@@ -53,6 +55,15 @@ def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts(tmp_path):
     decoded_v2 = SqliteFollowupRepository._context(new_raw)
     assert decoded_v2.schema_version == 2
     assert decoded_v2.arrangement.discovery_basis == v2.arrangement.discovery_basis
+
+    model_snapshot_v1 = json.loads(_snapshot_json(v1))
+    model_snapshot_v2 = json.loads(_snapshot_json(v2))
+    assert "allowed_evidence_refs" not in model_snapshot_v1
+    assert model_snapshot_v2["allowed_evidence_refs"] == sorted(followup_evidence_ids(v2))
+    assert v2.now.isoformat() not in model_snapshot_v2["allowed_evidence_refs"]
+    assert "contact_preferences:version:1" not in model_snapshot_v2["allowed_evidence_refs"]
+    assert "allowed_evidence_refs" in followup_system_prompt(2)
+    assert "首次关心" in followup_system_prompt(2)
 
     legacy_json = json.dumps({
         "action": "wait", "reason": "等待", "evidence_refs": [], "message": None,

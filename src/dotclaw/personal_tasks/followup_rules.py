@@ -142,6 +142,26 @@ def normalize_event_contact_key(kind: str, basis_ref: str, task_id: str) -> tupl
     return kind, basis_ref
 
 
+def normalize_progress_basis_ref(basis_ref: str, progress_ids: set[str]) -> str:
+    """统一当前快照中同一进展的裸 ID 与带前缀 ID。"""
+    if basis_ref.startswith("progress:"):
+        progress_id = basis_ref.removeprefix("progress:")
+        if progress_id in progress_ids:
+            return f"progress:{progress_id}"
+    if basis_ref in progress_ids:
+        return f"progress:{basis_ref}"
+    return basis_ref
+
+
+def normalize_followup_contact_key(kind: str, basis_ref: str, task_id: str, progress_ids: set[str]) -> tuple[str, str]:
+    """将已知进展依据和旧事件依据映射为稳定联系键。"""
+    normalized_kind, normalized_basis = normalize_event_contact_key(kind, basis_ref, task_id)
+    progress_basis = normalize_progress_basis_ref(normalized_basis, progress_ids)
+    if progress_basis != normalized_basis or progress_basis.startswith("progress:"):
+        return FollowupNodeKind.REVIEW.value, progress_basis
+    return normalized_kind, normalized_basis
+
+
 def _canonical_event_basis(basis_ref: str, task_id: str) -> str | None:
     prefix = f"event:{task_id}:"
     if basis_ref.startswith(prefix):

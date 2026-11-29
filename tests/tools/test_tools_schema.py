@@ -341,6 +341,15 @@ async def test_tool_executor_preserves_omitted_and_explicit_null_feedback_fields
         "update_fields": [],
     }
     omitted = await executor.execute_approved("demo.feedback", base, ToolExecutionContext())
+    next_contact = await executor.execute_approved(
+        "demo.feedback",
+        {
+            **base,
+            "update_fields": ["next_contact"],
+            "next_contact": {"at": "2030-01-03T14:00:00+08:00", "purpose": "询问考试成绩"},
+        },
+        ToolExecutionContext(),
+    )
     cleared = await executor.execute_approved(
         "demo.feedback",
         {
@@ -355,8 +364,11 @@ async def test_tool_executor_preserves_omitted_and_explicit_null_feedback_fields
     )
 
     assert not omitted.is_error and "deadline" not in omitted.output
+    assert not next_contact.is_error and "next_contact" in next_contact.output
     assert not cleared.is_error and "deadline" in cleared.output
     assert "scheduled_time" in cleared.output and "blocker" in cleared.output
     schema = to_json_schema(FollowupFeedbackToolInput)
     assert "用户明确要求清除" in schema["properties"]["deadline"]["description"]
     assert "not_done 仅用于用户确认" in schema["properties"]["report"]["description"]
+    assert "next_contact" in schema["properties"]["update_fields"]["items"]["enum"]
+    assert "最早联系时间下限" in schema["properties"]["update_fields"]["description"]
