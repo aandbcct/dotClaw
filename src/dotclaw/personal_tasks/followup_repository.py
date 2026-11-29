@@ -653,6 +653,10 @@ class SqliteFollowupRepository:
         context_nodes = {node.id: node for node in context.due_checkpoints}
         from .followup_rules import normalize_followup_contact_key, normalize_progress_basis_ref
         progress_ids = {item[0] for item in c.execute("SELECT id FROM task_progress WHERE task_id=?", (row["task_id"],)).fetchall()}
+        if f["review_basis"]:
+            review_id = f["review_basis"].removeprefix("progress:")
+            if ":" not in review_id:
+                progress_ids.add(review_id)
         requested = {
             normalize_followup_contact_key(context_nodes[result.node_id].kind.value, context_nodes[result.node_id].basis_ref, row["task_id"], progress_ids)
             for result in decision.node_results if result.outcome.value == "contact"

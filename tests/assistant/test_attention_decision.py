@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 import json
 
@@ -62,8 +62,21 @@ def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts(tmp_path):
     assert model_snapshot_v2["allowed_evidence_refs"] == sorted(followup_evidence_ids(v2))
     assert v2.now.isoformat() not in model_snapshot_v2["allowed_evidence_refs"]
     assert "contact_preferences:version:1" not in model_snapshot_v2["allowed_evidence_refs"]
+    assert "now_local" not in model_snapshot_v1
+    assert model_snapshot_v2["now_local"] == v2.now.isoformat()
+    assert model_snapshot_v2["contact_allowed_local"] == v2.contact_allowed_at.isoformat()
+    assert model_snapshot_v2["currently_allowed"] is True
+    assert model_snapshot_v2["earliest_next_plan_at"] == (v2.now + timedelta(seconds=60)).isoformat()
+    local_snapshot = json.loads(_snapshot_json(replace(v2, timezone="Asia/Shanghai")))
+    assert local_snapshot["now_local"] == "2030-01-02T18:00:00+08:00"
+    assert local_snapshot["contact_allowed_local"] == "2030-01-02T18:00:00+08:00"
+    assert local_snapshot["earliest_next_plan_at"] == "2030-01-02T18:01:00+08:00"
+    not_allowed = replace(v2, contact_allowed_at=v2.now + timedelta(minutes=15))
+    assert json.loads(_snapshot_json(not_allowed))["currently_allowed"] is False
     assert "allowed_evidence_refs" in followup_system_prompt(2)
     assert "首次关心" in followup_system_prompt(2)
+    assert "currently_allowed" in followup_system_prompt(2)
+    assert "绝对时刻" in followup_system_prompt(2)
 
     legacy_json = json.dumps({
         "action": "wait", "reason": "等待", "evidence_refs": [], "message": None,

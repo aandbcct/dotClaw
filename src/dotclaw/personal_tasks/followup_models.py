@@ -421,6 +421,17 @@ class FollowupDecisionV2(StrictFollowupModel):
         for node_id, result in actual.items():
             if expected[node_id].kind == FollowupNodeKind.USER_TIME and result.outcome != FollowupNodeOutcomeV2.CONTACT:
                 raise ValueError("未覆盖的 user_time 节点必须联系")
+        explicit_contacts = [
+            node for node in context.arrangement.checkpoints
+            if node.kind == FollowupNodeKind.USER_TIME and node.basis_ref.startswith("next-contact:")
+        ]
+        if explicit_contacts and context.now < min(node.at for node in explicit_contacts):
+            if any(
+                result.outcome == FollowupNodeOutcomeV2.CONTACT
+                and expected[result.node_id].kind in (FollowupNodeKind.PROGRESS, FollowupNodeKind.REVIEW)
+                for result in self.node_results
+            ):
+                raise ValueError("明确联系时间前不得重复联系进展")
         if self.next_plan is not None:
             if self.next_plan.at < context.now + timedelta(seconds=60):
                 raise ValueError("next_plan.at 必须至少晚于快照 now 60 秒")
@@ -428,6 +439,10 @@ class FollowupDecisionV2(StrictFollowupModel):
             progress_ids = {progress.id for progress in context.recent_progress}
             if context.progress is not None:
                 progress_ids.add(context.progress.id)
+            if context.arrangement.review_basis:
+                review_id = context.arrangement.review_basis.removeprefix("progress:")
+                if ":" not in review_id:
+                    progress_ids.add(review_id)
             plan_basis = normalize_progress_basis_ref(self.next_plan.basis_ref, progress_ids)
             allowed_bases = {normalize_progress_basis_ref(value, progress_ids)
                 for value in followup_next_plan_basis_ids(context)}
@@ -440,10 +455,6 @@ class FollowupDecisionV2(StrictFollowupModel):
             }
             if plan_basis in contacted_bases:
                 raise ValueError("联系后不得为同一依据安排再次审视")
-            explicit_contacts = [
-                node for node in context.arrangement.checkpoints
-                if node.kind == FollowupNodeKind.USER_TIME and node.basis_ref.startswith("next-contact:")
-            ]
             deadline_bases = {
                 node.basis_ref for node in (*context.due_checkpoints, *context.arrangement.checkpoints)
                 if node.kind in (FollowupNodeKind.DEADLINE_RISK, FollowupNodeKind.DEADLINE_RESULT)

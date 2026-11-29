@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from ..personal_tasks.followup_models import FollowupCheckContext, FollowupCheckState, FollowupSkip
+from ..personal_tasks.followup_rules import followup_evidence_ids
 from ..personal_tasks.followup_service import FollowupService
 from ..runtime.application.dto import ConversationMessage, ConversationSnapshot, RunRequest, run_request_from_dict
 from ..runtime.application.session_run_coordinator import SessionRunCoordinator
@@ -167,6 +169,10 @@ class RuntimeFollowupRunner:
 
     @staticmethod
     def _validate_frozen_request(request: RunRequest, check: FollowupCheckContext, run_id: str) -> None:
+        frozen_snapshot = json.loads(request.user_message.content)
+        legacy_shape = check.schema_version == 1 and "schema_version" not in frozen_snapshot
+        has_allowed_evidence_refs = check.schema_version == 2 and "allowed_evidence_refs" in frozen_snapshot
+        has_local_time_context = check.schema_version == 2 and "now_local" in frozen_snapshot
         if (
             request.run_id != run_id
             or request.session_id != ASSISTANT_SESSION_ID
@@ -182,7 +188,12 @@ class RuntimeFollowupRunner:
             or request.user_message.message_id != f"followup-input:{check.check_id}:{_attempt_from_run_id(run_id)}"
             or request.lease_id != f"followup-lease:{check.check_id}:{_attempt_from_run_id(run_id)}"
             or request.user_message.created_at != check.now.isoformat()
-            or request.user_message.content != _snapshot_json(check)
+            or request.user_message.content != _snapshot_json(
+                check,
+                legacy_shape=legacy_shape,
+                include_allowed_refs=has_allowed_evidence_refs,
+                include_local_time_context=has_local_time_context,
+            )
             or not request.model_id
         ):
             raise ValueError("持久化冻结请求与跟进检查不匹配")
@@ -248,5 +259,35 @@ def _json_default(value: object) -> str:
     raise TypeError(f"检查快照包含不支持的 JSON 类型：{type(value).__name__}")
 
 
-def _snapshot_json(check: FollowupCheckContext) -> str:
-    return json.dumps(asdict(check), ensure_ascii=False, default=_json_default, separators=(",", ":"))
+def _snapshot_json(
+    check: FollowupCheckContext,
+    *,
+    legacy_shape: bool | None = None,
+    include_allowed_refs: bool | None = None,
+    include_local_time_context: bool | None = None,
+) -> str:
+    snapshot = asdict(check)
+    if legacy_shape is None:
+        legacy_shape = check.schema_version == 1
+    if legacy_shape:
+        snapshot.pop("schema_version")
+        snapshot.pop("contact_allowed_at")
+        for key in ("mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"):
+            snapshot["arrangement"].pop(key)
+    if include_allowed_refs is None:
+        include_allowed_refs = check.schema_version == 2
+    if include_allowed_refs:
+        snapshot["allowed_evidence_refs"] = sorted(followup_evidence_ids(check))
+    if include_local_time_context is None:
+        include_local_time_context = check.schema_version == 2
+    if include_local_time_context:
+        timezone = ZoneInfo(check.timezone)
+        local_now = check.now.astimezone(timezone)
+        contact_allowed_at = check.contact_allowed_at
+        snapshot.update({
+            "now_local": local_now.isoformat(),
+            "contact_allowed_local": contact_allowed_at.astimezone(timezone).isoformat(),
+            "currently_allowed": contact_allowed_at <= check.now,
+            "earliest_next_plan_at": (check.now.astimezone(UTC) + timedelta(seconds=60)).astimezone(timezone).isoformat(),
+        })
+    return json.dumps(snapshot, ensure_ascii=False, default=_json_default, separators=(",", ":"))

@@ -131,6 +131,62 @@ async def test_feedback_next_contact_review_priority_and_window_independence(tmp
 
 
 @pytest.mark.asyncio
+async def test_future_next_contact_blocks_early_review_contact_but_allows_wait(tmp_path):
+    timezone = ZoneInfo("Asia/Shanghai")
+    now = datetime(2030, 1, 2, 10, tzinfo=timezone)
+    path = tmp_path / "next-contact-review-guard.sqlite3"
+    repository = SqlitePersonalTaskRepository(path, timezone)
+    await repository.initialize()
+    tasks = PersonalTaskService(repository, timezone=timezone, clock=lambda: now)
+    followups = FollowupService(SqliteFollowupRepository(path), timezone=timezone, clock=lambda: now)
+    task = await tasks.create(title="等待考试结果", deadline=TaskDeadline("date", date(2030, 1, 10)))
+    configured = await followups.set(FollowupSetInput(
+        task_id=task.task.id, expected_task_version=task.task.version,
+        expected_followup_version=None, agreement="按约定时间询问结果",
+        first_checkpoint=FollowupCheckpointInput(kind=FollowupNodeKind.PROGRESS,
+            at=now-timedelta(minutes=1), purpose="内部确认是否有新结果", explicit_time=False),
+        source_quote="请跟进"), _source(now), "review-guard-set")
+    future_contact = now + timedelta(days=1, hours=4)
+    await followups.record_feedback(FollowupFeedbackInput(
+        task_id=task.task.id, expected_task_version=task.task.version,
+        expected_followup_version=configured.arrangement.version,
+        report=FollowupReportKind.UPDATED, source_quote="今天刚考完", summary="等待结果",
+        next_contact=FollowupNextContact(at=future_contact, purpose="明天下午询问结果")),
+        _source(now, "review-guard-feedback"), "review-guard-feedback")
+    check = await followups.prepare_check(task.task.id, now.astimezone(UTC))
+    assert check.input.due_checkpoints[0].kind == FollowupNodeKind.REVIEW
+    bound = await followups.bind_request(check.id, check.attempt,
+        {"run_id": check.run_id, "prompt": "strict v2 test"}, now.astimezone(UTC))
+    await followups.mark_run_completed(bound.id, bound.attempt, now.astimezone(UTC))
+    early_contact = FollowupDecisionV2(
+        action=FollowupAction.CONTACT, reason="询问进展", evidence_refs=(), message="有结果了吗？",
+        node_results=(FollowupNodeDecisionV2(node_id=check.input.due_checkpoints[0].id,
+            outcome=FollowupNodeOutcomeV2.CONTACT, reason="直接询问"),),
+        next_plan=None, waiting_reason="等待明确联系时间",
+    )
+    with pytest.raises(InvalidFollowupDecision, match="明确联系时间前"):
+        await followups.apply_check(check.id, early_contact, now.astimezone(UTC))
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT count(*) FROM notifications WHERE kind='followup'").fetchone()[0] == 0
+    assert (await followups.load_check(check.id)).state.value == "running"
+
+    wait = FollowupDecisionV2(
+        action=FollowupAction.WAIT, reason="内部审视后继续等", evidence_refs=(), message=None,
+        node_results=(FollowupNodeDecisionV2(node_id=check.input.due_checkpoints[0].id,
+            outcome=FollowupNodeOutcomeV2.WAIT, reason="尚未到约定询问时间"),),
+        next_plan=None, waiting_reason="等待明天下午约定时间",
+    )
+    applied = await followups.apply_check(check.id, wait, now.astimezone(UTC))
+    assert applied.check.state.value == "applied"
+    assert applied.notification_id is None
+    final = await followups.get(task.task.id)
+    slot = next(node for node in final.arrangement.checkpoints if node.basis_ref.startswith("next-contact:"))
+    assert slot.at == future_contact.astimezone(UTC)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT count(*) FROM notifications WHERE kind='followup'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
 async def test_next_contact_omitted_retains_slot_null_cancels_only_its_slot(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "next-contact-slots.sqlite3"

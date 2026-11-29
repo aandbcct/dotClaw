@@ -1,6 +1,9 @@
 """跟进 Runtime 的文件事实与 SQLite 检查集成回归。"""
 
 import asyncio
+import json
+import sqlite3
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -40,7 +43,11 @@ from tests.runtime_v2.test_e4_runtime_safety import ScriptedCompactor, ScriptedC
 class _SessionModelPolicy(RunPolicyPort):
     """按固定助理 Session 模型构造 Runtime 冻结策略。"""
 
+    def __init__(self) -> None:
+        self.calls = 0
+
     async def resolve(self, request):
+        self.calls += 1
         return AgentPolicySnapshot(
             request.agent_id,
             "policy-test",
@@ -62,8 +69,8 @@ class _WaitDecisionLLM(LLMPort):
         self.calls += 1
         decision = (
             '{"action":"wait","reason":"暂不联系","evidence_refs":[],"message":null,'
-            f'"node_results":[{{"node_id":"{self.node_id}","outcome":"wait",'
-            '"reason":"暂不联系","next_at":null}]}'
+            f'"node_results":[{{"node_id":"{self.node_id}","outcome":"defer",'
+            '"reason":"等待明确结果","next_at":"2030-01-02T11:00:00+00:00"}]}'
         )
         if self.schema_version == 2:
             decision = (
@@ -223,15 +230,17 @@ async def test_waiting_foreground_submission_precedes_another_background_attempt
 
 
 @pytest.mark.asyncio
-async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue(tmp_path):
+@pytest.mark.parametrize("schema_version", [1, 2])
+async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue(tmp_path, schema_version):
     """SQLite 检查复用 Runtime，以 SYSTEM 输入运行且不写入用户对话投影。"""
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     database = tmp_path / "assistant.sqlite3"
     task_repository = SqlitePersonalTaskRepository(database, ZoneInfo("UTC"))
     await task_repository.initialize()
     task_service = PersonalTaskService(task_repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
+    followup_repository = SqliteFollowupRepository(database)
     followup_service = FollowupService(
-        SqliteFollowupRepository(database), timezone=ZoneInfo("UTC"), clock=lambda: now
+        followup_repository, timezone=ZoneInfo("UTC"), clock=lambda: now
     )
     task = await task_service.create(
         title="准备验收", deadline=TaskDeadline("date", date(2030, 1, 10))
@@ -254,16 +263,36 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
         "set-test",
     )
     check = await followup_service.prepare_check(task.task.id, now)
+    if schema_version == 1:
+        # 用真实 SQLite 检查行构造历史冻结输入，模拟迁移前缺少 schema_version 的 v1 记录。
+        raw = asdict(check.input)
+        raw.pop("schema_version")
+        raw.pop("contact_allowed_at")
+        for key in ("mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"):
+            raw["arrangement"].pop(key)
+        legacy_input = json.dumps(
+            raw,
+            ensure_ascii=False,
+            default=lambda value: value.isoformat() if isinstance(value, datetime) else value.value,
+        )
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE followup_checks SET input_json=? WHERE id=?", (legacy_input, check.id))
+        check = await followup_service.load_check(check.id)
+        assert check.input.schema_version == 1
+        assert "schema_version" not in json.loads(legacy_input)
+    else:
+        assert check.input.schema_version == 2
 
     run_repository = RunRepositoryAdapter(tmp_path / "runtime")
     llm = _WaitDecisionLLM(check.input.due_checkpoints[0].id, check.input.schema_version)
+    policy = _SessionModelPolicy()
     engine, _ = _engine(
         tmp_path / "runtime",
         ScriptedCounter(0),
         ScriptedCompactor(),
         llm,
         repository=run_repository,
-        policy_port=_SessionModelPolicy(),
+        policy_port=policy,
     )
     class _CapturingEngine:
         def __init__(self, delegate):
@@ -305,6 +334,29 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     original_request = await runner._prepare_and_bind(check.input, check.run_id)
     assert original_request is not None
     original_request_data = original_request.to_dict()
+    if schema_version == 1:
+        frozen_input = json.loads(original_request.user_message.content)
+        assert "schema_version" not in frozen_input
+        assert "contact_allowed_at" not in frozen_input
+        assert not {
+            "mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"
+        } & frozen_input["arrangement"].keys()
+        legacy_request_content = json.dumps(
+            json.loads(legacy_input), ensure_ascii=False, separators=(",", ":")
+        )
+        assert original_request.user_message.content == legacy_request_content
+    else:
+        altered_snapshot = json.loads(original_request.user_message.content)
+        altered_snapshot.pop("schema_version")
+        altered_request = replace(
+            original_request,
+            user_message=replace(
+                original_request.user_message,
+                content=json.dumps(altered_snapshot, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        with pytest.raises(ValueError, match="冻结请求与跟进检查不匹配"):
+            RuntimeFollowupRunner._validate_frozen_request(altered_request, check.input, check.run_id)
     stored_before_run = await followup_service.load_check(check.id)
     assert stored_before_run.request == original_request_data
     assert await runtime.get_run(check.run_id) is None
@@ -324,10 +376,15 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     assert result.status.value == "completed"
     run = await runtime.get_run(check.run_id)
     assert run is not None
+    assert run.session_id == ASSISTANT_SESSION_ID
+    assert run.agent_id == ASSISTANT_AGENT_ID
     assert run.origin.kind.value == "assistant_followup"
     assert run.origin.reference_id == check.id
+    assert run.policy.model_id == original_request_data["model_id"] == "test-model"
     assert captured_engine.requests == [original_request_data]
     assert captured_engine.requests[0]["user_message"] == original_request_data["user_message"]
+    if schema_version == 1:
+        assert captured_engine.requests[0]["user_message"]["content"] == legacy_request_content
     assert captured_engine.requests[0]["lease_id"] == original_request_data["lease_id"]
     assert captured_engine.requests[0]["model_id"] == original_request_data["model_id"]
     assert captured_engine.requests[0]["conversation"] == original_request_data["conversation"]
@@ -363,3 +420,10 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     recovered = await followup_service.load_check(check.id)
     assert recovered.state.value == "applied"
     assert llm.calls == 1
+    assert policy.calls == 1
+    assert recovered.decision is not None
+    if schema_version == 1:
+        assert recovered.decision.node_results[0].outcome.value == "defer"
+        assert recovered.decision.node_results[0].next_at == now + timedelta(hours=1)
+    else:
+        assert recovered.decision.node_results[0].outcome.value == "wait"
