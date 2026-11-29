@@ -1,6 +1,6 @@
 """事务持续跟进的确定性节点规则。"""
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -92,3 +92,48 @@ def followup_next_plan_basis_ids(context: FollowupCheckContext) -> set[str]:
     if progress is not None:
         values.update((progress.id, f"progress:{progress.id}"))
     return {value for value in values if value is not None}
+
+
+def event_basis_ref(task_id: str, event_time_kind: str, event_time: str | date | datetime) -> str:
+    """构造带规范化事件时间的联系依据键。"""
+    if event_time_kind not in ("date", "datetime"):
+        raise ValueError("事件时间类型无效")
+    if event_time_kind == "date":
+        normalized = date.fromisoformat(event_time) if isinstance(event_time, str) else event_time
+        if not isinstance(normalized, date) or isinstance(normalized, datetime):
+            raise ValueError("事件日期类型无效")
+        value = normalized.isoformat()
+    else:
+        value = datetime.fromisoformat(event_time.replace("Z", "+00:00")) if isinstance(event_time, str) else event_time
+        if not isinstance(value, datetime):
+            raise ValueError("事件时刻类型无效")
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("事件时刻必须带时区")
+        value = value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return f"event:{task_id}:{event_time_kind}:{value}"
+
+
+def normalize_event_contact_key(kind: str, basis_ref: str, task_id: str) -> tuple[str, str]:
+    """将同一事件的 planned_result 和 review 联系键归一化。"""
+    canonical = _canonical_event_basis(basis_ref, task_id)
+    if canonical is not None and kind in (FollowupNodeKind.PLANNED_RESULT.value, FollowupNodeKind.REVIEW.value):
+        return FollowupNodeKind.REVIEW.value, canonical
+    return kind, basis_ref
+
+
+def _canonical_event_basis(basis_ref: str, task_id: str) -> str | None:
+    prefix = f"event:{task_id}:"
+    if basis_ref.startswith(prefix):
+        kind, separator, value = basis_ref[len(prefix):].partition(":")
+        if not separator or kind not in ("date", "datetime"):
+            return None
+    else:
+        prefix = f"task:{task_id}:event:"
+        if not basis_ref.startswith(prefix):
+            return None
+        value = basis_ref[len(prefix):]
+        kind = "datetime" if "T" in value else "date"
+    try:
+        return event_basis_ref(task_id, kind, value)
+    except ValueError:
+        return None

@@ -148,6 +148,9 @@ class FollowupService:
     async def list_due(self, *, now: datetime, limit: int = 20) -> tuple[str, ...]:
         return await self._repository.list_due(now=now, limit=limit)
 
+    async def discover_observations(self, now: datetime, limit: int = 20) -> tuple[str, ...]:
+        return await self._repository.discover_observations(now=now, limit=limit, timezone=self._timezone)
+
     async def bind_request(self, check_id: str, attempt: int, request_json: dict[str, JSONValue], now: datetime) -> FollowupCheck | FollowupSkip:
         return await self._repository.bind_request(check_id, attempt, request_json, now)
 

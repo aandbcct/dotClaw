@@ -10,6 +10,7 @@ from dotclaw.personal_tasks.followup_models import (
     FollowupCheckpoint,
     FollowupCheckContext,
     FollowupContactPreferenceSnapshot,
+    FollowupDecisionV2,
     FollowupNodeKind,
     FollowupSource,
     FollowupSourceKind,
@@ -36,7 +37,7 @@ def _context(version: int) -> FollowupCheckContext:
     )
 
 
-def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts():
+def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts(tmp_path):
     v1 = _context(1)
     old_raw = json.loads(json.dumps(asdict(v1), default=lambda value: value.isoformat()))
     old_raw.pop("schema_version")
@@ -47,7 +48,8 @@ def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts():
     assert decoded_v1.arrangement.mode.value == "explicit"
 
     v2 = _context(2)
-    new_raw = json.loads(json.dumps(asdict(v2), default=lambda value: value.isoformat()))
+    new_encoded = json.dumps(asdict(v2), default=lambda value: value.isoformat())
+    new_raw = json.loads(new_encoded)
     decoded_v2 = SqliteFollowupRepository._context(new_raw)
     assert decoded_v2.schema_version == 2
     assert decoded_v2.arrangement.discovery_basis == v2.arrangement.discovery_basis
@@ -66,6 +68,16 @@ def test_v1_and_v2_snapshot_roundtrip_and_decision_contracts():
     }
     parsed = parse_followup_decision(json.dumps(decision), decoded_v2)
     assert parsed.next_plan.at == v2.now + timedelta(hours=1)
+    stored = SqliteFollowupRepository(tmp_path / "unused.sqlite3")._check({
+        "id": "check-1", "task_id": "task-1", "node_id": "review-1", "due_node_ids_json": '["review-1"]',
+        "scheduled_at": v2.now.isoformat(), "task_version": 1, "followup_version": 1,
+        "progress_sequence": 0, "state": "applied", "attempt": 1, "run_id": "followup-check-1-1",
+        "input_json": new_encoded, "request_json": None, "attempts_json": "[]",
+        "decision_json": json.dumps(decision), "notification_id": None, "retry_at": None,
+        "error_code": None, "error_message": None, "created_at": v2.now.isoformat(),
+        "updated_at": v2.now.isoformat(),
+    })
+    assert isinstance(stored.decision, FollowupDecisionV2)
 
     unknown = {**decision, "unexpected": True}
     with pytest.raises(ValueError):

@@ -8,10 +8,10 @@ import pytest
 from dotclaw.personal_tasks.followup_models import (
     FollowupAction,
     FollowupCheckpointInput,
-    FollowupDecision,
-    FollowupNodeDecision,
+    FollowupDecisionV2,
+    FollowupNodeDecisionV2,
     FollowupNodeKind,
-    FollowupNodeOutcome,
+    FollowupNodeOutcomeV2,
     FollowupReportKind,
     FollowupSetInput,
     FollowupSource,
@@ -72,10 +72,11 @@ async def _create_followup_notification(path, now: datetime) -> tuple[
     await followups.bind_request(check.id, check.attempt, {"run_id": check.run_id, "prompt": "follow up"}, now)
     await followups.mark_run_completed(check.id, check.attempt, now)
     node = check.input.due_checkpoints[0]
-    applied = await followups.apply_check(check.id, FollowupDecision(
+    applied = await followups.apply_check(check.id, FollowupDecisionV2(
         action=FollowupAction.CONTACT, reason="到期检查", evidence_refs=(task.task.id,),
-        message="材料准备得如何？", node_results=(FollowupNodeDecision(
-            node_id=node.id, outcome=FollowupNodeOutcome.CONTACT, reason="进展节点到期"),)), now)
+        message="材料准备得如何？", node_results=(FollowupNodeDecisionV2(
+            node_id=node.id, outcome=FollowupNodeOutcomeV2.CONTACT, reason="进展节点到期"),),
+        next_plan=None, waiting_reason="等待用户回应"), now)
     assert applied.notification_id is not None
     assert configured.arrangement.status.value == "active"
     return repository, tasks, applied.notification_id

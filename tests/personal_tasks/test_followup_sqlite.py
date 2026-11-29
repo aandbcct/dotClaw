@@ -6,11 +6,11 @@ import pytest
 from dotclaw.personal_tasks.followup_models import (
     FollowupAction,
     FollowupCheckpointInput,
-    FollowupDecision,
+    FollowupDecisionV2,
     FollowupFeedbackInput,
-    FollowupNodeDecision,
+    FollowupNodeDecisionV2,
     FollowupNodeKind,
-    FollowupNodeOutcome,
+    FollowupNodeOutcomeV2,
     FollowupReportKind,
     FollowupSetInput,
     FollowupSource,
@@ -113,9 +113,9 @@ async def test_followup_check_freezes_binds_applies_and_deduplicates_contacts(tm
     completed = await followups.mark_run_completed(check.id, check.attempt, now)
     assert completed.attempts[-1].outcome == "completed"
     node = check.input.due_checkpoints[0]
-    decision = FollowupDecision(action=FollowupAction.CONTACT, reason="需要确认",
-        evidence_refs=(task.task.id,), message="进展如何？", node_results=(FollowupNodeDecision(
-            node_id=node.id, outcome=FollowupNodeOutcome.CONTACT, reason="节点到期"),))
+    decision = FollowupDecisionV2(action=FollowupAction.CONTACT, reason="需要确认",
+        evidence_refs=(task.task.id,), message="进展如何？", node_results=(FollowupNodeDecisionV2(
+            node_id=node.id, outcome=FollowupNodeOutcomeV2.CONTACT, reason="节点到期"),), next_plan=None, waiting_reason="等待用户回应")
     applied = await followups.apply_check(check.id, decision, now)
     assert applied.notification_id is not None
     assert applied.check.state.value == "applied"
@@ -225,7 +225,7 @@ async def test_followup_failure_manual_retry_uses_windows_safe_run_id(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_followup_stale_snapshot_defer_and_preferences(tmp_path):
+async def test_followup_stale_snapshot_v2_wait_and_preferences(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "stale.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
@@ -259,15 +259,14 @@ async def test_followup_stale_snapshot_defer_and_preferences(tmp_path):
     next_check = await followups.prepare_check(task.task.id, now)
     assert not isinstance(next_check, FollowupSkip)
     node = next_check.input.due_checkpoints[0]
-    decision = FollowupDecision(action=FollowupAction.WAIT, reason="稍后再看", evidence_refs=(),
-        node_results=(FollowupNodeDecision(node_id=node.id, outcome=FollowupNodeOutcome.DEFER,
-            reason="等待材料", next_at=now + timedelta(days=1)),))
+    decision = FollowupDecisionV2(action=FollowupAction.WAIT, reason="稍后再看", evidence_refs=(),
+        node_results=(FollowupNodeDecisionV2(node_id=node.id, outcome=FollowupNodeOutcomeV2.WAIT, reason="等待材料"),),
+        next_plan=None, waiting_reason="等待用户提供材料")
     bound = await followups.bind_request(next_check.id, next_check.attempt,
         {"run_id": next_check.run_id, "prompt": "defer"}, now)
     await followups.mark_run_completed(bound.id, bound.attempt, now)
     applied = await followups.apply_check(next_check.id, decision, now)
     assert applied.notification_id is None
     assert applied.check.state.value == "applied"
-    assert all(checkpoint.at >= now + timedelta(days=1)
-        for checkpoint in (await followups.get(task.task.id)).arrangement.checkpoints
-        if checkpoint.kind == FollowupNodeKind.PROGRESS)
+    assert all(checkpoint.kind != FollowupNodeKind.PROGRESS
+        for checkpoint in (await followups.get(task.task.id)).arrangement.checkpoints)

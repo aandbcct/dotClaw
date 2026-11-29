@@ -443,7 +443,7 @@ class FollowupCheck:
     input: FollowupCheckContext | None
     request: dict[str, JSONValue] | None
     attempts: tuple[FollowupCheckAttempt, ...]
-    decision: FollowupDecision | None
+    decision: FollowupDecision | FollowupDecisionV2 | None
     notification_id: int | None
     retry_at: datetime | None
     error_code: str | None
