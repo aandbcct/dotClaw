@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from .models import PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
 from .repository import FollowupRepository, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
-from .followup_models import (FollowupArrangementSnapshot, FollowupContactPreferenceSnapshot,
+from .followup_models import (FollowupArrangementSnapshot, FollowupContactPreferenceSnapshot, FollowupMode,
     FollowupFeedbackInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupStatus,
     FollowupStopInput, FollowupStopReason, FollowupWaiting, FollowupProgress, FollowupReportKind,
     FollowupDetail, FollowupCheck, FollowupSkip, AppliedFollowupCheck, FollowupDecision, JSONValue)
@@ -83,7 +83,10 @@ class FollowupService:
             FollowupWaiting.CHECKPOINT if nodes else FollowupWaiting.USER, tuple(nodes), min((node.at for node in nodes), default=None),
             None if reenable else (current.contact_after if current else None),
             value.min_contact_interval_minutes if "min_contact_interval_minutes" in value.model_fields_set else (current.min_contact_interval_minutes if current else None),
-            0 if reenable else (current.consecutive_not_done if current else 0), (current.version + 1) if current else 1)
+            0 if reenable else (current.consecutive_not_done if current else 0), (current.version + 1) if current else 1,
+            FollowupMode.EXPLICIT, current.discovery_basis if current else None,
+            current.next_action_reason if current else None, current.review_basis if current else None,
+            current.review_count if current else 0)
         await self._repository.upsert_followup(value.task_id, arrangement, expected_task_version=value.expected_task_version, expected_followup_version=value.expected_followup_version)
         return await self._repository.get(value.task_id)
 
@@ -99,7 +102,8 @@ class FollowupService:
         if current is None or detail.task.version != value.expected_task_version or current.version != value.expected_followup_version:
             raise PersonalTaskVersionConflict(value.task_id)
         stopped = FollowupArrangementSnapshot(FollowupStatus.STOPPED, FollowupStopReason.USER_STOPPED, current.agreement, source,
-            FollowupWaiting.NONE, (), None, current.contact_after, current.min_contact_interval_minutes, current.consecutive_not_done, current.version + 1)
+            FollowupWaiting.NONE, (), None, current.contact_after, current.min_contact_interval_minutes, current.consecutive_not_done, current.version + 1,
+            current.mode, current.discovery_basis, current.next_action_reason, current.review_basis, current.review_count)
         await self._repository.upsert_followup(value.task_id, stopped, expected_task_version=value.expected_task_version, expected_followup_version=value.expected_followup_version)
         return await self._repository.get(value.task_id)
 

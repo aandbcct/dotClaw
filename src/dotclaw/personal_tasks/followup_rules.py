@@ -4,7 +4,7 @@ from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .followup_models import FollowupCheckpoint, FollowupNodeKind, FollowupContactPreferenceSnapshot
+from .followup_models import FollowupCheckpoint, FollowupCheckContext, FollowupNodeKind, FollowupContactPreferenceSnapshot
 from .models import PersonalTask
 
 
@@ -53,3 +53,42 @@ def task_checkpoints(task: PersonalTask, *, now: datetime, timezone: ZoneInfo,
 
 def recompute_next(nodes: tuple[FollowupCheckpoint, ...]) -> datetime | None:
     return min((node.at for node in nodes), default=None)
+
+
+def followup_evidence_ids(context: FollowupCheckContext) -> set[str]:
+    """返回模型可引用的冻结依据标识白名单。"""
+    values = {context.check_id, context.task.id}
+    values.update(value for value in (context.arrangement.discovery_basis, context.arrangement.review_basis) if value is not None)
+    for node in (*context.due_checkpoints, *context.arrangement.checkpoints):
+        values.update((node.id, node.basis_ref))
+    progress_records = (*context.recent_progress, *((context.progress,) if context.progress else ()))
+    for progress in progress_records:
+        values.update((progress.id, f"progress:{progress.id}"))
+        for value in (progress.source.session_id, progress.source.input_message_id, progress.source.run_id, progress.source.request_id):
+            if value is not None:
+                values.add(value)
+    for contact in context.recent_contacts:
+        values.add(str(contact.notification_id))
+        values.update(basis_ref for _, basis_ref in contact.contact_keys)
+    for coverage in context.reminder_coverage:
+        values.update((coverage.reminder_id, coverage.occurrence_id, coverage.task_id))
+    return values
+
+
+def followup_next_plan_basis_ids(context: FollowupCheckContext) -> set[str]:
+    """返回可用于新审视安排的当前事实依据。"""
+    values = {context.arrangement.discovery_basis, context.arrangement.review_basis}
+    values.update(
+        node.basis_ref
+        for node in (*context.due_checkpoints, *context.arrangement.checkpoints)
+        if node.kind in (
+            FollowupNodeKind.REVIEW,
+            FollowupNodeKind.PLANNED_RESULT,
+            FollowupNodeKind.DEADLINE_RISK,
+            FollowupNodeKind.DEADLINE_RESULT,
+        )
+    )
+    progress = context.progress
+    if progress is not None:
+        values.update((progress.id, f"progress:{progress.id}"))
+    return {value for value in values if value is not None}

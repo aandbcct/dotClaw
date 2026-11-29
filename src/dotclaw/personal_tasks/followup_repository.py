@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from .followup_models import (AppliedFollowupCheck, FollowupArrangementSnapshot, FollowupCheck,
     FollowupCheckAttempt, FollowupCheckContext, FollowupCheckState, FollowupContactPreferenceSnapshot,
     FollowupContactSnapshot, FollowupDecision, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
-    FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, JSONValue)
+    FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, FollowupMode, JSONValue)
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
@@ -67,10 +67,13 @@ def migrate_followup_schema(connection: sqlite3.Connection) -> None:
         raise sqlite3.IntegrityError("v5 迁移产生外键错误")
 
 
-def validate_followup_schema(connection: sqlite3.Connection) -> None:
+def validate_followup_schema(connection: sqlite3.Connection, *, schema_version: int = 6) -> None:
+    followup_columns = "task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at"
+    if schema_version >= 6:
+        followup_columns += ",mode,discovery_basis,next_action_reason,review_basis,review_count"
     for table, columns in {
         "task_progress": "id,task_id,sequence,summary,blocker,report,source_json,quote,operation_key,operation_hash,created_at",
-        "task_followups": "task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at",
+        "task_followups": followup_columns,
         "followup_checks": "id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,decision_json,notification_id,retry_at,error_code,error_message,created_at,updated_at",
         "assistant_contact_preferences": "id,window_start,window_end,version,updated_at",
         "assistant_input_links": "input_message_id,session_id,notification_id,created_at",
@@ -302,6 +305,9 @@ class SqliteFollowupRepository:
     @classmethod
     def _context(cls, raw):
         from .followup_models import FollowupCheckpoint, FollowupContactSnapshot, FollowupNodeKind
+        schema_version = raw.get("schema_version", 1)
+        if schema_version not in (1, 2) or type(schema_version) is not int:
+            raise ValueError("跟进检查快照版本无效")
         task = raw["task"]
         task = FollowupTaskSnapshot(**task)
         progress = raw["progress"]
@@ -316,6 +322,11 @@ class SqliteFollowupRepository:
         arrangement["checkpoints"] = tuple(FollowupCheckpoint(n["id"], FollowupNodeKind(n["kind"]), cls._dt(n["at"]), n["purpose"], n["basis_ref"], n["explicit_time"]) for n in arrangement["checkpoints"])
         arrangement["next_check_at"] = cls._dt(arrangement["next_check_at"])
         arrangement["contact_after"] = cls._dt(arrangement["contact_after"])
+        arrangement["mode"] = FollowupMode(arrangement.get("mode", "explicit"))
+        arrangement.setdefault("discovery_basis", None)
+        arrangement.setdefault("next_action_reason", None)
+        arrangement.setdefault("review_basis", None)
+        arrangement.setdefault("review_count", 0)
         arrangement["status"] = FollowupStatus(arrangement["status"])
         arrangement["stop_reason"] = FollowupStopReason(arrangement["stop_reason"]) if arrangement["stop_reason"] else None
         arrangement["waiting"] = FollowupWaiting(arrangement["waiting"])
@@ -328,7 +339,7 @@ class SqliteFollowupRepository:
             item["source"]=cls._source(item["source"]); item["created_at"]=cls._dt(item["created_at"]); item["report"]=FollowupReportKind(item["report"])
             recent.append(FollowupProgress(**item))
         coverage=tuple(FollowupReminderCoverage(item["reminder_id"],item["occurrence_id"],item["task_id"],item["kind"],cls._dt(item["scheduled_at"]),item["notification_id"]) for item in raw["reminder_coverage"])
-        return FollowupCheckContext(raw["check_id"], tuple(FollowupCheckpoint(n["id"], FollowupNodeKind(n["kind"]), cls._dt(n["at"]), n["purpose"], n["basis_ref"], n["explicit_time"]) for n in raw["due_checkpoints"]), cls._dt(raw["now"]), raw["timezone"], task, progress, tuple(recent), arrangement, preferences, contacts, tuple((FollowupNodeKind(k),b) for k,b in raw["already_contacted"]), coverage, raw["progress_sequence"], raw["preference_version"])
+        return FollowupCheckContext(raw["check_id"], tuple(FollowupCheckpoint(n["id"], FollowupNodeKind(n["kind"]), cls._dt(n["at"]), n["purpose"], n["basis_ref"], n["explicit_time"]) for n in raw["due_checkpoints"]), cls._dt(raw["now"]), raw["timezone"], task, progress, tuple(recent), arrangement, preferences, contacts, tuple((FollowupNodeKind(k),b) for k,b in raw["already_contacted"]), coverage, raw["progress_sequence"], raw["preference_version"], schema_version)
 
     async def fail_check(self, check_id: str, error_code: str, error_message: str, now: datetime) -> FollowupCheck:
         return await asyncio.to_thread(self._fail_check, check_id, error_code, error_message, now)
@@ -442,7 +453,7 @@ class SqliteFollowupRepository:
             def progress_json(item):
                 return {"id":item["id"],"sequence":item["sequence"],"summary":item["summary"],"blocker":item["blocker"],"report":item["report"],"source":json.loads(item["source_json"]),"quote":item["quote"],"created_at":item["created_at"],"operation_key":item["operation_key"]}
             recent_contacts=[{"notification_id":item["id"],"created_at":item["created_at"],"title":item["title"],"body":item["body"],"contact_keys":[[entry["kind"],entry["basis_ref"]] for entry in json.loads(item["contact_keys_json"])],"read_at":item["read_at"]} for item in recent_contact_rows]
-            context = {"check_id": check_id, "due_checkpoints": due, "now": now.isoformat(), "timezone": timezone, "task": task_snapshot, "progress": progress_json(progress) if progress else None, "recent_progress": [progress_json(item) for item in recent_progress_rows], "arrangement": {"status":f["status"],"stop_reason":f["stop_reason"],"agreement":f["agreement"],"source":json.loads(f["source_json"]),"waiting":f["waiting"],"checkpoints":nodes,"next_check_at":f["next_check_at"],"contact_after":f["contact_after"],"min_contact_interval_minutes":f["min_contact_interval_minutes"],"consecutive_not_done":f["consecutive_not_done"],"version":f["version"]},"contact_preferences":{"window_start":prefs.window_start,"window_end":prefs.window_end,"version":prefs.version},"recent_contacts":recent_contacts,"already_contacted":[list(item) for item in contacted],"reminder_coverage":reminder_coverage,"progress_sequence":progress["sequence"] if progress else 0,"preference_version":prefs.version}
+            context = {"schema_version":2,"check_id": check_id, "due_checkpoints": due, "now": now.isoformat(), "timezone": timezone, "task": task_snapshot, "progress": progress_json(progress) if progress else None, "recent_progress": [progress_json(item) for item in recent_progress_rows], "arrangement": {"status":f["status"],"stop_reason":f["stop_reason"],"agreement":f["agreement"],"source":json.loads(f["source_json"]),"waiting":f["waiting"],"checkpoints":nodes,"next_check_at":f["next_check_at"],"contact_after":f["contact_after"],"min_contact_interval_minutes":f["min_contact_interval_minutes"],"consecutive_not_done":f["consecutive_not_done"],"version":f["version"],"mode":f["mode"],"discovery_basis":f["discovery_basis"],"next_action_reason":f["next_action_reason"],"review_basis":f["review_basis"],"review_count":f["review_count"]},"contact_preferences":{"window_start":prefs.window_start,"window_end":prefs.window_end,"version":prefs.version},"recent_contacts":recent_contacts,"already_contacted":[list(item) for item in contacted],"reminder_coverage":reminder_coverage,"progress_sequence":progress["sequence"] if progress else 0,"preference_version":prefs.version}
             encoded = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             if len(encoded.encode("utf-8")) > 32 * 1024:
                 raise ValueError("跟进检查快照超过 32 KiB")
@@ -553,19 +564,8 @@ class SqliteFollowupRepository:
 
     @staticmethod
     def _evidence_ids(context: FollowupCheckContext) -> set[str]:
-        values={context.check_id,context.task.id}
-        for node in (*context.due_checkpoints,*context.arrangement.checkpoints):
-            values.update((node.id,node.basis_ref))
-        for progress in (*context.recent_progress,*((context.progress,) if context.progress else ())):
-            values.add(progress.id)
-            for value in (progress.source.session_id,progress.source.input_message_id,progress.source.run_id,progress.source.request_id):
-                if value is not None: values.add(value)
-        for contact in context.recent_contacts:
-            values.add(str(contact.notification_id))
-            values.update(basis for _,basis in contact.contact_keys)
-        for coverage in context.reminder_coverage:
-            values.update((coverage.reminder_id,coverage.occurrence_id,coverage.task_id))
-        return values
+        from .followup_rules import followup_evidence_ids
+        return followup_evidence_ids(context)
 
     async def get(self, task_id: str) -> FollowupDetail:
         return await asyncio.to_thread(self._get, task_id)
@@ -594,7 +594,7 @@ class SqliteFollowupRepository:
                 raw_nodes=json.loads(f["checkpoints_json"])
                 checkpoints=tuple(FollowupCheckpoint(n["id"],FollowupNodeKind(n["kind"]),self._dt(n["at"]),n["purpose"],n["basis_ref"],n["explicit_time"]) for n in raw_nodes)
                 source=self._source(json.loads(f["source_json"]))
-                arrangement=FollowupArrangementSnapshot(FollowupStatus(f["status"]),FollowupStopReason(f["stop_reason"]) if f["stop_reason"] else None,f["agreement"],source,FollowupWaiting(f["waiting"]),checkpoints,self._dt(f["next_check_at"]),self._dt(f["contact_after"]),f["min_contact_interval_minutes"],f["consecutive_not_done"],f["version"])
+                arrangement=FollowupArrangementSnapshot(FollowupStatus(f["status"]),FollowupStopReason(f["stop_reason"]) if f["stop_reason"] else None,f["agreement"],source,FollowupWaiting(f["waiting"]),checkpoints,self._dt(f["next_check_at"]),self._dt(f["contact_after"]),f["min_contact_interval_minutes"],f["consecutive_not_done"],f["version"],FollowupMode(f["mode"]),f["discovery_basis"],f["next_action_reason"],f["review_basis"],f["review_count"])
             contacts=[]
             for n in c.execute("SELECT * FROM notifications WHERE id IN (SELECT notification_id FROM notification_members WHERE task_id=?) AND kind='followup' ORDER BY id DESC LIMIT 10",(task_id,)).fetchall():
                 keys=tuple((FollowupNodeKind(k["kind"]),k["basis_ref"]) for k in json.loads(n["contact_keys_json"]))
@@ -720,7 +720,7 @@ class SqliteFollowupRepository:
             source=json.dumps(asdict(arrangement.source),default=lambda value:value.value if hasattr(value,"value") else value.isoformat())
             now=self._stamp(arrangement.source.recorded_at); version=(old["version"]+1 if old else 1)
             consecutive_not_done = 0 if old and old["status"] == FollowupStatus.STOPPED.value and arrangement.status == FollowupStatus.ACTIVE else arrangement.consecutive_not_done
-            c.execute("INSERT INTO task_followups(task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET status=excluded.status,stop_reason=excluded.stop_reason,agreement=excluded.agreement,source_json=excluded.source_json,waiting=excluded.waiting,checkpoints_json=excluded.checkpoints_json,next_check_at=excluded.next_check_at,contact_after=excluded.contact_after,min_contact_interval_minutes=excluded.min_contact_interval_minutes,consecutive_not_done=excluded.consecutive_not_done,version=excluded.version,updated_at=excluded.updated_at",(task_id,arrangement.status.value,arrangement.stop_reason.value if arrangement.stop_reason else None,arrangement.agreement,source,arrangement.waiting.value,json.dumps(nodes),self._stamp(min((n.at for n in arrangement.checkpoints),default=None)),self._stamp(arrangement.contact_after),arrangement.min_contact_interval_minutes,consecutive_not_done,version,old["created_at"] if old else now,now))
+            c.execute("INSERT INTO task_followups(task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at,mode,discovery_basis,next_action_reason,review_basis,review_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET status=excluded.status,stop_reason=excluded.stop_reason,agreement=excluded.agreement,source_json=excluded.source_json,waiting=excluded.waiting,checkpoints_json=excluded.checkpoints_json,next_check_at=excluded.next_check_at,contact_after=excluded.contact_after,min_contact_interval_minutes=excluded.min_contact_interval_minutes,consecutive_not_done=excluded.consecutive_not_done,version=excluded.version,updated_at=excluded.updated_at,mode=excluded.mode,discovery_basis=excluded.discovery_basis,next_action_reason=excluded.next_action_reason,review_basis=excluded.review_basis,review_count=excluded.review_count",(task_id,arrangement.status.value,arrangement.stop_reason.value if arrangement.stop_reason else None,arrangement.agreement,source,arrangement.waiting.value,json.dumps(nodes),self._stamp(min((n.at for n in arrangement.checkpoints),default=None)),self._stamp(arrangement.contact_after),arrangement.min_contact_interval_minutes,consecutive_not_done,version,old["created_at"] if old else now,now,arrangement.mode.value,arrangement.discovery_basis,arrangement.next_action_reason,arrangement.review_basis,arrangement.review_count))
             c.execute("UPDATE followup_checks SET state='stale',error_code='followup_changed',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')",(now,task_id))
             if arrangement.status == FollowupStatus.STOPPED:
                 c.execute("UPDATE notifications SET superseded_at=coalesce(superseded_at,?) WHERE kind='followup' AND superseded_at IS NULL AND id IN (SELECT notification_id FROM notification_members WHERE task_id=?)",(now,task_id))

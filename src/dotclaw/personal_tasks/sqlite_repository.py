@@ -234,10 +234,24 @@ class SqlitePersonalTaskRepository:
                 validate_assistant_schema(connection)
                 from .followup_repository import migrate_followup_schema, validate_followup_schema
                 migrate_followup_schema(connection)
-                validate_followup_schema(connection)
+                validate_followup_schema(connection, schema_version=5)
                 connection.execute("PRAGMA user_version=5")
                 version = 5
             if version == 5:
+                from ..assistant.sqlite_repository import validate_assistant_schema
+                validate_assistant_schema(connection)
+                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                for statement in (
+                    "ALTER TABLE task_followups ADD COLUMN mode TEXT NOT NULL DEFAULT 'explicit' CHECK(mode IN ('explicit','observed'))",
+                    "ALTER TABLE task_followups ADD COLUMN discovery_basis TEXT",
+                    "ALTER TABLE task_followups ADD COLUMN next_action_reason TEXT CHECK(next_action_reason IS NULL OR length(next_action_reason)<=500)",
+                    "ALTER TABLE task_followups ADD COLUMN review_basis TEXT",
+                    "ALTER TABLE task_followups ADD COLUMN review_count INTEGER NOT NULL DEFAULT 0 CHECK(review_count>=0)",
+                ):
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version=6")
+                version = 6
+            if version == 6:
                 from .followup_repository import validate_followup_schema
                 validate_followup_schema(connection)
                 from ..assistant.sqlite_repository import validate_assistant_schema

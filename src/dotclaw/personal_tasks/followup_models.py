@@ -1,7 +1,7 @@
 """事务持续跟进的不可变领域快照与严格检查决定。"""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Literal, TypeAlias
 
@@ -29,6 +29,14 @@ class FollowupNodeKind(StrEnum):
     DEADLINE_RISK = "deadline_risk"
     DEADLINE_RESULT = "deadline_result"
     USER_TIME = "user_time"
+    REVIEW = "review"
+
+
+class FollowupMode(StrEnum):
+    """跟进模式，区分系统一次关注与用户明确委托。"""
+
+    EXPLICIT = "explicit"
+    OBSERVED = "observed"
 
 
 class FollowupReportKind(StrEnum):
@@ -164,6 +172,11 @@ class FollowupArrangementSnapshot:
     min_contact_interval_minutes: int | None
     consecutive_not_done: int
     version: int
+    mode: FollowupMode = FollowupMode.EXPLICIT
+    discovery_basis: str | None = None
+    next_action_reason: str | None = None
+    review_basis: str | None = None
+    review_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -217,6 +230,7 @@ class FollowupCheckContext:
     reminder_coverage: tuple[FollowupReminderCoverage, ...]
     progress_sequence: int
     preference_version: int
+    schema_version: Literal[1, 2] = 1
 
 
 class StrictFollowupModel(BaseModel):
@@ -319,6 +333,87 @@ class FollowupDecision(StrictFollowupModel):
                     raise ValueError("defer 的 next_at 必须晚于快照 now")
         return self
 
+
+FollowupDecisionV1 = FollowupDecision
+
+
+class FollowupNodeOutcomeV2(StrEnum):
+    """v2 决定中允许的节点结果，不含 v1 defer。"""
+
+    CONTACT = "contact"
+    WAIT = "wait"
+
+
+class FollowupNodeDecisionV2(StrictFollowupModel):
+    """v2 中一个到期节点的联系或等待决定。"""
+
+    node_id: str
+    outcome: FollowupNodeOutcomeV2
+    reason: str
+
+
+class FollowupNextPlan(StrictFollowupModel):
+    """模型建议的下一次内部审视时机。"""
+
+    at: datetime
+    purpose: str
+    basis_ref: str
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> "FollowupNextPlan":
+        if self.at.tzinfo is None or self.at.utcoffset() is None:
+            raise ValueError("next_plan.at 必须带时区")
+        if not self.purpose or len(self.purpose) > 200:
+            raise ValueError("next_plan.purpose 长度必须为 1 至 200 字")
+        if not self.basis_ref:
+            raise ValueError("next_plan.basis_ref 不能为空")
+        return self
+
+
+class FollowupDecisionV2(StrictFollowupModel):
+    """新快照使用的严格 v2 检查决定。"""
+
+    action: FollowupAction
+    reason: str
+    evidence_refs: tuple[str, ...]
+    message: str | None = None
+    node_results: tuple[FollowupNodeDecisionV2, ...]
+    next_plan: FollowupNextPlan | None
+    waiting_reason: str
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> "FollowupDecisionV2":
+        has_contact = any(node.outcome == FollowupNodeOutcomeV2.CONTACT for node in self.node_results)
+        if has_contact != (self.action == FollowupAction.CONTACT) or has_contact != (self.message is not None):
+            raise ValueError("action、node_results 与 message 不一致")
+        if not self.node_results or len({node.node_id for node in self.node_results}) != len(self.node_results):
+            raise ValueError("node_results 必须非空且 node_id 不得重复")
+        if not self.waiting_reason or len(self.waiting_reason) > 500:
+            raise ValueError("waiting_reason 长度必须为 1 至 500 字")
+        return self
+
+    def validate_for_context(self, context: FollowupCheckContext) -> "FollowupDecisionV2":
+        expected = {node.id: node for node in context.due_checkpoints}
+        actual = {node.node_id: node for node in self.node_results}
+        if actual.keys() != expected.keys():
+            raise ValueError("node_results 必须逐一覆盖且仅覆盖全部到期节点")
+        for node_id, result in actual.items():
+            if expected[node_id].kind == FollowupNodeKind.USER_TIME and result.outcome != FollowupNodeOutcomeV2.CONTACT:
+                raise ValueError("未覆盖的 user_time 节点必须联系")
+        if self.next_plan is not None:
+            if self.next_plan.at < context.now + timedelta(seconds=60):
+                raise ValueError("next_plan.at 必须至少晚于快照 now 60 秒")
+            from .followup_rules import followup_next_plan_basis_ids
+            if self.next_plan.basis_ref not in followup_next_plan_basis_ids(context):
+                raise ValueError("next_plan.basis_ref 不在当前检查快照的允许依据中")
+            contacted_bases = {
+                expected[node_id].basis_ref
+                for node_id, result in actual.items()
+                if result.outcome == FollowupNodeOutcomeV2.CONTACT
+            }
+            if context.arrangement.mode == FollowupMode.OBSERVED and self.next_plan.basis_ref in contacted_bases:
+                raise ValueError("observed 联系后不得为同一依据安排再次审视")
+        return self
 
 @dataclass(frozen=True)
 class FollowupCheckAttempt:

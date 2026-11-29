@@ -38,7 +38,7 @@ async def test_version_one_database_migrates_without_losing_tasks(tmp_path):
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     connection.close()
 
-    assert version == 5
+    assert version == 6
     assert task is not None
     assert task.title == "迁移保留"
     assert task.version == 4
@@ -95,7 +95,7 @@ async def test_version_four_migration_preserves_assistant_requests_and_receipts(
 
     await repository.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
         assert connection.execute("SELECT id,summary,payload_json FROM assistant_requests").fetchone() == (
             "request-1", "保存中的请求", "{}")
         assert connection.execute("SELECT operation_key,result_json FROM assistant_operations").fetchone() == (

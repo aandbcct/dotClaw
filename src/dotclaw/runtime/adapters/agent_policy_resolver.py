@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 from ...agent.identity import AgentIdentity
-from ...assistant.followup_prompt import FOLLOWUP_SYSTEM_PROMPT
+from ...assistant.followup_prompt import followup_system_prompt
 from ...config.settings import Config
 from ...config.settings import RouterConfig
 from ...orchestration.registry import AgentRegistry
@@ -54,7 +55,8 @@ class AgentPolicyResolver(RunPolicyPort):
         )
         system_prompt = identity.resolve_system_prompt() or self._config.agent.system_prompt
         if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
-            system_prompt = FOLLOWUP_SYSTEM_PROMPT
+            snapshot = json.loads(request.user_message.content)
+            system_prompt = followup_system_prompt(snapshot.get("schema_version", 1))
         else:
             system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
         return AgentPolicySnapshot(
