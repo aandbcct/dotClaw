@@ -45,7 +45,7 @@ export function AssistantWorkspace({
   const followupHistoryLoaded = useRef(false);
   const [followupLoading, setFollowupLoading] = useState(false);
   const [followupError, setFollowupError] = useState("");
-  const [replyReference, setReplyReference] = useState<{ notificationId: number; title: string } | null>(null);
+  const [replyReference, setReplyReference] = useState<{ notificationId: number; title: string; body: string } | null>(null);
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const workspaceRef = useRef(workspace);
@@ -116,7 +116,7 @@ export function AssistantWorkspace({
       if (!current) return;
       setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
       if (item.task_refs.length) {
-        setReplyReference({ notificationId: item.id, title: item.task_refs[0].title });
+        setReplyReference({ notificationId: item.id, title: item.task_refs[0].title, body: item.body });
         setFollowupError("");
       } else {
         setReplyReference(null);
@@ -184,8 +184,12 @@ export function AssistantWorkspace({
     followupMessages={followupMessages}
     replyReference={replyReference}
     targetMessage={targetMessage}
-    onTargetMessageHandled={() => { setTargetMessage(null); onTargetNotificationHandled?.(); }}
-    onReplyToFollowup={(notificationId, title) => setReplyReference({ notificationId, title })}
+    onTargetMessageHandled={() => setTargetMessage(null)}
+    onReplyToFollowup={(notificationId, title) => {
+      const message = followupMessages.find((item) => item.id === notificationId);
+      if (message) setReplyReference({ notificationId, title, body: message.body });
+    }}
+    onJumpToFollowup={(notificationId) => setTargetMessage(`followup-message-${notificationId}`)}
     onClearReplyReference={() => setReplyReference(null)}
     onReplyReferenceAccepted={(notificationId) => setReplyReference((current) => current?.notificationId === notificationId ? null : current)}
     onOpenFollowupSettings={() => setPreferencesOpen(true)}

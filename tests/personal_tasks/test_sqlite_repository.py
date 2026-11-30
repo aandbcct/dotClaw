@@ -58,6 +58,29 @@ async def test_planning_json_survives_reopen_and_old_style_update(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reply_notification_projection_reads_only_live_linked_notifications(tmp_path):
+    path = tmp_path / "reply-links.sqlite3"
+    repository = SqlitePersonalTaskRepository(path)
+    await repository.initialize()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,title,body) "
+            "VALUES('followup',NULL,NULL,'[]',NULL,?,?,?)",
+            ("2030-01-01T00:00:00Z", "跟进事务", "当前进度如何？"),
+        )
+        connection.execute(
+            "INSERT INTO assistant_input_links(input_message_id,session_id,notification_id,created_at) VALUES(?,?,1,?)",
+            ("input-1", "personal-assistant", "2030-01-01T00:00:01Z"),
+        )
+    assert await repository.list_reply_notifications("personal-assistant") == {
+        "input-1": (1, "跟进事务", "当前进度如何？"),
+    }
+    with sqlite3.connect(path) as connection:
+        connection.execute("DELETE FROM notifications WHERE id=1")
+    assert await repository.list_reply_notifications("personal-assistant") == {}
+
+
+@pytest.mark.asyncio
 async def test_before_event_reminder_reschedules_pauses_and_cancels(tmp_path):
     path = tmp_path / "event-reminder.sqlite3"
     repository = SqlitePersonalTaskRepository(path)

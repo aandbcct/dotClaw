@@ -211,6 +211,14 @@ class SessionSummaryResponse(BaseModel):
     updated_at: str
 
 
+class ReplyToNotificationResponse(BaseModel):
+    """用户历史消息引用的跟进通知快照。"""
+
+    notification_id: int
+    title: str
+    body: str
+
+
 class SessionMessageResponse(BaseModel):
     """从已完成 Conversation 展开的单条历史消息。"""
 
@@ -219,6 +227,7 @@ class SessionMessageResponse(BaseModel):
     content: str
     created_at: str
     run_ids: list[str] = Field(default_factory=list)
+    reply_to_notification: ReplyToNotificationResponse | None = None
 
 
 class SessionDetailResponse(SessionSummaryResponse):

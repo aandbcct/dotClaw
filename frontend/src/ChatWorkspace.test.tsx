@@ -69,3 +69,28 @@ it("暂停状态可从对应回复的执行记录恢复；普通聊天维持原�
   expect(screen.queryByText("普通聊天不应显示的快照")).toBeNull();
   expect(screen.getAllByRole("button", { name: "执行记录" }).length).toBeGreaterThan(0);
 });
+
+it("历史用户消息显示可读跟进引用，定位只滚动对话容器", () => {
+  const { props } = renderWorkspace([]);
+  const user: DisplayMessage = { id: "user-1", role: "user", content: "我已经开始准备", created_at: "", reply_to_notification: { notification_id: 42, title: "准备验收", body: "请告知准备进度与阻碍" } };
+  const followup = { id: 42, kind: "followup" as const, created_at: "", body: "请告知准备进度与阻碍", task_refs: [], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
+  const base = props.workspace as { view: { messages: DisplayMessage[] }; views: Record<string, { messages: DisplayMessage[] }> };
+  const view = { ...base.view, messages: [user] };
+  const workspace = { ...props.workspace as object, view, views: { "personal-assistant": view } } as never;
+  const jump = vi.fn();
+  const scroll = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("conversation")) return new DOMRect(0, 100, 500, 400);
+    if (this.id === "followup-message-42") return new DOMRect(0, 350, 300, 50);
+    return new DOMRect();
+  });
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) { return this.classList.contains("conversation") ? 400 : 0; });
+  cleanup();
+  const { rerender } = render(<ChatWorkspace {...props} workspace={workspace} followupMessages={[followup]} onJumpToFollowup={jump} />);
+  expect(screen.getAllByText("请告知准备进度与阻碍")).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "查看跟进：准备验收" }));
+  expect(jump).toHaveBeenCalledWith(42);
+  rerender(<ChatWorkspace {...props} workspace={workspace} followupMessages={[followup]} targetMessage="followup-message-42" />);
+  const conversation = document.querySelector(".conversation") as HTMLElement;
+  expect(conversation.scrollTop).toBe(75);
+  scroll.mockRestore();
+});

@@ -28,6 +28,7 @@ from ._host_components import (
     _init_sync,
 )
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
+from ..runtime.adapters import RunRepositoryAdapter
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
 from ..eval.playback import PlaybackRunner
@@ -430,6 +431,13 @@ class ApplicationHost:
         if self._notification_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._notification_service
+
+    @property
+    def run_repository(self) -> RunRepositoryAdapter:
+        """返回读取已投影运行输入关联所需的只读仓储。"""
+        if self._runtime_services is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._runtime_services.run_repository
 
     @property
     def followup_service(self) -> FollowupService:

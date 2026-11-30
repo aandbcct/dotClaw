@@ -62,6 +62,35 @@ it("共享解析器支持跨字节中文及分段CRLF，协议异常释放reader
   expect(invalid.locked).toBe(false);
 });
 
+it("运行接收事件到达时立即确认引用发送并保留在乐观用户消息", async () => {
+  const state = setup(true);
+  state.setActivity(null);
+  const { result } = renderHook(useSessionWorkspace);
+  await flush();
+  const accepted = vi.fn();
+  let sending!: Promise<void>;
+  await act(async () => { sending = result.current.send("a", "开始处理", 42, accepted, { notification_id: 42, title: "准备验收", body: "请告知准备进度" }); });
+  await flush();
+  expect(accepted).not.toHaveBeenCalled();
+  await act(async () => { state.submissions[0].event("run.accepted", { session_id: "a", run_id: "run-accepted" }); });
+  expect(accepted).toHaveBeenCalledWith(true);
+  expect(result.current.views.a.messages[0]).toMatchObject({ role: "user", content: "开始处理", reply_to_notification: { notification_id: 42, title: "准备验收", body: "请告知准备进度" } });
+  state.submissions[0].close();
+  await act(async () => { await sending; });
+});
+
+it("提交拒绝时保留引用并通知调用方可重试", async () => {
+  const state = setup(true);
+  state.setActivity(null);
+  const { result } = renderHook(useSessionWorkspace);
+  await flush();
+  state.fetcher.mockImplementationOnce(async () => json({ error: { code: "invalid", message: "拒绝" } }, 422));
+  const accepted = vi.fn();
+  await act(async () => { await result.current.send("a", "稍后重试", 42, accepted, { notification_id: 42, title: "准备验收", body: "请告知准备进度" }); });
+  expect(accepted).toHaveBeenCalledWith(false);
+  expect(result.current.views.a.messages[0].reply_to_notification).toMatchObject({ notification_id: 42, body: "请告知准备进度" });
+});
+
 it("正常60秒只有一条状态流且零周期activity请求，202保持正在停止直到真实终态", async () => {
   const state = setup();
   const { result } = renderHook(useSessionWorkspace);

@@ -51,6 +51,8 @@ class TestAgentIdentity:
         assert "你是 个人助理" in prompt
         assert 'event_time={"kind":"date","value":"YYYY-MM-DD"}' in prompt
         assert "assistant_context.time.date_weekday_reference" in prompt
+        assert "即使 pending_contacts 还有其他候选、用户没重复标题，也不得追问对象" in prompt
+        assert "不确定判断不能推成事务已完成" in prompt
         assert "不得重叠" in prompt
         assert "列出实际任务及其日期/时段" in prompt
         assert "event_time={{" not in prompt

@@ -72,7 +72,7 @@ from .sse import SSEOutputAdapter, encode_sse_event
 from .personal_task_routes import router as personal_task_router
 from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
-from .assistant_routes import router as assistant_router
+from .assistant_routes import assistant_session_detail, router as assistant_router
 from .followup_routes import router as followup_router
 
 logger = logging.getLogger("dotclaw.channel.web")
@@ -378,9 +378,12 @@ def create_app(
         request: Request,
     ) -> SessionDetailResponse | JSONResponse:
         """返回会话摘要和已成功投影的完整问答历史。"""
-        session = await _host(request).session_manager.load(session_id)
+        host = _host(request)
+        session = await host.session_manager.load(session_id)
         if session is None:
             return _session_not_found()
+        if session_id == ASSISTANT_SESSION_ID:
+            return await assistant_session_detail(host, session)
         return _session_detail(session)
 
     @app.post(

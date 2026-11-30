@@ -61,6 +61,7 @@ export interface SessionMessage {
   content: string;
   created_at: string;
   run_ids?: string[];
+  reply_to_notification?: { notification_id: number; title: string; body: string } | null;
 }
 
 export interface SearchHit {

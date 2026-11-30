@@ -29,12 +29,26 @@ async def test_registered_tool_executes_real_service_and_rejects_wrong_identity(
     assert not result.is_error
     assert json.loads(result.output)["task_refs"][0]["title"] == "通过注册工具创建"
     assert len(await task_repository.list(None)) == 1
-
     wrong_context = make_context(session_id="ordinary-session", call_id="bad", key="bad-key")
     rejected = await handler.execute({"title": "不应创建"}, wrong_context)
     assert rejected.is_error
     assert json.loads(rejected.output)["error"]["code"] == "configuration_error"
     assert len(await task_repository.list(None)) == 1
+
+
+@pytest.mark.asyncio
+async def test_followup_tool_descriptions_prioritize_explicit_single_member_reference(tmp_path):
+    service, _, _ = await make_service(tmp_path / "assistant.sqlite3")
+    registry = ToolRegistry()
+    register_assistant_tools(registry, service)
+
+    get_description = registry.get("builtin.assistant.followups.get").definition().description
+    feedback_description = registry.get("builtin.assistant.followups.feedback").definition().description
+
+    assert "通知只有一名有效成员" in get_description
+    assert "即使 pending_contacts 有多项或用户未复述标题，也不得追问对象" in feedback_description
+    assert "source_quote 必须逐字取自当前用户输入" in feedback_description
+    assert "不确定判断（如‘估计没后续’）不得推断事务已完成/取消" in feedback_description
 
 
 @pytest.mark.asyncio

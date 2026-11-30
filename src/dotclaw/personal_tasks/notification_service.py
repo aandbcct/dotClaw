@@ -83,6 +83,9 @@ class NotificationService:
     async def get_input_link(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
         return await self._repository.get_input_link(input_message_id, session_id)
 
+    async def list_reply_notifications(self, session_id: str) -> dict[str, tuple[int, str, str]]:
+        return await self._repository.list_reply_notifications(session_id)
+
     async def query_followup_messages(self, *, after_id: int | None = None, before_id: int | None = None, limit: int = 50) -> FollowupNotificationPage:
         if after_id is not None and before_id is not None:
             raise InvalidReminderInput("after_id 与 before_id 不能同时提供")

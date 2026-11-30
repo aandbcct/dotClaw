@@ -816,6 +816,22 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
+    async def list_reply_notifications(self, session_id: str) -> dict[str, tuple[int, str, str]]:
+        return await asyncio.to_thread(self._list_reply_notifications_sync, session_id)
+
+    def _list_reply_notifications_sync(self, session_id: str) -> dict[str, tuple[int, str, str]]:
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT l.input_message_id,n.id,n.title,n.body "
+                "FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id "
+                "WHERE l.session_id=? ORDER BY l.created_at,l.input_message_id",
+                (session_id,),
+            ).fetchall()
+            return {row["input_message_id"]: (row["id"], row["title"], row["body"]) for row in rows}
+        finally:
+            connection.close()
+
     def _input_link_from_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> NotificationInputLink:
         notification_row = connection.execute("SELECT * FROM notifications WHERE id=?", (row["notification_id"],)).fetchone() if row["notification_id"] is not None else None
         notification = self._row_to_notification(connection, notification_row) if notification_row is not None else None
