@@ -39,6 +39,8 @@ export function AssistantWorkspace({
   const [entry, setEntry] = useState<{ status: "loading" | "ready" | "error"; error: string }>({ status: "loading", error: "" });
   const [retry, setRetry] = useState(0);
   const [followupMessages, setFollowupMessages] = useState<FollowupMessage[]>([]);
+  const followupMessagesRef = useRef(followupMessages);
+  followupMessagesRef.current = followupMessages;
   const [followupBefore, setFollowupBefore] = useState<number | null>(null);
   const followupMaxId = useRef(0);
   const followupBeforeRef = useRef<number | null>(null);
@@ -47,6 +49,7 @@ export function AssistantWorkspace({
   const [followupError, setFollowupError] = useState("");
   const [replyReference, setReplyReference] = useState<{ notificationId: number; title: string; body: string } | null>(null);
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
+  const [targetMessageRevision, setTargetMessageRevision] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
@@ -112,7 +115,9 @@ export function AssistantWorkspace({
     const id = targetNotificationId;
     setReplyReference(null);
     setTargetMessage(`followup-message-${id}`);
-    void getAssistantFollowupMessage(id).then((item) => {
+    setTargetMessageRevision((revision) => revision + 1);
+    const loaded = followupMessagesRef.current.find((item) => item.id === id);
+    void (loaded ? Promise.resolve(loaded) : getAssistantFollowupMessage(id)).then((item) => {
       if (!current) return;
       setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
       if (item.task_refs.length) {
@@ -139,6 +144,22 @@ export function AssistantWorkspace({
       setFollowupError("");
     } catch (error) { setFollowupError(error instanceof Error ? error.message : "读取更早跟进失败"); }
     finally { setFollowupLoading(false); }
+  }
+
+  async function jumpToFollowup(notificationId: number) {
+    setTargetMessage(`followup-message-${notificationId}`);
+    setTargetMessageRevision((revision) => revision + 1);
+    setFollowupError("");
+    if (followupMessagesRef.current.some((item) => item.id === notificationId)) return;
+    setFollowupError("正在读取这条跟进…");
+    try {
+      const item = await getAssistantFollowupMessage(notificationId);
+      setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
+      setFollowupError(item.task_refs.length ? "" : "这条跟进关联的事务已删除或不可用。");
+    } catch (error) {
+      setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进");
+      setTargetMessage(null);
+    }
   }
 
   useEffect(() => {
@@ -184,12 +205,13 @@ export function AssistantWorkspace({
     followupMessages={followupMessages}
     replyReference={replyReference}
     targetMessage={targetMessage}
+    targetMessageRevision={targetMessageRevision}
     onTargetMessageHandled={() => setTargetMessage(null)}
     onReplyToFollowup={(notificationId, title) => {
       const message = followupMessages.find((item) => item.id === notificationId);
       if (message) setReplyReference({ notificationId, title, body: message.body });
     }}
-    onJumpToFollowup={(notificationId) => setTargetMessage(`followup-message-${notificationId}`)}
+    onJumpToFollowup={(notificationId) => void jumpToFollowup(notificationId)}
     onClearReplyReference={() => setReplyReference(null)}
     onReplyReferenceAccepted={(notificationId) => setReplyReference((current) => current?.notificationId === notificationId ? null : current)}
     onOpenFollowupSettings={() => setPreferencesOpen(true)}
