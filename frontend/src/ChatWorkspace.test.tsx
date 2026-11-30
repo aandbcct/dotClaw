@@ -94,3 +94,17 @@ it("历史用户消息显示可读跟进引用，定位只滚动对话容器", (
   expect(conversation.scrollTop).toBe(75);
   scroll.mockRestore();
 });
+
+it("同一时间的本地用户引用消息保持在助手处理中占位消息之前", () => {
+  const { props } = renderWorkspace([]);
+  const createdAt = "2026-11-30T02:00:00.000Z";
+  const user: DisplayMessage = { id: "local-user-1", role: "user", content: "已经开始准备", created_at: createdAt, reply_to_notification: { notification_id: 42, title: "准备验收", body: "请告知准备进度" } };
+  const assistant: DisplayMessage = { id: "local-assistant-1", role: "assistant", content: "", created_at: createdAt, pending: true, execution: { stage: "processing", error: null, statusError: "", submittedText: user.content } };
+  const base = props.workspace as { view: { messages: DisplayMessage[] }; views: Record<string, { messages: DisplayMessage[] }> };
+  const view = { ...base.view, messages: [user, assistant], phase: "running", activeMessageId: assistant.id };
+  const workspace = { ...props.workspace as object, view, views: { "personal-assistant": view } } as never;
+  const { container } = render(<ChatWorkspace {...props} workspace={workspace} />);
+  const messages = Array.from(container.querySelectorAll(".message-column > .message"));
+  expect(messages.map((item) => item.id)).toEqual(["message-local-user-1", "message-local-assistant-1"]);
+  expect(within(messages[0] as HTMLElement).getByRole("button", { name: "查看跟进：准备验收" })).toBeTruthy();
+});

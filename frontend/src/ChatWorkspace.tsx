@@ -85,7 +85,12 @@ export function ChatWorkspace({
   const timeline = assistantMode ? [
     ...view.messages.map((message) => ({ kind: "conversation" as const, createdAt: message.created_at, stableId: `0:${message.id}`, message })),
     ...followupMessages.map((message) => ({ kind: "followup" as const, createdAt: message.created_at, stableId: `1:${String(message.id).padStart(16, "0")}`, message })),
-  ].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.stableId.localeCompare(right.stableId)) :
+  ].sort((left, right) => {
+    const timeOrder = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+    if (timeOrder) return timeOrder;
+    if (left.kind === "conversation" && right.kind === "conversation") return 0;
+    return left.stableId.localeCompare(right.stableId);
+  }) :
     view.messages.map((message) => ({ kind: "conversation" as const, createdAt: message.created_at, stableId: message.id, message }));
   useEffect(() => { setNewError(""); setModelError(""); }, [selectedId, resetErrorKey]);
   useEffect(() => { if (active && !selectedId) inputRef.current?.focus(); }, [active, selectedId]);
