@@ -246,4 +246,3 @@ async def test_duplicate_contact_and_explicit_next_contact_constraints(tmp_path)
         at=now+timedelta(hours=1), purpose="判断截止风险", basis_ref=deadline.basis_ref)
     })
     independent_deadline.validate_for_context(context)
-

@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,9 +11,28 @@ from dotclaw.channel.web.app import create_app
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.notification_service import NotificationService
+from dotclaw.personal_tasks.followup_models import (
+    FollowupAction,
+    FollowupCheckpointInput,
+    FollowupDecisionV2,
+    FollowupNodeDecisionV2,
+    FollowupNodeKind,
+    FollowupNodeOutcomeV2,
+    FollowupReportKind,
+    FollowupSetInput,
+    FollowupSource,
+    FollowupSourceKind,
+    FollowupNextContact,
+)
+from dotclaw.personal_tasks.models import PersonalTaskStatus, TaskDeadline
 from dotclaw.personal_tasks.reminder_service import ReminderService
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from dotclaw.assistant.context import AssistantContextReader
+from dotclaw.assistant.models import AssistantInputRef
+from dotclaw.assistant.schemas import FollowupFeedbackToolInput, FollowupGetInput
+from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
+from dotclaw.tools.base import ToolExecutionContext
 from dotclaw.channel.web.followup_schemas import FollowupFeedbackRequest
 from tests.assistant.test_service import make_service
 
@@ -209,3 +229,256 @@ def test_followup_feedback_schema_preserves_next_contact_null_and_datetime():
     }
     assert cancelled.model_dump(mode="json", exclude_unset=True)["next_contact"] is None
     assert "next_contact" not in omitted.model_dump(mode="json", exclude_unset=True)
+
+
+@pytest.mark.asyncio
+async def test_isolated_business_closure_survives_restart_and_matches_tool_and_page(tmp_path):
+    now = datetime(2032, 4, 5, 12, tzinfo=UTC)
+    clock = [now]
+    path = tmp_path / "business-closure.sqlite3"
+    assistant, repository, run_repository = await make_service(path)
+    zone = ZoneInfo("UTC")
+    tasks = PersonalTaskService(repository, timezone=zone, clock=lambda: clock[0])
+    reminders = ReminderService(repository, timezone=zone, clock=lambda: clock[0])
+    followups = FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=lambda: clock[0])
+    notifications = NotificationService(repository, clock=lambda: clock[0])
+
+    created = await tasks.create(
+        title="提交验收材料",
+        deadline=TaskDeadline("datetime", now + timedelta(days=5)),
+    )
+    reminder = await reminders.create(
+        created.task.id,
+        rule={"kind": "before_deadline", "offset_minutes": 60},
+        expected_task_version=created.task.version,
+    )
+    await followups.set(
+        FollowupSetInput(
+            task_id=created.task.id,
+            expected_task_version=created.task.version,
+            expected_followup_version=None,
+            agreement="确认材料是否提交",
+            first_checkpoint=FollowupCheckpointInput(
+                kind=FollowupNodeKind.PROGRESS,
+                at=now + timedelta(days=6),
+                purpose="确认提交进度",
+                explicit_time=False,
+            ),
+            source_quote="提交后确认",
+        ),
+        FollowupSource(FollowupSourceKind.WEB_INPUT, now, input_message_id="setup-input"),
+        "setup-followup",
+    )
+
+    moved_deadline = TaskDeadline("datetime", now + timedelta(days=7))
+    moved = await tasks.update(
+        created.task.id,
+        title=created.task.title,
+        description=created.task.description,
+        deadline=moved_deadline,
+        expected_version=created.task.version,
+    )
+    moved_reminder = (await reminders.list(created.task.id))[0]
+    assert moved.task.version == created.task.version + 1
+    assert moved_reminder.id == reminder.id
+    assert moved_reminder.next_fire_at == reminder.next_fire_at + timedelta(days=2)
+
+    await reminders.scan()
+    clock[0] = moved_reminder.next_fire_at - timedelta(seconds=10)
+    await reminders.scan()
+    clock[0] = moved_reminder.next_fire_at + timedelta(seconds=1)
+    await reminders.scan()
+    await reminders.scan()
+    reminder_notifications = await notifications.list()
+    assert len(reminder_notifications.items) == 1
+    assert reminder_notifications.items[0].kind == "reminder"
+
+    check = await followups.prepare_check(created.task.id, clock[0])
+    assert check.id
+    await followups.bind_request(
+        check.id, check.attempt,
+        {"run_id": check.run_id, "prompt": "完整冻结请求"}, clock[0],
+    )
+    await followups.mark_run_completed(check.id, check.attempt, clock[0])
+    decision = FollowupDecisionV2(
+        action=FollowupAction.CONTACT,
+        reason="预定复核节点已到",
+        evidence_refs=(created.task.id,),
+        message="材料提交进展如何？",
+        node_results=tuple(
+            FollowupNodeDecisionV2(
+                node_id=node.id,
+                outcome=FollowupNodeOutcomeV2.CONTACT,
+                reason="联系用户确认",
+            )
+            for node in check.input.due_checkpoints
+        ),
+        next_plan=None,
+        waiting_reason="等待用户回复",
+    )
+    applied = await followups.apply_check(check.id, decision, clock[0])
+    repeated = await followups.apply_check(check.id, decision, clock[0])
+    assert repeated.notification_id == applied.notification_id
+    assert applied.notification_id is not None
+    followup_message = await notifications.get_followup_message(applied.notification_id)
+    assert followup_message.members[0].task_id == created.task.id
+    delivery = await notifications.claim_delivery(applied.notification_id, channel="browser")
+    assert delivery is not None and delivery.status == "attempted"
+    await notifications.report_delivery(applied.notification_id, claim_id=delivery.claim_id, status="accepted")
+
+    # 以重新打开的仓储读取通知、跟进检查和已持久化投递回执。
+    reopened = SqlitePersonalTaskRepository(path, zone)
+    await reopened.initialize()
+    reopened_tasks = PersonalTaskService(reopened, timezone=zone, clock=lambda: clock[0])
+    reopened_followups = FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=lambda: clock[0])
+    reopened_notifications = NotificationService(reopened, clock=lambda: clock[0])
+    persisted = await reopened_notifications.get(applied.notification_id)
+    assert persisted.deliveries[0].status == "accepted"
+    assert (await reopened_followups.load_check(check.id)).state.value == "applied"
+
+    feedback_message_id = "feedback-input"
+    feedback_run_id = "feedback-run"
+    feedback_text = "已整理一半，今天下午三点后继续联系"
+    run_repository.runs[feedback_run_id] = SimpleNamespace(
+        run_id=feedback_run_id,
+        session_id="personal-assistant",
+        agent_id="personal-assistant",
+        input_message_id=feedback_message_id,
+        state=SimpleNamespace(is_ended=lambda: False),
+    )
+    run_repository.messages[feedback_run_id] = (
+        RunMessage(
+            feedback_message_id,
+            1,
+            RunMessageKind.USER_INPUT,
+            MessageRole.USER,
+            feedback_text,
+            metadata={"created_at": clock[0].isoformat()},
+        ),
+    )
+    await reopened_notifications.bind_input_link(
+        feedback_message_id, "personal-assistant", applied.notification_id
+    )
+    input_context = json.loads(await AssistantContextReader(
+        assistant._repository, zone, False, notification_service=reopened_notifications
+    ).read(
+        "personal-assistant",
+        AssistantInputRef(run_id=feedback_run_id, message_id=feedback_message_id, created_at=clock[0]),
+    ))
+    assert input_context["input_notification"]["id"] == applied.notification_id
+
+    saved = await reopened_followups.get(created.task.id)
+    context = ToolExecutionContext(
+        agentrun_id=feedback_run_id,
+        tool_call_id="feedback-call",
+        idempotency_key="feedback-operation",
+        agent_id="personal-assistant",
+        session_id="personal-assistant",
+        input_message_id=feedback_message_id,
+        input_created_at=clock[0].isoformat(),
+    )
+    feedback = await assistant.record_followup_feedback(
+        FollowupFeedbackToolInput(
+            task_id=created.task.id,
+            expected_task_version=saved.task.version,
+            expected_followup_version=saved.arrangement.version,
+            report=FollowupReportKind.UPDATED,
+            source_quote="已整理一半",
+            summary="已整理一半",
+            contact_after=clock[0] + timedelta(hours=3),
+            next_contact=FollowupNextContact(
+                at=clock[0] + timedelta(hours=4), purpose="确认材料是否提交"
+            ),
+            update_fields=["summary", "contact_after", "next_contact"],
+        ),
+        context,
+    )
+    assert feedback.outcome == "succeeded"
+    stale_feedback = await assistant.record_followup_feedback(
+        FollowupFeedbackToolInput(
+            task_id=created.task.id,
+            expected_task_version=saved.task.version,
+            expected_followup_version=saved.arrangement.version,
+            report=FollowupReportKind.UPDATED,
+            source_quote="已整理一半",
+            summary="重复旧版本反馈",
+            update_fields=["summary"],
+        ),
+        ToolExecutionContext(
+            agentrun_id=feedback_run_id,
+            tool_call_id="stale-call",
+            idempotency_key="stale-feedback",
+            agent_id="personal-assistant",
+            session_id="personal-assistant",
+            input_message_id=feedback_message_id,
+            input_created_at=clock[0].isoformat(),
+        ),
+    )
+    assert stale_feedback.outcome == "failed"
+    assert stale_feedback.error.code == "version_conflict"
+
+    tool_detail = await assistant.get_followup(FollowupGetInput(task_id=created.task.id), context)
+    assert tool_detail.outcome == "succeeded"
+    tool_saved = tool_detail.data.detail
+    assert tool_saved.progress.summary == "已整理一半"
+    next_contact = next(
+        node for node in tool_saved.arrangement.checkpoints
+        if node.basis_ref.startswith(f"next-contact:{created.task.id}:")
+    )
+    assert next_contact.at == clock[0] + timedelta(hours=4)
+
+    host = SimpleNamespace(
+        assistant_service=assistant,
+        personal_task_service=reopened_tasks,
+        reminder_service=ReminderService(reopened, timezone=zone, clock=lambda: clock[0]),
+        followup_service=reopened_followups,
+        notification_service=reopened_notifications,
+        scheduler_enabled=False,
+        _config=SimpleNamespace(personal_tasks=SimpleNamespace(timezone="UTC")),
+        project_root=None,
+        shutdown=AsyncMock(),
+    )
+
+    async def host_factory():
+        return host
+
+    app = create_app(host_factory=host_factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            page_detail = await client.get(f"/api/v1/personal-tasks/{created.task.id}/followup")
+            assert page_detail.status_code == 200
+            page_saved = page_detail.json()["followup"]
+            assert page_saved["progress"]["summary"] == tool_saved.progress.summary
+            assert page_saved["arrangement"]["version"] == tool_saved.arrangement.version
+            assert page_saved["arrangement"]["next_contact"]["purpose"] == next_contact.purpose
+
+            future_reminder = await ReminderService(
+                reopened, timezone=zone, clock=lambda: clock[0]
+            ).create(
+                created.task.id,
+                rule={"kind": "at", "at": (clock[0] + timedelta(days=1)).isoformat()},
+                expected_task_version=tool_saved.task.version,
+            )
+            completed = await reopened_tasks.change_status(
+                created.task.id,
+                status=PersonalTaskStatus.COMPLETED,
+                expected_version=tool_saved.task.version,
+            )
+            assert completed.task.status is PersonalTaskStatus.COMPLETED
+            stopped = await reopened_followups.get(created.task.id)
+            assert stopped.arrangement.status.value == "stopped"
+            assert stopped.arrangement.stop_reason.value == "task_ended"
+            assert not any(node.basis_ref.startswith(f"next-contact:{created.task.id}:") for node in stopped.arrangement.checkpoints)
+            final_reminders = await ReminderService(reopened, timezone=zone, clock=lambda: clock[0]).list(created.task.id)
+            assert {item.id: item.status.value for item in final_reminders} == {
+                reminder.id: "fired",
+                future_reminder.id: "cancelled",
+            }
+
+            clock[0] += timedelta(days=2)
+            await ReminderService(reopened, timezone=zone, clock=lambda: clock[0]).scan()
+            assert await reopened_followups.list_due(now=clock[0]) == ()
+            assert len((await reopened_notifications.query_followup_messages()).items) == 1
