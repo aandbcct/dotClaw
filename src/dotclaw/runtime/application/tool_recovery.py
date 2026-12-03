@@ -661,6 +661,14 @@ class ToolRecoveryService:
         target_run = base_run
         if target_state is not None:
             target_run = replace(base_run, state=target_state)
+        delegation_uncertain = (
+            record.kind is ToolCallKind.DELEGATION
+            and outcome.status is ToolOutcomeStatus.UNCERTAIN
+        )
+        if delegation_uncertain:
+            error = outcome.error
+            target_run = self._failed_run_target(base_run, error)
+            target_checkpoint = None
         if outcome.status in {ToolOutcomeStatus.COMPLETED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.UNCERTAIN}:
             target_run = replace(
                 target_run,
@@ -723,19 +731,26 @@ class ToolRecoveryService:
             )
             events = (blocked_event, replace(event, sequence=event.sequence + 1))
         if record.kind is ToolCallKind.DELEGATION:
-            if outcome.status is not ToolOutcomeStatus.COMPLETED or outcome.message_kind is not RunMessageKind.DELEGATION_RESULT or record.child_run_id is None or outcome.message_id is None:
-                raise ValueError("委派调用必须以 DELEGATION_RESULT 和稳定子运行结局提交")
-            if target_state is None:
-                if isinstance(base_run.state.mode, Suspended) and base_run.state.mode.reason is SuspendReason.DELEGATION:
-                    target_run = replace(target_run, state=transition(base_run.state, DelegationCompleted(record.child_run_id)).state)
-                elif not (isinstance(base_run.state.mode, Running) and base_run.state.mode.stage is RunStage.EXECUTING_TOOLS):
-                    raise ValueError("委派结果只能从委派挂起或工具恢复阶段提交")
-            delegation_event = RunEvent(
-                run.run_id, event.sequence + 1, RunEventType.DELEGATION_COMPLETED, utc_now_iso(),
-                (outcome.message_id,), "委派子运行已完成",
-                {"child_run_id": record.child_run_id, "outcome": outcome.child_outcome.value if outcome.child_outcome else ""},
-            )
-            events = (event, delegation_event)
+            if outcome.message_kind is not RunMessageKind.DELEGATION_RESULT or outcome.message_id is None:
+                raise ValueError("委派结果必须包含稳定的 DELEGATION_RESULT 消息")
+            if delegation_uncertain:
+                error = outcome.error
+                failed_event = await self._event(base_run, RunEventType.RUN_FAILED, {"error_code": error.code.value}, error.message)
+                events = (*events, replace(failed_event, sequence=events[-1].sequence + 1))
+            else:
+                if outcome.status is not ToolOutcomeStatus.COMPLETED or record.child_run_id is None:
+                    raise ValueError("委派调用必须以稳定子运行结局完成")
+                if target_state is None:
+                    if isinstance(base_run.state.mode, Suspended) and base_run.state.mode.reason is SuspendReason.DELEGATION:
+                        target_run = replace(target_run, state=transition(base_run.state, DelegationCompleted(record.child_run_id)).state)
+                    elif not (isinstance(base_run.state.mode, Running) and base_run.state.mode.stage is RunStage.EXECUTING_TOOLS):
+                        raise ValueError("委派结果只能从委派挂起或工具恢复阶段提交")
+                delegation_event = RunEvent(
+                    run.run_id, event.sequence + 1, RunEventType.DELEGATION_COMPLETED, utc_now_iso(),
+                    (outcome.message_id,), "委派子运行已完成",
+                    {"child_run_id": record.child_run_id, "outcome": outcome.child_outcome.value if outcome.child_outcome else ""},
+                )
+                events = (event, delegation_event)
         if target_state is not None and isinstance(target_state.mode, Running) and target_state.mode.stage is RunStage.EXECUTING_TOOLS:
             target_checkpoint = replace(target_checkpoint, action=AgentAction.EXECUTE_TOOLS)
         return await self._commit_fact(
@@ -1049,10 +1064,17 @@ class ToolRecoveryService:
                 f"tool-result-{uuid.uuid5(uuid.NAMESPACE_URL, run.run_id + ':' + call_id).hex}",
                 utc_now_iso(), ToolEffectCertainty.UNKNOWN, tool_error_code=record.last_tool_error_code or "TOOL_OUTCOME_UNCERTAIN",
                 tool_error_type=record.last_tool_error_type, origin=ToolOutcomeOrigin.RECOVERY,
-                execution_evidence=ToolExecutionEvidence.UNKNOWN)
+                execution_evidence=ToolExecutionEvidence.UNKNOWN,
+                message_kind=RunMessageKind.DELEGATION_RESULT if record.kind is ToolCallKind.DELEGATION else RunMessageKind.TOOL_RESULT)
         if source.status is not ToolOutcomeStatus.UNCERTAIN or source.effect_certainty is not ToolEffectCertainty.UNKNOWN or source.execution_evidence is not ToolExecutionEvidence.UNKNOWN:
             raise ValueError("封禁工具必须提交 UNKNOWN/UNCERTAIN 结果")
-        source = replace(source, origin=ToolOutcomeOrigin.EXECUTION if outcome is not None else ToolOutcomeOrigin.RECOVERY)
+        source = replace(
+            source,
+            origin=ToolOutcomeOrigin.EXECUTION if outcome is not None else ToolOutcomeOrigin.RECOVERY,
+            message_kind=RunMessageKind.DELEGATION_RESULT if record.kind is ToolCallKind.DELEGATION else RunMessageKind.TOOL_RESULT,
+            child_outcome=None if record.kind is ToolCallKind.DELEGATION else source.child_outcome,
+            error=RunError(RunErrorCode.TOOL_OUTCOME_UNCERTAIN, reason) if record.kind is ToolCallKind.DELEGATION else source.error,
+        )
         return await self._commit_result(run, replace(ledger, calls=calls), updated, source, checkpoint)
 
     def _failed_run_target(self, base_run: AgentRun, error: RunError) -> AgentRun:

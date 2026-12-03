@@ -567,12 +567,28 @@ async def test_engine_resume_legacy_suspended_delegation_imports_and_closes_unce
         assert first.state.outcome() is RunOutcome.FAILED
         assert first.error is not None and first.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
         assert ledger.calls[0].state.value == "uncertain"
+        assert ledger.calls[0].result is not None
+        assert ledger.calls[0].result.message_kind is RunMessageKind.DELEGATION_RESULT
+        assert ledger.calls[0].result.child_outcome is None
         assert delegation.result_calls == 0
         assert await checkpoints.load(parent.session_id, parent.run_id) is None
+        events = await repository.load_events(parent.session_id, parent.run_id)
+        assert any(event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED for event in events)
+        assert any(event.event_type is RunEventType.RUN_FAILED for event in events)
+        assert not any(event.event_type is RunEventType.DELEGATION_COMPLETED for event in events)
+        result_message_count = sum(
+            message.kind is RunMessageKind.DELEGATION_RESULT
+            for message in await repository.load_messages(parent.session_id, parent.run_id)
+        )
+        assert result_message_count == 1
         repeated = await engine.resume_delegation(child.run_id)
         assert repeated.state == first.state
         assert repeated.error is not None and repeated.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
         assert delegation.result_calls == 0
+        assert sum(
+            message.kind is RunMessageKind.DELEGATION_RESULT
+            for message in await repository.load_messages(parent.session_id, parent.run_id)
+        ) == result_message_count
 
 
 async def _submit_then_resume_with_outcome(tmp_path: Path, outcome: RunOutcome) -> tuple[RunResult, JSONMap, tuple[JSONMap, ...]]:

@@ -143,7 +143,7 @@ async def test_projection_intent_recovers_after_each_persisted_stage(failure_sta
     assert events[0].data["source_response_message_id"] == "assistant-1"
     assert events[0].message_ids == ("assistant-1",)
     assert events[0].data["tool_event_semantics"] == 2
-    assert events[0].data["tool_protocol_version"] == 1
+    assert events[0].data["tool_protocol_version"] == 2
     assert events[0].data["attempt"] == 1
     expected_commit_id = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["run-1", 2], ensure_ascii=False, separators=(",", ":"))).hex
     assert events[0].data["commit_id"] == expected_commit_id
@@ -194,7 +194,7 @@ async def test_approval_projection_is_replayed_from_saved_intent() -> None:
     assert events[0].data["source_response_message_id"] == "assistant-1"
     assert events[0].data["tool_name"] == "lookup"
     assert events[0].data["tool_event_semantics"] == 2
-    assert events[0].data["tool_protocol_version"] == 1
+    assert events[0].data["tool_protocol_version"] == 2
 
 
 async def test_result_commit_adds_logical_call_stat_once_and_keeps_result_event_metadata() -> None:
@@ -220,7 +220,7 @@ async def test_result_commit_adds_logical_call_stat_once_and_keeps_result_event_
     assert events[-1].data["source_response_message_id"] == "assistant-1"
     assert events[-1].data["attempt"] == 1
     assert events[-1].data["tool_event_semantics"] == 2
-    assert events[-1].data["tool_protocol_version"] == 1
+    assert events[-1].data["tool_protocol_version"] == 2
     expected_commit_id = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["run-1", 4], ensure_ascii=False, separators=(",", ":"))).hex
     assert events[-1].data["commit_id"] == expected_commit_id
 

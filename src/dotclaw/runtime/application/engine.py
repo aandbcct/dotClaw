@@ -1535,6 +1535,14 @@ class RuntimeEngine:
                         else:
                             await self._tool_recovery.block_uncertain(current, record.call.call_id, decision.reason, current_checkpoint)
                 if decision.reason not in {"recovery_contract_changed", "recovery_scope_missing"}:
+                    if record.kind is ToolCallKind.DELEGATION:
+                        latest = await self._run_repository.load_run(run.session_id, run.run_id)
+                        if latest is None:
+                            raise ValueError("委派未知结果收口后运行不存在")
+                        if latest.state.is_ended():
+                            execution.update_state(latest.state, AgentAction.FINALIZE)
+                            self._run_change_notifier.notify(run.run_id)
+                            return RunResult(run.run_id, latest.state, error=latest.error)
                     run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
                     continue
                 latest = await self._run_repository.load_run(run.session_id, run.run_id)
