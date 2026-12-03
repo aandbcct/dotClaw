@@ -315,5 +315,3 @@ rg -n 'submitMessage|reply_to_notification|claimNotificationDelivery' frontend/s
 7. `完成事务跟进端到端验收与文档`
 
 阶段提交可以拆小，但不得跳过前置门槛。最终合并必须同时满足：业务目标闭环、真实触达、回复联动、后台无越权写入、历史兼容和必要回归全部通过。
-
-
