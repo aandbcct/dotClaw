@@ -101,6 +101,7 @@ class LLMProxy:
         journal: "Any | None" = None,
         timeout_seconds: float | None = None,
         retry_count: int | None = None,
+        allow_fallback: bool = True,
     ) -> AsyncIterator[ChatChunk]:
         """
         统一聊天接口：选路 → 迭代候选 → 调用 → 降级。
@@ -111,6 +112,10 @@ class LLMProxy:
 
         # 1. 路由选出候选列表
         candidates = self._router.select(purpose, model)
+        if not allow_fallback:
+            if model is None:
+                raise ValueError("禁止降级的调用必须指定冻结模型")
+            candidates = [model] if model in candidates else []
         if not candidates:
             raise RuntimeError(f"用途 {purpose!r} 没有可调用模型（候选均限流、熔断或未启用）")
 
@@ -359,7 +364,10 @@ class LLMProxy:
                     # 当前模型最终失败 → 尝试下一个候选
                     if provider_attempted:
                         self._router.report_failure(model_name)
-                    logger.warning("降级：%s 失败，尝试下一个候选...", model_name)
+                    if allow_fallback:
+                        logger.warning("降级：%s 失败，尝试下一个候选...", model_name)
+                    else:
+                        logger.warning("冻结模型 %s 调用失败，不切换模型", model_name)
                     continue
 
             # 全部候选失败

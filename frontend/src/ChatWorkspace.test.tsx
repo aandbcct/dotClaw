@@ -1,7 +1,17 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { expect, it, vi } from "vitest";
 import { ChatWorkspace } from "./ChatWorkspace";
-import type { AssistantRunResults, DisplayMessage } from "./types";
+import { AssistantWorkspace } from "./AssistantWorkspace";
+import type { AssistantRunResults, DisplayMessage, FollowupMessage, FollowupMessagesPage } from "./types";
+
+const assistantApiMocks = vi.hoisted(() => ({ ensureAssistantSession: vi.fn(), listAssistantFollowupMessages: vi.fn(), getAssistantFollowupMessage: vi.fn() }));
+vi.mock("./api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./api")>()),
+  ensureAssistantSession: assistantApiMocks.ensureAssistantSession,
+  listAssistantFollowupMessages: assistantApiMocks.listAssistantFollowupMessages,
+  getAssistantFollowupMessage: assistantApiMocks.getAssistantFollowupMessage,
+}));
 
 const makeSnapshot = (runId: string, title: string): AssistantRunResults => ({
   schema_version: 1, run_id: runId, operations: [], result_sets: [{ id: `${runId}-snapshot`, session_id: "personal-assistant", run_id: runId, call_id: `${runId}-query`, created_at: "", items: [{ id: `${runId}-item`, title, description: "查询内容", status: "pending", version: 1, deadline: null, planning: { kind: "task", event_time: null, scheduled_time: null, time_text: "", related_task_id: null } }] }],
@@ -68,4 +78,130 @@ it("暂停状态可从对应回复的执行记录恢复；普通聊天维持原�
   expect(screen.queryByRole("button", { name: "事务结果" })).toBeNull();
   expect(screen.queryByText("普通聊天不应显示的快照")).toBeNull();
   expect(screen.getAllByRole("button", { name: "执行记录" }).length).toBeGreaterThan(0);
+});
+
+it("历史用户消息引用打开跟进侧栏并只滚动侧栏", async () => {
+  const { props } = renderWorkspace([]);
+  const user: DisplayMessage = { id: "user-1", role: "user", content: "我已经开始准备", created_at: "", reply_to_notification: { notification_id: 42, title: "准备验收", body: "请告知准备进度与阻碍" } };
+  const followup = { id: 42, kind: "followup" as const, created_at: "", body: "请告知准备进度与阻碍", task_refs: [], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
+  const base = props.workspace as { view: { messages: DisplayMessage[] }; views: Record<string, { messages: DisplayMessage[] }> };
+  const view = { ...base.view, messages: [user] };
+  const workspace = { ...props.workspace as object, view, views: { "personal-assistant": view } } as never;
+  const jump = vi.fn();
+  const scroll = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("conversation")) return new DOMRect(0, 100, 500, 400);
+    if (this.classList.contains("assistant-followups-content")) return new DOMRect(0, 100, 300, 400);
+    if (this.id === "followup-message-42") return new DOMRect(0, 350, 300, 50);
+    return new DOMRect();
+  });
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) { return this.classList.contains("conversation") ? 400 : 0; });
+  cleanup();
+  const { rerender } = render(<ChatWorkspace {...props} workspace={workspace} followupMessages={[followup]} onJumpToFollowup={jump} />);
+  expect(screen.getAllByText("请告知准备进度与阻碍")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "查看跟进：准备验收" }));
+  expect(jump).toHaveBeenCalledWith(42);
+  rerender(<ChatWorkspace {...props} workspace={workspace} followupMessages={[followup]} targetMessage="followup-message-42" />);
+  await screen.findByRole("complementary", { name: "事务跟进" });
+  expect(within(screen.getByRole("complementary", { name: "事务跟进" })).getByText("请告知准备进度与阻碍")).toBeTruthy();
+  await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+  const conversation = document.querySelector(".conversation") as HTMLElement;
+  const sidebar = document.querySelector(".assistant-followups-content") as HTMLElement;
+  expect(sidebar.scrollTop).toBe(250);
+  expect(conversation.scrollTop).toBe(0);
+  scroll.mockRestore();
+});
+
+it("同一历史引用在通知定位和手机回复关闭后仍可再次打开并定位", async () => {
+  Object.defineProperty(window, "matchMedia", { configurable: true, value: vi.fn().mockReturnValue({ matches: true }) });
+  const { props } = renderWorkspace([]);
+  const user: DisplayMessage = { id: "user-1", role: "user", content: "已投递", created_at: "", reply_to_notification: { notification_id: 42, title: "大疆初面", body: "请反馈进度" } };
+  const followup: FollowupMessage = { id: 42, kind: "followup", created_at: "", body: "请反馈进度", task_refs: [{ id: "task-1", title: "大疆初面" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 1, failed: 0, skipped: 0 } };
+  const base = props.workspace as { view: { messages: DisplayMessage[] }; views: Record<string, { messages: DisplayMessage[] }> };
+  const view = { ...base.view, messages: [user] };
+  const workspace = { ...props.workspace as object, view, views: { "personal-assistant": view } } as never;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("conversation") || this.classList.contains("assistant-followups-content")) return new DOMRect(0, 100, 400, 400);
+    if (this.id === "followup-message-42") return new DOMRect(0, 350, 300, 50);
+    return new DOMRect();
+  });
+  function Harness() {
+    const [target, setTarget] = useState<string | null>("followup-message-42");
+    const [reference, setReference] = useState<{ notificationId: number; title: string; body: string } | null>({ notificationId: 42, title: "大疆初面", body: "请反馈进度" });
+    return <ChatWorkspace {...props} workspace={workspace} followupMessages={[followup]} targetMessage={target}
+      onTargetMessageHandled={() => setTarget(null)} onJumpToFollowup={(id) => setTarget(`followup-message-${id}`)}
+      replyReference={reference} onClearReplyReference={() => setReference(null)}
+      onReplyToFollowup={(notificationId, title) => setReference({ notificationId, title, body: followup.body })} />;
+  }
+  cleanup();
+  render(<Harness />);
+  const sidebar = await screen.findByRole("complementary", { name: "事务跟进" });
+  expect((sidebar.querySelector(".assistant-followups-content") as HTMLElement).scrollTop).toBe(250);
+  fireEvent.click(within(sidebar).getByRole("button", { name: "回复这条跟进" }));
+  expect(screen.queryByRole("complementary", { name: "事务跟进" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "清除" }));
+  fireEvent.click(screen.getByRole("button", { name: "查看跟进：大疆初面" }));
+  const reopened = await screen.findByRole("complementary", { name: "事务跟进" });
+  expect((reopened.querySelector(".assistant-followups-content") as HTMLElement).scrollTop).toBe(250);
+});
+
+it("AssistantWorkspace通知定位后，手机回复收起并清引用后可从历史引用再次打开", async () => {
+  let narrow = true;
+  Object.defineProperty(window, "matchMedia", { configurable: true, value: vi.fn().mockImplementation(() => ({ matches: narrow })) });
+  const followup: FollowupMessage = { id: 4, kind: "followup", created_at: "", body: "请反馈进度", task_refs: [{ id: "task-1", title: "大疆初面" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 1, failed: 0, skipped: 0 } };
+  assistantApiMocks.ensureAssistantSession.mockResolvedValue({ id: "personal-assistant", title: "个人助理", model: "test", agent_id: "default", created_at: "", updated_at: "", messages: [] });
+  assistantApiMocks.listAssistantFollowupMessages.mockResolvedValue({ items: [followup], next_after_id: null, next_before_id: null } satisfies FollowupMessagesPage);
+  assistantApiMocks.getAssistantFollowupMessage.mockResolvedValue(followup);
+  const user: DisplayMessage = { id: "user-4", role: "user", content: "已收到", created_at: "", reply_to_notification: { notification_id: 4, title: "大疆初面", body: "请反馈进度" } };
+  const view = { messages: [user], activitiesByRunId: {}, phase: "idle", activeMessageId: null, activity: null, error: "", loading: false, runId: null, abandoningRunId: null };
+  const session = { id: "personal-assistant", title: "个人助理", model: "test", agent_id: "default", created_at: "", updated_at: "", messages: [] };
+  const workspace = { selectedId: session.id, selected: session, view, views: { [session.id]: view }, loading: false, isStreaming: () => false, upsert: vi.fn(), open: vi.fn(), control: vi.fn(), abandon: vi.fn(), loadRunActivity: vi.fn(), checkRunStatus: vi.fn() } as never;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("conversation") || this.classList.contains("assistant-followups-content")) return new DOMRect(0, 100, 390, 400);
+    if (this.id === "followup-message-4") return new DOMRect(0, 350, 300, 50);
+    return new DOMRect();
+  });
+  render(<AssistantWorkspace workspace={workspace} active theme="light" onToggleTheme={vi.fn()} onOpenNavigation={vi.fn()} onFocusTask={vi.fn()} onOperationsCommitted={vi.fn()} targetNotificationId={4} />);
+  const sidebar = await screen.findByRole("complementary", { name: "事务跟进" });
+  fireEvent.click(await within(sidebar).findByRole("button", { name: "回复这条跟进" }));
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "事务跟进" })).toBeNull());
+  narrow = false;
+  fireEvent.click(screen.getByRole("button", { name: "清除" }));
+  fireEvent.click(screen.getByRole("button", { name: "查看跟进：大疆初面" }));
+  const reopened = await screen.findByRole("complementary", { name: "事务跟进" });
+  expect(screen.getByRole("button", { name: "事务跟进" }).getAttribute("aria-expanded")).toBe("true");
+  expect((reopened.querySelector(".assistant-followups-content") as HTMLElement).scrollTop).toBe(250);
+  expect(screen.queryByRole("status", { name: "回复跟进：大疆初面" })).toBeNull();
+});
+
+it("侧栏回复跟进会选择引用并把焦点交给输入框", async () => {
+  Object.defineProperty(window, "matchMedia", { configurable: true, value: vi.fn().mockReturnValue({ matches: true }) });
+  const { props } = renderWorkspace([]);
+  const followup: FollowupMessage = { id: 42, kind: "followup", created_at: "", body: "请告知进度", task_refs: [{ id: "task-1", title: "准备验收" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 1, failed: 0, skipped: 0 } };
+  const onReplyToFollowup = vi.fn();
+  cleanup();
+  render(<ChatWorkspace {...props} followupMessages={[followup]} onReplyToFollowup={onReplyToFollowup} />);
+  const conversation = document.querySelector(".conversation") as HTMLElement;
+  Object.defineProperty(conversation, "scrollHeight", { configurable: true, value: 1200 });
+  conversation.scrollTop = 20;
+  fireEvent.click(screen.getByRole("button", { name: "事务跟进" }));
+  fireEvent.click(screen.getByRole("button", { name: "回复这条跟进" }));
+  await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+  expect(onReplyToFollowup).toHaveBeenCalledWith(42, "准备验收");
+  expect(screen.queryByRole("complementary", { name: "事务跟进" })).toBeNull();
+  expect(conversation.scrollTop).toBe(1200);
+  expect(document.activeElement).toBe(screen.getByLabelText("输入助理消息"));
+});
+
+it("同一时间的本地用户引用消息保持在助手处理中占位消息之前", () => {
+  const { props } = renderWorkspace([]);
+  const createdAt = "2026-11-30T02:00:00.000Z";
+  const user: DisplayMessage = { id: "local-user-1", role: "user", content: "已经开始准备", created_at: createdAt, reply_to_notification: { notification_id: 42, title: "准备验收", body: "请告知准备进度" } };
+  const assistant: DisplayMessage = { id: "local-assistant-1", role: "assistant", content: "", created_at: createdAt, pending: true, execution: { stage: "processing", error: null, statusError: "", submittedText: user.content } };
+  const base = props.workspace as { view: { messages: DisplayMessage[] }; views: Record<string, { messages: DisplayMessage[] }> };
+  const view = { ...base.view, messages: [user, assistant], phase: "running", activeMessageId: assistant.id };
+  const workspace = { ...props.workspace as object, view, views: { "personal-assistant": view } } as never;
+  const { container } = render(<ChatWorkspace {...props} workspace={workspace} />);
+  const messages = Array.from(container.querySelectorAll(".message-column > .message"));
+  expect(messages.map((item) => item.id)).toEqual(["message-local-user-1", "message-local-assistant-1"]);
+  expect(within(messages[0] as HTMLElement).getByRole("button", { name: "查看跟进：准备验收" })).toBeTruthy();
 });

@@ -112,7 +112,7 @@ def test_ledger_rejects_unknown_schema_and_duplicate_call_identity() -> None:
     ledger = ToolCallLedger("session-1", "run-1", 1, (record,))
     assert ToolCallLedger.from_dict(ledger.to_dict()) == ledger
     unsupported = ledger.to_dict()
-    unsupported["schema_version"] = 2
+    unsupported["schema_version"] = 3
     with pytest.raises(ValueError, match="版本"):
         ToolCallLedger.from_dict(unsupported)
     with pytest.raises(ValueError, match="call_id"):

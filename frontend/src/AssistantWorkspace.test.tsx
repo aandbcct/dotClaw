@@ -1,0 +1,106 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { AssistantWorkspace } from "./AssistantWorkspace";
+import type { FollowupMessage, FollowupMessagesPage } from "./types";
+
+const mocks = vi.hoisted(() => ({ listAssistantFollowupMessages: vi.fn(), getAssistantFollowupMessage: vi.fn() }));
+
+vi.mock("./api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./api")>()),
+  listAssistantFollowupMessages: mocks.listAssistantFollowupMessages,
+  getAssistantFollowupMessage: mocks.getAssistantFollowupMessage,
+}));
+vi.mock("./ChatWorkspace", () => ({
+  ChatWorkspace: ({ followupMessages, onLoadOlderFollowups, onJumpToFollowup, externalError, targetMessage, replyReference }: {
+    followupMessages: FollowupMessage[];
+    onLoadOlderFollowups: () => void;
+    onJumpToFollowup: (notificationId: number) => void;
+    externalError: string;
+    targetMessage: string | null;
+    replyReference: { notificationId: number } | null;
+  }) => <div>
+    <output data-testid="followup-ids">{followupMessages.map((item) => item.id).join(",")}</output>
+    <output data-testid="target-message">{targetMessage}</output>
+    <output data-testid="reply-reference">{replyReference?.notificationId}</output>
+    <button onClick={() => onJumpToFollowup(7)}>查看历史跟进 7</button>
+    <button onClick={onLoadOlderFollowups}>更早</button>
+    {externalError && <p role="alert">{externalError}</p>}
+  </div>,
+}));
+vi.mock("./useDraft", () => ({ useDraft: () => ({ draft: "", setDraft: vi.fn(), storageFailed: false }) }));
+vi.mock("./useAssistantResults", () => ({ useAssistantResults: () => ({ results: {}, errors: {}, loading: false, refreshRun: vi.fn(), previewFor: vi.fn(), retryPreview: vi.fn() }) }));
+
+afterEach(() => { mocks.listAssistantFollowupMessages.mockReset(); mocks.getAssistantFollowupMessage.mockReset(); });
+
+function item(id: number): FollowupMessage {
+  return { id, kind: "followup", created_at: "2026-11-27T08:00:00Z", body: `跟进 ${id}`, task_refs: [{ id: "task-1", title: "验收事务" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
+}
+
+function page(items: FollowupMessage[], nextBefore: number | null): FollowupMessagesPage {
+  return { items, next_after_id: null, next_before_id: nextBefore };
+}
+
+it("同步超过两页的新增跟进，失败重试仍从已消费游标继续且不漏项", async () => {
+  let failFirstIncrement = true;
+  mocks.listAssistantFollowupMessages.mockImplementation(async ({ after_id, limit }: { after_id?: number; limit: number }) => {
+    if (after_id === undefined) return page(Array.from({ length: 50 }, (_, index) => item(index + 51)), 50);
+    if (after_id === 100 && failFirstIncrement) {
+      failFirstIncrement = false;
+      throw new Error("增量暂时失败");
+    }
+    const start = after_id + 1;
+    return page(Array.from({ length: Math.min(limit, 225 - start + 1) }, (_, index) => item(start + index)), null);
+  });
+  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
+  const props = {
+    workspace: workspace as never,
+    active: false,
+    theme: "light" as const,
+    onToggleTheme: vi.fn(),
+    onOpenNavigation: vi.fn(),
+    onFocusTask: vi.fn(),
+    onOperationsCommitted: vi.fn(),
+  };
+  const { rerender } = render(<AssistantWorkspace {...props} notificationRevision={0} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("100"));
+
+  rerender(<AssistantWorkspace {...props} notificationRevision={1} />);
+  await screen.findByRole("alert");
+  expect(mocks.listAssistantFollowupMessages.mock.calls.filter(([query]) => query.after_id !== undefined).map(([query]) => query.after_id)).toEqual([100]);
+
+  rerender(<AssistantWorkspace {...props} notificationRevision={2} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("225"));
+  expect(mocks.listAssistantFollowupMessages.mock.calls.filter(([query]) => query.after_id !== undefined).map(([query]) => query.after_id)).toEqual([100, 100, 150, 200]);
+  expect(screen.getByTestId("followup-ids").textContent?.split(",")).toHaveLength(175);
+  expect(screen.getByTestId("followup-ids").textContent?.split(",").map(Number)).toEqual(Array.from({ length: 175 }, (_, index) => index + 51));
+});
+
+it("深链接仅精确读取未加载跟进，且使用目标跟进作为回复引用", async () => {
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
+  mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));
+  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
+  const props = { workspace: workspace as never, active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const { rerender } = render(<AssistantWorkspace {...props} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
+  rerender(<AssistantWorkspace {...props} targetNotificationId={51} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("51"));
+  expect(mocks.getAssistantFollowupMessage).not.toHaveBeenCalled();
+  rerender(<AssistantWorkspace {...props} targetNotificationId={7} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("7"));
+  expect(mocks.getAssistantFollowupMessage).toHaveBeenCalledExactlyOnceWith(7);
+  expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
+});
+
+it("历史引用精确补载未见跟进供查看，不选择composer引用", async () => {
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
+  mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));
+  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
+  const props = { workspace: workspace as never, active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  render(<AssistantWorkspace {...props} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
+  fireEvent.click(screen.getByRole("button", { name: "查看历史跟进 7" }));
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("7"));
+  expect(mocks.getAssistantFollowupMessage).toHaveBeenCalledExactlyOnceWith(7);
+  expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
+  expect(screen.getByTestId("reply-reference").textContent).toBe("");
+});

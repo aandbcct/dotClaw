@@ -1,9 +1,13 @@
 """通知历史与浏览器投递 HTTP 路由。"""
 
 from fastapi import APIRouter, Path, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from .notification_schemas import (ClaimDeliveryRequest, NotificationChangesResponse, NotificationDeliveryResponse,
     NotificationListResponse, NotificationMemberResponse, NotificationResponse, ReportDeliveryRequest)
+from .notification_schemas import NotificationCapabilitiesResponse
+from ...personal_tasks.repository import NotificationNotFound, NotificationDeliveryConflict, InvalidReminderInput
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
 
@@ -22,6 +26,7 @@ def _response(notification) -> NotificationResponse:
             notification_id=delivery.notification_id, channel=delivery.channel,
             claim_id=delivery.claim_id, status=delivery.status, attempted_at=delivery.attempted_at,
             reported_at=delivery.reported_at, error=delivery.error,
+            attempt_count=delivery.attempt_count,
         ) for delivery in notification.deliveries],
     )
 
@@ -36,6 +41,11 @@ async def list_notifications(request: Request, unread_only: bool = False, before
 async def notification_changes(request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100)):
     page = await request.app.state.host.notification_service.changes(after_id=after_id, limit=limit)
     return NotificationChangesResponse(items=[_response(item) for item in page.items], next_after_id=page.next_after_id, has_more=page.has_more, unread_count=page.unread_count, watermark=page.watermark)
+
+
+@router.get("/capabilities", response_model=NotificationCapabilitiesResponse)
+async def notification_capabilities(request: Request):
+    return request.app.state.host.notification_service.capabilities()
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)
@@ -56,3 +66,16 @@ async def claim_delivery(request: Request, notification_id: int, body: ClaimDeli
 @router.post("/{notification_id}/deliveries/report")
 async def report_delivery(request: Request, notification_id: int, body: ReportDeliveryRequest):
     return await request.app.state.host.notification_service.report_delivery(notification_id, claim_id=body.claim_id, status=body.status, error=body.error)
+
+
+@router.post("/{notification_id}/retry-native")
+async def retry_native_notification(request: Request, notification_id: int = Path(ge=1)):
+    try:
+        delivery = await request.app.state.host.notification_service.retry_native(notification_id)
+        return jsonable_encoder(delivery)
+    except NotificationNotFound:
+        return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "通知不存在"}})
+    except NotificationDeliveryConflict:
+        return JSONResponse(status_code=409, content={"error": {"code": "delivery_conflict", "message": "通知当前状态不可重试"}})
+    except InvalidReminderInput:
+        return JSONResponse(status_code=409, content={"error": {"code": "delivery_conflict", "message": "原生通知重试当前不可用"}})

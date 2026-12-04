@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -27,6 +28,7 @@ from ._host_components import (
     _init_sync,
 )
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
+from ..runtime.adapters import RunRepositoryAdapter
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
 from ..eval.playback import PlaybackRunner
@@ -38,9 +40,14 @@ from ..personal_tasks.service import PersonalTaskService
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from ..personal_tasks.reminder_service import ReminderService
 from ..personal_tasks.notification_service import NotificationService
+from ..personal_tasks.followup_repository import SqliteFollowupRepository
+from ..personal_tasks.followup_service import FollowupService
+from ..personal_tasks.native_notification_dispatcher import NativeNotificationDispatcher
 from ..scheduler.reminder_scheduler import ReminderScheduler
 
 if TYPE_CHECKING:
+    from ..assistant.followup_coordinator import FollowupCoordinator
+    from ..assistant.followup_ports import NativeNotificationPort
     from dotclaw.channel.base import Channel
     from dotclaw.assistant.entry_service import AssistantEntryService
     from dotclaw.assistant.service import AssistantService
@@ -83,6 +90,10 @@ class ApplicationHost:
         self._personal_task_service: PersonalTaskService | None = None
         self._reminder_service: ReminderService | None = None
         self._notification_service: NotificationService | None = None
+        self._followup_service: FollowupService | None = None
+        self._followup_coordinator: FollowupCoordinator | None = None
+        self._native_dispatcher: NativeNotificationDispatcher | None = None
+        self._native_delivery: NativeNotificationPort | None = None
         self._reminder_scheduler: ReminderScheduler | None = None
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
@@ -155,8 +166,11 @@ class ApplicationHost:
         await task_repository.initialize()
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
         self._reminder_service = ReminderService(task_repository, timezone=task_timezone)
-        self._notification_service = NotificationService(task_repository)
-        self._reminder_scheduler = ReminderScheduler(self._reminder_service)
+        self._followup_service = FollowupService(SqliteFollowupRepository(task_path), timezone=task_timezone)
+        native_enabled = config.personal_tasks.native_notifications_enabled
+        followup_enabled = config.personal_tasks.followup_enabled
+        web_origin = config.personal_tasks.web_origin
+        self._notification_service = NotificationService(task_repository, native_enabled=native_enabled)
         assistant_repository = SqliteAssistantRepository(task_path)
         self._assistant_repository = assistant_repository
         assistant_service = AssistantService(
@@ -169,6 +183,7 @@ class ApplicationHost:
             assistant_repository,
             timezone=task_timezone,
             scheduler_enabled=config.scheduler.enabled,
+            notification_service=self._notification_service,
         )
 
         # ── 可降级组件 ──
@@ -261,6 +276,27 @@ class ApplicationHost:
         dataset_root = _storage_root(root, dataset_directory)
         self._eval_draft_service = EvalCaseDraftService(dataset_root)
         self._trace_service = TraceService(self._runtime_services.run_repository)
+
+        if followup_enabled:
+            from ..assistant.followup_coordinator import FollowupCoordinator
+            from ..assistant.followup_runner import RuntimeFollowupRunner
+
+            runner = RuntimeFollowupRunner(self._runtime_services.coordinator, self._session_manager, self._followup_service)
+            self._followup_coordinator = FollowupCoordinator(self._followup_service, runner)
+        if native_enabled:
+            from ..channel.windows_notifications import WindowsNotificationDelivery
+
+            try:
+                self._native_delivery = await asyncio.to_thread(WindowsNotificationDelivery, web_origin)
+            except ImportError as error:
+                raise RuntimeError("Windows 原生通知已启用，但可选依赖未安装；请安装项目 windows 依赖或关闭该配置") from error
+            self._native_dispatcher = NativeNotificationDispatcher(self._notification_service, self._native_delivery, web_origin)
+        self._reminder_scheduler = ReminderScheduler(
+            self._reminder_service,
+            followup_coordinator=self._followup_coordinator,
+            native_dispatcher=self._native_dispatcher,
+            followup_enabled=followup_enabled,
+        )
 
         if config.scheduler.enabled:
             await self._reminder_scheduler.start()
@@ -397,6 +433,19 @@ class ApplicationHost:
         return self._notification_service
 
     @property
+    def run_repository(self) -> RunRepositoryAdapter:
+        """返回读取已投影运行输入关联所需的只读仓储。"""
+        if self._runtime_services is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._runtime_services.run_repository
+
+    @property
+    def followup_service(self) -> FollowupService:
+        if self._followup_service is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._followup_service
+
+    @property
     def scheduler_enabled(self) -> bool:
         return self._config.scheduler.enabled
 
@@ -419,8 +468,13 @@ class ApplicationHost:
         → 释放其他可关闭资源。幂等：可重复调用，亦可在半初始化失败后回收部分资源。
         Agent 不参与资源关闭。
         """
+        shutdown_error: Exception | None = None
         if self._reminder_scheduler is not None:
-            await self._reminder_scheduler.stop()
+            try:
+                await self._reminder_scheduler.stop()
+            except Exception as error:
+                shutdown_error = error
+                logger.exception("后台调度关闭失败，继续关闭其余资源")
             self._reminder_scheduler = None
         # 运行控制先于共享能力关闭；未知资源保持未终态，不因宿主关闭伪造停止成功。
         if self._runtime_services is not None:
@@ -428,6 +482,14 @@ class ApplicationHost:
                 await self._runtime_services.coordinator.shutdown(5.0)
             except Exception as error:
                 logger.error("运行关闭未完成: %s", error)
+        if self._native_delivery is not None:
+            try:
+                await asyncio.to_thread(self._native_delivery.close)
+            except Exception as error:
+                shutdown_error = shutdown_error or error
+                logger.exception("Windows 原生通知适配器关闭失败")
+            finally:
+                self._native_delivery = None
         # 1) 关闭 MCP Provider（首次发现已在启动时完成；MCP 为可降级依赖）
         if self._mcp_provider is not None:
             try:
@@ -451,3 +513,5 @@ class ApplicationHost:
             self._http_client = None
         # 4) 其他可关闭资源（当前无进程级资源需显式释放）
         logger.info("ApplicationHost 已关闭")
+        if shutdown_error is not None:
+            raise RuntimeError("ApplicationHost 资源关闭未完整成功") from shutdown_error

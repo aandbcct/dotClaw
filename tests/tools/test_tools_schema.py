@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from datetime import datetime, timezone
 from typing import Optional
 
 import pytest
@@ -31,6 +32,8 @@ from dotclaw.assistant.schemas import (
     TaskCreateInput,
     TaskStatusInput,
     TaskUpdateInput,
+    FollowupSetToolInput,
+    FollowupFeedbackToolInput,
 )
 
 
@@ -57,6 +60,13 @@ class EnumArgs(BaseModel):
 class BusinessTitleArgs(BaseModel):
     title: str = Field(description="业务标题")
     metadata: dict[str, str] = Field(default={"title": "映射数据"})
+
+
+class StrictJsonArgs(BaseModel):
+    model_config = {"strict": True}
+    color: Color
+    at: datetime
+    ids: list[str]
 
 
 # 调用计数，用于验证校验失败时工具函数不会被执行。
@@ -255,3 +265,110 @@ def test_validation_error_message_does_not_leak_values() -> None:
     with pytest.raises(ToolValidationError) as exc:
         validate_args(SampleArgs, {"name": 123})
     assert "123" not in str(exc.value)
+
+
+def test_validate_args_accepts_json_values_for_strict_models_and_native_datetime() -> None:
+    """严格领域模型接受合法 JSON 枚举/时间/数组，同时保留 Python 原生时间输入。"""
+    validated = validate_args(
+        StrictJsonArgs,
+        {"color": "red", "at": "2026-11-27T01:00:00Z", "ids": ["a", "b"]},
+    )
+    assert validated.color is Color.RED
+    assert validated.at == datetime(2026, 11, 27, 1, tzinfo=timezone.utc)
+    assert validated.ids == ["a", "b"]
+
+    native = datetime(2026, 11, 27, 1, tzinfo=timezone.utc)
+    assert validate_args(
+        StrictJsonArgs, {"color": Color.RED, "at": native, "ids": []}
+    ).at == native
+
+
+@pytest.mark.asyncio
+async def test_tool_executor_accepts_assistant_followup_json_arguments() -> None:
+    """执行器应把跟进工具的 JSON 枚举、时间和数组交给严格模型解析。"""
+    from dotclaw.tools.executor import ToolExecutor
+    from dotclaw.tools.registry import ToolRegistry
+
+    @tool(name="demo.followup", args_model=FollowupSetToolInput, description="跟进参数回归")
+    async def accept_followup(args: FollowupSetToolInput) -> str:
+        checkpoint = args.first_checkpoint
+        return f"{checkpoint.kind.value}:{checkpoint.at.isoformat()}:{len(args.remove_checkpoint_ids)}"
+
+    registry = ToolRegistry()
+    registry.register(FunctionToolHandler(accept_followup, get_tool_meta(accept_followup)))
+    result = await ToolExecutor(registry).execute_approved(
+        "demo.followup",
+        {
+            "task_id": "task-1",
+            "expected_task_version": 1,
+            "expected_followup_version": None,
+            "agreement": "完成后确认",
+            "update_fields": ["first_checkpoint", "remove_checkpoint_ids"],
+            "first_checkpoint": {
+                "kind": "user_time",
+                "at": "2026-11-27T10:00:00+08:00",
+                "purpose": "检查进展",
+                "explicit_time": True,
+            },
+            "remove_checkpoint_ids": ["old-1", "old-2"],
+            "source_quote": "原文",
+        },
+        ToolExecutionContext(),
+    )
+    assert not result.is_error
+    assert result.output == "user_time:2026-11-27T10:00:00+08:00:2"
+
+
+@pytest.mark.asyncio
+async def test_tool_executor_preserves_omitted_and_explicit_null_feedback_fields() -> None:
+    """反馈工具保留 JSON 字段是否出现的差异，并暴露清除语义说明。"""
+    from dotclaw.tools.executor import ToolExecutor
+    from dotclaw.tools.registry import ToolRegistry
+
+    @tool(name="demo.feedback", args_model=FollowupFeedbackToolInput, description="反馈字段")
+    async def capture_feedback(args: FollowupFeedbackToolInput) -> str:
+        return ",".join(sorted(args.model_fields_set))
+
+    registry = ToolRegistry()
+    registry.register(FunctionToolHandler(capture_feedback, get_tool_meta(capture_feedback)))
+    executor = ToolExecutor(registry)
+    base = {
+        "task_id": "task-1",
+        "expected_task_version": 1,
+        "expected_followup_version": 1,
+        "report": "updated",
+        "source_quote": "新增进展",
+        "update_fields": [],
+    }
+    omitted = await executor.execute_approved("demo.feedback", base, ToolExecutionContext())
+    next_contact = await executor.execute_approved(
+        "demo.feedback",
+        {
+            **base,
+            "update_fields": ["next_contact"],
+            "next_contact": {"at": "2030-01-03T14:00:00+08:00", "purpose": "询问考试成绩"},
+        },
+        ToolExecutionContext(),
+    )
+    cleared = await executor.execute_approved(
+        "demo.feedback",
+        {
+            **base,
+            "update_fields": ["deadline", "scheduled_time", "blocker", "contact_after"],
+            "deadline": None,
+            "scheduled_time": None,
+            "blocker": None,
+            "contact_after": None,
+        },
+        ToolExecutionContext(),
+    )
+
+    assert not omitted.is_error and "deadline" not in omitted.output
+    assert not next_contact.is_error and "next_contact" in next_contact.output
+    assert not cleared.is_error and "deadline" in cleared.output
+    assert "scheduled_time" in cleared.output and "blocker" in cleared.output
+    schema = to_json_schema(FollowupFeedbackToolInput)
+    assert "用户明确要求清除" in schema["properties"]["deadline"]["description"]
+    assert "not_done 仅用于用户确认" in schema["properties"]["report"]["description"]
+    assert "next_contact" in schema["properties"]["update_fields"]["items"]["enum"]
+    assert "最早联系时间下限" in schema["properties"]["update_fields"]["description"]

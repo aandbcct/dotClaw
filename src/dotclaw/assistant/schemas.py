@@ -2,11 +2,14 @@
 
 from typing import Annotated, Literal
 from datetime import date, datetime
+from enum import StrEnum
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.models import TaskDeadline
 from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
 
 
@@ -55,12 +58,20 @@ class TaskGetInput(StrictInput):
     task_id: str
 
 
+class TaskCreateFollowupInput(StrictInput):
+    agreement: str
+    first_checkpoint: FollowupCheckpointInput | None = None
+    min_contact_interval_minutes: int | None = Field(default=None, ge=1)
+    source_quote: str
+
+
 class TaskCreateInput(StrictInput):
     title: str
     description: str = ""
     deadline: date | datetime | None = None
     reminders: list[ReminderRule] = Field(default_factory=list)
     planning: TaskPlanningInput | None = None
+    followup: TaskCreateFollowupInput | None = None
     request_id: str | None = Field(default=None, description="关联已有请求时必须与 expected_request_version 同时提供。")
     expected_request_version: int | None = Field(default=None, ge=1, description="关联已有请求时必须与 request_id 同时提供；取自 requests.get 返回的 data.request.version。")
 
@@ -74,6 +85,94 @@ class TaskCreateInput(StrictInput):
         if (self.request_id is None) != (self.expected_request_version is None):
             raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
         return self
+
+
+class FollowupSetToolInput(FollowupSetInput):
+    update_fields: list[Literal["first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"]] = Field(description="列出本次确实要修改的可选字段；空列表表示保留所有可选设置。清除设置时也必须列出字段并显式传 null 或空数组。")
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def masked_fields_are_present(self):
+        if len(self.update_fields) != len(set(self.update_fields)):
+            raise PydanticCustomError("duplicate_update_field", "update_fields 不能重复")
+        if any(field not in self.model_fields_set for field in self.update_fields):
+            raise PydanticCustomError("missing_masked_field", "update_fields 中的每个字段都必须显式提供")
+        return self
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupFeedbackToolInput(FollowupFeedbackInput):
+    update_fields: list[Literal["summary", "blocker", "scheduled_time", "deadline", "contact_after", "next_contact"]] = Field(description="列出本次确实要修改的可选事实；空列表表示保留所有可选事实。清除时须列出字段并显式传 null。next_contact 是明确的下一次联系时间和目的，不是最早联系时间下限。")
+    report: FollowupReportKind = Field(description="not_done 仅用于用户确认事务尚未完成；新增进展或阻碍通常使用 updated。")
+    next_contact: FollowupNextContact | None = Field(default=None, description="用户明确约定的下一次联系时刻与目的；仅在 update_fields 列入 next_contact 时修改，null 表示明确撤销约定。")
+    summary: str | None = Field(default=None, description="摘要不可通过 null 清除；不修改时不要将 summary 列入 update_fields，修改时提供非空摘要。")
+    blocker: str | None = Field(default=None, description="未修改时省略；只有用户明确要求清除阻碍时才传 null。")
+    contact_after: datetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
+    scheduled_time: TaskDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
+    deadline: TaskDeadline | None = Field(default=None, description="未修改截止时间时省略；只有用户明确要求清除时才传 null。")
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def masked_fields_are_present(self):
+        if len(self.update_fields) != len(set(self.update_fields)):
+            raise PydanticCustomError("duplicate_update_field", "update_fields 不能重复")
+        if any(field not in self.model_fields_set for field in self.update_fields):
+            raise PydanticCustomError("missing_masked_field", "update_fields 中的每个字段都必须显式提供")
+        return self
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupStopToolInput(FollowupStopInput):
+    request_id: str | None = None
+    expected_request_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def request_reference_is_paired(self):
+        if (self.request_id is None) != (self.expected_request_version is None):
+            raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
+        return self
+
+
+class FollowupGetInput(StrictInput):
+    task_id: str
+
+
+class FollowupPreferencesGetInput(StrictInput):
+    pass
+
+
+class FollowupPreferencesUpdateInput(StrictInput):
+    window_start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    window_end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    expected_version: int = Field(ge=1)
+
+
+class FollowupWebOperation(StrEnum):
+    """AssistantService 网页写操作的受限操作类型。"""
+
+    SET = "set"
+    FEEDBACK = "feedback"
+    STOP = "stop"
+    RETRY = "retry"
+    PREFERENCES_UPDATE = "preferences_update"
+
+
+class FollowupRetryInput(StrictInput):
+    task_id: str
+    expected_task_version: int = Field(ge=1)
+    expected_followup_version: int = Field(ge=1)
 
 
 class TaskPatch(StrictInput):
@@ -190,7 +289,7 @@ class RequestSourceInput(StrictInput):
 class RequestSaveInput(StrictInput):
     id: str | None = Field(default=None, description="更新已有请求时必须与 expected_version 同时提供。")
     expected_version: int | None = Field(default=None, ge=1, description="更新已有请求时必须与 id 同时提供；取自 requests.get 返回的 data.request.version。")
-    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch"]
+    kind: Literal["create_task", "update_task", "change_status", "reminder", "batch", "followup"]
     summary: str = Field(max_length=200)
     payload: AssistantRequestPayload
     source_refs: list[RequestSourceInput] = Field(max_length=20)

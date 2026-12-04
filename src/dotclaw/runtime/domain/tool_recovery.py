@@ -24,6 +24,7 @@ from .facts import (
     RunErrorCode,
     RunMessage,
     RunMessageKind,
+    RunOrigin,
     RunStatistics,
     ToolCall,
     require_json_map,
@@ -712,4 +713,5 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         tuple(candidates), success,
         RunStatistics(*(_optional_integer(raw_statistics.get(name), name, 0) for name in ("duration_ms", "llm_call_count", "tool_call_count", "tokens_in", "tokens_out"))),
         _optional_error(raw_error), _optional_string(data.get("delegation_task_id"), "delegation_task_id"),
+        RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"]),
     )

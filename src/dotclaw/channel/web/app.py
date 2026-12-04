@@ -72,7 +72,8 @@ from .sse import SSEOutputAdapter, encode_sse_event
 from .personal_task_routes import router as personal_task_router
 from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
-from .assistant_routes import router as assistant_router
+from .assistant_routes import assistant_session_detail, router as assistant_router
+from .followup_routes import router as followup_router
 
 logger = logging.getLogger("dotclaw.channel.web")
 
@@ -108,6 +109,7 @@ def create_app(
 
     app = FastAPI(title="dotClaw GUI", version="0.1.0", lifespan=lifespan)
     app.include_router(assistant_router)
+    app.include_router(followup_router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
@@ -376,9 +378,12 @@ def create_app(
         request: Request,
     ) -> SessionDetailResponse | JSONResponse:
         """返回会话摘要和已成功投影的完整问答历史。"""
-        session = await _host(request).session_manager.load(session_id)
+        host = _host(request)
+        session = await host.session_manager.load(session_id)
         if session is None:
             return _session_not_found()
+        if session_id == ASSISTANT_SESSION_ID:
+            return await assistant_session_detail(host, session)
         return _session_detail(session)
 
     @app.post(
@@ -401,12 +406,31 @@ def create_app(
             except (PersonalTaskStorageError, AssistantSessionInvalidError, AssistantSessionMissingError, OSError, ValueError) as error:
                 logger.error("助理提交前状态同步失败: %s", error)
                 return _error_response(500, WebErrorCode.INTERNAL_ERROR, "助理会话暂时无法提交")
+        elif payload.reply_to_notification_id is not None:
+            return _error_response(422, WebErrorCode.INVALID_REQUEST, "通知引用仅适用于固定助理会话")
+
+        if payload.reply_to_notification_id is not None:
+            try:
+                await host.notification_service.get_followup_message(payload.reply_to_notification_id)
+            except NotificationNotFound:
+                return _error_response(404, WebErrorCode.NOTIFICATION_NOT_FOUND, "跟进通知不存在或已删除")
+
+        async def bind_input_link(input_message_id: str, notification_id: int) -> None:
+            await host.notification_service.bind_input_link(
+                input_message_id,
+                ASSISTANT_SESSION_ID,
+                notification_id,
+            )
 
         return _run_stream(
             request,
             session_id,
             lambda adapter: host.session_interaction.submit(
-                session_id, payload.content, adapter,
+                session_id,
+                payload.content,
+                adapter,
+                reply_to_notification_id=payload.reply_to_notification_id,
+                input_link_binder=bind_input_link if payload.reply_to_notification_id is not None else None,
             ),
         )
 

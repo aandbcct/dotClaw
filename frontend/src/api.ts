@@ -11,6 +11,9 @@ import type {
   PersonalTask, PersonalTaskDetail, PersonalTaskInput, PersonalTaskList, PersonalTaskQuery, PersonalTaskStatus,
   Reminder, ReminderRule, ReminderList, NotificationItem, NotificationList, NotificationChanges, NotificationDelivery,
   AssistantRunResults, AssistantProposalPreview,
+  NotificationCapabilities, FollowupDetailResponse, FollowupContactPreferences, FollowupMessage, FollowupMessagesPage,
+  FollowupSetRequest, FollowupFeedbackRequest, FollowupStopRequest, FollowupRetryRequest, FollowupPreferencesRequest,
+  AssistantOperationResult,
 } from "./types";
 
 const API_ROOT = "/api/v1";
@@ -32,9 +35,25 @@ export function changeTaskReminderStatus(taskId: string, id: string, action: "pa
 export function listNotifications(options: { unread_only?: boolean; before_id?: number; limit?: number } = {}, signal?: AbortSignal): Promise<NotificationList> { return requestJson(`${API_ROOT}/notifications?${new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]))}`, { signal }); }
 export function getNotificationChanges(afterId: number, signal?: AbortSignal): Promise<NotificationChanges> { return requestJson(`${API_ROOT}/notifications/changes?${new URLSearchParams({ after_id: String(afterId) })}`, { signal }); }
 export function getNotification(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}`); }
+export function getNotificationCapabilities(): Promise<NotificationCapabilities> { return requestJson(`${API_ROOT}/notifications/capabilities`); }
+export function retryNativeNotification(id: number): Promise<NotificationDelivery> { return requestJson(`${API_ROOT}/notifications/${id}/retry-native`, { method: "POST" }); }
 export function markNotificationRead(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}/read`, { method: "POST" }); }
 export function claimNotificationDelivery(id: number): Promise<NotificationDelivery | null> { return requestJson(`${API_ROOT}/notifications/${id}/deliveries/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel: "browser" }) }); }
 export function reportNotificationDelivery(id: number, claimId: string, status: "accepted" | "failed", error: string | null): Promise<NotificationDelivery> { return requestJson(`${API_ROOT}/notifications/${id}/deliveries/report`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claim_id: claimId, status, error }) }); }
+
+export function getTaskFollowup(taskId: string): Promise<FollowupDetailResponse> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/followup`); }
+export function setTaskFollowup(taskId: string, input: FollowupSetRequest): Promise<AssistantOperationResult> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/followup`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }); }
+export function recordTaskFollowupFeedback(taskId: string, input: FollowupFeedbackRequest): Promise<AssistantOperationResult> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/followup/feedback`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }); }
+export function stopTaskFollowup(taskId: string, input: FollowupStopRequest): Promise<AssistantOperationResult> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/followup/stop`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }); }
+export function retryTaskFollowup(taskId: string, input: FollowupRetryRequest): Promise<AssistantOperationResult> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/followup/retry`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }); }
+export function getAssistantContactPreferences(): Promise<{ preferences: FollowupContactPreferences }> { return requestJson(`${API_ROOT}/assistant/contact-preferences`); }
+export function updateAssistantContactPreferences(input: FollowupPreferencesRequest): Promise<AssistantOperationResult> { return requestJson(`${API_ROOT}/assistant/contact-preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }); }
+export function listAssistantFollowupMessages(options: { after_id?: number; before_id?: number; limit?: number } = {}, signal?: AbortSignal): Promise<FollowupMessagesPage> {
+  const params = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]));
+  const query = params.toString();
+  return requestJson(`${API_ROOT}/assistant/followup-messages${query ? `?${query}` : ""}`, { signal });
+}
+export function getAssistantFollowupMessage(id: number): Promise<FollowupMessage> { return requestJson(`${API_ROOT}/assistant/followup-messages/${id}`); }
 
 export class ApiError extends Error {
   readonly code: string;
@@ -229,11 +248,12 @@ export async function submitMessage(
   content: string,
   onEvent: (event: StreamEvent) => void,
   signal: AbortSignal,
+  replyToNotificationId?: number,
 ): Promise<void> {
   await streamRequest(`${API_ROOT}/sessions/${sessionId}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, ...(replyToNotificationId === undefined ? {} : { reply_to_notification_id: replyToNotificationId }) }),
   }, onEvent, signal);
 }
 

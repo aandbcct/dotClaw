@@ -28,10 +28,49 @@ class MessageRole(StrEnum):
     TOOL = "tool"
 
 
+class RunOriginKind(StrEnum):
+    """运行来源类别。"""
+
+    USER = "user"
+    ASSISTANT_FOLLOWUP = "assistant_followup"
+
+
+@dataclass(frozen=True)
+class RunOrigin:
+    """受信的运行来源值对象。"""
+
+    kind: RunOriginKind = RunOriginKind.USER
+    reference_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, RunOriginKind):
+            raise ValueError("运行来源 kind 无效")
+        if self.reference_id is not None and not isinstance(self.reference_id, str):
+            raise ValueError("运行来源 reference_id 必须为字符串或 null")
+        if self.kind is RunOriginKind.USER and self.reference_id is not None:
+            raise ValueError("user origin 不允许 reference_id")
+        if self.kind is RunOriginKind.ASSISTANT_FOLLOWUP and (not self.reference_id or not self.reference_id.strip()):
+            raise ValueError("assistant_followup origin 必须包含 reference_id")
+
+    def to_dict(self) -> JSONMap:
+        return {"kind": self.kind.value, "reference_id": self.reference_id}
+
+    @classmethod
+    def from_value(cls, value: JSONValue) -> RunOrigin:
+        if not isinstance(value, dict) or set(value) != {"kind", "reference_id"}:
+            raise ValueError("运行来源结构无效")
+        kind = RunOriginKind(value["kind"])
+        reference_id = value["reference_id"]
+        if reference_id is not None and not isinstance(reference_id, str):
+            raise ValueError("运行来源 reference_id 必须为字符串或 null")
+        return cls(kind, reference_id)
+
+
 class RunMessageKind(StrEnum):
     """运行消息在执行证据中的用途。"""
 
     USER_INPUT = "user_input"
+    SYSTEM_INPUT = "system_input"
     # 仅用于读取阶段 A 之前的历史 messages.json；新写入路径改由 LLM_STARTED 事件审计调用。
     LLM_REQUEST = "llm_request"
     LLM_RESPONSE = "llm_response"
@@ -256,6 +295,7 @@ class AgentRun:
     statistics: RunStatistics = field(default_factory=RunStatistics)
     error: RunError | None = None
     delegation_task_id: str | None = None
+    origin: RunOrigin = field(default_factory=RunOrigin)
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
@@ -266,6 +306,7 @@ class AgentRun:
             "parent_run_id": self.parent_run_id,
             "root_run_id": self.root_run_id,
             "delegation_task_id": self.delegation_task_id,
+            "origin": self.origin.to_dict(),
             "state": self.state.to_dict(),
             "started_at": self.started_at,
             "ended_at": self.ended_at,

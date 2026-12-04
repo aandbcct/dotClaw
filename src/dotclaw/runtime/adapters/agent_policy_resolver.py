@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 from ...agent.identity import AgentIdentity
+from ...assistant.followup_prompt import followup_system_prompt
 from ...config.settings import Config
 from ...config.settings import RouterConfig
 from ...orchestration.registry import AgentRegistry
@@ -13,7 +15,7 @@ from ...tools.base import ToolDefinition as LegacyToolDefinition
 from ...tools.executor import ToolExecutor
 from ..application.dto import RunRequest, ToolDefinition
 from ..application.ports import RunPolicyPort
-from ..domain.facts import AgentPolicySnapshot
+from ..domain.facts import AgentPolicySnapshot, RunOriginKind
 
 
 class AgentPolicyResolver(RunPolicyPort):
@@ -39,7 +41,7 @@ class AgentPolicyResolver(RunPolicyPort):
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         """冻结身份、模型、工具定义、提示词和上下文预算。"""
         identity: AgentIdentity = self._resolve_identity(request.agent_id)
-        tools: tuple[ToolDefinition, ...] = tuple(
+        tools: tuple[ToolDefinition, ...] = () if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else tuple(
             ToolDefinition(definition.name, definition.description, definition.parameters)
             for definition in self._allowed_definitions(identity)
         )
@@ -52,12 +54,16 @@ class AgentPolicyResolver(RunPolicyPort):
             model_name, self._router_config
         )
         system_prompt = identity.resolve_system_prompt() or self._config.agent.system_prompt
-        system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
+        if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
+            snapshot = json.loads(request.user_message.content)
+            system_prompt = followup_system_prompt(snapshot.get("schema_version", 1))
+        else:
+            system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
         return AgentPolicySnapshot(
             agent_id=identity.agent_id,
             identity_version=identity_version,
             model_id=model_name,
-            max_iterations=identity.max_loop_steps,
+            max_iterations=1 if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else identity.max_loop_steps,
             policy_data={
                 "system_prompt": system_prompt,
                 "tool_correction": {"version": 1, "repeat_failure_limit": identity.tool_repeat_failure_limit},
@@ -68,6 +74,11 @@ class AgentPolicyResolver(RunPolicyPort):
                 "tokenizer_encoding": tokenizer_encoding,
                 "context_compaction_model": compaction_model,
                 "context_compaction_tokenizer_encoding": compaction_tokenizer,
+                **(
+                    {"allow_model_fallback": False}
+                    if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP
+                    else {}
+                ),
             },
         )
 

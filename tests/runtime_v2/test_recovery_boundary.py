@@ -215,10 +215,13 @@ async def test_execute_tools_recovery_blocks_unknown_effect_without_replaying(tm
     assert result.run_id == tool.run_id
     assert output.accepted == []
 
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None and result.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
+    assert result.state.outcome() is RunOutcome.COMPLETED
+    assert result.error is None
+    ledger = await RunRepositoryAdapter(tmp_path).load_tool_ledger("session-rb2", tool.run_id)
+    assert ledger is not None and ledger.calls[0].state.value == "uncertain"
+    assert ledger.calls[0].result is not None and ledger.calls[0].result.effect_certainty.value == "unknown"
     assert resume_tool.calls == 0
-    assert resume_llm.calls == 0
+    assert resume_llm.calls == 1
 
 
 async def test_tool_batch_completed_checkpoint_persisted_before_llm_side_effect(tmp_path: Path) -> None:

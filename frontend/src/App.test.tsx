@@ -6,7 +6,7 @@ import type { SessionSummary } from "./types";
 
 const session: SessionSummary = { id: "session-1", title: "本地测试会话", agent_id: "default", model: "chat-model", created_at: "2026-09-01T09:00:00Z", updated_at: "2026-09-01T10:00:00Z" };
 const options = { agents: [{ id: "default", name: "默认助手", description: "通用任务" }, { id: "writer", name: "写作助手", description: "内容写作" }], models: ["chat-model", "fast-model"], default_model: "chat-model", default_agent_id: "default" };
-afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); window.history.replaceState({}, "", "/"); });
 function json(payload: unknown, status = 200): Response { return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } }); }
 function event(name: string, data: Record<string, unknown>): string { return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`; }
 function stream(blocks: string[]): Response { return new Response(blocks.join(""), { headers: { "Content-Type": "text/event-stream" } }); }
@@ -15,6 +15,9 @@ function setup(handler?: (url: string, init?: RequestInit) => Response | Promise
     const url = String(input);
     const result = handler?.(url, init);
     if (result) return await result;
+    if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
+    if (url.includes("/assistant/followup-messages")) return json({ items: [], next_after_id: null, next_before_id: null });
+    if (url.endsWith("/assistant/session")) return json({ ...session, id: "personal-assistant", messages: [] });
     if (url.endsWith("/options")) return json(options);
     if (url.includes("/activity")) return json(null);
     if (url.endsWith("/sessions")) return json(sessions);
@@ -214,4 +217,37 @@ it("批量审批预览匹配后仍提交服务端原 approval_id", async () => {
   expect(screen.queryByRole("complementary", { name: "事务结果" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "批准并继续" }));
   await waitFor(() => expect(mock.mock.calls.some(([url, init]) => String(url).endsWith("/approvals/approval-original") && init?.method === "POST")).toBe(true));
+});
+
+it.each(["accepted", "rejected"])("深链接定位跟进并在 %s 后按回执保留或清除回复引用", async (outcome) => {
+  const followup = { id: 42, kind: "followup", created_at: "2026-11-27T08:00:00Z", body: "请告知准备进度", task_refs: [{ id: "task-42", title: "准备验收" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
+  const assistant = { ...session, id: "personal-assistant", title: "个人助理", messages: [] };
+  let requestBody: Record<string, unknown> | null = null;
+  const mock = setup((url, init) => {
+    if (url.endsWith("/assistant/session") && init?.method === "POST") return json(assistant);
+    if (url.endsWith("/personal-assistant")) return json(assistant);
+    if (url.endsWith("/assistant/followup-messages/42")) return json(followup);
+    if (url.includes("/assistant/followup-messages?")) return json({ items: [followup], next_after_id: null, next_before_id: null });
+    if (url.endsWith("/sessions/personal-assistant/messages") && init?.method === "POST") {
+      requestBody = JSON.parse(String(init.body));
+      return outcome === "accepted"
+        ? stream([event("run.accepted", { session_id: "personal-assistant", run_id: "reply-run" }), event("run.cancelled", { run_id: "reply-run" })])
+        : json({ error: { code: "rejected", message: "发送被拒绝", retryable: false } }, 409);
+    }
+  });
+  window.history.replaceState({}, "", "/?workspace=assistant&notification=42");
+  const user = userEvent.setup(); render(<App />);
+  expect(await screen.findByText("请告知准备进度")).toBeTruthy();
+  expect(window.location.search).toBe("");
+  expect(await screen.findByText("回复跟进：准备验收")).toBeTruthy();
+  const input = await screen.findByRole("textbox", { name: "输入助理消息" });
+  await user.type(input, "已开始准备");
+  await user.click(screen.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(requestBody).toMatchObject({ content: "已开始准备", reply_to_notification_id: 42 }));
+  if (outcome === "accepted") {
+    await waitFor(() => expect(screen.queryByText("回复跟进：准备验收")).toBeNull());
+  } else {
+    expect(await screen.findByText("回复跟进：准备验收")).toBeTruthy();
+    expect((input as HTMLTextAreaElement).value).toBe("已开始准备");
+  }
 });

@@ -65,6 +65,8 @@ class LLMProxyAdapter(LLMPort):
             proxy_options["timeout_seconds"] = timeout_seconds
         if retry_count is not None:
             proxy_options["retry_count"] = retry_count
+        if execution.policy.policy_data.get("allow_model_fallback") is False:
+            proxy_options["allow_fallback"] = False
         response: AsyncIterator[ChatChunk] = self._proxy.chat(
             messages=messages,
             tools=tools or None,

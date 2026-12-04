@@ -16,6 +16,8 @@ function setup(operation: (url: string, init?: RequestInit) => Response | Promis
   const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const custom = operation(url, init); if (custom) return custom;
+    if (url.includes("/assistant/followup-messages")) return json({ items: [], next_after_id: null, next_before_id: null });
+    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
     if (url.endsWith("/sessions")) return json([a, b]);
     if (url.includes("/activity")) return json(null);
     return json({ ...(url.endsWith("/b") ? b : a), messages: [] });

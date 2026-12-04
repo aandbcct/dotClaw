@@ -12,7 +12,7 @@ from __future__ import annotations
 from ..runtime.domain.cancellation import CancellationReceipt, CancellationDisposition, CancellationOrigin
 
 from pathlib import Path
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from ..agent.identity import AgentIdentity
 from ..orchestration.registry import AgentRegistry
@@ -194,7 +194,15 @@ class SessionInteractionService:
 
     # ── 提交与控制 ──
 
-    async def submit(self, session: Session | str, user_message: str, output_port: LLMOutputPort | None = None) -> RunResult:
+    async def submit(
+        self,
+        session: Session | str,
+        user_message: str,
+        output_port: LLMOutputPort | None = None,
+        *,
+        reply_to_notification_id: int | None = None,
+        input_link_binder: Callable[[str, int], Awaitable[None]] | None = None,
+    ) -> RunResult:
         """提交一次普通消息，按 Session 路由到对应 Identity 并冻结 RunRequest。
 
         ``output_port`` 为本提交的运行级输出端口，透传至 Runtime 执行参数。
@@ -208,12 +216,22 @@ class SessionInteractionService:
             if latest_session is None:
                 raise UnknownIdentityError(f"Session 不存在: {session_id}")
             identity: AgentIdentity = self._require_identity(latest_session)
+            if reply_to_notification_id is not None and (
+                latest_session.id != ASSISTANT_SESSION_ID
+                or identity.agent_id != ASSISTANT_AGENT_ID
+            ):
+                raise ValueError("通知引用仅适用于固定助理会话")
             if not latest_session.model:
                 if not self._preferred_model:
                     raise ValueError("Session 缺少模型绑定，且未配置 chat 用途的首选模型")
                 latest_session.model = self._preferred_model
                 await self._session_manager.save(latest_session)
-            return create_run_request(latest_session, identity.agent_id, user_message)
+            request = create_run_request(latest_session, identity.agent_id, user_message)
+            if reply_to_notification_id is not None:
+                if input_link_binder is None:
+                    raise ValueError("通知引用缺少受信输入绑定器")
+                await input_link_binder(request.user_message.message_id, reply_to_notification_id)
+            return request
 
         return await self._coordinator.submit_prepared(session_id, _make_request, output_port)
 

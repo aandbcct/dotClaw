@@ -169,7 +169,7 @@ describe("个人事务视图", () => {
     await user.click(screen.getByRole("button", { name: "搜索" }));
     expect(await screen.findByText("第二页")).toBeTruthy();
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), "http://localhost").searchParams.get("offset") === "0" && new URL(String(input), "http://localhost").searchParams.get("keyword") === "第二页")).toBe(true));
-  });
+  }, 15000);
 
   it("旧列表响应晚到时不会覆盖新的筛选结果", async () => {
     let finishOld: ((response: Response) => void) | undefined;

@@ -40,6 +40,7 @@ from ..domain.facts import (
     RunErrorCode,
     RunMessage,
     RunMessageKind,
+    RunOrigin,
     RunStatistics,
     ToolCall,
     get_integer,
@@ -724,7 +725,9 @@ class RunRepositoryAdapter:
             intent.success_intent,
         )
         await self._inject_success_commit_fault(SuccessCommitFaultPoint.BEFORE_SESSION_PROJECTION)
-        if self._conversation_projector is not None:
+        if intent.run.origin.kind.value == "assistant_followup":
+            pass
+        elif self._conversation_projector is not None:
             await self._conversation_projector.project_success(
                 intent.run,
                 user_message,
@@ -962,8 +965,10 @@ class RunRepositoryAdapter:
         )
         if input_message is None:
             raise ValueError("成功运行必须引用已保存的用户输入消息")
-        if input_message.kind is not RunMessageKind.USER_INPUT or input_message.role is not MessageRole.USER:
-            raise ValueError("运行输入消息必须是 user_input 类型的用户消息")
+        expected_kind = RunMessageKind.SYSTEM_INPUT if run.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
+        expected_role = MessageRole.SYSTEM if expected_kind is RunMessageKind.SYSTEM_INPUT else MessageRole.USER
+        if input_message.kind is not expected_kind or input_message.role is not expected_role:
+            raise ValueError("运行输入消息类型与来源不一致")
         stored_final_message: RunMessage | None = next(
             (message for message in messages if message.message_id == final_message.message_id),
             None,
@@ -1134,6 +1139,7 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
             tokens_out=get_integer(statistics_data, "tokens_out"),
         ),
         error=error,
+        origin=RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"]),
     )
 
 

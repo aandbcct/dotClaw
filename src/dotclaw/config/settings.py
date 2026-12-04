@@ -352,6 +352,9 @@ class SessionConfig:
 class PersonalTaskConfig:
     database_path: str = "./data/personal-assistant.sqlite3"
     timezone: str = "Asia/Shanghai"
+    followup_enabled: bool = True
+    native_notifications_enabled: bool = False
+    web_origin: str = "http://127.0.0.1:8765"
 
 
 @dataclass
@@ -817,7 +820,14 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
     timezone = personal_raw.get("timezone", "Asia/Shanghai")
     if not isinstance(database_path, str) or not database_path.strip() or not isinstance(timezone, str) or not timezone.strip():
         raise ValueError("personal_tasks.database_path 和 timezone 必须是非空字符串")
-    personal_tasks = PersonalTaskConfig(database_path, timezone)
+    followup_enabled = personal_raw.get("followup_enabled", True)
+    native_notifications_enabled = personal_raw.get("native_notifications_enabled", False)
+    web_origin = personal_raw.get("web_origin", "http://127.0.0.1:8765")
+    if type(followup_enabled) is not bool or type(native_notifications_enabled) is not bool:
+        raise ValueError("personal_tasks.followup_enabled 和 native_notifications_enabled 必须是布尔值")
+    if not isinstance(web_origin, str) or not web_origin.strip():
+        raise ValueError("personal_tasks.web_origin 必须是非空字符串")
+    personal_tasks = PersonalTaskConfig(database_path, timezone, followup_enabled, native_notifications_enabled, web_origin)
     eval_raw = raw.get("eval", {})
     eval_cfg = EvalConfig(
         dataset_directory=eval_raw.get("dataset_directory", "./data/datasets"),

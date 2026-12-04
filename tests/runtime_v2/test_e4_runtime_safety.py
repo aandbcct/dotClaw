@@ -213,6 +213,9 @@ class WaitingApprovalTool(ToolPortTestBase):
             execution_evidence=ToolExecutionEvidence.RETURNED)
 
     async def preflight(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolResult:
+        if invocation.approved:
+            return ToolResult(invocation.call.call_id, ToolResultStatus.COMPLETED,
+                execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED, approval_id="approval-e4",
             execution_evidence=ToolExecutionEvidence.NOT_STARTED)
 

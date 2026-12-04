@@ -19,7 +19,7 @@ from dotclaw.runtime.domain.context import (
     TextSlotContent,
     ToolDefinitionsSlotContent,
 )
-from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind
+from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind, RunOriginKind
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.control import AgentAction
 
@@ -41,6 +41,14 @@ class ContextProvider:
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """加载当前有效 Slot，并把事实引用型消息直接还原到本次输入。"""
+        if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
+            system_prompt = _string_value(execution.policy.policy_data, "system_prompt")
+            messages = (
+                _context_message(execution.run_id, 1, MessageRole.SYSTEM, system_prompt),
+                _context_message(execution.run_id, 2, MessageRole.SYSTEM, request.user_message.content),
+                _context_message(execution.run_id, 3, MessageRole.ASSISTANT, "开始本次后台检查，仅依据系统提供的快照输出结构化决定。"),
+            )
+            return ContextBundle(messages, (), ContextMetadata(0, ("followup_snapshot",)))
         if execution.replay_active_context and execution.active_context_version is not None:
             return _bundle_from_active_version(execution)
         owner_data: dict[ContextOwner, ContextOwnerSnapshot] = await self._owner_data(request, execution)

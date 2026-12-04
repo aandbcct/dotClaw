@@ -29,6 +29,7 @@ class PersonalTaskService:
         self._timezone = timezone
         self._clock = clock or (lambda: datetime.now(UTC))
 
+
     def _view(self, task: PersonalTask, now: datetime, reminder_changes=()) -> PersonalTaskView:
         return PersonalTaskView(task, is_overdue(task, now, self._timezone), tuple(reminder_changes))
 

@@ -51,7 +51,7 @@ from dotclaw.context import (
     build_context_provider,
 )
 from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextSlotStatus, ContextVersion, TextSlotContent
-from dotclaw.runtime.domain.tool_recovery import ToolCallState, ToolEffectCertainty
+from dotclaw.runtime.domain.tool_recovery import ToolCallState, ToolEffectCertainty, ToolOutcomeStatus
 from dotclaw.runtime.domain.state import transition
 from tests.runtime_v2.context_budget_fakes import AlwaysWithinBudgetCounter, UnexpectedHistoryCompactor
 
@@ -241,12 +241,15 @@ async def test_engine_completes_clarification_as_normal_conversation(tmp_path: P
 async def test_legacy_unmatched_ordinary_and_delegation_outcomes_fail_uncertain_on_engine_resume(
     tmp_path: Path, tool_name: str,
 ) -> None:
-    """旧批次结果证据不完整时，普通和委派调用都由 Engine 收口为真实 uncertain 失败。"""
+    """旧批次结果证据不完整时记录 uncertain；普通工具封禁后可继续模型决策。"""
     engine = _engine(tmp_path)
     run = AgentRun(
         run_id=f"legacy-{tool_name}", session_id="legacy-session", agent_id="agent-1",
         state=AgentRunState(Running(RunStage.EXECUTING_TOOLS)), started_at="2026-11-12T00:00:00+00:00",
-        policy=AgentPolicySnapshot("agent-1", "identity-v1", "model-v1", 8), input_message_id="input",
+        policy=AgentPolicySnapshot(
+            "agent-1", "identity-v1", "model-v1", 8,
+            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+        ), input_message_id="input",
     )
     call = ToolCall(
         "legacy-call", tool_name,
@@ -283,15 +286,23 @@ async def test_legacy_unmatched_ordinary_and_delegation_outcomes_fail_uncertain_
 
     result = await engine.resume_run(run.run_id)
 
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None and result.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
-    assert await engine._checkpoint_repository.load(run.session_id, run.run_id) is None
-    failed = await repository.load_run(run.session_id, run.run_id)
-    assert failed is not None and failed.error is not None
-    assert failed.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
     ledger = await repository.load_tool_ledger(run.session_id, run.run_id)
     assert ledger is not None and ledger.calls[0].state is ToolCallState.UNCERTAIN
-    await engine._tool_recovery.block_uncertain(failed, call.call_id, ledger.calls[0].uncertainty_reason or "legacy_execution_unproven", old_checkpoint)
+    assert await engine._checkpoint_repository.load(run.session_id, run.run_id) is None
+    if tool_name == "lookup":
+        assert result.state.outcome() is RunOutcome.COMPLETED
+        assert result.error is None
+    else:
+        assert result.state.outcome() is RunOutcome.FAILED
+        assert result.error is not None and result.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
+        assert ledger.calls[0].result is not None
+        assert ledger.calls[0].result.status is ToolOutcomeStatus.UNCERTAIN
+        assert ledger.calls[0].result.message_kind is RunMessageKind.DELEGATION_RESULT
+        assert ledger.calls[0].result.child_outcome is None
+        events = await repository.load_events(run.session_id, run.run_id)
+        assert any(event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED for event in events)
+        assert any(event.event_type is RunEventType.RUN_FAILED for event in events)
+        assert not any(event.event_type is RunEventType.DELEGATION_COMPLETED for event in events)
 
 
 async def test_acceptance_is_persisted_before_blocked_model_output(tmp_path: Path) -> None:
@@ -398,8 +409,10 @@ async def test_resume_completes_refusal_decision_left_before_cancel_request(tmp_
     assert await engine._run_repository.load_cancellation(run.session_id, run.run_id) is None
     result = await engine.resume_run(run.run_id)
 
-    assert result.state.outcome() is RunOutcome.CANCELLED
+    assert result.state.outcome() is RunOutcome.COMPLETED
+    assert result.error is None
     assert tool._call_count == 0
+    assert await engine._run_repository.load_cancellation(run.session_id, run.run_id) is None
 
 
 async def test_accepted_cancellation_prevents_approved_tool_start(tmp_path: Path) -> None:
@@ -479,6 +492,9 @@ class ApprovalTool(ToolPortTestBase):
 
     async def preflight(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolResult:
         if invocation.call.call_id == "call-1":
+            if invocation.approved:
+                return ToolResult(invocation.call.call_id, ToolResultStatus.COMPLETED,
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED)
             return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED, approval_id="approval-1",
                 execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         return ToolResult(invocation.call.call_id, ToolResultStatus.COMPLETED,
@@ -638,7 +654,7 @@ async def test_rejected_approval_event_marks_approved_false(tmp_path: Path) -> N
     await engine.execute(_request("session-reject"))
     result = await engine.resolve_approval("approval-1", approved=False)
 
-    assert result.state.outcome().value == "cancelled"
+    assert result.state.outcome() is RunOutcome.COMPLETED
     events = await run_repository.load_events("session-reject", result.run_id)
     resolved_event = next(event for event in events if event.event_type is RunEventType.APPROVAL_RESOLVED)
     assert resolved_event.data.get("approval_id") == "approval-1"
@@ -724,11 +740,11 @@ async def test_preflight_not_started_failure_is_committed_without_handler(error_
 
     result = await engine.execute(_request(f"preflight-{error_code}"))
 
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None and result.error.code is RunErrorCode.TOOL_FAILURE
+    assert result.state.outcome() is RunOutcome.COMPLETED
+    assert result.error is None
     run = await engine._run_repository.find_run(result.run_id)
     ledger = await engine._run_repository.load_tool_ledger("preflight-" + error_code, result.run_id)
-    assert run is not None and run.error is not None and run.error.code is RunErrorCode.TOOL_FAILURE
+    assert run is not None and run.error is None
     assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
     assert ledger.calls[0].result is not None and ledger.calls[0].result.tool_error_code == error_code
     assert tool.execute_calls == 0
@@ -741,8 +757,8 @@ async def test_execute_failed_not_started_is_committed_as_reliable_failure(tmp_p
 
     result = await engine.execute(_request("execute-not-started-failure"))
 
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None and result.error.code is RunErrorCode.TOOL_FAILURE
+    assert result.state.outcome() is RunOutcome.COMPLETED
+    assert result.error is None
     ledger = await engine._run_repository.load_tool_ledger("execute-not-started-failure", result.run_id)
     assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
     assert ledger.calls[0].result is not None
@@ -949,8 +965,8 @@ async def test_approval_resume_replays_frozen_system_slots(tmp_path: Path) -> No
     assert llm.contexts[1].messages[0].content == "system-2"
 
 
-async def test_rejected_approval_records_decision_and_cancels_without_conversation(tmp_path: Path) -> None:
-    """拒绝审批应记录决议并结束原 Run，不投影 assistant Conversation。"""
+async def test_rejected_approval_records_decision_and_returns_to_model(tmp_path: Path) -> None:
+    """拒绝审批记录为工具失败后回灌模型，不执行原工具或取消整个 Run。"""
     run_repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path, approval_repository=ApprovalRepositoryAdapter(tmp_path))
     engine = RuntimeEngine(
         run_repository,
@@ -974,11 +990,14 @@ async def test_rejected_approval_records_decision_and_cancels_without_conversati
         for line in events_path.read_text(encoding="utf-8").splitlines()
     ]
 
-    assert rejected.state.outcome() is RunOutcome.CANCELLED
+    assert rejected.state.outcome() is RunOutcome.COMPLETED
     assert rejected.run_id == waiting.run_id
     assert "approval_resolved" in event_types
-    assert "run_cancelled" in event_types
-    assert await run_repository.load_conversation("session-rejected") == ()
+    assert "run_cancelled" not in event_types
+    assert any(message.content == "审批后完成" for message in await run_repository.load_conversation("session-rejected"))
+    ledger = await run_repository.load_tool_ledger("session-rejected", waiting.run_id)
+    assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
+    assert ledger.calls[0].result is not None and ledger.calls[0].result.tool_error_code == "APPROVAL_DENIED"
 
 
 async def test_cancel_waiting_run_does_not_write_conversation(tmp_path: Path) -> None:

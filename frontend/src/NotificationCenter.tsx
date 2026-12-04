@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getNotification, listNotifications, markNotificationRead } from "./api";
+import { getNotification, listNotifications, markNotificationRead, retryNativeNotification } from "./api";
 import "./notification-workspace.css";
-import type { NotificationItem } from "./types";
+import type { NotificationCapabilities, NotificationItem } from "./types";
 
 type Permission = "unsupported" | "default" | "denied" | "granted";
 
@@ -37,10 +37,11 @@ function taskStatus(status: string | null) {
   return "事务已删除";
 }
 
-export function NotificationCenter({ onOpenTask, onOpenSummary, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, onEnableSystemNotifications }: {
+export function NotificationCenter({ onOpenTask, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
   onOpenNavigation: () => void;
   onOpenTask: (taskId: string) => void;
   onOpenSummary: (notificationId: number) => void;
+  onReplyToFollowup?: (notificationId: number) => void;
   onRefresh: () => Promise<unknown>;
   revision: number;
   unreadCount: number;
@@ -48,6 +49,7 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onRefresh, onOpe
   permission: Permission;
   permissionPending: boolean;
   permissionError: string;
+  capabilities?: NotificationCapabilities | null;
   onEnableSystemNotifications: () => void;
 }) {
   const [items, setItems] = useState<NotificationItem[]>([]);
@@ -137,6 +139,18 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onRefresh, onOpe
     finally { if (id === selectedRequestId.current) setActionPending(null); }
   }
 
+  async function retryNative(id: number) {
+    setActionPending(id); setError("");
+    try {
+      await retryNativeNotification(id);
+      const detail = await getNotification(id);
+      setSelected(detail);
+      setItems((current) => current.map((item) => item.id === id ? detail : item));
+      await onRefresh();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "重试原生通知失败"); }
+    finally { setActionPending(null); }
+  }
+
   const permissionText: Record<Permission, string> = {
     unsupported: "当前环境不支持系统通知",
     default: "系统通知尚未启用",
@@ -153,8 +167,9 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onRefresh, onOpe
       <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly((value) => !value)}>{unreadOnly ? "显示全部" : "仅未读"}</button>
     </header>
     <aside className="notification-workspace__status" aria-label="通知状态">
-      <span>{connectionError ? `通知连接中断：${connectionError}` : permissionText[permission]}</span>
-      {permission === "default" && <button type="button" onClick={onEnableSystemNotifications} disabled={permissionPending}>{permissionPending ? "正在请求权限…" : "启用系统通知"}</button>}
+      <span>{connectionError ? `通知连接中断：${connectionError}` : capabilities?.native_enabled ? "Windows 原生通知已启用；站内列表持续更新。" : permissionText[permission]}</span>
+      {capabilities?.native_error && <span role="alert">原生通知配置错误：{capabilities.native_error}</span>}
+      {(capabilities === undefined || (capabilities !== null && !capabilities.native_enabled)) && permission === "default" && <button type="button" onClick={onEnableSystemNotifications} disabled={permissionPending}>{permissionPending ? "正在请求权限…" : "启用系统通知"}</button>}
       {permissionError && <span role="alert">{permissionError}</span>}
       {connectionError && <button type="button" onClick={() => void loadLatest(true)}>重试读取</button>}
     </aside>
@@ -182,10 +197,11 @@ export function NotificationCenter({ onOpenTask, onOpenSummary, onRefresh, onOpe
           {actionPending === selected.id && <p role="status">正在读取详情…</p>}
           {selected.read_at && <p className="notification-workspace__read-status" role="status">已标记为已读</p>}
           {selected.kind === "recovery_summary" && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenSummary(selected.id)}>查看摘要事务</button>}
+          {selected.kind === "followup" && <button className="notification-workspace__primary-action" type="button" onClick={() => onReplyToFollowup(selected.id)}>在助理中查看并回复</button>}
           {selected.kind === "reminder" && selected.members.length === 1 && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenTask(selected.members[0].task_id)}>查看事务：{selected.members[0].title_snapshot}</button>}
           {selected.members.length === 1 && <section className="notification-workspace__related"><h3>提醒事项</h3><p>{selected.members[0].missed ? "错过提醒" : "提醒"}{selected.members[0].overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(selected.members[0].current_status)}</p></section>}
           {selected.members.length > 1 && <details className="notification-workspace__more-members"><summary>查看相关事务（{selected.members.length}）</summary><ul>{selected.members.map((member) => <li key={member.task_id}><button type="button" onClick={() => onOpenTask(member.task_id)}>{member.title_snapshot}</button><span>{member.missed ? "错过提醒" : "提醒"}{member.overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(member.current_status)}</span></li>)}</ul></details>}
-          {selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}>{entry.status === "accepted" ? "已交给浏览器" : entry.status === "failed" ? `投递失败：${entry.error}` : "结果未确认"}</li>)}</ul></details>}
+          {selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}><span>{entry.channel === "windows" ? "Windows 原生通知" : "浏览器通知"}</span><span>{entry.status === "accepted" ? "系统已接受" : entry.status === "failed" ? `投递失败：${entry.error}` : entry.status === "attempted" ? "结果未确认" : "已跳过"}</span>{entry.status === "attempted" && <small>不会自动重发。</small>}{entry.channel === "windows" && entry.status === "failed" && <button type="button" disabled={actionPending === selected.id} onClick={() => void retryNative(selected.id)}>手动重试</button>}</li>)}</ul></details>}
         </> : <p className="notification-workspace__placeholder">选择一条通知查看详情</p>}
       </article>
     </div>

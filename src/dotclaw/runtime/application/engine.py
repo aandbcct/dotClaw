@@ -91,6 +91,7 @@ from .dto import (
     DelegationRequest,
     DelegationSubmission,
     RunRequest,
+    run_request_from_dict,
     RunAcceptedEvent,
     RunResult,
     ToolInvocation,
@@ -200,8 +201,18 @@ class RuntimeEngine:
             if request.root_run_id is not None and request.root_run_id != root:
                 raise ValueError("准备子运行的根运行归属不一致")
             request = replace(request, root_run_id=root)
-        if request.user_message.role is not MessageRole.USER:
-            raise ValueError("运行冻结输入必须为用户消息")
+        if request.origin.kind.value == "user" and request.user_message.role is not MessageRole.USER:
+            raise ValueError("普通运行冻结输入必须为用户消息")
+        if request.origin.kind.value == "assistant_followup" and (
+            request.agent_id != "personal-assistant"
+            or request.user_message.role is not MessageRole.SYSTEM
+            or request.conversation.messages
+            or request.conversation.compressed_history is not None
+            or request.parent_run_id is not None
+            or request.root_run_id is not None
+            or request.delegation_task_id is not None
+        ):
+            raise ValueError("后台跟进运行输入不满足受限运行契约")
         run_id = request.run_id or uuid.uuid4().hex
         request = replace(request, run_id=run_id, root_run_id=request.root_run_id or request.parent_run_id)
         async with self._cancellation_service.gate(run_id):
@@ -219,9 +230,10 @@ class RuntimeEngine:
                 run = AgentRun(run_id, request.session_id, request.agent_id, AgentRunState(Created()),
                     utc_now_iso(), policy, request.user_message.message_id, parent_run_id=request.parent_run_id,
                     root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
-                    latest_checkpoint_id=f"checkpoint-{run_id}")
-                message = RunMessage(request.user_message.message_id, 1, RunMessageKind.USER_INPUT,
-                    MessageRole.USER, request.user_message.content,
+                    latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin)
+                message_kind = RunMessageKind.SYSTEM_INPUT if request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
+                message = RunMessage(request.user_message.message_id, 1, message_kind,
+                    request.user_message.role, request.user_message.content,
                     metadata={"created_at": request.user_message.created_at})
                 await self._run_repository.save_messages(run.session_id, run_id, (message,))
                 await self._run_repository.create_run(run)
@@ -268,7 +280,9 @@ class RuntimeEngine:
                     raise ValueError("准备请求与运行归属不一致")
                 messages = await self._run_repository.load_messages(run.session_id, run_id)
                 initial = next((message for message in messages if message.message_id == run.input_message_id), None)
-                if initial is None or (request.user_message.message_id, request.user_message.role, request.user_message.content) != (run.input_message_id, initial.role, initial.content):
+                expected_kind = RunMessageKind.SYSTEM_INPUT if request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
+                expected_role = MessageRole.SYSTEM if expected_kind is RunMessageKind.SYSTEM_INPUT else MessageRole.USER
+                if initial is None or (request.user_message.message_id, request.user_message.role, request.user_message.content, initial.kind) != (run.input_message_id, expected_role, initial.content, expected_kind):
                     raise ValueError("准备请求输入与运行归属不一致")
                 tr = transition(run.state, RunStarted(run.input_message_id))
                 execution = RunExecution(run_id, request, run.policy, tr.state, RunBudget(run.policy.max_iterations), tr.action,
@@ -322,6 +336,16 @@ class RuntimeEngine:
                 state = AgentRunState(Running(RunStage.CALLING_LLM)) if run.state.is_ended() else run.state
                 return RunResult(run_id, state)
             return await self._result_from_run(run)
+
+    async def recover_success_commit(self, run_id: str) -> RunResult | None:
+        """在调用方持有 Session 租约时，收敛已有成功提交意图。"""
+        run = await self._run_repository.find_run(run_id)
+        if run is None:
+            return None
+        recovered = await self._run_repository.load_run(run.session_id, run_id)
+        if recovered is None:
+            return None
+        return await self._result_from_run(recovered)
 
     async def _result_from_run(self, run: AgentRun) -> RunResult:
         """把已提交运行摘要和消息投影为应用结果，不推进业务。"""
@@ -588,10 +612,10 @@ class RuntimeEngine:
             session_id=session_id,
             lease_id="delegation-resume",
             agent_id=parent_run.agent_id,
-            user_message=ConversationMessage(input_message.message_id, MessageRole.USER, input_message.content, _input_created_at(input_message)),
+            user_message=ConversationMessage(input_message.message_id, MessageRole.SYSTEM if parent_run.origin.kind.value == "assistant_followup" else MessageRole.USER, input_message.content, _input_created_at(input_message)),
             conversation=_conversation_from_context_version(active_context_version),
             model_id=parent_run.policy.model_id,
-            parent_run_id=parent_run.parent_run_id, root_run_id=parent_run.root_run_id, delegation_task_id=parent_run.delegation_task_id,
+            parent_run_id=parent_run.parent_run_id, root_run_id=parent_run.root_run_id, delegation_task_id=parent_run.delegation_task_id, origin=parent_run.origin,
         )
         execution: RunExecution = RunExecution(
             run_id=parent_run.run_id,
@@ -792,6 +816,7 @@ class RuntimeEngine:
         self,
         run_id: str,
         output_port: LLMOutputPort | None = None,
+        frozen_request: RunRequest | None = None,
     ) -> RunResult:
         """依据 checkpoint 和活动 Context Version 恢复未结束 Run（同一 run_id）。
 
@@ -810,10 +835,16 @@ class RuntimeEngine:
             if run is None:
                 return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "Run 不存在或已结束，无法恢复"))
             if isinstance(run.state.mode, Created):
+                if frozen_request is not None:
+                    checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                    if checkpoint is None or checkpoint.pending.get("prepared_request") != frozen_request.to_dict():
+                        raise ValueError("恢复请求与 Runtime 的完整准备请求不一致")
                 await self._unregister_driver(run_id)
                 reserved = False
                 return await self.start_prepared(run_id, output_port)
-            result, cancellation_pending = await self._resume_reserved_run(run_id, run, output_port)
+            if frozen_request is not None:
+                await self._validate_frozen_resume_request(frozen_request, run)
+            result, cancellation_pending = await self._resume_reserved_run(run_id, run, output_port, frozen_request)
         except RunPersistenceError as error:
             state = run.state if run is not None else AgentRunState(mode=Ended(RunOutcome.FAILED))
             result = RunResult(run_id, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
@@ -827,7 +858,13 @@ class RuntimeEngine:
                 return RunResult(run_id, result.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         return result
 
-    async def _resume_reserved_run(self, run_id: str, run: AgentRun, output_port: LLMOutputPort | None) -> tuple[RunResult, bool]:
+    async def _resume_reserved_run(
+        self,
+        run_id: str,
+        run: AgentRun,
+        output_port: LLMOutputPort | None,
+        frozen_request: RunRequest | None = None,
+    ) -> tuple[RunResult, bool]:
         """在调用方已预留驱动权时补齐投影、重建执行现场并绑定恢复令牌。"""
         async with self._cancellation_service.gate(run_id):
             committing_result = await self._pending_success_result_locked(run)
@@ -917,15 +954,15 @@ class RuntimeEngine:
         input_message: RunMessage | None = next((item for item in messages if item.message_id == run.input_message_id), None)
         if input_message is None:
             return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "Run 缺少用户输入消息")), False
-        request: RunRequest = RunRequest(
+        request: RunRequest = frozen_request or RunRequest(
             run.session_id,
             "resume-run",
             run.agent_id,
-            ConversationMessage(input_message.message_id, MessageRole.USER, input_message.content, _input_created_at(input_message)),
+            ConversationMessage(input_message.message_id, MessageRole.SYSTEM if run.origin.kind.value == "assistant_followup" else MessageRole.USER, input_message.content, _input_created_at(input_message)),
             _conversation_from_context_version(version),
             run_id=run.run_id,
             model_id=run.policy.model_id,
-            parent_run_id=run.parent_run_id, root_run_id=run.root_run_id, delegation_task_id=run.delegation_task_id,
+            parent_run_id=run.parent_run_id, root_run_id=run.root_run_id, delegation_task_id=run.delegation_task_id, origin=run.origin,
         )
         resumed: AgentRun = replace(
             run,
@@ -982,6 +1019,35 @@ class RuntimeEngine:
         result: RunResult = await self._drive(execution, resumed, messages, resume_pending_calls, event_sequence, output_port)
         await self._release_run_context_if_terminal(result)
         return result, False
+
+    async def _validate_frozen_resume_request(self, request: RunRequest, run: AgentRun) -> None:
+        """核对外部持久化的完整请求与 Runtime 已创建运行事实一致。"""
+        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        initial = next((message for message in messages if message.message_id == run.input_message_id), None)
+        if (
+            request.run_id != run.run_id
+            or request.session_id != run.session_id
+            or request.agent_id != run.agent_id
+            or request.parent_run_id != run.parent_run_id
+            or request.root_run_id != run.root_run_id
+            or request.delegation_task_id != run.delegation_task_id
+            or request.model_id != run.policy.model_id
+            or request.origin != run.origin
+            or request.conversation.session_id != run.session_id
+            or initial is None
+            or request.user_message.message_id != run.input_message_id
+            or request.user_message.role != initial.role
+            or request.user_message.content != initial.content
+            or request.origin.kind.value == "assistant_followup" and (
+                request.user_message.role is not MessageRole.SYSTEM
+                or request.conversation.messages
+                or request.conversation.compressed_history is not None
+                or request.parent_run_id is not None
+                or request.root_run_id is not None
+                or request.delegation_task_id is not None
+            )
+        ):
+            raise ValueError("完整恢复请求与 Runtime 已创建运行事实不匹配")
     async def abandon_run(self, run_id: str) -> RunResult:
         """终态决定与取消受理共享同一 gate。"""
         async with self._cancellation_service.gate(run_id):
@@ -1017,8 +1083,9 @@ class RuntimeEngine:
                 run.session_id,
                 "abandon",
                 run.agent_id,
-                ConversationMessage(run.input_message_id, MessageRole.USER, "", ""),
+                ConversationMessage(run.input_message_id, MessageRole.SYSTEM if run.origin.kind.value == "assistant_followup" else MessageRole.USER, "", ""),
                 ConversationSnapshot(run.session_id, (), 0),
+                origin=run.origin,
             ),
             run.policy,
             run.state,
@@ -1302,8 +1369,8 @@ class RuntimeEngine:
             messages.append(RunMessage(
                 execution.request.user_message.message_id,
                 sequence,
-                RunMessageKind.USER_INPUT,
-                MessageRole.USER,
+                RunMessageKind.SYSTEM_INPUT if execution.request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT,
+                execution.request.user_message.role,
                 execution.request.user_message.content,
                 metadata={"created_at": execution.request.user_message.created_at},
             ))
@@ -1468,6 +1535,14 @@ class RuntimeEngine:
                         else:
                             await self._tool_recovery.block_uncertain(current, record.call.call_id, decision.reason, current_checkpoint)
                 if decision.reason not in {"recovery_contract_changed", "recovery_scope_missing"}:
+                    if record.kind is ToolCallKind.DELEGATION:
+                        latest = await self._run_repository.load_run(run.session_id, run.run_id)
+                        if latest is None:
+                            raise ValueError("委派未知结果收口后运行不存在")
+                        if latest.state.is_ended():
+                            execution.update_state(latest.state, AgentAction.FINALIZE)
+                            self._run_change_notifier.notify(run.run_id)
+                            return RunResult(run.run_id, latest.state, error=latest.error)
                     run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
                     continue
                 latest = await self._run_repository.load_run(run.session_id, run.run_id)
@@ -1925,6 +2000,8 @@ class RuntimeEngine:
             execution.mark_response_streamed()
         if not response.content.strip() and not response.tool_calls:
             return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型未返回有效回答，请查看执行记录或稍后重新发送。", RunErrorCode.EMPTY_MODEL_RESPONSE)
+        if execution.request.origin.kind.value == "assistant_followup" and response.tool_calls:
+            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "后台跟进检查不得调用工具。", RunErrorCode.INVALID_STATE)
         sequence += 1
         run = _with_llm_statistics(run, response)
         final: bool = not response.tool_calls
@@ -2886,16 +2963,8 @@ async def _await_control[T](operation: Awaitable[T]) -> T:
 
 
 def _prepared_request_from_dict(data: JSONMap) -> RunRequest:
-    """严格读取准备检查点的冻结请求，旧可选委派字段缺省为空。"""
-    def message(value) -> ConversationMessage:
-        item = require_json_map(value)
-        return ConversationMessage(item["id"], MessageRole(item["role"]), item["content"], item["created_at"])
-    conversation = require_json_map(data["conversation"])
-    history = conversation.get("compressed_history")
-    compression = None if history is None else HistoryCompressionSnapshot(**require_json_map(history))
-    return RunRequest(data["session_id"], data["lease_id"], data["agent_id"], message(data["user_message"]),
-        ConversationSnapshot(conversation["session_id"], tuple(message(item) for item in conversation["messages"]), conversation["version"], compression),
-        data.get("parent_run_id"), data.get("root_run_id"), data["run_id"], data.get("model_id", ""), data.get("delegation_task_id"))
+    """严格读取准备检查点的冻结请求，并兼容缺失 origin 的旧完整请求。"""
+    return run_request_from_dict(data)
 
 
 def _input_created_at(message: RunMessage) -> str:
