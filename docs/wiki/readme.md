@@ -4,7 +4,7 @@
 > 阅读顺序遵循“项目地图 → 核心链路 → 模块 → 逻辑组件 → 核心类 → 修改入口”，不要求读者先理解源码目录。
 
 > 审计基准：`2426220`（2026-08-05）
-> 当前已完成 13 篇核心模块 Wiki；Channel 待补充，Journal 需先完成与 RunEvent 的边界审计，Scheduler 当前代码与配置存在但未进入 ApplicationHost。
+> **PA5 当前实现补充（2026-12-08）**：下方旧扫描章节保留历史背景；当前运行归属由 `RunScope`（隔离运行及权限的值对象）表达，运行事实在 `runtime/runs/{run_id}`，Session 只保存真实会话及成功投影。后台任务已由 ApplicationHost 接入，可从工作台或个人助理登记；使用及迁移说明见[后台任务指南](../background-tasks.md)。Scheduler 已进入宿主并处理个人提醒及后台任务。
 
 ## 1. 项目代码地图
 
@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph RuntimeCore["执行内核"]
-        Coordinator["SessionRunCoordinator<br/>同 Session 串行"]
+        Coordinator["RunCoordinator（运行协调器）<br/>按 RunScope 协调"]
         Engine["RuntimeEngine<br/>一次 Run 的执行协调"]
         Execution["RunExecution<br/>单 Run 内存上下文"]
         State["AgentRunState<br/>transition() / AgentRunEvent / AgentAction"]
@@ -52,7 +52,7 @@ flowchart TB
     subgraph Support["支撑设施"]
         Config["Config<br/>配置模型与加载"]
         Journal["Journal<br/>代码与配置存在，未进入 Runtime 主链"]
-        Scheduler["Scheduler<br/>代码与配置存在，当前未装配"]
+        Scheduler["Scheduler<br/>提醒与后台任务驱动"]
     end
 
     Channel --> Interaction
@@ -97,9 +97,9 @@ flowchart TB
 从这张图应当先建立四个判断：
 
 1. `RuntimeEngine` 是一次运行的执行协调器，不是整个应用的组合根。
-2. `SessionRunCoordinator` 处理多个 Run 之间的 Session 占用；`AgentRunState` 是单 Run 唯一的持久化控制状态，`transition()` 根据 `AgentRunEvent` 产出下一状态和 `AgentAction`。
+2. `RunCoordinator`（按运行归属协调提交、恢复与取消的运行协调器）处理多个 Run；`AgentRunState` 是单 Run 唯一的持久化控制状态，`transition()` 根据 `AgentRunEvent` 产出下一状态和 `AgentAction`。
 3. Memory、Skills 和 Agent Directory 主要通过 Context 进入模型输入；MCP 主要通过 Tool 进入工具注册表。
-4. Bootstrap 与 Config 是装配和配置支撑；Journal、Scheduler 当前没有进入 ApplicationHost 主链。
+4. Bootstrap 与 Config 是装配和配置支撑；Scheduler 已接入 ApplicationHost，负责个人提醒和后台任务调度；Journal 仍不作为运行恢复事实源。
 5. Trace / Eval 是后置控制面：Trace 不回写 Runtime，Eval 不进入普通请求主链；它们由 Channel、CLI 或 CI 显式触发。
 
 ---
@@ -113,7 +113,7 @@ sequenceDiagram
     actor User as 用户
     participant Channel as Channel
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Engine as RuntimeEngine
     participant Context as ContextPort
     participant LLM as LLMPort
@@ -213,7 +213,7 @@ flowchart LR
 
 | 模块 | 定位 | 主要入口 | 当前状态 | 详细文档 |
 |---|---|---|---|---|
-| Runtime | 驱动 AgentRun 状态、外部能力调用、恢复和可靠提交 | `SessionRunCoordinator`、`RuntimeEngine`、`RunExecution`、`AgentRunState`、`transition()` | 主链已装配 | [Runtime](./Runtime%20模块总体说明.md) |
+| Runtime | 驱动 AgentRun 状态、外部能力调用、恢复和可靠提交 | `RunCoordinator`、`RuntimeEngine`、`RunExecution`、`AgentRunState`、`transition()` | 主链已装配 | [Runtime](./Runtime%20模块总体说明.md) |
 
 ### 3.4 追踪、评测与回归
 
@@ -244,7 +244,7 @@ flowchart LR
 |---|---|---|---|---|
 | Config | 加载全局配置、模型路由配置、环境变量和兼容迁移 | `Config`、`RouterConfig`、`get_config` | 主链已装配 | [Config](./Config%20模块总体说明.md) |
 | Journal | Trace、Report 和 Snapshot 观测代码 | `Journal`、`AgentEvent` | 代码存在、未进入 Runtime 主链 | 边界审计后决定是否建立 Observability Wiki |
-| Scheduler | 个人事务持久化提醒扫描 | `ReminderScheduler` | 已由 ApplicationHost 管理 | [个人事务提醒设计与实现](../Development/personal-assistant/pa2-RemindersNotifications/plan.md) |
+| Scheduler | 持久化提醒扫描及后台任务 tick | `ReminderScheduler` | 已由 ApplicationHost 管理 | [个人事务提醒设计与实现](../Development/personal-assistant/pa2-RemindersNotifications/plan.md) |
 
 ---
 
@@ -375,7 +375,7 @@ flowchart TB
 | 修改 Session 到 Agent 的路由 | [Bootstrap 与应用入口](./Bootstrap%20与应用入口模块总体说明.md) | `SessionInteractionService` | AgentRegistry、Session.agent_id |
 | 修改 Run 状态或状态迁移 | [Runtime](./Runtime%20模块总体说明.md) | `runtime/domain/state.py`、`events.py`、`control.py` | Engine 驱动逻辑、Checkpoint |
 | 修改一次 Run 的执行顺序 | [Runtime](./Runtime%20模块总体说明.md) | `runtime/application/engine.py` | Ports、RunExecution、持久化事实 |
-| 修改同 Session 的并发规则 | [Runtime](./Runtime%20模块总体说明.md) | `session_run_coordinator.py` | 活跃 Run 查询、取消和审批恢复 |
+| 修改同 Session 的并发规则 | [Runtime](./Runtime%20模块总体说明.md) | `run_coordinator.py` | 活跃 Run 查询、取消和审批恢复 |
 | 新增 Context Slot | [Context](./Context%20模块总体说明.md) | `context/slots.py`、`registry.py`、默认计划 | Owner、缓存范围、刷新和快照模式 |
 | 修改历史压缩 | [Runtime](./Runtime%20模块总体说明.md) + [Context](./Context%20模块总体说明.md) | `context_budget.py`、`history_compaction.py` | Session 压缩版本、成功提交 |
 | 新增兼容现有协议的 LLM Provider | [LLM](./LLM%20模块总体说明.md) | `model_router_config.example.yaml` 的 provider/model 配置 | driver 兼容性、RouterConfig、重试和错误分类 |
@@ -389,7 +389,7 @@ flowchart TB
 | 新增或修改 Skill | [Skills](./Skills%20模块总体说明.md) | SKILL.md、`SkillScanner`、`SkillRegistry` | Context SkillsSlot、Tool SkillParser |
 | 修改子 Agent 委派 | [Orchestration 与 Delegation](./Orchestration%20与%20Delegation%20模块总体说明.md) | `runtime_delegation_adapter.py`、`dispatcher.py` | Runtime DelegationPort、Session、取消传播 |
 | 修改配置结构 | [Config](./Config%20模块总体说明.md) | `config/settings.py` | ApplicationHost Builder、目标模块 |
-| 排查 Run 执行事实 | [Runtime](./Runtime%20模块总体说明.md) | Session 下 `agent_runs/{run_id}/` | RunMessage、RunEvent、Checkpoint |
+| 排查 Run 执行事实 | [Runtime](./Runtime%20模块总体说明.md) | `runtime/runs/{run_id}/` | RunMessage、RunEvent、Checkpoint |
 | 新增确定性评测或修改 Fixture | [Eval](./Eval%20模块总体说明.md) | `eval/models.py`、`fixtures.py`、`scorers/` | Playback STRICT、隔离边界与 Trace 证据 |
 | 修改回归 Dataset 或 CI Gate | [Eval](./Eval%20模块总体说明.md) | `draft_service.py`、`playback.py`、`gate.py` | Draft 审核、仅 Playback 可入 Gate、三态报告 |
 | 排查观测输出 | [Runtime](./Runtime%20模块总体说明.md) + [Bootstrap 与应用入口](./Bootstrap%20与应用入口模块总体说明.md) | `runtime` RunEvent、`journal/` | Journal 当前未进入 Runtime 主链 |
@@ -486,12 +486,12 @@ Runtime：Run / Event / Message 权威事实
 以下内容是当前实现边界，不应在文档中包装成已经完成的分布式或生产级能力：
 
 - dotClaw 当前定位为本地、单进程 Agent Harness。
-- Session 协调当前使用进程内 `asyncio.Lock`，不是跨进程或多节点租约。
+- RunScope 协调当前使用进程内短锁，不是跨进程或多节点租约。
 - Session、Run、Checkpoint 和审批数据当前主要使用本地文件存储。
 - Tool 的安全链路提供参数校验、资源解释和 allow/ask/deny 决策，但不是 OS 级强沙箱。
 - MCP 只将 tools 接入 Tool Registry；resources 和 prompts 当前不作为模型工具暴露。
 - Journal 代码和配置存在，但当前没有进入 ApplicationHost 或 Runtime 主链；Runtime 的恢复依据是 Run Repository 和 Checkpoint。
-- Scheduler 由 ApplicationHost 管理，负责个人提醒恢复与周期扫描，不参与 Runtime 或 Orchestration 调度。
+- Scheduler 由 ApplicationHost 管理，负责个人提醒恢复、后台任务 tick 和通知投递；它不替代 Runtime 的运行状态或恢复事实。
 - MCP 主链接入存在，但当前默认 `mcp_servers=[]`，不会连接 Server 或注册 MCP Tool。
 - Skills 主链接入存在，但当前默认跳过 `_example`，Registry 为空。
 - Memory 主链接入存在；DeepDream 当前只由手动入口触发，不是普通 Run 自动阶段。
@@ -513,7 +513,7 @@ Runtime：Run / Event / Message 权威事实
 | `SYS-PATH-01` | project_root 与相对路径解析权威分散 | Config、Bootstrap |
 | `SYS-ID-01` | Agent Registry 与 Tool Policy Identity 加载边界分裂 | Agent 与 Identity、Bootstrap |
 | `SYS-OBS-01` | Journal 与 Runtime RunEvent 的观测边界尚未收口 | Bootstrap；后续 Observability 审计 |
-| `SYS-SCH-01` | Scheduler 代码和配置存在但未进入组合根 | Bootstrap、Config |
+| `SYS-SCH-01` | Scheduler 运行边界及配置仍需按提醒、后台任务分别维护 | Bootstrap、Config |
 | `SYS-OUT-01` | Channel 已进入主链，但缺少独立模块 Wiki | Runtime、Bootstrap；后续 Channel Wiki |
 | `SYS-DEL-01` | 委派运行态等待关系不能跨进程重启恢复 | Orchestration 与 Delegation |
 | `SYS-TOOL-01` | Tool、MCP 和 disabled_tools 的装配顺序影响最终注册结果 | Config、Bootstrap、MCP |

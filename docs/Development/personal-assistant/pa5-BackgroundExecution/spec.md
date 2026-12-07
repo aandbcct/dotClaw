@@ -1,6 +1,6 @@
 # 运行归属与后台执行技术规格
 
-日期：2026-12-07。状态：实施规格；尚未实现或验证。产品边界以 [scope.md](scope.md) 为准，实施顺序见 [plan.md](plan.md)。本文中的“必须”是待实现契约，不表示当前代码已具备能力。常规工程选择依据用户授权在本文定案；开发者不得自行替换状态模型、隔离单位或恢复语义。
+更新：2026-12-08。状态：实现与静态契约验收完成；动态运行未验证。产品边界以 [scope.md](scope.md) 为准，实施顺序见 [plan.md](plan.md)。本文中的“必须”约束后续维护；静态验收不表示动态场景已经运行通过。常规工程选择依据用户授权在本文定案；开发者不得自行替换状态模型、隔离单位或恢复语义。
 
 ## 1. 目标、证据与分层
 
@@ -285,8 +285,8 @@ save_artifact 使用与普通写工具相同的 workspace.write 策略，不新�
 BackgroundService（后台业务服务）公开接口：
 
 ```python
-async def create_job(command: CreateJob, source: SourceRef, operation_key: str) -> JobReceipt: ...
-async def update_job(job_id: str, command: UpdateJob, expected_version: int, operation_key: str) -> JobReceipt: ...
+async def create_job(command: CreateJobInput, source: SourceRef, operation_key: str) -> JobReceipt: ...
+async def update_job(job_id: str, command: UpdateJobInput, expected_version: int, operation_key: str) -> JobReceipt: ...
 async def stop_schedule(job_id: str, expected_version: int, operation_key: str) -> JobReceipt: ...
 async def cancel_execution(execution_id: str, operation_key: str) -> CancelExecutionReceipt: ...
 async def archive_job(job_id: str, expected_version: int, operation_key: str) -> JobReceipt: ...
@@ -300,7 +300,7 @@ CreateJob/UpdateJob（创建/修改命令）只接受 title/objective/instructio
 
 JobDetail/ExecutionDetail（任务/执行详情）为只读聚合；JobQuery/JobPage/ExecutionPage（查询与分页）采用 created_at,id 倒序稳定游标，limit 默认 30 最大 100；before_id 在同查询集合解析为时间/ID 二元组，不以 UUID 大小冒充时间。任务查询只提供 lifecycle（可空，缺省排除 archived）、task_id（可空，不过滤）、before_id、limit；响应统一 items/next_before_id。详情返回完整定义、关联信息、最新执行摘要；执行详情返回 §3.2、运行事实投影、已登记产物（即使没有合法最终结果），不向网页返回 request_json 或内部 profile。archive 按 §4.4 条件隐藏，不物理删除历史。
 
-BackgroundRepository（业务持久端口）提供上述 CRUD 对应事务，以及 `scan_due(now)`, `claim_next(now,capacity)`, `store_request(execution_id,request,hash)`, `mark_dispatched(execution_id,started_at)`, `settle(execution_id,outcome,result,notification)`；每个写入含预期状态条件。仓储不调用 Runtime。BackgroundRuntimeAdapter（后台运行适配器）提供 `prepare/start/inspect/cancel`，封装通用运行请求构建、结果解析和策略，不持有第二份运行状态。BackgroundCoordinator（后台协调器）负责 tick、领取和结算；使用 Runtime 的受跟踪驱动，不另启无限 while 模型循环。
+BackgroundRepository（业务持久端口）提供上述 CRUD 对应事务，以及 `list_due_job_ids(now)`、`enqueue_due_job(job_id,now,startup)`、`claim_execution(job_id,now)`、`save_execution_request(execution_id,request_json,request_hash)`、`mark_execution_dispatched(execution_id,started_at,timeout_at)`、`settle_execution(...)`（完整参数见阶段4接口补充）；每个写入含预期状态条件。仓储不调用 Runtime。BackgroundRuntimeAdapter（后台运行适配器）提供 `prepare/schedule_prepared/inspect/cancel`，封装通用运行请求构建、结果解析和策略，不持有第二份运行状态。BackgroundCoordinator（后台协调器）负责 tick、领取和结算；使用 Runtime 的受跟踪驱动，不另启无限 while 模型循环。
 
 新增 `tools/background_tools.py`：公开 create/list/get/update/stop_schedule/cancel_execution，参数与业务命令一致；source 和 operation_key 从 ToolExecutionContext（工具执行上下文）注入。工作台默认身份和助理均显式获得这些业务工具，后台默认身份及其子运行不得获得任务管理写工具。此能力不要求统一入口跨主题识别；修改已有工作时必须提供明确 job_id，关联事务时提供明确 task_id，创建新任务不要求预先存在这些 ID；名称匹配存在多个候选时追问。
 
@@ -341,7 +341,7 @@ v7 在 notifications 增加 kind=`background`、`background_execution_id`（唯�
 
 v7 通知重建须保留 `notification_members`、`notification_deliveries`、`followup_checks.notification_id` 和 `assistant_input_links.notification_id`。采用独占迁移连接，开始事务前关闭该连接 foreign_keys，BEGIN IMMEDIATE 内复制旧 notifications 到 notifications_v7、原名 DROP 后 RENAME（不先重命名旧 notifications，避免引用被改指向临时表）；保留所有旧列、CHECK 与索引，补 background 目标约束，foreign_key_check 无违规后设 user_version=7 并 COMMIT，再启用 foreign_keys。任何失败 rollback 并恢复连接设置；禁止在事务中执行无效的 foreign_keys=OFF 或忽略外键检查。
 
-具体修改现有 `SqlitePersonalTaskRepository._initialize_sync` 的外层事务入口：先读取版本并在需要迁移时关闭连接外键，再开始迁移事务；不能在它已执行 BEGIN 后调用内部 helper 关闭外键。正常业务连接仍始终开启外键。等待审批通知通过 `ensure_attention_notification(execution_id)` 独立短事务幂等插入；最终 settle 更新同一通知内容并保留投递记录，已经弹过待处理通知的不再追加完成弹窗，详情展示最终结果。
+具体修改现有 `SqlitePersonalTaskRepository._initialize_sync` 的外层事务入口：先读取版本并在需要迁移时关闭连接外键，再开始迁移事务；不能在它已执行 BEGIN 后调用内部 helper 关闭外键。正常业务连接仍始终开启外键。等待审批通知通过 `record_execution_attention(execution_id,title,body,now)` 独立短事务幂等插入；最终 settle 更新同一通知内容并保留投递记录，已经弹过待处理通知的不再追加完成弹窗，详情展示最终结果。
 
 删除事务只清空 job.task_id，既有执行快照保留当时标题与关联标识；停止/完成事务不自动停止独立后台工作，界面提示还有关联安排并提供入口。这个选择保持“关联不是所有权”，不引入隐式级联执行取消。删原会话同样不删除后台工作或产物。
 
@@ -406,7 +406,7 @@ RunResult（运行结果）始终表示一个具备确定 scope 的运行，不�
 - `request_execution_cancel(execution_id, reason:StopReason, now)->BackgroundExecution` 供tick持久化首因，复用用户取消相同事务规则但不伪造用户operation回执；既有record_cancel用户入口仍保留幂等回执。
 - `settle_execution(execution_id, outcome, result:ResultEnvelope|None, error_code:str|None, error_message:str|None, now, blocked:bool)->BackgroundExecution` 同事务保存结果、校验当前执行产物ID、更新job生命周期/阻塞引用及执行通知。通知在该仓储连接中直接写既有表，不调用另开事务的NotificationService。重复同一终态仅返回，不覆盖已有结果；不同结算拒绝。等待审批以 `record_execution_attention(execution_id, title, body, now)->None` 创建/更新同execution唯一通知，终态沿用同条。
 - 每job短锁由既有 `BackgroundService.job_lock(job_id)->asyncio.Lock` 持有缓存，服务的create/update/stop/archive/cancel和协调器共同使用；协调器注入同一service，不另建锁管理器。调用关系禁止重入：持锁协调器只调用仓储/Runtime适配器，不调用会再次取锁的公开service写方法。create已生成ID后在写入前取得该锁。取消先从持久执行取得job_id，再持对应锁重读操作。
-- 复用既有 `BackgroundRuntimeAdapter`，不再增加RecoveryPort或恢复服务。其 `inspect_tree(run_id)->tuple[RunInspection,...]` 返回根及持久子树；根不存在返回空。`RunInspection`（单运行事实快照）字段固定为 `run:AgentRun, messages:tuple[RunMessage,...], cancellation:CancellationRecord|None, events:tuple[RunEvent,...], ledger:ToolCallLedger|None, has_driver:bool, pending_operation_count:int, pending_success:bool, pending_cancel:bool`。这是只读观测，不是第二份可写运行状态。
+- 复用既有 `BackgroundRuntimeAdapter`，不再增加RecoveryPort或恢复服务。适配器的 `inspect(run_id)` 返回单运行事实，`children(run_id)` 读取持久子运行；后台协调器的 `_inspect_tree` 组合根及持久子树，根不存在返回空。`RunInspection`（单运行事实快照）字段固定为 `run:AgentRun, messages:tuple[RunMessage,...], cancellation:CancellationRecord|None, events:tuple[RunEvent,...], ledger:ToolCallLedger|None, has_driver:bool, pending_operation_count:int, pending_success:bool, pending_cancel:bool`。这是只读观测，不是第二份可写运行状态。
 - Runtime适配器从组合根注入现有RunRepository、RunCoordinator、CancellationService和ToolRecoveryService；必要时在RuntimeServices公开后两项，禁止取协调器私有_engine。每个单运行观察持该run既有取消gate；不跨树持多把gate，也不在gate内等待模型。`recover_commits(run_id)->None` 仅按原协议恢复已保存工具投影/成功/取消提交意图；无持久意图不做恢复，禁止调用resume或发工具。恢复后重新inspect再决定，不凭调用成功推断清理完成。
 
 - 后台根运行来源使用 RunOriginKind.SCHEDULED='scheduled'，reference_id必填且等于execution_id；immediate/scheduled/catchup/coalesced仍由后台执行trigger_kind区分，不强塞进Runtime枚举。旧user/assistant_followup序列化语义保持，旧文件不补scheduled。
@@ -432,4 +432,4 @@ save_artifact 的相对路径必须在工具预检阶段按冻结 artifact_root 
 
 GET jobs 的列表 items 在 BackgroundJob 原有平铺字段上追加 latest_execution（可空 ExecutionSummary：id/state/outcome/created_at），由仓储只读聚合，不要求前端逐任务额外查询。领域 BackgroundJob 不保存第二份执行状态。执行详情追加可空 raw_final_text，从 Runtime 最终消息只读读取，供非法结果格式时查看；不复制到 SQLite 错误正文。运行状态、取消状态、审批和子运行引用同样只读投影，查询不得启动或补偿运行。前后端精确对接字段以该含义落实到 background_schemas.py。
 
-后台通知延期投递：浏览器沿原5秒通知轮询另读 GET /api/v1/notifications/background-pending?limit=100，返回 {items: NotificationResponse[]}，不依赖新增通知ID游标。候选只包含未读、未失效、已到 deliver_after 的 background 且没有既有投递记录；原生已启用时返回空。查询不认领，原 claim 事务再次检查当前窗口；changes 仍更新站内列表，但 background 系统投递只走 pending 候选，旧提醒/跟进不变。原生实际发送前若发现窗口已推迟，以精确 claim_id 与 claimed 状态撤销尚未发送的本次认领并推迟 deliver_after，留待下轮；不重发 accepted，不把延期标为永久 skipped/failed。
+后台通知延期投递：浏览器沿原5秒通知轮询另读 GET /api/v1/notifications/background-pending?limit=100，返回 {items: NotificationResponse[]}，不依赖新增通知ID游标。候选只包含未读、未失效、已到 deliver_after 的 background 且没有既有投递记录；原生已启用时返回空。查询不认领，原 claim 事务再次检查当前窗口；changes 仍更新站内列表，但 background 系统投递只走 pending 候选，旧提醒/跟进不变。原生实际发送前若发现窗口已推迟，以精确 claim_id 与 attempted 状态撤销尚未发送的本次认领并推迟 deliver_after，留待下轮；不重发 accepted，不把延期标为永久 skipped/failed。

@@ -1,11 +1,13 @@
 # Session 模块总体说明
 
 > 适用代码：`aandbcct/dotClaw` 的 `master` 分支  
-> 扫描基准：2026-07-28，包含 Session/Conversation/HistoryCompression、SessionManager、SessionInteractionService、RunRequest Factory、SessionRunCoordinator、成功 Conversation 投影、成功提交恢复、完整删除流程与 AgentRun 状态机分层重构
+> 扫描基准：2026-07-28，包含 Session/Conversation/HistoryCompression、SessionManager、SessionInteractionService、RunRequest Factory、RunCoordinator（当前按运行归属协调的应用服务）、成功 Conversation 投影、成功提交恢复、完整删除流程与 AgentRun 状态机分层重构
 > 扫描提交：`31f30ae75d22f2b384e04a643894eaf9c0607323`
 > 文档定位：自顶向下解释 Session 作为长期对话容器的领域边界、持久化结构、并发语义、成功投影、历史压缩、恢复与删除协议，并记录当前实现中的真实限制。  
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
+
+> **PA5 当前实现补充（2026-12-08）**：本文早期扫描中的“每个 Run 都属于 Session”、子 Session 和 `agent_runs` 运行目录描述已过时；后续旧扫描接口与锁细节仅作历史审计，不代表当前契约。Session 只保存真实会话元数据及成功 Conversation 投影；Runtime 事实独立存放在 `runtime/runs/{run_id}`。普通会话可以投影到原 Session；助理固定聊天只投影到真实个人助理会话；后台、跟进和委派运行不伪造 Session。旧 `agent_runs` 仅由离线迁移命令读取，详见[后台任务指南](../background-tasks.md)。
 
 **快速导航**
 
@@ -22,7 +24,7 @@
 
 ```text
 Session.agent_id + Session.conversations
-→ SessionRunCoordinator 取得同 Session 租约
+→ RunCoordinator 取得该 Session 对应的 RunScope 短锁
 → create_run_request() 冻结 ConversationSnapshot
 → RuntimeEngine 执行 AgentRun
 → 只有 COMPLETED Run 进入 success_commit
@@ -53,7 +55,7 @@ Session 不是运行中的 Agent，也不是 Runtime 状态机。它保存一个
 3. **历史版本**：维护 Conversation 单调版本，以及按版本追加、业务语义上不应覆盖的 HistoryCompression 记录链。
 4. **持久化管理**：创建、加载、保存、列出和删除 Session 目录。
 5. **请求快照来源**：为 Runtime 生成冻结 ConversationSnapshot 和活动压缩摘要。
-6. **生命周期协调**：配合应用入口、SessionRunCoordinator、RunRepository 和 Context 完成串行、恢复、成功提交和删除。
+6. **生命周期协调**：配合应用入口、RunCoordinator、RunRepository 和 Context 完成串行、恢复、成功提交和删除。
 
 ### 1.2 主要使用者
 
@@ -61,13 +63,13 @@ Session 不是运行中的 Agent，也不是 Runtime 状态机。它保存一个
 |---|---|
 | `ApplicationHost` | 创建 SessionManager，并装配 Runtime 与应用入口 |
 | `SessionInteractionService` | 创建、加载、提交、控制和删除 Session |
-| `SessionRunCoordinator` | 按 session_id 串行普通提交、审批恢复、delegation 恢复与 Checkpoint 恢复 |
+| `RunCoordinator` | 按 RunScope 串行普通提交、审批恢复、委派恢复与 Checkpoint 恢复 |
 | `create_run_request` | 复制 Session 历史形成不可变 RunRequest |
 | `SessionConversationProjector` | 将成功 Run 投影为 Conversation 和历史压缩 |
-| `RuntimeEngine` | 使用 session_id 保存 Run 事实并提交成功意图 |
+| `RuntimeEngine` | 按 run_id 保存 Run 事实并提交成功意图 |
 | `ContextProvider` | 使用 ConversationSnapshot 与活动压缩生成模型上下文 |
 | CLI | 持有当前 Session 引用，切换、列表和删除会话 |
-| `RuntimeDelegationAdapter` | 为目标 Agent 创建独立子 Session |
+| `RuntimeDelegationAdapter` | 为目标 Agent 创建独立子 Run，可无 Session 投影 |
 
 ### 1.3 明确不负责的内容
 
@@ -109,7 +111,7 @@ flowchart TB
     Session["Session"]
     Registry["AgentRegistry"]
 
-    Coordinator["SessionRunCoordinator<br/>主归属 Runtime"]
+    Coordinator["RunCoordinator<br/>主归属 Runtime"]
     Factory["create_run_request"]
     Request["RunRequest + ConversationSnapshot"]
     Engine["RuntimeEngine"]
@@ -141,7 +143,7 @@ flowchart TB
 **结论：**
 
 - Session Core 只包含领域实体和 SessionManager。
-- SessionInteractionService 是应用入口，SessionRunCoordinator 是运行协调器，二者都不是 Session Core。
+- SessionInteractionService 是应用入口，RunCoordinator 是运行协调器，二者都不是 Session Core。
 - RunRequest Factory 将可变 Session 投影为不可变运行请求。
 - 成功结果由 RunRepository 通过 SessionConversationProjector 回写 Session。
 - Approval 和 Context 只在删除与恢复边界参与，不进入 Session 实体。
@@ -223,24 +225,25 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-    Root["session.directory"]
+    SessionRoot["session.directory"]
+    RuntimeRoot["runtime.directory"]
     Approvals["approvals/<approval_id>.json"]
     SessionDir["<session_id>/"]
 
     SessionJSON["session.json"]
     ConversationJSON["conversation.json<br/>无 Session Projector 时的兼容投影"]
-    Runs["agent_runs/<run_id>/"]
+    Runs["runtime/runs/<run_id>/"]
     RunJSON["run.json"]
     Messages["messages.json"]
     Events["events.jsonl"]
     Checkpoint["checkpoint.json"]
     Success["success_commit.json"]
 
-    Root --> Approvals
-    Root --> SessionDir
+    SessionRoot --> SessionDir
     SessionDir --> SessionJSON
     SessionDir --> ConversationJSON
-    SessionDir --> Runs
+    RuntimeRoot --> Approvals
+    RuntimeRoot --> Runs
     Runs --> RunJSON
     Runs --> Messages
     Runs --> Events
@@ -252,8 +255,8 @@ flowchart TB
 
 - 生产组合根注入 SessionConversationProjector，因此业务 Conversation 主要保存在 `session.json`。
 - `conversation.json` 是 RunRepository 未注入 Projector 时的兼容容器，不是生产 Session 历史权威。
-- Run 事实全部位于 Session 目录的 `agent_runs` 下。
-- Approval 位于 Session 目录之外的共享 `approvals` 目录。
+- Run 事实位于独立 Runtime 根目录的 `runs/{run_id}` 下，不依赖 Session 目录。
+- Approval 位于 Runtime 根目录的共享 `approvals` 目录。
 - 删除 Session 不能只删除 `session.json`。
 
 ### 2.5 依赖方向
@@ -319,7 +322,7 @@ flowchart TB
     end
 
     subgraph Coordination["C. 运行协调（主归属 Runtime Application）"]
-        Coordinator["SessionRunCoordinator"]
+        Coordinator["RunCoordinator"]
         ExecutionPort["RuntimeControlPort"]
         RequestFactory["create_run_request"]
         Snapshot["ConversationSnapshot"]
@@ -376,7 +379,7 @@ flowchart TB
 | Session Core | `SessionManager` | Session | 文件创建、加载、保存、列表和目录删除 |
 | Session Core | Atomic/Legacy helpers | Session | 原子写入和旧数据 ID 迁移 |
 | 应用入口 | `SessionInteractionService` | Bootstrap | Identity 校验、提交控制和完整删除协调 |
-| 运行协调 | `SessionRunCoordinator` | Runtime | 同 Session 串行、活动 Run 门禁和控制 |
+| 运行协调 | `RunCoordinator` | Runtime | 同 Session 串行、活动 Run 门禁和控制 |
 | 请求冻结 | `create_run_request` | Runtime | Session→ConversationSnapshot |
 | 成功投影 | `SessionConversationProjector` | Runtime Adapter | COMPLETED Run→Session Conversation |
 | 事务恢复 | `RunRepositoryAdapter` | Runtime Adapter | success_commit 意图、补偿和 Run 事实 |
@@ -816,13 +819,13 @@ compressed_history
 
 **职责与用途：**Request Factory 为每个请求生成随机 lease_id。
 
-当前 SessionRunCoordinator 不读取或持久化该值，AgentRun 也不保存它，因此它不是可验证的跨进程租约令牌。
+当前 RunCoordinator 不读取或持久化该值，AgentRun 也不保存它，因此它不是可验证的跨进程租约令牌。
 
 ---
 
-### 4.7 `SessionRunCoordinator`
+### 4.7 `RunCoordinator`
 
-#### 4.7.1 `SessionRunCoordinator`
+#### 4.7.1 `RunCoordinator`
 
 **职责与用途：**在单进程内实现：
 
@@ -889,7 +892,7 @@ active_run()
 ```text
 SessionManager
 AgentRegistry
-SessionRunCoordinator
+RunCoordinator
 RunRepository
 ApprovalRepository
 ContextPort
@@ -1079,7 +1082,7 @@ directory = ./data/sessions
 SessionConversationProjector(session_manager)
 RunRepositoryAdapter(storage_root, projector)
 ApprovalRepositoryAdapter(storage_root)
-SessionRunCoordinator(engine)
+RunCoordinator(engine)
 ```
 
 SessionManager 自己重新解析相对路径，二者当前不共享一个已解析 Path 对象。
@@ -1158,7 +1161,7 @@ sequenceDiagram
     participant CLI as CLI / API
     participant Entry as SessionInteractionService
     participant Manager as SessionManager
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Engine as RuntimeEngine
 
     CLI->>Entry: submit(Session或session_id, message)
@@ -1307,7 +1310,7 @@ sequenceDiagram
     participant Engine as RuntimeEngine
     participant RunRepo as RunRepository
     participant Approval as ApprovalRepository
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Entry as SessionInteractionService
 
     Engine->>RunRepo: 保存 RunMessage + Checkpoint
@@ -1406,7 +1409,7 @@ sequenceDiagram
 - 删除是跨 Approval、Session Directory 和 Context 的应用流程。
 - 活动 Run 存在时拒绝删除。
 - 删除不释放共享 AGENT Scope。
-- 当前删除没有取得 SessionRunCoordinator 的同一把锁。
+- 当前删除没有取得 RunCoordinator 的同一把锁。
 - 活动检查与 rmtree 之间可能有新提交进入，存在竞态窗口。
 
 ### 5.13 问题边界说明
@@ -1724,7 +1727,7 @@ SessionManager 相对路径基于包位置推导项目根；RuntimeFactory 相�
 | 修改原子写入 | `_write_text_atomic` | Runtime file support | 保持同目录临时文件替换 |
 | 增加乐观并发 | `SessionManager.save` | conversation_version、Projector | 冲突必须拒绝或重试 |
 | 修复陈旧 Session | `SessionInteractionService.submit` | Coordinator、CLI | 锁内重新加载并冻结 |
-| 修改普通提交串行 | `SessionRunCoordinator` | Engine active_run、cancel | 同 Session 不得并行 Run |
+| 修改普通提交串行 | `RunCoordinator` | Engine active_run、cancel | 同 Session 不得并行 Run |
 | 实现跨进程租约 | Coordinator + RunRepository | lease_id、run creation | 检查与占用创建必须原子 |
 | 修改活动 Run 规则 | `_prepare_new_request` | AgentRunState、恢复 | 非终态占用不得被覆盖 |
 | 修改占用拒绝 | `_prepare_new_request` | CLI 体验、审计 | 非终态返回 SESSION_BUSY，不得删除原 Run 事实 |
@@ -1928,7 +1931,7 @@ flowchart LR
 sequenceDiagram
     participant CLI as current_session 对象
     participant Entry as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Projector as Success Projector
     participant Disk as session.json
 
@@ -1993,7 +1996,7 @@ RunRequest 生成随机 lease_id，但 Coordinator 不读取，AgentRun 不保�
 
 名称暗示的所有权和过期语义当前不存在。
 
-#### S7. 删除没有取得 SessionRunCoordinator Lock
+#### S7. 删除没有取得 RunCoordinator Lock
 
 delete_session 先检查活动 Run，再删除 Approval 和目录。检查与 rmtree 之间，新普通提交可能创建 Run。
 
@@ -2271,7 +2274,7 @@ src/dotclaw/runtime/application/
 ├── dto.py
 ├── ports.py
 ├── request_factory.py
-├── session_run_coordinator.py
+├── run_coordinator.py
 └── engine.py
 ```
 
@@ -2280,7 +2283,7 @@ src/dotclaw/runtime/application/
 | `runtime/application/dto.py` | ConversationMessage、ConversationSnapshot、RunRequest、RunResult |
 | `runtime/application/ports.py` | ConversationProjectionPort、RunRepository、ContextPort |
 | `runtime/application/request_factory.py` | Session 历史冻结与压缩边界选择 |
-| `runtime/application/session_run_coordinator.py` | 同 Session Lock、活动 Run 门禁和控制 |
+| `runtime/application/run_coordinator.py` | 同 Session Lock、活动 Run 门禁和控制 |
 | `runtime/application/engine.py` | Run 生命周期、恢复、成功意图和 Conversation 投影触发 |
 
 ### 9.4 Runtime 文件适配器

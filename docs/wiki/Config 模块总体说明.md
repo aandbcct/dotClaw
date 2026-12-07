@@ -6,6 +6,8 @@
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
 
+> **PA5 当前实现补充（2026-12-08）**：当前配置还包含 `runtime.directory`（默认 `./data/runtime`）和 `background`（默认启用、并发上限 2、单次时限 1800 秒、工作区 `./data/background-workspace`）。后台身份由 `.dotclaw/agentConfig/background-default.yaml` 提供。`workspace.write` 默认仍为 `ask`，无人值守档案默认为空；授权方式与影响范围见[后台任务指南](../background-tasks.md)。个人事务、提醒和后台任务 SQLite 当前 `user_version` 为 7，Runtime 文件容器版本为 5。本文其余字段审计仍按文首旧扫描基线阅读。
+
 **快速导航**
 
 | 需要回答的问题 | 阅读位置 |
