@@ -257,7 +257,7 @@ class JobQuery:
 
 @dataclass(frozen=True)
 class JobPage:
-    items: tuple[BackgroundJob, ...]
+    items: tuple[JobListItem, ...]
     next_before_id: str | None
 
 
@@ -267,6 +267,13 @@ class ExecutionSummary:
     state: ExecutionState
     outcome: ExecutionOutcome | None
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class JobListItem(BackgroundJob):
+    """列表中的任务定义与单次查询取得的最近执行摘要。"""
+
+    latest_execution: ExecutionSummary | None = None
 
 
 @dataclass(frozen=True)

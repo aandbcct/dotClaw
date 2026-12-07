@@ -8,14 +8,18 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from ..personal_tasks.followup_models import FollowupContactPreferenceSnapshot
+from ..personal_tasks.followup_rules import earliest_contact_at
 from ..runtime.application.dto import run_request_from_dict
 from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.state import RunOutcome
 from ..runtime.domain.facts import RunOriginKind
 from ..scheduler.calendar_rules import due_range, next_after, validate_schedule
-from .models import BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
+from .models import BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
 
 
 class SqliteBackgroundRepository:
@@ -62,7 +66,8 @@ class SqliteBackgroundRepository:
 
     @classmethod
     def _receipt(cls, job: BackgroundJob) -> JobReceipt:
-        return JobReceipt(job.id, job.version, job.lifecycle, job.next_fire_at, f"/background/jobs/{job.id}")
+        return JobReceipt(job.id, job.version, job.lifecycle, job.next_fire_at,
+                          f"/?workspace=background&job={quote(job.id, safe='')}")
 
     @classmethod
     def _decode_receipt(cls, raw: str) -> JobReceipt:
@@ -258,20 +263,34 @@ class SqliteBackgroundRepository:
         with self._tasks._connection_scope(snapshot=True) as connection:
             clauses, params = [], []
             if query.lifecycle is not None:
-                clauses.append("lifecycle=?"); params.append(query.lifecycle.value)
+                clauses.append("j.lifecycle=?"); params.append(query.lifecycle.value)
             else:
-                clauses.append("lifecycle!='archived'")
+                clauses.append("j.lifecycle!='archived'")
             if query.task_id is not None:
-                clauses.append("task_id=?"); params.append(query.task_id)
+                clauses.append("j.task_id=?"); params.append(query.task_id)
             if query.before_id:
-                cursor = connection.execute(f"SELECT created_at,id FROM background_jobs WHERE id=? AND {' AND '.join(clauses)}", (query.before_id, *params)).fetchone()
+                cursor = connection.execute(f"SELECT j.created_at,j.id FROM background_jobs j WHERE j.id=? AND {' AND '.join(clauses)}", (query.before_id, *params)).fetchone()
                 if cursor is None:
                     raise BackgroundNotFound(query.before_id)
-                clauses.append("(created_at<? OR (created_at=? AND id<?))")
+                clauses.append("(j.created_at<? OR (j.created_at=? AND j.id<?))")
                 params.extend((cursor["created_at"], cursor["created_at"], cursor["id"]))
-            rows = connection.execute(f"SELECT * FROM background_jobs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC,id DESC LIMIT ?", (*params, query.limit + 1)).fetchall()
+            rows = connection.execute(
+                "SELECT j.*,e.id AS latest_execution_id,e.state AS latest_execution_state,"
+                "e.outcome AS latest_execution_outcome,e.created_at AS latest_execution_created_at "
+                "FROM background_jobs j LEFT JOIN background_executions e ON e.id=("
+                "SELECT x.id FROM background_executions x WHERE x.job_id=j.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) "
+                f"WHERE {' AND '.join(clauses)} ORDER BY j.created_at DESC,j.id DESC LIMIT ?",
+                (*params, query.limit + 1),
+            ).fetchall()
             page = rows[:query.limit]
-            return JobPage(tuple(self._decode_job(row) for row in page), page[-1]["id"] if len(rows) > query.limit else None)
+            items = []
+            for row in page:
+                job = self._decode_job(row)
+                latest = ExecutionSummary(row["latest_execution_id"], ExecutionState(row["latest_execution_state"]),
+                    ExecutionOutcome(row["latest_execution_outcome"]) if row["latest_execution_outcome"] else None,
+                    self._date(row["latest_execution_created_at"])) if row["latest_execution_id"] else None
+                items.append(JobListItem(**job.__dict__, latest_execution=latest))
+            return JobPage(tuple(items), page[-1]["id"] if len(rows) > query.limit else None)
 
     async def update_job(self, job: BackgroundJob, expected_version: int, operation_key: str, payload_hash: str, action: Literal["update", "stop_schedule", "archive"]) -> tuple[JobReceipt, bool]:
         return await asyncio.to_thread(self._update_job, job, expected_version, operation_key, payload_hash, action)
@@ -402,17 +421,24 @@ class SqliteBackgroundRepository:
             return self._execution_detail(self._decode_execution(row), self._artifacts(connection, execution_id)) if row else None
 
     @classmethod
-    def _upsert_execution_notification(cls, connection: sqlite3.Connection, execution_id: str, title: str, body: str, now: datetime, *, deliver: bool) -> None:
+    def _upsert_execution_notification(cls, connection: sqlite3.Connection, execution_id: str, title: str, body: str, now: datetime, timezone: ZoneInfo, *, deliver: bool) -> None:
         stamp = cls._stamp(now)
+        deliver_at = None
+        if deliver:
+            row = connection.execute("SELECT window_start,window_end,version FROM assistant_contact_preferences WHERE id=1").fetchone()
+            preferences = FollowupContactPreferenceSnapshot(row["window_start"], row["window_end"], row["version"])
+            deliver_at = cls._stamp(earliest_contact_at(
+                now, timezone=timezone, preferences=preferences, contact_after=None,
+                last_contact=None, min_contact_interval_minutes=None, explicit_user_time_due=False,
+            ))
         connection.execute(
             "INSERT INTO notifications(kind,background_execution_id,deliver_after,created_at,title,body) VALUES('background',?,?,?,?,?) "
             "ON CONFLICT(background_execution_id) DO UPDATE SET deliver_after=excluded.deliver_after,title=excluded.title,body=excluded.body",
-            (execution_id, stamp if deliver else None, stamp, title, body),
+            (execution_id, deliver_at, stamp, title, body),
         )
 
-    @classmethod
     def _settle_in_transaction(
-        cls,
+        self,
         connection: sqlite3.Connection,
         execution: sqlite3.Row,
         outcome: ExecutionOutcome,
@@ -423,7 +449,7 @@ class SqliteBackgroundRepository:
         blocked: bool,
         stop_reason: StopReason | None = None,
     ) -> BackgroundExecution:
-        current = cls._decode_execution(execution)
+        current = self._decode_execution(execution)
         if current.state is ExecutionState.SETTLED:
             if (current.outcome, current.result, current.error_code, current.error_message) != (outcome, result, error_code, error_message):
                 raise BackgroundConflict("执行已有不同终态，拒绝覆盖")
@@ -436,7 +462,7 @@ class SqliteBackgroundRepository:
             registered = {row[0] for row in connection.execute("SELECT id FROM background_artifacts WHERE execution_id=?", (current.id,))}
             if any(artifact_id not in registered for artifact_id in result.artifact_ids):
                 raise ValueError("结果引用未登记或不属于当前执行的产物")
-        result_json = None if result is None else cls._json("value", {
+        result_json = None if result is None else self._json("value", {
             "schema_version": result.schema_version,
             "completion": result.completion.value,
             "answer": result.answer,
@@ -446,13 +472,13 @@ class SqliteBackgroundRepository:
             "artifact_ids": list(result.artifact_ids),
             "made_progress": result.made_progress,
         })
-        stamp = cls._stamp(now)
+        stamp = self._stamp(now)
         connection.execute(
             "UPDATE background_executions SET state='settled',outcome=?,stop_reason=coalesce(stop_reason,?),result_json=?,error_code=?,error_message=?,settled_at=?,updated_at=? WHERE id=? AND state!='settled'",
             (outcome.value, stop_reason.value if stop_reason else None, result_json, error_code, error_message, stamp, stamp, current.id),
         )
         job_row = connection.execute("SELECT * FROM background_jobs WHERE id=?", (current.job_id,)).fetchone()
-        job = cls._decode_job(job_row)
+        job = self._decode_job(job_row)
         if blocked:
             if job.blocked_execution_id not in {None, current.id}:
                 raise BackgroundConflict("任务已被另一执行阻塞")
@@ -476,9 +502,9 @@ class SqliteBackgroundRepository:
             if lifecycle is not job.lifecycle or next_fire_at != job.next_fire_at:
                 connection.execute(
                     "UPDATE background_jobs SET lifecycle=?,next_fire_at=?,updated_at=? WHERE id=?",
-                    (lifecycle.value, cls._stamp(next_fire_at), stamp, job.id),
+                    (lifecycle.value, self._stamp(next_fire_at), stamp, job.id),
                 )
-        final_job = cls._decode_job(connection.execute("SELECT * FROM background_jobs WHERE id=?", (job.id,)).fetchone())
+        final_job = self._decode_job(connection.execute("SELECT * FROM background_jobs WHERE id=?", (job.id,)).fetchone())
         notification_title = f"后台任务完成：{final_job.title}"
         if outcome in {ExecutionOutcome.FAILED, ExecutionOutcome.INTERRUPTED, ExecutionOutcome.NEEDS_ATTENTION}:
             notification_title = f"后台任务需要处理：{final_job.title}"
@@ -489,12 +515,12 @@ class SqliteBackgroundRepository:
         notification_body = result.answer if result is not None else (error_message or outcome.value)
         if outcome is not ExecutionOutcome.SUPERSEDED:
             mode = current.job_snapshot.job.notification_mode if current.job_snapshot is not None else final_job.notification_mode
-            cls._upsert_execution_notification(connection, current.id, notification_title, notification_body, now,
+            self._upsert_execution_notification(connection, current.id, notification_title, notification_body, now, self._tasks._timezone,
                                                deliver=(mode is not NotificationMode.SILENT
                                                         and not (outcome is ExecutionOutcome.CANCELLED
                                                                 and (stop_reason or current.stop_reason) is StopReason.USER)))
         settled = connection.execute("SELECT * FROM background_executions WHERE id=?", (current.id,)).fetchone()
-        return cls._decode_execution(settled)
+        return self._decode_execution(settled)
 
     async def load_execution_record(self, execution_id: str) -> BackgroundExecution | None:
         return await asyncio.to_thread(self._load_execution_record, execution_id)
@@ -787,6 +813,7 @@ class SqliteBackgroundRepository:
             if current.state is ExecutionState.SETTLED:
                 return
             self._upsert_execution_notification(connection, execution_id, title, body, now,
+                                                self._tasks._timezone,
                                                 deliver=current.job_snapshot.job.notification_mode is not NotificationMode.SILENT)
 
     def _artifacts(self, connection: sqlite3.Connection, execution_id: str) -> tuple[BackgroundArtifact, ...]:

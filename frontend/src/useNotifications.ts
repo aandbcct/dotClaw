@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { claimNotificationDelivery, getNotificationCapabilities, getNotificationChanges, listNotifications, reportNotificationDelivery } from "./api";
+import { claimNotificationDelivery, getNotificationCapabilities, getNotificationChanges, listNotifications, listPendingBackgroundNotifications, reportNotificationDelivery } from "./api";
 import type { NotificationDeliveryPort } from "./notificationDelivery";
 import type { NotificationCapabilities, NotificationItem } from "./types";
 
@@ -47,23 +47,29 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
       catch (error) { await reportNotificationDelivery(item.id, claim.claim_id, "failed", error instanceof Error ? error.message : "浏览器通知失败"); return; }
       await reportNotificationDelivery(item.id, claim.claim_id, "accepted", null);
     }
+    async function deliverPendingBackground() {
+      if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled || delivery.permission() !== "granted") return;
+      const page = await listPendingBackgroundNotifications(100, controller.signal);
+      for (const item of page.items) await deliverNew(item);
+    }
     async function poll() {
       if (disposed || busy.current) return;
       busy.current = true;
       try {
         const now = Date.now();
-        if (started.current && wasDisconnected) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); wasDisconnected = false; previousPoll = now; setConnectionError(""); return; }
-        if (started.current && now - previousPoll > 30000) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); previousPoll = now; setConnectionError(""); return; }
-        if (!started.current) { const page = await listNotifications({ limit: 1 }, controller.signal); cursor.current = page.watermark; setUnreadCount(page.unread_count); started.current = true; previousPoll = now; return; }
+        if (started.current && wasDisconnected) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); wasDisconnected = false; previousPoll = now; setConnectionError(""); await deliverPendingBackground(); return; }
+        if (started.current && now - previousPoll > 30000) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); previousPoll = now; setConnectionError(""); await deliverPendingBackground(); return; }
+        if (!started.current) { const page = await listNotifications({ limit: 1 }, controller.signal); cursor.current = page.watermark; setUnreadCount(page.unread_count); started.current = true; previousPoll = now; await deliverPendingBackground(); return; }
         let more = true;
         while (more && !disposed) {
           const page = await getNotificationChanges(cursor.current, controller.signal);
           if (page.items.length) {
             setRevision((value) => value + 1);
-            for (const item of page.items) { if (item.id > cursor.current) await deliverNew(item); }
+            for (const item of page.items) { if (item.id > cursor.current && item.kind !== "background") await deliverNew(item); }
           }
           cursor.current = page.next_after_id; setUnreadCount(page.unread_count); more = page.has_more;
         }
+        await deliverPendingBackground();
         previousPoll = now; setConnectionError("");
       } catch (error) { if (!disposed && !controller.signal.aborted) { wasDisconnected = true; setConnectionError(error instanceof Error ? error.message : "通知连接中断"); } }
       finally { busy.current = false; }

@@ -17,6 +17,8 @@ from .repository import PersonalTaskNotFound, PersonalTaskStorageError, Personal
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
 from .notification_models import FollowupNotificationPage, Notification, NotificationMember, NotificationDelivery, NotificationPage, NotificationChanges, NotificationInputLink
 from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKind
+from .followup_models import FollowupContactPreferenceSnapshot
+from .followup_rules import earliest_contact_at
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
 from .reminder_rules import next_fire_at, reschedule_relative
 from .models import is_overdue, PersonalTaskStatus
@@ -113,7 +115,28 @@ class SqlitePersonalTaskRepository:
             overdue_count = sum(member.overdue for member in members)
             body = f"离线期间有 {missed_count} 件事务错过提醒，目前有 {overdue_count} 件事务已逾期"
         contact_keys = tuple((FollowupNodeKind(item["kind"]), item["basis_ref"]) for item in json.loads(row["contact_keys_json"])) if row["contact_keys_json"] else ()
-        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]), row["background_execution_id"], self._date(row["deliver_after"]))
+        background_job_id = None
+        if row["background_execution_id"] is not None:
+            execution = connection.execute("SELECT job_id FROM background_executions WHERE id=?", (row["background_execution_id"],)).fetchone()
+            background_job_id = execution["job_id"]
+        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]), row["background_execution_id"], self._date(row["deliver_after"]), background_job_id)
+
+    def _background_delivery_due(self, connection: sqlite3.Connection, notification: sqlite3.Row, now: datetime) -> bool:
+        if notification["kind"] != "background":
+            return True
+        if notification["deliver_after"] is None:
+            return False
+        row = connection.execute("SELECT window_start,window_end,version FROM assistant_contact_preferences WHERE id=1").fetchone()
+        preferences = FollowupContactPreferenceSnapshot(row["window_start"], row["window_end"], row["version"])
+        allowed_at = earliest_contact_at(
+            now, timezone=self._timezone, preferences=preferences, contact_after=None,
+            last_contact=None, min_contact_interval_minutes=None, explicit_user_time_due=False,
+        )
+        existing = self._date(notification["deliver_after"])
+        if allowed_at > existing:
+            connection.execute("UPDATE notifications SET deliver_after=? WHERE id=?", (self._stamp(allowed_at), notification["id"]))
+            existing = allowed_at
+        return existing <= now
 
     @staticmethod
     def _encode(task: PersonalTask) -> tuple:
@@ -728,6 +751,20 @@ class SqlitePersonalTaskRepository:
     async def notification_changes(self, *, after_id: int, limit: int) -> NotificationChanges:
         return await asyncio.to_thread(self._notification_changes_sync, after_id, limit)
 
+    async def list_background_pending(self, *, now: datetime, limit: int) -> tuple[Notification, ...]:
+        return await asyncio.to_thread(self._list_background_pending_sync, now, limit)
+
+    def _list_background_pending_sync(self, now: datetime, limit: int) -> tuple[Notification, ...]:
+        with self._connection_scope(snapshot=True) as connection:
+            rows = connection.execute(
+                "SELECT * FROM notifications WHERE kind='background' AND read_at IS NULL "
+                "AND superseded_at IS NULL AND deliver_after IS NOT NULL AND deliver_after<=? "
+                "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=notifications.id) "
+                "ORDER BY created_at DESC,id DESC LIMIT ?",
+                (self._stamp(now), limit),
+            ).fetchall()
+            return tuple(self._row_to_notification(connection, row) for row in rows)
+
     def _notification_changes_sync(self, after_id: int, limit: int) -> NotificationChanges:
         connection = self._connect()
         try:
@@ -770,9 +807,7 @@ class SqlitePersonalTaskRepository:
             connection.execute("BEGIN IMMEDIATE")
             notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
             if notification is None: raise NotificationNotFound(notification_id)
-            if notification["kind"] == "background" and (
-                notification["deliver_after"] is None or self._date(notification["deliver_after"]) > now
-            ):
+            if not self._background_delivery_due(connection, notification, now):
                 connection.execute("COMMIT")
                 return None
             try:
@@ -792,12 +827,17 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             now = datetime.now(UTC)
+            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                "SELECT n.* FROM notifications n WHERE (n.kind!='background' OR n.deliver_after<=?) "
-                "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows') "
-                "ORDER BY n.created_at,n.id LIMIT ?", (self._stamp(now), limit),
+                "SELECT n.* FROM notifications n WHERE NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows') "
+                "ORDER BY n.created_at,n.id",
             ).fetchall()
-            return tuple(self._row_to_notification(connection, row) for row in rows)
+            pending = tuple(self._row_to_notification(connection, row) for row in rows if self._background_delivery_due(connection, row, now))[:limit]
+            connection.execute("COMMIT")
+            return pending
+        except Exception:
+            connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -809,11 +849,13 @@ class SqlitePersonalTaskRepository:
         try:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                "SELECT n.* FROM notifications n WHERE n.created_at<? AND (n.kind!='background' OR n.deliver_after<=?) "
+                "SELECT n.* FROM notifications n WHERE n.created_at<? "
                 "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows')",
-                (self._stamp(expired_before), self._stamp(now)),
+                (self._stamp(expired_before),),
             ).fetchall()
             for row in rows:
+                if not self._background_delivery_due(connection, row, now):
+                    continue
                 reason = self._native_skip_reason(connection, row) or "startup_expired"
                 connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,'windows',?,'skipped',?,?,?,1)", (row["id"], str(uuid4()), self._stamp(now), self._stamp(now), reason))
             connection.execute("COMMIT")
@@ -827,6 +869,36 @@ class SqlitePersonalTaskRepository:
     async def claim_native_delivery(self, notification_id: int, *, claim_id: str, now: datetime) -> NotificationDelivery | None:
         return await asyncio.to_thread(self._claim_native_delivery_sync, notification_id, claim_id, now)
 
+    async def defer_native_delivery(self, notification_id: int, *, claim_id: str, now: datetime) -> bool:
+        return await asyncio.to_thread(self._defer_native_delivery_sync, notification_id, claim_id, now)
+
+    def _defer_native_delivery_sync(self, notification_id: int, claim_id: str, now: datetime) -> bool:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            notification = connection.execute("SELECT * FROM notifications WHERE id=? AND kind='background'", (notification_id,)).fetchone()
+            if notification is None:
+                connection.execute("COMMIT")
+                return False
+            delivery = connection.execute(
+                "SELECT 1 FROM notification_deliveries WHERE notification_id=? AND channel='windows' AND claim_id=? AND status='attempted'",
+                (notification_id, claim_id),
+            ).fetchone()
+            if delivery is None or self._background_delivery_due(connection, notification, now):
+                connection.execute("COMMIT")
+                return False
+            deleted = connection.execute(
+                "DELETE FROM notification_deliveries WHERE notification_id=? AND channel='windows' AND claim_id=? AND status='attempted'",
+                (notification_id, claim_id),
+            ).rowcount
+            connection.execute("COMMIT")
+            return deleted == 1
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def _claim_native_delivery_sync(self, notification_id: int, claim_id: str, now: datetime) -> NotificationDelivery | None:
         connection = self._connect()
         try:
@@ -838,7 +910,7 @@ class SqlitePersonalTaskRepository:
             if existing is not None:
                 connection.execute("COMMIT")
                 return None
-            if notification["kind"] == "background" and notification["deliver_after"] is not None and datetime.fromisoformat(notification["deliver_after"].replace("Z", "+00:00")) > now:
+            if not self._background_delivery_due(connection, notification, now):
                 connection.execute("COMMIT")
                 return None
             reason = self._native_skip_reason(connection, notification)
@@ -881,7 +953,7 @@ class SqlitePersonalTaskRepository:
             row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
             if row is None or row["status"] != "failed":
                 raise NotificationDeliveryConflict(str(notification_id))
-            if notification["kind"] == "background" and notification["deliver_after"] is not None and datetime.fromisoformat(notification["deliver_after"].replace("Z", "+00:00")) > now:
+            if not self._background_delivery_due(connection, notification, now):
                 raise NotificationDeliveryConflict(str(notification_id))
             reason = self._native_skip_reason(connection, notification)
             if reason:

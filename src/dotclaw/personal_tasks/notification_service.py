@@ -31,6 +31,13 @@ class NotificationService:
     async def changes(self, *, after_id: int, limit: int = 100) -> NotificationChanges:
         return await self._repository.notification_changes(after_id=after_id, limit=limit)
 
+    async def list_background_pending(self, *, limit: int = 100) -> tuple[Notification, ...]:
+        if self._native_enabled:
+            return ()
+        if limit < 1 or limit > 100:
+            raise InvalidReminderInput("后台通知 limit 必须在 1..100")
+        return await self._repository.list_background_pending(now=self._clock().astimezone(UTC), limit=limit)
+
     async def mark_read(self, notification_id: int) -> Notification:
         return await self._repository.mark_notification_read(notification_id, now=self._clock().astimezone(UTC))
 
@@ -61,6 +68,11 @@ class NotificationService:
         if not self._native_enabled:
             raise InvalidReminderInput("Windows 原生投递未启用")
         return await self._repository.claim_native_delivery(notification_id, claim_id=str(uuid4()), now=self._clock().astimezone(UTC))
+
+    async def defer_native_delivery(self, notification_id: int, *, claim_id: str) -> bool:
+        if not self._native_enabled:
+            raise InvalidReminderInput("Windows 原生投递未启用")
+        return await self._repository.defer_native_delivery(notification_id, claim_id=claim_id, now=self._clock().astimezone(UTC))
 
     async def _report_native_delivery(self, notification_id: int, *, claim_id: str, status: Literal["accepted", "failed", "skipped"], error: str | None = None) -> NotificationDelivery:
         if not self._native_enabled:

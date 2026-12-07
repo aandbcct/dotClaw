@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 if TYPE_CHECKING:
     from windows_toasts import InteractableWindowsToaster
@@ -54,10 +54,24 @@ class WindowsNotificationDelivery:
         """仅接受由配置 origin 和本次通知 ID 确定的本机回复 URL。"""
         if type(notification_id) is not int or notification_id <= 0:
             raise ValueError("notification_id 必须是正整数")
-        expected_url = f"{self._web_origin}/?workspace=assistant&notification={notification_id}"
-        if url != expected_url:
-            raise ValueError("原生通知 URL 必须与受信 origin 和 notification_id 完全匹配")
-        self._executor.submit(self._deliver_on_worker, title, body, expected_url).result()
+        assistant_url = f"{self._web_origin}/?workspace=assistant&notification={notification_id}"
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query, strict_parsing=True)
+        background_url = (
+            parsed.scheme in {"http", "https"}
+            and f"{parsed.scheme}://{parsed.netloc}" == self._web_origin
+            and parsed.path == "/"
+            and parsed.fragment == ""
+            and set(query) == {"workspace", "job", "execution"}
+            and query["workspace"] == ["background"]
+            and len(query["job"]) == 1
+            and len(query["execution"]) == 1
+            and bool(query["job"][0])
+            and bool(query["execution"][0])
+        )
+        if url != assistant_url and not background_url:
+            raise ValueError("原生通知 URL 必须与受信 origin 和通知目标完全匹配")
+        self._executor.submit(self._deliver_on_worker, title, body, url).result()
 
     def _deliver_on_worker(self, title: str, body: str, url: str) -> None:
         from windows_toasts import Toast

@@ -427,3 +427,9 @@ RunResult（运行结果）始终表示一个具备确定 scope 的运行，不�
 新增 BackgroundArtifactService（产物验证与索引交付服务），位于 background/artifacts.py，负责按根运行定位执行、构造/验证回执、核验与登记、按 artifact_id 安全读取下载内容。共享 FileAccessGuard（文件观察版本与短路径锁）在工具组合根仅创建一次，经 ToolExecutionContext 注入全部文件工具；普通工作台与后台共用路径锁。业务产物索引接口固定为 find_execution_by_run_id(root_run_id)、get_artifact(artifact_id)、register_artifact(artifact)，分别返回可空 BackgroundExecution、可空 BackgroundArtifact、BackgroundArtifact；登记相同版本幂等，活跃执行可按较新的持久证据更新，已结算执行禁止变更版本。不额外创建产物数据库或证据文件。
 
 save_artifact 的相对路径必须在工具预检阶段按冻结 artifact_root 解析，再经过既有 workspace.write 策略；handler 使用同一个解析结果。执行绑定的 workspace 根与当前全局根均须允许目标；绑定工具名单、当前身份与全局许可取交集。执行器重建上下文不得丢 scope/execution_binding/root_run_id。文件工具拒绝后台修改其它执行的产物目录；本执行已结算后也禁止写。下载读取先验证索引归属与原始字节 hash，返回数据及登记元信息，由阶段6固定 attachment 响应，不直接暴露任意服务器路径。
+
+### 阶段 6 页面查询投影补充
+
+GET jobs 的列表 items 在 BackgroundJob 原有平铺字段上追加 latest_execution（可空 ExecutionSummary：id/state/outcome/created_at），由仓储只读聚合，不要求前端逐任务额外查询。领域 BackgroundJob 不保存第二份执行状态。执行详情追加可空 raw_final_text，从 Runtime 最终消息只读读取，供非法结果格式时查看；不复制到 SQLite 错误正文。运行状态、取消状态、审批和子运行引用同样只读投影，查询不得启动或补偿运行。前后端精确对接字段以该含义落实到 background_schemas.py。
+
+后台通知延期投递：浏览器沿原5秒通知轮询另读 GET /api/v1/notifications/background-pending?limit=100，返回 {items: NotificationResponse[]}，不依赖新增通知ID游标。候选只包含未读、未失效、已到 deliver_after 的 background 且没有既有投递记录；原生已启用时返回空。查询不认领，原 claim 事务再次检查当前窗口；changes 仍更新站内列表，但 background 系统投递只走 pending 候选，旧提醒/跟进不变。原生实际发送前若发现窗口已推迟，以精确 claim_id 与 claimed 状态撤销尚未发送的本次认领并推迟 deliver_after，留待下轮；不重发 accepted，不把延期标为永久 skipped/failed。

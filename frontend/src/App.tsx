@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { deleteSession, getRuntimeSettings, getSession, reconnectMcp, toggleSkill, toggleTool, updateSession } from "./api";
 import { AssistantWorkspace, ASSISTANT_PREFERENCE_KEY } from "./AssistantWorkspace";
+import { BackgroundTasks } from "./BackgroundTasks";
 import { ChatWorkspace } from "./ChatWorkspace";
 import { Dialog } from "./Dialog";
 import { NotificationCenter } from "./NotificationCenter";
@@ -15,7 +16,16 @@ import { useSessionWorkspace } from "./useSessionWorkspace";
 import { exportMarkdown, readPreference, writePreference } from "./preferences";
 import type { RuntimeSettings, SearchHit, SessionSummary } from "./types";
 
-type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications";
+type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications" | "background";
+
+function backgroundLocation() {
+  const url = new URL(window.location.href);
+  return {
+    active: url.searchParams.get("workspace") === "background",
+    jobId: url.searchParams.get("job"),
+    executionId: url.searchParams.get("execution"),
+  };
+}
 
 export function App() {
   const workspace = useSessionWorkspace();
@@ -25,7 +35,9 @@ export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => { try { return localStorage.getItem("dotclaw.theme") === "dark" ? "dark" : "light"; } catch { return "light"; } });
   const [collapsed, setCollapsed] = useState(() => readPreference("dotclaw.sidebar.v1", window.innerWidth < 1024));
   const [mobileNav, setMobileNav] = useState(false);
-  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>("chat");
+  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>(() => backgroundLocation().active ? "background" : "chat");
+  const [backgroundJobId, setBackgroundJobId] = useState<string | null>(() => backgroundLocation().jobId);
+  const [backgroundExecutionId, setBackgroundExecutionId] = useState<string | null>(() => backgroundLocation().executionId);
   const [chatResetKey, setChatResetKey] = useState(0);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
   const [focusNotificationId, setFocusNotificationId] = useState<number | null>(null);
@@ -38,10 +50,40 @@ export function App() {
   const delivery = useMemo(() => new BrowserNotificationDelivery(), []);
   const notifications = useNotifications(delivery, (item) => {
     if (item.kind === "followup") { setActiveWorkspace("assistant"); setFollowupTargetId(item.id); return; }
+    if (item.kind === "background" && item.background_job_id) { selectBackground(item.background_job_id, item.background_execution_id || null); return; }
     setActiveWorkspace("tasks");
     if (item.kind === "reminder" && item.members[0]) setFocusTaskId(item.members[0].task_id);
     if (item.kind === "recovery_summary") setFocusNotificationId(item.id);
   });
+  function selectBackground(jobId: string | null, executionId: string | null, push = true): void {
+    setBackgroundJobId(jobId); setBackgroundExecutionId(executionId); setActiveWorkspace("background");
+    const url = new URL(window.location.href);
+    url.searchParams.set("workspace", "background");
+    if (jobId) url.searchParams.set("job", jobId); else url.searchParams.delete("job");
+    if (executionId) url.searchParams.set("execution", executionId); else url.searchParams.delete("execution");
+    window.history[push ? "pushState" : "replaceState"](window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }
+  function openTask(taskId: string): void {
+    setFocusTaskId(taskId); setActiveWorkspace("tasks");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }
+  async function openSourceSession(sessionId: string): Promise<void> {
+    setSearchError("");
+    try {
+      const session = workspace.sessions.find((item) => item.id === sessionId) || await getSession(sessionId);
+      await open(session);
+    } catch (error) { setSearchError(error instanceof Error ? error.message : "无法打开来源会话"); }
+  }
+  useEffect(() => {
+    if (activeWorkspace === "background") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("workspace") !== "background" && !url.searchParams.has("job") && !url.searchParams.has("execution")) return;
+    url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    setBackgroundJobId(null); setBackgroundExecutionId(null);
+  }, [activeWorkspace]);
   useEffect(() => {
     const url = new URL(window.location.href);
     if (url.searchParams.get("workspace") !== "assistant") return;
@@ -50,6 +92,15 @@ export function App() {
     setActiveWorkspace("assistant"); setFollowupTargetId(Number(rawId));
     url.searchParams.delete("notification"); url.searchParams.delete("workspace");
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }, []);
+  useEffect(() => {
+    const onPopState = () => {
+      const location = backgroundLocation();
+      if (location.active) { setActiveWorkspace("background"); setBackgroundJobId(location.jobId); setBackgroundExecutionId(location.executionId); }
+      else { setBackgroundJobId(null); setBackgroundExecutionId(null); setActiveWorkspace("chat"); }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
   const [pinned, setPinned] = useState<string[]>(() => {
     const value = readPreference<unknown>("dotclaw.pins.v1", []);
@@ -142,6 +193,7 @@ export function App() {
     <button className="nav-action" type="button" aria-label="搜索对话" onClick={() => { setSearchOpen(true); setMobileNav(false); }}><span aria-hidden="true">⌕</span><span>搜索对话</span></button>
     <button className="nav-action" type="button" aria-label="个人助理" aria-pressed={activeWorkspace === "assistant"} onClick={() => { setActiveWorkspace("assistant"); setMobileNav(false); }}><span aria-hidden="true">✦</span><span>个人助理</span></button>
     <button className="nav-action" type="button" aria-label="事务" onClick={() => { setActiveWorkspace("tasks"); setMobileNav(false); }}><span aria-hidden="true">✓</span><span>事务</span></button>
+    <button className="nav-action" type="button" aria-label="后台任务" aria-pressed={activeWorkspace === "background"} onClick={() => { selectBackground(null, null); setMobileNav(false); }}><span aria-hidden="true">◷</span><span>后台任务</span></button>
     <button className="nav-action" type="button" aria-label={`通知${notifications.unreadCount ? `，${notifications.unreadCount} 条未读` : ""}`} onClick={() => { setActiveWorkspace("notifications"); setMobileNav(false); }}><span aria-hidden="true">♢</span><span>通知 {notifications.unreadCount > 0 ? `(${notifications.unreadCount})` : ""}</span></button>
     <SessionList sessions={workspace.sessions} selectedId={selectedId || undefined} pinned={pinned}
       activeIds={Object.entries(workspace.views).filter(([, value]) => ["running", "stopping", "suspended", "recoverable"].includes(value.phase)).map(([id]) => id)}
@@ -153,8 +205,9 @@ export function App() {
     <aside className="sidebar" aria-label="工作区导航">{navigation}</aside>
     {mobileNav && <Dialog title="会话导航" className="mobile-navigation" onClose={() => setMobileNav(false)}>{navigation}</Dialog>}
     <main className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
-      {activeWorkspace === "tasks" && <PersonalTasks onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} />}
-      {activeWorkspace === "notifications" && <NotificationCenter onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
+      {activeWorkspace === "tasks" && <PersonalTasks onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />}
+      {activeWorkspace === "background" && <BackgroundTasks active={activeWorkspace === "background"} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || jobId !== backgroundJobId)} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />}
+      {activeWorkspace === "notifications" && <NotificationCenter onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
       <div className="workspace-panel" hidden={activeWorkspace !== "chat"}>
         <ChatWorkspace workspace={workspace} active={activeWorkspace === "chat"} resetErrorKey={chatResetKey} draft={draft} setDraft={setDraft} storageFailed={storageFailed} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onOpenSessionMenu={(session) => { setActionError(""); setMenu(session); }} externalError={searchError} targetMessage={targetMessage} highlight={highlight}

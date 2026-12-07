@@ -53,6 +53,7 @@ from ..background.artifacts import BackgroundArtifactService
 import yaml
 
 if TYPE_CHECKING:
+    from ..background.service import BackgroundService
     from ..assistant.followup_coordinator import FollowupCoordinator
     from ..assistant.followup_ports import NativeNotificationPort
     from dotclaw.channel.base import Channel
@@ -586,6 +587,12 @@ class ApplicationHost:
         if self._background_artifact_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._background_artifact_service
+
+    @property
+    def background_service(self) -> BackgroundService:
+        if self._background_service is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._background_service
 
     @property
     def scheduler_enabled(self) -> bool:

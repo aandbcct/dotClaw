@@ -17,6 +17,8 @@ def _response(notification) -> NotificationResponse:
         id=notification.id, kind=notification.kind, occurrence_id=notification.occurrence_id,
         created_at=notification.created_at, read_at=notification.read_at, title=notification.title,
         body=notification.body,
+        background_job_id=notification.background_job_id,
+        background_execution_id=notification.background_execution_id,
         members=[NotificationMemberResponse(
             task_id=member.task_id, title_snapshot=member.title_snapshot, missed=member.missed,
             overdue=member.overdue, current_status=member.current_status,
@@ -46,6 +48,12 @@ async def notification_changes(request: Request, after_id: int = Query(default=0
 @router.get("/capabilities", response_model=NotificationCapabilitiesResponse)
 async def notification_capabilities(request: Request):
     return request.app.state.host.notification_service.capabilities()
+
+
+@router.get("/background-pending")
+async def list_background_pending(request: Request, limit: int = Query(default=100, ge=1, le=100)):
+    items = await request.app.state.host.notification_service.list_background_pending(limit=limit)
+    return {"items": [_response(item) for item in items]}
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)

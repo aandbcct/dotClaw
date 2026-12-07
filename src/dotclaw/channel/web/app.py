@@ -75,6 +75,7 @@ from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
 from .assistant_routes import assistant_session_detail, router as assistant_router
 from .followup_routes import router as followup_router
+from .background_routes import router as background_router
 
 logger = logging.getLogger("dotclaw.channel.web")
 
@@ -111,6 +112,7 @@ def create_app(
     app = FastAPI(title="dotClaw GUI", version="0.1.0", lifespan=lifespan)
     app.include_router(assistant_router)
     app.include_router(followup_router)
+    app.include_router(background_router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
@@ -118,6 +120,11 @@ def create_app(
         error: RequestValidationError,
     ) -> JSONResponse:
         """把框架校验详情收敛为不泄露内部结构的稳定错误。"""
+        if request.url.path.startswith("/api/v1/background/"):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={"error": {"code": "invalid_arguments", "message": "请求参数无效"}},
+            )
         del request, error
         return _error_response(
             status.HTTP_422_UNPROCESSABLE_CONTENT,

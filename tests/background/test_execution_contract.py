@@ -11,6 +11,7 @@ from dotclaw.background.models import (
     BackgroundJobSnapshot,
     ExecutionOutcome,
     ExecutionState,
+    JobQuery,
     ResultCompletion,
     ResultEnvelope,
     SourceEntry,
@@ -81,7 +82,7 @@ async def test_claim_freezes_job_and_rejects_wrong_scope_request(tmp_path):
 
 @pytest.mark.asyncio
 async def test_dispatch_keeps_request_private_and_artifacts_execution_scoped(tmp_path):
-    _, repository, execution = await _claim_immediate(tmp_path)
+    tasks, repository, execution = await _claim_immediate(tmp_path)
     request = _request(execution)
     request_json = json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     await repository.save_execution_request(execution.id, request_json, hashlib.sha256(request_json.encode()).hexdigest())
@@ -103,6 +104,19 @@ async def test_dispatch_keeps_request_private_and_artifacts_execution_scoped(tmp
     assert detail is not None
     assert detail.result == result
     assert not hasattr(detail, "request_json")
+    listed_jobs = await repository.list_jobs(JobQuery())
+    assert listed_jobs.items[0].latest_execution is not None
+    assert listed_jobs.items[0].latest_execution.id == execution.id
+    with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
+        notification_id = connection.execute(
+            "SELECT id FROM notifications WHERE background_execution_id=?", (execution.id,),
+        ).fetchone()[0]
+    notification = await tasks.get_notification(notification_id)
+    assert notification.members == ()
+    assert notification.background_job_id == execution.job_id
+    assert notification.background_execution_id == execution.id
+    pending = await tasks.list_background_pending(now=notification.deliver_after, limit=10)
+    assert [item.id for item in pending] == [notification.id]
 
     with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
         assert connection.execute(
@@ -122,6 +136,32 @@ async def test_silent_execution_keeps_site_notification_out_of_native_queue(tmp_
         ).fetchone()
         assert row == ("background", None)
     assert not await tasks.list_native_pending(limit=20)
+
+
+@pytest.mark.asyncio
+async def test_native_attempt_is_retracted_when_contact_window_changes(tmp_path):
+    tasks, repository, execution = await _claim_immediate(tmp_path)
+    await repository.settle_execution(
+        execution.id, ExecutionOutcome.COMPLETED,
+        ResultEnvelope(ResultCompletion.COMPLETED, "完成", (), (), (), (), True),
+        None, None, datetime.now(UTC), False,
+    )
+    with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
+        notification_id = connection.execute(
+            "SELECT id FROM notifications WHERE background_execution_id=?", (execution.id,),
+        ).fetchone()[0]
+        connection.execute("UPDATE notifications SET deliver_after='2030-01-01T00:00:00.000000Z' WHERE id=?", (notification_id,))
+        connection.execute(
+            "INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,attempt_count) VALUES(?,'windows','claim-window','attempted','2030-01-01T00:00:00.000000Z',1)",
+            (notification_id,),
+        )
+    deferred = await tasks.defer_native_delivery(
+        notification_id, claim_id="claim-window", now=datetime(2030, 1, 1, 3, tzinfo=UTC),
+    )
+    assert deferred is True
+    with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
+        assert connection.execute("SELECT deliver_after FROM notifications WHERE id=?", (notification_id,)).fetchone()[0] == "2030-01-01T09:00:00.000000Z"
+        assert connection.execute("SELECT 1 FROM notification_deliveries WHERE notification_id=?", (notification_id,)).fetchone() is None
 
 
 @pytest.mark.asyncio

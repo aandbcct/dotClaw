@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import "./reminder-workspace.css";
 import { ApiError, getNotification, getPersonalTask, getRuntimeSettings } from "./api";
 import { Dialog } from "./Dialog";
+import { BackgroundTaskLinks } from "./BackgroundTasks";
 import { PersonalTaskEditor } from "./PersonalTaskEditor";
 import { usePersonalTasks } from "./usePersonalTasks";
 import { TaskReminders } from "./TaskReminders";
@@ -16,7 +17,7 @@ function reminderEffectText(changes: ReminderChange[]): string {
   return ([counts.rescheduled ? `改期 ${counts.rescheduled} 条` : "", counts.paused ? `暂停 ${counts.paused} 条` : "", counts.cancelled ? `取消 ${counts.cancelled} 条` : ""]
     .filter(Boolean).join("、"));
 }
-export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotificationId, refreshRevision = 0, onFocusHandled }: { onOpenNavigation: () => void; focusTaskId?: string | null; focusNotificationId?: number | null; refreshRevision?: number; onFocusHandled?: () => void }) {
+export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotificationId, refreshRevision = 0, onFocusHandled, onOpenBackground }: { onOpenNavigation: () => void; focusTaskId?: string | null; focusNotificationId?: number | null; refreshRevision?: number; onFocusHandled?: () => void; onOpenBackground?: (jobId: string) => void }) {
   const tasks = usePersonalTasks(); const [editing, setEditing] = useState<PersonalTask | null | undefined>(undefined); const [deleting, setDeleting] = useState<PersonalTask | null>(null); const [actionError, setActionError] = useState(""); const [reminding, setReminding] = useState<PersonalTask | null>(null);
   const priorRefreshRevision = useRef(refreshRevision);
   const [focusResult, setFocusResult] = useState<{ kind: "task" | "summary"; items: PersonalTask[]; missingIds: string[] } | null>(null);
@@ -123,6 +124,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
           {summary.active_count > 0 && summary.next_fire_at ? <span>下次提醒：{new Date(summary.next_fire_at).toLocaleString("zh-CN", { timeZone: tasks.timezone })} · {tasks.timezone}{summary.active_count > 1 ? `（另有 ${summary.active_count - 1} 条）` : ""}</span> : <span>无待触发提醒</span>}
         </div>
         <FollowupDetails taskId={task.id} taskVersion={task.version} taskStatus={task.status} timezone={tasks.timezone} schedulerEnabled={schedulerEnabled} onChanged={() => void tasks.reload(true)} />
+        {onOpenBackground && <BackgroundTaskLinks taskId={task.id} onOpen={onOpenBackground} />}
         <div className="task-row-actions">
           <button className="task-primary-action" disabled={tasks.pending} onClick={() => changeTaskStatus(task, primaryStatus)}>{primaryStatus === "completed" ? "完成" : "重新打开"}</button>
           <button onClick={() => setReminding(task)}>{task.status === "pending" || task.status === "in_progress" ? "提醒" : "查看提醒"}</button>

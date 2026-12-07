@@ -44,6 +44,7 @@ class Notification:
     superseded_at: datetime | None = None
     background_execution_id: str | None = None
     deliver_after: datetime | None = None
+    background_job_id: str | None = None
 
 
 @dataclass(frozen=True)
