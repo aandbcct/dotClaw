@@ -22,9 +22,10 @@ class StoragePersistenceError(RunPersistenceError):
 
 
 class StorageFormatVersion(IntEnum):
-    """Runtime v4 文件容器的唯一支持格式版本。"""
+    """运行文件容器和控制载荷的存储格式版本。"""
 
-    CONTEXT_VERSIONS = 4
+    RUN_CONTAINER = 5
+    CONTROL_PAYLOAD = 5
 
 
 class RunStorageFileName(StrEnum):

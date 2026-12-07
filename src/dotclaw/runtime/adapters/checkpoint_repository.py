@@ -7,10 +7,12 @@ from enum import StrEnum
 from pathlib import Path
 
 from ..domain.control import AgentAction
-from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, RunOrigin, get_integer, get_string
+from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, get_integer, get_string
+from ..domain.scope import ExecutionBinding, RunProfile, RunScope
 from ..application.ports import RunPersistenceError
 from ._file_support import StorageFormatVersion
 from ._file_support import RunStorageFileName, load_json_map, validate_path_segment, write_json_atomic
+from .legacy_codec import LegacyBinding, decode_legacy_checkpoint
 
 
 class CheckpointForbiddenField(StrEnum):
@@ -30,7 +32,7 @@ FORBIDDEN_CHECKPOINT_FIELD_NAMES: frozenset[str] = frozenset(
 
 
 class CheckpointRepositoryAdapter:
-    """按 session_id/run_id 保存最新恢复检查点的本地仓储适配器。"""
+    """按全局 run_id 保存并按 scope 校验检查点的本地仓储适配器。"""
 
     def __init__(self, root_directory: str | Path) -> None:
         """初始化检查点根目录。"""
@@ -40,16 +42,16 @@ class CheckpointRepositoryAdapter:
         """原子保存最新检查点。"""
         await asyncio.to_thread(self._save_sync, checkpoint)
 
-    async def load(self, session_id: str, run_id: str) -> RunCheckpoint | None:
+    async def load(self, scope: RunScope, run_id: str) -> RunCheckpoint | None:
         """加载检查点；不存在时返回 None。"""
         try:
-            return await asyncio.to_thread(self._load_sync, session_id, run_id)
+            return await asyncio.to_thread(self._load_sync, scope, run_id)
         except (OSError, UnicodeError, ValueError) as error:
             raise RunPersistenceError(str(error)) from error
 
-    async def delete(self, session_id: str, run_id: str) -> None:
+    async def delete(self, scope: RunScope, run_id: str) -> None:
         """删除完成或取消后不再需要的检查点。"""
-        await asyncio.to_thread(self._delete_sync, session_id, run_id)
+        await asyncio.to_thread(self._delete_sync, scope, run_id)
 
     async def ensure_tool_checkpoint(
         self,
@@ -67,64 +69,94 @@ class CheckpointRepositoryAdapter:
         if base is None and target is None:
             return
         reference = target if target is not None else base
-        if base is not None and target is not None and (base.session_id, base.run_id) != (target.session_id, target.run_id):
+        if base is not None and target is not None and (base.scope, base.run_id) != (target.scope, target.run_id):
             raise ValueError("工具检查点投影的 base/target 身份必须一致")
-        current = self._load_sync(reference.session_id, reference.run_id)
-        if current is not None and (current.session_id, current.run_id) != (reference.session_id, reference.run_id):
+        current = self._load_sync(reference.scope, reference.run_id)
+        if current is not None and (current.scope, current.run_id) != (reference.scope, reference.run_id):
             raise ValueError("工具检查点存储容器身份不一致")
         if current == target:
             return
         if current != base:
             raise ValueError("工具检查点投影基线已变化")
         if target is None:
-            self._delete_sync(reference.session_id, reference.run_id)
+            self._delete_sync(reference.scope, reference.run_id)
             return
         self._save_sync(target)
 
     def _save_sync(self, checkpoint: RunCheckpoint) -> None:
         _validate_checkpoint_payload(checkpoint)
-        path: Path = self._checkpoint_path(checkpoint.session_id, checkpoint.run_id)
+        path: Path = self._checkpoint_path(checkpoint.run_id)
         payload: JSONMap = checkpoint.to_dict()
-        payload["version"] = int(StorageFormatVersion.CONTEXT_VERSIONS)
+        pending = dict(checkpoint.pending)
+        prepared = pending.get("prepared_request")
+        if prepared is not None:
+            pending["prepared_request"] = {"storage_version": int(StorageFormatVersion.CONTROL_PAYLOAD), **require_json_map(prepared)}
+        payload["pending"] = pending
+        payload["version"] = int(StorageFormatVersion.RUN_CONTAINER)
+        if path.is_file():
+            self._load_sync(checkpoint.scope, checkpoint.run_id)
         write_json_atomic(path, payload)
 
-    def _load_sync(self, session_id: str, run_id: str) -> RunCheckpoint | None:
-        path: Path = self._checkpoint_path(session_id, run_id)
+    def _load_sync(self, scope: RunScope, run_id: str) -> RunCheckpoint | None:
+        path: Path = self._checkpoint_path(run_id)
         if not path.is_file():
             return None
-        checkpoint: RunCheckpoint = _checkpoint_from_dict(load_json_map(path))
+        payload = load_json_map(path)
+        if payload.get("version") == 4:
+            payload = decode_legacy_checkpoint(payload, LegacyBinding.from_dict(load_json_map(path.parent / "legacy_binding.json")))
+        checkpoint: RunCheckpoint = _checkpoint_from_dict(payload)
+        if checkpoint.scope != scope:
+            raise ValueError("检查点归属与请求 scope 不一致")
         _validate_checkpoint_payload(checkpoint)
         return checkpoint
 
-    def _delete_sync(self, session_id: str, run_id: str) -> None:
-        path: Path = self._checkpoint_path(session_id, run_id)
+    def _delete_sync(self, scope: RunScope, run_id: str) -> None:
+        path: Path = self._checkpoint_path(run_id)
+        if path.is_file():
+            payload = load_json_map(path)
+            if payload.get("version") == 4:
+                payload = decode_legacy_checkpoint(payload, LegacyBinding.from_dict(load_json_map(path.parent / "legacy_binding.json")))
+            if _checkpoint_from_dict(payload).scope != scope:
+                raise ValueError("检查点归属与请求 scope 不一致")
         if path.is_file():
             path.unlink()
 
-    def _checkpoint_path(self, session_id: str, run_id: str) -> Path:
-        safe_session_id: str = validate_path_segment(session_id, "session_id")
+    def _checkpoint_path(self, run_id: str) -> Path:
         safe_run_id: str = validate_path_segment(run_id, "run_id")
-        return self._root_directory / safe_session_id / "agent_runs" / safe_run_id / RunStorageFileName.CHECKPOINT.value
+        return self._root_directory / "runs" / safe_run_id / RunStorageFileName.CHECKPOINT.value
 
 
 def _checkpoint_from_dict(data: JSONMap) -> RunCheckpoint:
     """将 checkpoint.json 反序列化为领域检查点。"""
-    _require_v4_format(data, "checkpoint.json")
+    _require_v5_format(data, "checkpoint.json")
+    expected = {"checkpoint_id", "run_id", "scope", "checkpoint_sequence", "event_sequence", "message_sequence",
+                "action", "pending", "budget", "active_context_version", "staged_history_compression_ids",
+                "tool_ledger_revision", "replay_context", "profile", "execution_binding", "version"}
+    if set(data) != expected:
+        raise ValueError("checkpoint.json 字段不匹配")
     action: AgentAction = AgentAction(get_string(data, "action", AgentAction.INVOKE_LLM.value))
+    pending = _json_map_or_empty(data.get("pending"))
+    prepared = pending.get("prepared_request")
+    if prepared is not None:
+        prepared_request = require_json_map(prepared)
+        if prepared_request.pop("storage_version", None) != int(StorageFormatVersion.CONTROL_PAYLOAD):
+            raise ValueError("冻结请求仅支持 storage_version=5")
     return RunCheckpoint(
         checkpoint_id=get_string(data, "checkpoint_id"),
         run_id=get_string(data, "run_id"),
-        session_id=get_string(data, "session_id"),
+        scope=RunScope.from_dict(_json_map_or_empty(data.get("scope"))),
         checkpoint_sequence=get_integer(data, "checkpoint_sequence"),
         event_sequence=get_integer(data, "event_sequence"),
         message_sequence=get_integer(data, "message_sequence"),
         action=action,
-        pending=_json_map_or_empty(data.get("pending")),
+        pending=pending,
         budget=_json_map_or_empty(data.get("budget")),
         active_context_version=_optional_positive_integer(data.get("active_context_version")),
         staged_history_compression_ids=_string_tuple(data.get("staged_history_compression_ids")),
         tool_ledger_revision=_optional_positive_integer(data.get("tool_ledger_revision")),
         replay_context=_optional_bool(data.get("replay_context"), "replay_context"),
+        profile=None if data.get("profile") is None else RunProfile.from_dict(_json_map_or_empty(data.get("profile"))),
+        execution_binding=None if data.get("execution_binding") is None else ExecutionBinding.from_dict(_json_map_or_empty(data.get("execution_binding"))),
     )
 
 
@@ -169,48 +201,21 @@ def _validate_checkpoint_payload(checkpoint: RunCheckpoint) -> None:
 
 def _validate_prepared_request(checkpoint: RunCheckpoint, value: JSONValue) -> None:
     """准备期仅允许固定结构的冻结输入；Created 状态由 Engine 保存入口校验。"""
-    old = {"session_id", "lease_id", "agent_id", "user_message", "conversation",
-           "parent_run_id", "root_run_id", "run_id", "model_id", "delegation_task_id"}
-    expected = old | {"origin"}
+    from ..application.dto import run_request_from_dict
+
     if (checkpoint.action is not AgentAction.INVOKE_LLM or checkpoint.active_context_version is not None
-            or not isinstance(value, dict) or set(value) not in (old, expected)
-            or value.get("run_id") != checkpoint.run_id or value.get("session_id") != checkpoint.session_id):
+            or not isinstance(value, dict)):
         raise ValueError("准备请求结构或运行归属不一致")
-    for key in ("session_id", "lease_id", "agent_id", "run_id", "model_id"):
-        if not isinstance(value[key], str):
-            raise ValueError("准备请求标识必须为字符串")
-    for key in ("parent_run_id", "root_run_id", "delegation_task_id"):
-        if value[key] is not None and not isinstance(value[key], str):
-            raise ValueError("准备请求可选标识必须为字符串或空")
-    if "origin" in value:
-        RunOrigin.from_value(value["origin"])
-    conversation = value["conversation"]
-    if (not isinstance(conversation, dict)
-            or set(conversation) != {"session_id", "messages", "version", "compressed_history"}
-            or conversation["session_id"] != checkpoint.session_id
-            or not isinstance(conversation["version"], int)
-            or isinstance(conversation["version"], bool)
-            or not isinstance(conversation["messages"], list)):
-        raise ValueError("准备请求会话结构或归属不一致")
-    for message in [value["user_message"], *conversation["messages"]]:
-        if (not isinstance(message, dict) or set(message) != {"id", "role", "content", "created_at"}
-                or not all(isinstance(item, str) for item in message.values())
-                or message["role"] not in {"user", "assistant", "system", "tool"}):
-            raise ValueError("准备请求消息必须为固定输入结构")
-    history = conversation["compressed_history"]
-    if history is not None and (not isinstance(history, dict)
-            or set(history) != {"compression_version", "covered_through_conversation_id", "content", "content_hash"}
-            or not isinstance(history["compression_version"], int) or isinstance(history["compression_version"], bool)
-            or history["compression_version"] <= 0
-            or any(not isinstance(history[key], str) for key in ("covered_through_conversation_id", "content", "content_hash"))):
-        raise ValueError("准备请求压缩历史必须为固定输入结构")
+    request = run_request_from_dict(value)
+    if request.run_id != checkpoint.run_id or request.scope != checkpoint.scope:
+        raise ValueError("准备请求运行或归属不一致")
 
 
-def _require_v4_format(data: JSONMap, file_name: str) -> None:
-    """拒绝 v1/v2 文件，避免隐式迁移产生第二套事实。"""
+def _require_v5_format(data: JSONMap, file_name: str) -> None:
+    """拒绝旧容器；旧文件只由 legacy_codec 解码。"""
     version: int = get_integer(data, "version")
-    if version != int(StorageFormatVersion.CONTEXT_VERSIONS):
-        raise ValueError(f"不支持的 {file_name} 格式版本：{version}；仅支持 v4")
+    if version != int(StorageFormatVersion.RUN_CONTAINER):
+        raise ValueError(f"不支持的 {file_name} 格式版本：{version}；仅支持 v5")
 
 
 def _optional_positive_integer(value: JSONValue | None) -> int | None:

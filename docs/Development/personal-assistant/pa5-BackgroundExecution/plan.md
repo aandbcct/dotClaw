@@ -4,10 +4,12 @@
 
 ## 1. 执行约束与交付责任
 
+**当前验收方式（按用户最新指令）**：从阶段 1 起不执行动态测试，包括 pytest/Vitest、应用启动、真实浏览器/E2E、故障注入运行和真实模型调用。阶段门槛与 T01—T30 保留为实现契约及审查清单，验收以源码、接口、数据约束、调用方迁移、必要测试代码和静态检查为证据，不把这些证据记为运行通过。此前阶段 0 已执行结果保留。每阶段静态验收通过后提交中文 commit；运行时行为未验证明确记录，不擅自恢复动态测试。
+
 - spec 是接口、模型、状态、时间与故障行为的唯一技术契约；本计划不重复定义第二套字段。工程师不得以“更方便”改为会话伪装、内存定时任务、全历史注入或自动重跑中断任务。
 - 先实现可测契约与适配器，再切真实调用方。每阶段门槛通过才进入依赖它的下一阶段；允许同一阶段内独立文件并行，但不因此省略整合验证。
 - 新增代码注释用中文；严格类型，不能通过宽泛 dict/Any 绕过模型。外部输入校验在边界，内部不堆叠无依据检查；错误有明确记录和出口。
-- 当前已进入实施，按实际验收更新实施项。实现人员在本文件勾选实际完成项，并创建 verification.md 保存真实命令、结果和证据路径，不能将计划用例标为已通过。
+- 当前已进入实施，由主代理按实际验收更新本文件。协作契约、任务、checkpoint、交接及验证日志统一保存到已忽略的 `.agent-work/pa5-background/`，不得提交 Git；正式 scope/spec/plan 继续作为可提交设计基线，不能将计划用例标为已运行通过。
 
 ## 2. 阶段 0：冻结当前行为与迁移样本
 
@@ -25,16 +27,16 @@
 
 依赖阶段 0。实现 spec §2、§9，暂不接新后台任务业务。
 
-**新增**：`runtime/domain/scope.py`、`runtime/adapters/legacy_codec.py`、`runtime/migrate_storage.py`；`tests/runtime_v2/test_run_scope.py`、`test_run_storage_migration.py`。
+**新增**：`runtime/domain/scope.py`、`runtime/adapters/legacy_codec.py`、`runtime/migrate_storage.py`；`tests/runtime_v2/test_run_scope.py`、`test_legacy_codec.py`。
 
 **修改**：domain/facts.py、context.py、events.py、cancellation.py、tool_recovery.py；application/dto.py、ports.py、execution.py；文件/内存运行仓储、检查点/审批仓储、_file_support.py；config/settings.py。
 
-- [ ] 实现 RunScope（运行归属描述）、InputSnapshot（冻结输入）、RunProfile（执行策略）、ExecutionBinding（工具绑定）及严格序列化，scope 三元组 key 无碰撞。
-- [ ] 所有运行事实与控制端口按 spec 从 session_id 迁移到 scope；保留真实会话投影字段，测试内存与文件适配器共享契约。
-- [ ] 新根目录按 run_id 寻址；不存在返回 None，归属不符拒绝，损坏失败，不能扫描旧目录静默兜底。
-- [ ] 实现离线 --check/--apply、备份清单、staging 发布、重复运行校验；旧 JSON 字节和哈希不做全文替换。
-- [ ] 实现唯一 legacy 解码入口；旧成功/取消/工具意图与跟进冻结请求全部覆盖；新增运行文件按 spec §9 的 v5 容器/存储标记写入，保留工具账本独立语义版本。
-- [ ] 保持成功提交原有提交权和顺序，只将真实会话投影改为可选；后台业务数据库尚不接入此协议。
+- [x] 实现 RunScope（运行归属描述）、InputSnapshot（冻结输入）、RunProfile（执行策略）、ExecutionBinding（工具绑定）及严格序列化，scope 三元组 key 无碰撞。
+- [x] 所有运行事实与控制端口按 spec 从 session_id 迁移到 scope；保留真实会话投影字段，测试内存与文件适配器共享契约。
+- [x] 新根目录按 run_id 寻址；不存在返回 None，归属不符拒绝，损坏失败，不能扫描旧目录静默兜底。
+- [x] 实现离线 --check/--apply、备份清单、staging 发布、重复运行校验；旧 JSON 字节和哈希不做全文替换。
+- [x] 实现唯一 legacy 解码入口；旧成功/取消/工具意图与跟进冻结请求全部覆盖；新增运行文件按 spec §9 的 v5 容器/存储标记写入，保留工具账本独立语义版本。
+- [x] 保持成功提交原有提交权和顺序，只将真实会话投影改为可选；后台业务数据库尚不接入此协议。
 
 **门槛**：T01 的序列化/存储部分、T03 的提交协议单测、T22—T23 的离线迁移 fixture；旧运行文件迁移前后可读事实一致。运行锁、真实入口与兼容 API 在阶段 2 验证；阶段 1—2 为同一次不可独立发布的运行切换，不要求此时通过依赖后续协调器的整体验收。
 
@@ -129,11 +131,11 @@
 
 依赖所有阶段。一个 PR 最终统一切换，无新旧后台双跑。
 
-- [ ] 在临时用户数据目录完成旧版数据迁移演练，包括失败中断、再次执行及备份恢复；不操作用户正式数据做破坏性试验。
-- [ ] 运行 T29、T30 的真实端到端；真实模型结果质量与确定性基础设施结果分别记录。
+- [ ] 静态核对旧数据迁移、中断、重复执行及备份恢复路径；保留必要测试场景，不执行迁移演练，不操作用户正式数据。
+- [ ] 按 T29、T30 静态贯通两入口、调度、结果与页面调用链，明确实际模型质量和端到端运行未验证。
 - [ ] 核对运行时核心无 assistant/background 业务导入，无假会话创建；后端及前端调用方全部切换。
-- [ ] 执行最终回归与前端构建；实现后更新 README/Wiki 的运行存储、后台任务和权限配置使用说明，提供不含凭据的示例。
-- [ ] verification.md 记录 commit、环境、测试命令、结果、故障注入点、截图/工件路径及未验证限制。
+- [ ] 完成必要静态检查；实现后更新 README/Wiki 的运行存储、后台任务和权限配置使用说明，提供不含凭据的示例。
+- [ ] `.agent-work/pa5-background/verification.md` 记录 commit、环境、实际静态验证命令、结果及未执行的动态验收，不提交此日志。
 - [ ] 对照 scope/spec 逐项验收，未通过项不得以“后续优化”关闭。本期外事项只在 followups 的指向基线中记录，不混入实现。
 
 ## 10. 验收矩阵
@@ -173,20 +175,11 @@
 
 T29/T30 是本阶段选定的中性验收工作，不绑定 GitHub 或用户个人档案。受控测试使用合成资料；真实工具验收只能使用授权可读资料。真实结果未达目标时修提示词/输入契约并回归，不靠改测试期望宣称成功。
 
-## 11. 运行验证命令
+## 11. 静态验证与未执行范围
 
-Windows 必须使用项目解释器；每轮执行测试前先核对：
+只执行与改动有关的静态检查，例如 `git diff --check`、Python AST/语法检查及 TypeScript `tsc --noEmit`；不得以静态检查通过推断运行成功。Python 静态检查也必须使用项目 `.venv\Scripts\python.exe`，先核对 sys.executable。不为校验临时设计辅助类或通用工具，不升级依赖。
 
-```powershell
-.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
-.venv\Scripts\python.exe -m pytest tests/runtime_v2 tests/context tests/orchestration tests/session
-.venv\Scripts\python.exe -m pytest tests/background tests/tools tests/assistant tests/personal_tasks tests/channel
-.venv\Scripts\python.exe -m pytest tests/trace tests/eval tests/benchmarks
-```
-
-阶段只运行与改动相关的组；阶段 7 在必要组通过后运行一次默认全量 `.venv\Scripts\python.exe -m pytest`。不能把历史 legacy 排除测试宣称全部通过。现有未修基线失败单独列出证据，最终合入前由负责人裁定是否阻塞。
-
-前端在 `frontend` 目录执行 `npm test -- --run`、`npm run build`；使用已有 package-lock 与依赖，不为本功能升级 React/工具链。最后运行 `git diff --check`。文档编写阶段不运行功能测试，不把这些命令写成已执行证据。
+pytest、Vitest、应用启动、真实模型和动态迁移演练均不执行。T01—T30 对应的测试代码仅在验证高风险契约确有必要时编写或适配；不重复已有覆盖，不写镜像实现的低价值测试。运行日志与未验证限制存 `.agent-work/pa5-background/`。
 
 ## 12. 删除与兼容清单
 
@@ -204,4 +197,4 @@ Windows 必须使用项目解释器；每轮执行测试前先核对：
 
 推荐顺序：基线 fixture → scope/存储/迁移 → 协调与跟进/委派迁移 → 后台数据与业务工具 → 调度与一致性 → 权限/文件/产物 → 页面/通知 → 整体验收及文档。提交可细拆，但不能合并掉阶段验证。
 
-交付必须同时具备：spec 所有模型与 API 实现、真实两入口可用、旧数据可迁移、后台任务独立可查可停、文件权限和冲突可验证、完整故障矩阵、实际场景结果、scope/spec/plan 无矛盾及 verification 证据。没有“由实现者自行决定”的关键分支；发现新事实由负责人更新唯一规格后再继续。
+交付必须同时具备：spec 所有模型与 API 实现、两入口调用链贯通、旧数据迁移路径完整、后台查询/停止及文件权限/冲突契约实现、故障分支完整、scope/spec/plan 一致和必要静态验收证据。动态运行及真实场景效果按 §1 的用户约束标记未验证。没有“由实现者自行决定”的关键分支；发现新事实由负责人更新唯一规格后再继续。

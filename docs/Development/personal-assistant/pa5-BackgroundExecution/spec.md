@@ -83,7 +83,7 @@ prepare 必须在 scope 锁内检查占用并创建 Run，不能将检查和创�
 
 工作台前台 FIFO 保持。跟进不再与助理聊天共享占用；跟进业务仍按既有检查协议串行与限频。删除通用协调器内跟进来源限定、60 秒专用计时和提示词逻辑；跟进原有时限和结果解析移回其适配器，保持原行为。后台时限由后台协调管理。
 
-上下文所有者 `ContextOwner.SESSION` / 对应缓存枚举迁移为 `SCOPE`，缓存 key 使用 scope.key；聊天历史由适配器提供，不在通用上下文构造器内读任意会话。后台启用槽固定为 identity、tools、conversation、run_messages、available_agents（仅存在获准委派目标时）；禁用 user_info、memory、knowledge、assistant_context、默认 skills。文件/网站引用由受控工具读取，不经隐藏召回补资料。跟进受限槽和系统提示由跟进适配器提供，普通聊天保持原有槽集合。
+上下文所有者 `ContextOwner.SESSION` / 对应缓存枚举迁移为 `SCOPE`，缓存 key 使用 scope.key；领域枚举仅保留 `LEGACY_SESSION='session'` 解码历史 ContextVersion，原样序列化并按旧 canonical payload 校验 hash，不供新上下文/缓存计划使用。聊天历史由适配器提供，不在通用上下文构造器内读任意会话。后台启用槽固定为 identity、tools、conversation、run_messages、available_agents（仅存在获准委派目标时）；禁用 user_info、memory、knowledge、assistant_context、默认 skills。文件/网站引用由受控工具读取，不经隐藏召回补资料。跟进受限槽和系统提示由跟进适配器提供，普通聊天保持原有槽集合。
 
 ### 2.4 运行存储与成功投影
 
@@ -351,7 +351,7 @@ v7 通知重建须保留 `notification_members`、`notification_deliveries`、`f
 新增离线命令模块 `dotclaw.runtime.migrate_storage`，使用项目解释器运行，参数 `--config <path> --check | --apply`。应用迁移期间必须停止；正常启动若检测旧目录尚未迁移且存在旧运行，明确拒绝开启新调度并提示命令，不双写运行存储。
 
 1. 校验旧 Session 根、目标 Runtime 根不嵌套，扫描合法 session.json 与 agent_runs，枚举全部 run_id/父子关系/审批；重复 run_id 或损坏文件直接失败。备份旧目录和业务 SQLite，输出 manifest 与计数/hash。
-2. 向目标同卷 staging 目录复制运行目录，不先删除旧文件。旧原始 JSON/JSONL 和 ContextVersion 字节保留，避免破坏历史 hash 和工具证据。每个 run 旁写 `legacy_binding.json={schema_version:1,session_id,scope,projection_session_id}`；真实历史子会话保留其投影关联。
+2. 向目标同卷 staging 目录复制运行目录，不先删除旧文件。旧原始 JSON/JSONL 和 ContextVersion 字节保留，避免破坏历史 hash 和工具证据。每个 run 旁写 `legacy_binding.json={schema_version:1,session_id,scope,projection_session_id,profile,execution_binding,profile_source}`；后三项补齐规则见下文，profile_source 只允许 run_policy/configured_legacy_plan/null，profile 为空时来源也为空。真实历史子会话保留其投影关联。
 3. scope 映射：普通会话 session；固定助理聊天 assistant；origin=assistant_followup 的根运行映射 assistant/followup:check_id；已有委派关系保留 parent/root，历史上下文各自映射，绝不把父子锁归并为同一个 context_id。跟进 check_id 必须来自合法 origin，缺失不猜测。
 4. 将审批及运行级控制文件复制到对应新存储布局；索引以 run_id/审批 id 重建，保持 ID 不变。校验旧→新每个运行的消息、事件序列、账本、父子和检查点引用均可解码。
 5. 写迁移完成 manifest，原子发布 staging 为 runtime 根；若已有完成 manifest，重复 apply 仅校验不覆盖。失败保留 staging 诊断，应用不接收半完成目录。
@@ -359,6 +359,16 @@ v7 通知重建须保留 `notification_members`、`notification_deliveries`、`f
 新归属格式按文件契约区分：run/checkpoint/messages 等现有 `version=4` 容器升级为 `version=5`；原先没有统一容器版本的审批、取消、提交意图、事件、冻结请求和工具账本增加顶层 `storage_version=5`，只由存储编解码层处理。工具账本已有 schema_version=1/2 表达工具记录语义，保持独立，不能拿该数字识别运行存储版本。旧已哈希 ContextVersion 及历史事件字节不重写。新归属载荷必须含 scope；旧容器只经 adapters/legacy_codec.py 与有效迁移映射读取，不以缺少 scope 自动猜测归属。
 
 唯一 legacy decoder 利用 legacy_binding 将旧 session 字段映射为 scope；历史冻结请求（包括跟进 SQLite 中 request_json）走同一解码入口。跟进可能已冻结请求但尚未创建 Run，此时从受信 check 记录的 check_id、请求 origin 和真实 run_id 交叉核验，传入 assistant/personal/followup:check_id 映射，不要求不存在的 per-run binding，也不为此创建空运行目录。保留既有 lease_id（请求尝试关联标识）的值与跟进校验，不能把它当作运行锁或归属；本期不做无关删除。不得全文替换用户内容、来源 URL 或已哈希上下文 payload。旧 ContextVersion 证据可保留旧术语，运行时 owner_key 从映射重建，不用旧 session 标识执行权限判断。
+
+旧请求缺少 profile，兼容解码必须由可信调用方显式提供 RunProfile 和可空 ExecutionBinding，codec 不自行选身份或补默认策略。已有 Run 的旧 prepared_request：迁移组合根读取旧 run.policy 中 system_prompt、max_iterations、allow_model_fallback（旧普通策略省略该值明确表示 true），保留原策略/工具快照；context_slots 取已持久化活动上下文的槽清单，无活动上下文才按迁移配置的同身份槽计划确定，记录来源为 configured_legacy_plan，不声称旧文件已经冻结该值。把补齐的 profile 写进 legacy_binding，不修改旧请求字节，文件适配器用它解码旧 prepared_request。缺少必要策略或配置身份时明确拒绝该恢复请求，不使用空 profile；只有回看终态且没有旧 prepared_request 的记录无需补齐 profile。
+
+尚未创建 Run 的旧跟进请求，由跟进适配器按冻结检查的 schema_version 调用既有 followup_system_prompt，显式构造无工具、单轮、禁止 fallback 的 profile，仍核对原 lease_id/check/run 身份。旧工作台执行绑定为 None，沿用已有策略与当前全局权限校验；旧跟进绑定显式零工具。上述兼容转换在适配边界完成，新请求始终提供完整 profile。
+
+迁移配置的槽来源是既有 `.dotclaw/agentConfig/<agent_id>.yaml` 中 context_slot_ids 与 `build_context_plan_from_registry` 合并的默认 Owner 计划，应用旧 provider 的助理/普通槽筛选后保存结果。不新增 owner_configurations 配置或迁移插件，也不执行槽内容提供器。无该身份配置且无可用冻结槽时才拒绝恢复，不能把“没有活动 ContextVersion”本身视为不支持迁移。
+
+迁移期间不升级原 JSON 容器，仅原样复制并生成映射。后续正常追加消息或更新控制文件时可用标准 JSON 序列化写新格式，保持既有 ContextVersion 内容、规范化序列化与 hash 不变，不重新计算历史 hash；原文件的精确字节保存在迁移备份中。不建立 JSON token 替换或保留缩进的专用编辑器。
+
+已有完整成功/取消提交意图且没有 prepared_request 的运行只需补交付，不再调用模型，即使摘要尚未写成终态也不要求补齐 profile；必须先严格核验提交意图，不能仅凭文件名存在跳过损坏校验。重复 apply 校验正常运行后的目标时，允许保留旧事件字节前缀后追加新格式事件；检查点/提交意图仅在运行已终态且无未提交引用时允许按既有清理协议消失，运行与消息事实不能因此忽略缺失。
 
 混合历史文件读取由上述文件级版本契约判别；首次更新某份控制文件时写新归属格式，不能强制重写所有历史载荷。旧成功/取消意图必须按对应 legacy_binding 解码并在新目录补提交，保持真实会话投影幂等。旧非终态工作台运行保留手动恢复能力；旧跟进检查按既有恢复策略，经新 scope 适配继续处理，不改其业务重试承诺。
 
@@ -371,6 +381,8 @@ v6→v7 同一事务创建表、通知约束迁移和索引校验；版本 0..5 
 旧会话 HTTP 请求/响应保持 session_id 契约，在 bootstrap/session_interaction 和 Web 适配 scope。会话删除：仅清理投影明确属于该真实会话的运行，不能按 source 链接删除后台任务；后台运行及通知使用新 API。Trace/Eval 读取改为 run_id+scope，旧导出 fixture 保留显式兼容解码，不复活历史废弃模块。
 
 ## 10. 完成条件与已知边界
+
+实施与验收方式遵从 plan §1/§11 的最新用户约束：当前只进行必要静态验收，不运行动态测试。下述行为与前述测试要求仍是实现契约，但不得将静态审查写成实际运行已通过；相关日志只存已忽略的 `.agent-work/pa5-background/`。
 
 必须覆盖：两入口、三归属、三时间模式、两进展模式、可空事务、原会话删除、关闭网页、失败/过期/停止、子运行权限、文件冲突与产物、跨存储故障注入、旧运行迁移和已有工作台恢复。具体用例编号与阶段门槛在 plan。
 

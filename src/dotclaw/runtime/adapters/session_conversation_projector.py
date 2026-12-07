@@ -1,4 +1,4 @@
-"""将 Runtime v4 成功运行投影到既有 Session 的适配器。"""
+"""将成功运行投影到明确关联的既有 Session。"""
 
 from __future__ import annotations
 
@@ -22,9 +22,11 @@ class SessionConversationProjector:
         source_conversation_hash: str,
     ) -> None:
         """将 Conversation 和最新压缩候选在同一次 Session 保存中原子写入。"""
-        session: Session | None = await self._session_manager.load(run.session_id)
+        if run.projection_session_id is None:
+            return
+        session: Session | None = await self._session_manager.load(run.projection_session_id)
         if session is None:
-            raise FileNotFoundError(f"Session {run.session_id} 不存在，无法投影成功运行")
+            raise FileNotFoundError(f"Session {run.projection_session_id} 不存在，无法投影成功运行")
         if self._contains_run(session, run.run_id):
             return
         session.add_conversation(

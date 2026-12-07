@@ -39,7 +39,8 @@ class ContextOwner(StrEnum):
     """上下文数据的唯一领域所有者。"""
 
     AGENT = "agent"
-    SESSION = "session"
+    SCOPE = "scope"
+    LEGACY_SESSION = "session"
     RUN = "run"
     GLOBAL = "global"
 
@@ -218,11 +219,11 @@ class SuccessCommitIntent:
     latest_candidate_id: str | None
     target_outcome: RunOutcome
     run_id: str = ""
-    session_id: str = ""
+    projection_session_id: str | None = None
 
     def to_dict(self) -> JSONMap:
         """转换为 run.json 可恢复控制字段。"""
-        return {"conversation_id": self.conversation_id, "latest_candidate_id": self.latest_candidate_id, "target_outcome": self.target_outcome.value, "run_id": self.run_id, "session_id": self.session_id}
+        return {"conversation_id": self.conversation_id, "latest_candidate_id": self.latest_candidate_id, "target_outcome": self.target_outcome.value, "run_id": self.run_id, "projection_session_id": self.projection_session_id}
 
 
 def context_version_from_dict(data: JSONMap) -> ContextVersion:

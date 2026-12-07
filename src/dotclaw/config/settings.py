@@ -349,6 +349,13 @@ class SessionConfig:
 
 
 @dataclass
+class RuntimeConfig:
+    """独立运行事实与控制账本目录。"""
+
+    directory: str = "./data/runtime"
+
+
+@dataclass
 class PersonalTaskConfig:
     database_path: str = "./data/personal-assistant.sqlite3"
     timezone: str = "Asia/Shanghai"
@@ -396,6 +403,7 @@ class Config:
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     personal_tasks: PersonalTaskConfig = field(default_factory=PersonalTaskConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
@@ -813,6 +821,13 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
     session = SessionConfig(
         directory=raw.get("session", {}).get("directory", "./data/sessions"),
     )
+    runtime_raw = raw.get("runtime", {})
+    if not isinstance(runtime_raw, dict):
+        raise ValueError("runtime 必须是映射")
+    runtime_directory = runtime_raw.get("directory", "./data/runtime")
+    if not isinstance(runtime_directory, str) or not runtime_directory.strip():
+        raise ValueError("runtime.directory 必须是非空字符串")
+    runtime = RuntimeConfig(runtime_directory)
     personal_raw = raw.get("personal_tasks", {})
     if not isinstance(personal_raw, dict):
         raise ValueError("personal_tasks 必须是映射")
@@ -857,6 +872,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         skills=skills,
         memory=memory,
         session=session,
+        runtime=runtime,
         personal_tasks=personal_tasks,
         eval=eval_cfg,
         scheduler=scheduler,

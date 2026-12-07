@@ -10,6 +10,7 @@ from ..domain.control import AgentAction
 from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
 from ..domain.facts import AgentPolicySnapshot, JSONMap, RunMessage, ToolCall
+from ..domain.scope import RunScope
 from dotclaw.runtime.domain.state import AgentRunState
 from .context_budget import ContextBudgetDecision
 from .dto import DelegationRequest, RunRequest
@@ -132,7 +133,8 @@ class RunExecution:
             active_context_version=self.active_context_version,
             staged_history_compressions=self.staged_history_compressions,
             replay_active_context=self.replay_active_context,
-            session_id=self.request.session_id,
+            scope=self.request.scope,
+            projection_session_id=self.request.projection_session_id,
             input_message_id=self.request.user_message.message_id,
             input_created_at=self.request.user_message.created_at,
         )
@@ -187,6 +189,7 @@ class RunExecutionView:
     """暴露给 Port 的执行期只读信息。"""
 
     run_id: str
+    scope: RunScope
     policy: AgentPolicySnapshot
     """本次运行冻结的 Agent 身份与上下文策略。"""
     state: AgentRunState
@@ -205,8 +208,8 @@ class RunExecutionView:
     """尚未提交到 Session 的候选控制信息。"""
     replay_active_context: bool = False
     """是否要求 ContextPort 直接重放活动版本。"""
-    session_id: str = ""
-    """本次运行所属 Session 标识，供 LLMOutputEvent 填充（由 RunRequest.session_id 派生）。"""
+    projection_session_id: str | None = None
+    """真实聊天投影目标；非会话运行保持为空。"""
     input_message_id: str = ""
     """本次 Run 的用户输入消息标识。"""
     input_created_at: str = ""

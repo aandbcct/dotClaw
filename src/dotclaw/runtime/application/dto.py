@@ -26,6 +26,7 @@ from ..domain.state import AgentRunState, Ended, RunOutcome
 from ..domain.context import ContextOwner, ContextRefreshReason, ContextSlotSnapshot
 from ..domain.events import RunEvent
 from ..domain.tool_recovery import ToolCallLedger, ToolOutcomeSnapshot, ToolRecoveryAction
+from ..domain.scope import ExecutionBinding, RunProfile, RunScope
 
 
 @dataclass(frozen=True)
@@ -48,18 +49,24 @@ class ConversationMessage:
 
 
 @dataclass(frozen=True)
-class ConversationSnapshot:
-    """创建 Run 时冻结的会话视图，不是 Session 的持久化实体。"""
+class InputSnapshot:
+    """创建 Run 时冻结的必要输入，不携带会话归属。"""
 
-    session_id: str
     messages: tuple[ConversationMessage, ...]
     version: int
     compressed_history: HistoryCompressionSnapshot | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 0:
+            raise ValueError("input_snapshot.version 必须为非负整数")
+        if not isinstance(self.messages, tuple) or any(not isinstance(message, ConversationMessage) for message in self.messages):
+            raise ValueError("input_snapshot.messages 必须是不可变 ConversationMessage 序列")
+        if self.compressed_history is not None and not isinstance(self.compressed_history, HistoryCompressionSnapshot):
+            raise ValueError("input_snapshot.compressed_history 类型无效")
+
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
         return {
-            "session_id": self.session_id,
             "messages": [message.to_dict() for message in self.messages],
             "version": self.version,
             "compressed_history": (
@@ -68,15 +75,22 @@ class ConversationSnapshot:
         }
 
 
+# 应用包初始化仍由阶段 2 的 Engine 引用此类型名；该别名不携带任何会话标识。
+ConversationSnapshot = InputSnapshot
+
+
 @dataclass(frozen=True)
 class RunRequest:
     """Application 提交给 RuntimeEngine 的单次运行请求。"""
 
-    session_id: str
+    scope: RunScope
     lease_id: str
     agent_id: str
     user_message: ConversationMessage
-    conversation: ConversationSnapshot
+    input_snapshot: InputSnapshot
+    profile: RunProfile
+    projection_session_id: str | None
+    execution_binding: ExecutionBinding | None
     parent_run_id: str | None = None
     root_run_id: str | None = None
     run_id: str = ""
@@ -84,14 +98,33 @@ class RunRequest:
     delegation_task_id: str | None = None
     origin: RunOrigin = field(default_factory=RunOrigin)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.scope, RunScope) or not isinstance(self.user_message, ConversationMessage):
+            raise ValueError("RunRequest 缺少有效 scope 或用户消息")
+        if not isinstance(self.input_snapshot, InputSnapshot) or not isinstance(self.profile, RunProfile):
+            raise ValueError("RunRequest 缺少冻结输入或执行策略")
+        if self.execution_binding is not None and not isinstance(self.execution_binding, ExecutionBinding):
+            raise ValueError("RunRequest execution_binding 类型无效")
+        if not isinstance(self.lease_id, str) or not self.lease_id:
+            raise ValueError("RunRequest 必须保留非空 lease_id")
+        if self.projection_session_id is not None and (not isinstance(self.projection_session_id, str) or not self.projection_session_id):
+            raise ValueError("projection_session_id 必须非空或 null")
+        if not isinstance(self.origin, RunOrigin):
+            raise ValueError("RunRequest origin 类型无效")
+        if self.projection_session_id is not None and self.scope.kind.value == "background":
+            raise ValueError("后台运行不能投影到 Session")
+
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典，供执行期诊断使用。"""
         return {
-            "session_id": self.session_id,
+            "scope": self.scope.to_dict(),
             "lease_id": self.lease_id,
             "agent_id": self.agent_id,
             "user_message": self.user_message.to_dict(),
-            "conversation": self.conversation.to_dict(),
+            "input_snapshot": self.input_snapshot.to_dict(),
+            "profile": self.profile.to_dict(),
+            "projection_session_id": self.projection_session_id,
+            "execution_binding": None if self.execution_binding is None else self.execution_binding.to_dict(),
             "parent_run_id": self.parent_run_id,
             "root_run_id": self.root_run_id,
             "run_id": self.run_id,
@@ -102,12 +135,11 @@ class RunRequest:
 
 
 def run_request_from_dict(data: JSONMap) -> RunRequest:
-    """以旧完整键集或新增来源键集严格恢复冻结请求。"""
-    old_keys = {
-        "session_id", "lease_id", "agent_id", "user_message", "conversation",
-        "parent_run_id", "root_run_id", "run_id", "model_id", "delegation_task_id",
-    }
-    if set(data) not in (old_keys, old_keys | {"origin"}):
+    """严格恢复新格式冻结请求；旧请求必须由 legacy_codec 转换。"""
+    expected = {"scope", "lease_id", "agent_id", "user_message", "input_snapshot", "profile",
+                "projection_session_id", "execution_binding", "parent_run_id", "root_run_id", "run_id",
+                "model_id", "delegation_task_id", "origin"}
+    if set(data) != expected:
         raise ValueError("冻结请求字段不匹配")
 
     def string(value: object, name: str) -> str:
@@ -131,14 +163,14 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
             string(item["created_at"], "message.created_at"),
         )
 
-    raw_conversation = require_json_map(data["conversation"])
-    if set(raw_conversation) != {"session_id", "messages", "version", "compressed_history"}:
-        raise ValueError("冻结请求会话字段不匹配")
-    raw_messages = raw_conversation["messages"]
-    version = raw_conversation["version"]
-    if not isinstance(raw_messages, list) or not isinstance(version, int) or isinstance(version, bool):
-        raise ValueError("冻结请求会话 messages 或 version 类型无效")
-    raw_history = raw_conversation["compressed_history"]
+    snapshot = require_json_map(data["input_snapshot"])
+    if set(snapshot) != {"messages", "version", "compressed_history"}:
+        raise ValueError("冻结输入字段不匹配")
+    raw_messages = snapshot["messages"]
+    version = snapshot["version"]
+    if not isinstance(raw_messages, list) or not isinstance(version, int) or isinstance(version, bool) or version < 0:
+        raise ValueError("冻结输入 messages 或 version 类型无效")
+    raw_history = snapshot["compressed_history"]
     history = None
     if raw_history is not None:
         item = require_json_map(raw_history)
@@ -159,16 +191,18 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
         )
     origin = RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"])
     return RunRequest(
-        string(data["session_id"], "session_id"),
+        RunScope.from_dict(require_json_map(data["scope"])),
         string(data["lease_id"], "lease_id"),
         string(data["agent_id"], "agent_id"),
         message(data["user_message"]),
-        ConversationSnapshot(
-            string(raw_conversation["session_id"], "conversation.session_id"),
+        InputSnapshot(
             tuple(message(item) for item in raw_messages),
             version,
             history,
         ),
+        RunProfile.from_dict(require_json_map(data["profile"])),
+        optional_string(data["projection_session_id"], "projection_session_id"),
+        None if data["execution_binding"] is None else ExecutionBinding.from_dict(require_json_map(data["execution_binding"])),
         optional_string(data["parent_run_id"], "parent_run_id"),
         optional_string(data["root_run_id"], "root_run_id"),
         string(data["run_id"], "run_id"),
@@ -183,6 +217,7 @@ class RunResult:
     """Application 返回给入口层的单次执行结果。"""
 
     run_id: str
+    scope: RunScope
     state: AgentRunState
     final_message: ConversationMessage | None = None
     error: RunError | None = None
@@ -198,6 +233,7 @@ class RunResult:
         """转换为 Channel 或 API 可消费的结果数据。"""
         return {
             "run_id": self.run_id,
+            "scope": self.scope.to_dict(),
             "state": self.state.to_dict(),
             "final_message": None if self.final_message is None else self.final_message.to_dict(),
             "error": None if self.error is None else self.error.to_dict(),
@@ -212,7 +248,7 @@ class RunResult:
 class RunAcceptedEvent:
     """新运行持久化后的接收确认，不代表供应商已接收请求。"""
 
-    session_id: str
+    scope: RunScope
     run_id: str
 
 
@@ -231,7 +267,7 @@ class LLMOutputEvent:
     Run 全局顺序继续由既有 RunEvent.sequence 表达（总体设计 §3.3）。
     """
 
-    session_id: str
+    scope: RunScope
     run_id: str
     kind: LLMOutputKind
     content: str
@@ -384,9 +420,9 @@ class DelegationRequest:
     parent_run_id: str
     root_run_id: str
     target_agent_id: str
+    scope: RunScope
     input_message: ConversationMessage
     source_agent_id: str = ""
-    source_session_id: str = ""
     source_tool_call_id: str = ""
 
 
@@ -396,7 +432,6 @@ class DelegationSubmission:
 
     child_run_id: str
     task_id: str
-    target_session_id: str
 
 
 @dataclass(frozen=True)
@@ -474,7 +509,7 @@ class ToolRecoveryPlan:
     decisions: tuple[ToolRecoveryDecision, ...]
 
     def __post_init__(self) -> None:
-        if self.run.run_id != self.ledger.run_id or self.run.session_id != self.ledger.session_id:
+        if self.run.run_id != self.ledger.run_id or self.run.scope != self.ledger.scope:
             raise ValueError("ToolRecoveryPlan 的运行身份与账本不一致")
         if not isinstance(self.next_event_sequence, int) or isinstance(self.next_event_sequence, bool) or self.next_event_sequence < 1:
             raise ValueError("next_event_sequence 必须是正整数")
