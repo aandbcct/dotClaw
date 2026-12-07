@@ -159,6 +159,11 @@ class RunCoordinator:
         """读取 Runtime 持久化运行摘要以核对所有权。"""
         return next((run for run in await self._engine.list_runs() if run.run_id == run_id), None)
 
+    def is_run_driving(self, run_id: str) -> bool:
+        """只读查询协调器是否仍跟踪该运行的驱动任务。"""
+        task = self._driver_tasks.get(run_id)
+        return task is not None and not task.done()
+
     def _mark_foreground_waiting(self, session_id: str, delta: int) -> None:
         count = self._foreground_waiters.get(session_id, 0) + delta
         if count:
@@ -172,16 +177,15 @@ class RunCoordinator:
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("运行提交缺少当前驱动任务")
-        key = "submission:" + str(id(task))
-        self._driver_tasks[key] = task
+        self._driver_tasks[run_id] = task
         try:
             result = await self._engine.start_prepared(run_id, output_port)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(result.run_id)
             return result
         finally:
-            if self._driver_tasks.get(key) is task:
-                self._driver_tasks.pop(key, None)
+            if self._driver_tasks.get(run_id) is task:
+                self._driver_tasks.pop(run_id, None)
 
     async def prepare_run(self, request: RunRequest) -> str:
         self._assert_accepting_business()

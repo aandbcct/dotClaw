@@ -768,7 +768,13 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            if not connection.execute("SELECT 1 FROM notifications WHERE id=?", (notification_id,)).fetchone(): raise NotificationNotFound(notification_id)
+            notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            if notification is None: raise NotificationNotFound(notification_id)
+            if notification["kind"] == "background" and (
+                notification["deliver_after"] is None or self._date(notification["deliver_after"]) > now
+            ):
+                connection.execute("COMMIT")
+                return None
             try:
                 connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,?,?,'attempted',?,NULL,NULL,1)", (notification_id, channel, claim_id, self._stamp(now)))
             except sqlite3.IntegrityError:
@@ -785,7 +791,12 @@ class SqlitePersonalTaskRepository:
     def _list_native_pending_sync(self, limit: int) -> tuple[Notification, ...]:
         connection = self._connect()
         try:
-            rows = connection.execute("SELECT n.* FROM notifications n WHERE NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows') ORDER BY n.created_at,n.id LIMIT ?", (limit,)).fetchall()
+            now = datetime.now(UTC)
+            rows = connection.execute(
+                "SELECT n.* FROM notifications n WHERE (n.kind!='background' OR n.deliver_after<=?) "
+                "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows') "
+                "ORDER BY n.created_at,n.id LIMIT ?", (self._stamp(now), limit),
+            ).fetchall()
             return tuple(self._row_to_notification(connection, row) for row in rows)
         finally:
             connection.close()
@@ -797,7 +808,11 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute("SELECT n.* FROM notifications n WHERE n.created_at<? AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows')", (self._stamp(expired_before),)).fetchall()
+            rows = connection.execute(
+                "SELECT n.* FROM notifications n WHERE n.created_at<? AND (n.kind!='background' OR n.deliver_after<=?) "
+                "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.channel='windows')",
+                (self._stamp(expired_before), self._stamp(now)),
+            ).fetchall()
             for row in rows:
                 reason = self._native_skip_reason(connection, row) or "startup_expired"
                 connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,'windows',?,'skipped',?,?,?,1)", (row["id"], str(uuid4()), self._stamp(now), self._stamp(now), reason))
@@ -823,6 +838,9 @@ class SqlitePersonalTaskRepository:
             if existing is not None:
                 connection.execute("COMMIT")
                 return None
+            if notification["kind"] == "background" and notification["deliver_after"] is not None and datetime.fromisoformat(notification["deliver_after"].replace("Z", "+00:00")) > now:
+                connection.execute("COMMIT")
+                return None
             reason = self._native_skip_reason(connection, notification)
             status = "skipped" if reason else "attempted"
             connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error,attempt_count) VALUES(?,'windows',?,?,?, ?,?,1)", (notification_id, claim_id, status, self._stamp(now), self._stamp(now) if reason else None, reason))
@@ -841,6 +859,9 @@ class SqlitePersonalTaskRepository:
             return "read"
         if notification["superseded_at"] is not None:
             return "superseded"
+        if notification["kind"] == "background":
+            if notification["deliver_after"] is None:
+                return "silent"
         if notification["kind"] == "followup":
             row = connection.execute("SELECT t.status AS task_status,f.status AS followup_status FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id LEFT JOIN task_followups f ON f.task_id=t.id WHERE m.notification_id=?", (notification["id"],)).fetchone()
             if row is None or row["task_status"] not in ("pending", "in_progress") or row["followup_status"] != "active":
@@ -859,6 +880,8 @@ class SqlitePersonalTaskRepository:
                 raise NotificationNotFound(notification_id)
             row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
             if row is None or row["status"] != "failed":
+                raise NotificationDeliveryConflict(str(notification_id))
+            if notification["kind"] == "background" and notification["deliver_after"] is not None and datetime.fromisoformat(notification["deliver_after"].replace("Z", "+00:00")) > now:
                 raise NotificationDeliveryConflict(str(notification_id))
             reason = self._native_skip_reason(connection, notification)
             if reason:

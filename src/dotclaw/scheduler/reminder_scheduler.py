@@ -13,14 +13,16 @@ from ..personal_tasks.native_notification_dispatcher import NativeNotificationDi
 
 if TYPE_CHECKING:
     from ..assistant.followup_coordinator import FollowupCoordinator
+    from ..background.coordinator import BackgroundCoordinator
 
 logger = logging.getLogger("dotclaw.scheduler.reminders")
 
 
 class ReminderScheduler:
-    def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None, native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True) -> None:
+    def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None, background_coordinator: BackgroundCoordinator | None = None, native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True) -> None:
         self._service = service
         self._followup_coordinator = followup_coordinator
+        self._background_coordinator = background_coordinator
         self._native_dispatcher = native_dispatcher
         self._followup_enabled = followup_enabled
         self._scheduler = AsyncIOScheduler()
@@ -33,6 +35,8 @@ class ReminderScheduler:
         if self._started:
             return
         await self._service.scan(startup=True)
+        if self._background_coordinator is not None:
+            await self._background_coordinator.startup()
         if self._followup_enabled and self._followup_coordinator is not None:
             await self._followup_coordinator.start()
         if self._native_dispatcher is not None:
@@ -49,6 +53,8 @@ class ReminderScheduler:
                 return
             try:
                 await self._service.scan()
+                if self._background_coordinator is not None:
+                    await self._background_coordinator.tick()
                 self._followup_ticks += 1
                 if self._followup_ticks >= 5:
                     self._followup_ticks = 0
@@ -68,6 +74,8 @@ class ReminderScheduler:
             if self._scheduler.running:
                 self._scheduler.pause()
             async with self._tick_lock:
+                if self._background_coordinator is not None:
+                    await self._background_coordinator.stop()
                 if self._scheduler.running:
                     self._scheduler.shutdown(wait=False)
         except Exception as error:

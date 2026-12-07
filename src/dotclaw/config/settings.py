@@ -365,6 +365,15 @@ class PersonalTaskConfig:
 
 
 @dataclass
+class BackgroundConfig:
+    enabled: bool = True
+    model_id: str = ""
+    max_concurrent: int = 2
+    max_run_seconds: int = 1800
+    workspace_root: str = "./data/background-workspace"
+
+
+@dataclass
 class EvalConfig:
     """评测 Dataset 存储配置（PR5：TraceToEvalCaseDraft 与目录 Dataset）。"""
 
@@ -405,6 +414,7 @@ class Config:
     session: SessionConfig = field(default_factory=SessionConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     personal_tasks: PersonalTaskConfig = field(default_factory=PersonalTaskConfig)
+    background: BackgroundConfig = field(default_factory=BackgroundConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
@@ -843,6 +853,25 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
     if not isinstance(web_origin, str) or not web_origin.strip():
         raise ValueError("personal_tasks.web_origin 必须是非空字符串")
     personal_tasks = PersonalTaskConfig(database_path, timezone, followup_enabled, native_notifications_enabled, web_origin)
+    background_raw = raw.get("background", {})
+    if not isinstance(background_raw, dict):
+        raise ValueError("background 必须是映射")
+    background_enabled = background_raw.get("enabled", True)
+    background_model_id = background_raw.get("model_id", "")
+    background_max_concurrent = background_raw.get("max_concurrent", 2)
+    background_max_run_seconds = background_raw.get("max_run_seconds", 1800)
+    background_workspace_root = background_raw.get("workspace_root", "./data/background-workspace")
+    if type(background_enabled) is not bool:
+        raise ValueError("background.enabled 必须是布尔值")
+    if not isinstance(background_model_id, str):
+        raise ValueError("background.model_id 必须是字符串")
+    if type(background_max_concurrent) is not int or background_max_concurrent < 1:
+        raise ValueError("background.max_concurrent 必须是正整数")
+    if type(background_max_run_seconds) is not int or background_max_run_seconds < 1:
+        raise ValueError("background.max_run_seconds 必须是正整数")
+    if not isinstance(background_workspace_root, str) or not background_workspace_root.strip():
+        raise ValueError("background.workspace_root 必须是非空字符串")
+    background = BackgroundConfig(background_enabled, background_model_id, background_max_concurrent, background_max_run_seconds, background_workspace_root)
     eval_raw = raw.get("eval", {})
     eval_cfg = EvalConfig(
         dataset_directory=eval_raw.get("dataset_directory", "./data/datasets"),
@@ -874,6 +903,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         session=session,
         runtime=runtime,
         personal_tasks=personal_tasks,
+        background=background,
         eval=eval_cfg,
         scheduler=scheduler,
         debug=debug,

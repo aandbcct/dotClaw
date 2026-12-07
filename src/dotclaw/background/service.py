@@ -1,6 +1,7 @@
 """后台任务业务规则与入口共用服务。"""
 
 import hashlib
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -14,9 +15,14 @@ from .repository import BackgroundRepository
 
 
 class BackgroundService:
-    def __init__(self, repository: BackgroundRepository, *, workspace_root: Path | None = None):
+    def __init__(self, repository: BackgroundRepository, *, workspace_root: Path | None = None, enabled: bool = True):
         self._repository = repository
         self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
+        self._enabled = enabled
+        self._job_locks: dict[str, asyncio.Lock] = {}
+
+    def job_lock(self, job_id: str) -> asyncio.Lock:
+        return self._job_locks.setdefault(job_id, asyncio.Lock())
 
     def _normalize_refs(self, refs: list[InputRefInput]) -> tuple[InputRef, ...]:
         normalized = []
@@ -46,6 +52,8 @@ class BackgroundService:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     async def create_job(self, command: CreateJobInput, source: SourceRef, operation_key: str) -> JobReceipt:
+        if not self._enabled:
+            raise BackgroundInvalidTransition("后台任务功能已关闭")
         body = command.model_dump(mode="json")
         digest = self._canonical_hash("create", None, None, body)
         replay = await self._repository.replay_operation(operation_key, "create", digest)
@@ -74,7 +82,8 @@ class BackgroundService:
             JobLifecycle.ACTIVE, next_fire,
         )
         await self._validate_artifact_refs(command.input_refs)
-        stored, replay = await self._repository.create_job(job, operation_key, digest)
+        async with self.job_lock(job.id):
+            stored, replay = await self._repository.create_job(job, operation_key, digest)
         return stored
 
     async def get_job(self, job_id: str) -> JobDetail:
@@ -106,6 +115,8 @@ class BackgroundService:
         return execution
 
     async def update_job(self, job_id: str, command: UpdateJobInput, expected_version: int, operation_key: str) -> JobReceipt:
+        if not self._enabled:
+            raise BackgroundInvalidTransition("后台任务功能已关闭")
         digest = self._canonical_hash("update", job_id, expected_version, command.model_dump(mode="json", exclude_unset=True))
         replay = await self._repository.replay_operation(operation_key, "update", digest)
         if replay is not None:
@@ -154,7 +165,8 @@ class BackgroundService:
                 raise ValueError("valid_until 必须晚于首个计划时点")
             values["next_fire_at"] = next_fire
         updated = replace(current, **values)
-        stored, replay = await self._repository.update_job(updated, expected_version, operation_key, digest, "update")
+        async with self.job_lock(job_id):
+            stored, replay = await self._repository.update_job(updated, expected_version, operation_key, digest, "update")
         return stored
 
     async def stop_schedule(self, job_id: str, expected_version: int, operation_key: str) -> JobReceipt:
@@ -168,9 +180,12 @@ class BackgroundService:
             raise BackgroundInvalidTransition("当前任务状态不允许停止安排")
         changed = current.lifecycle is JobLifecycle.ACTIVE
         updated = replace(current, version=current.version + int(changed), updated_at=datetime.now(UTC) if changed else current.updated_at, lifecycle=JobLifecycle.STOPPED, next_fire_at=None)
-        return (await self._repository.update_job(updated, expected_version, operation_key, digest, "stop_schedule"))[0]
+        async with self.job_lock(job_id):
+            return (await self._repository.update_job(updated, expected_version, operation_key, digest, "stop_schedule"))[0]
 
     async def archive_job(self, job_id: str, expected_version: int, operation_key: str) -> JobReceipt:
+        if not self._enabled:
+            raise BackgroundInvalidTransition("后台任务功能已关闭")
         digest = self._canonical_hash("archive", job_id, expected_version, {})
         replay = await self._repository.replay_operation(operation_key, "archive", digest)
         if replay is not None:
@@ -180,7 +195,8 @@ class BackgroundService:
         if current.lifecycle not in {JobLifecycle.STOPPED, JobLifecycle.FINISHED, JobLifecycle.EXPIRED} or current.blocked_execution_id:
             raise BackgroundInvalidTransition("活动或阻塞任务不能归档")
         updated = replace(current, version=current.version + 1, updated_at=datetime.now(UTC), lifecycle=JobLifecycle.ARCHIVED)
-        return (await self._repository.update_job(updated, expected_version, operation_key, digest, "archive"))[0]
+        async with self.job_lock(job_id):
+            return (await self._repository.update_job(updated, expected_version, operation_key, digest, "archive"))[0]
 
     async def cancel_execution(self, execution_id: str, operation_key: str) -> CancelExecutionReceipt:
         digest = self._canonical_hash("cancel_execution", execution_id, None, {})
@@ -188,4 +204,8 @@ class BackgroundService:
         if replay is not None:
             assert isinstance(replay, CancelExecutionReceipt)
             return replay
-        return await self._repository.record_cancel(execution_id, operation_key, digest)
+        execution = await self._repository.load_execution_record(execution_id)
+        if execution is None:
+            raise BackgroundNotFound(execution_id)
+        async with self.job_lock(execution.job_id):
+            return await self._repository.record_cancel(execution_id, operation_key, digest)

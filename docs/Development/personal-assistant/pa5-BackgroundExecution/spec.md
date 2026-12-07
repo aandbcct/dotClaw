@@ -151,7 +151,7 @@ queued 是尚未运行的工作；preparing 表示已领取但仍可能未创建
 
 ResultEnvelope（工作结果）：`schema_version=1, completion=completed|partial|blocked, answer:str, completed_items:list[str], remaining_items:list[str], conclusions:list[str], artifact_ids:list[str], made_progress:bool`。单个列表最多 64 项；answer 最多 64000 字符，其余单项最多 2000。结果最终消息必须是单个 JSON 对象，由提示词给定格式，正常工具循环不受影响。不新增全局模型格式框架。
 
-格式不合法：保留原始最终消息，业务 outcome=failed/error=invalid_result，禁止再次调用模型只为修格式或重跑任务。completed 映射 completed，partial 映射 partial，blocked 映射 needs_attention；这是执行者报告，不是系统验证事实正确。只有 completed/partial 且 made_progress=true 且结果结构/产物引用合法时可作为后续进展。无进展、失败、取消不覆盖旧进展。结果结构验证不能代替完成质量评测。
+格式不合法：原始最终消息保留在 Runtime 消息事实中，业务 outcome=failed/error=invalid_result、result_json=null，禁止再次调用模型只为修格式或重跑任务。BackgroundExecution.result 只接受 ResultEnvelope 或 null，不把任意字符串混入结果结构；执行详情可增加 raw_final_text:str|null，从关联 Run.final_message_id 对应消息只读取得并展示，不复制原文到 error_message 或新数据库列。completed 映射 completed，partial 映射 partial，blocked 映射 needs_attention；这是执行者报告，不是系统验证事实正确。只有 completed/partial 且 made_progress=true 且结果结构/产物引用合法时可作为后续进展。无进展、失败、取消不覆盖旧进展。结果结构验证不能代替完成质量评测。
 
 Artifact（产物引用）：`id, execution_id, relative_path, display_name, mime_type, size_bytes, sha256, created_at`；文件是正文事实，表是查询索引。后台专用产物工具负责登记，结果只能引用当前执行（含其子运行）已登记的 ID。旧产物通过 previous_execution_id 或 input_refs 保留来源，不冒充本轮生成结果。已结算执行的产物不允许本应用后台写工具再修改；后续工作读取旧产物、在本轮目录生成新版本，避免进展延续破坏旧证据。
 
@@ -396,3 +396,24 @@ RunResult（运行结果）始终表示一个具备确定 scope 的运行，不�
 会话删除的仓储接口固定为 RunRepository.delete_projected_run(session_id, run_id)：不存在幂等返回；核对真实projection_session_id及完整终态（无成功/取消提交意图）后删除该运行目录，内存实现同步删除事实。应用层持该会话scope编辑锁，按projection_session_id枚举全部运行并先检查全部可删除，再删除对应审批、逐个运行、最后会话目录与缓存；中途失败允许重试，不因会话目录不存在跳过统一运行根清理，不级联无投影子运行或来源关联后台任务。
 
 运行观察响应保留child_run_id表示当前等待目标，新增child_run_ids按持久delegation_submitted事件去重列出全部已提交子运行；前端父步骤内可展开各子运行，调用通用run events并在折叠/卸载时中止观察，终态父运行也可回看已完成子运行。
+
+### 阶段4持久交付与运行观察接口补充
+
+- `BackgroundJobSnapshot`（领取任务快照）固定为 `job: BackgroundJob, task_title: str | None`；JSON为 `{schema_version:1,job:{完整任务定义},task_title:...}`。`BackgroundExecution.job_snapshot` 改为该值对象或 null；严格拒绝未知字段，恢复只能解码持久快照，不能查当前任务补缺字段。
+- 用户详情 `get_execution` 仍返回 `ExecutionDetail | None`；新增内部 `load_execution_record(execution_id)->BackgroundExecution|None`、`list_unsettled_executions()->tuple[BackgroundExecution,...]`、`list_due_job_ids(now)->tuple[str,...]`。后两者仅供协调扫描，读取无副作用。
+- `enqueue_due_job(job_id, now, startup)->BackgroundExecution|None` 在一事务重读安排、过期/停止状态，合并queued并推进游标；`claim_execution(job_id, now)->BackgroundExecution|None` 只领取该job唯一queued，冻结任务/标题/epoch/前次进展引用和截止。全局容量由唯一tick持锁计算；SQL唯一约束守住job并发。
+- `save_execution_request(execution_id, request_json, request_hash)->BackgroundExecution` 只接受preparing，已保存相同请求幂等返回，不同hash拒绝；`mark_execution_dispatched(execution_id, started_at, timeout_at)->BackgroundExecution` 只接受preparing且有请求，再次相同提交返回现有事实。所有操作以预期状态条件更新，不覆盖已settled。
+- `request_execution_cancel(execution_id, reason:StopReason, now)->BackgroundExecution` 供tick持久化首因，复用用户取消相同事务规则但不伪造用户operation回执；既有record_cancel用户入口仍保留幂等回执。
+- `settle_execution(execution_id, outcome, result:ResultEnvelope|None, error_code:str|None, error_message:str|None, now, blocked:bool)->BackgroundExecution` 同事务保存结果、校验当前执行产物ID、更新job生命周期/阻塞引用及执行通知。通知在该仓储连接中直接写既有表，不调用另开事务的NotificationService。重复同一终态仅返回，不覆盖已有结果；不同结算拒绝。等待审批以 `record_execution_attention(execution_id, title, body, now)->None` 创建/更新同execution唯一通知，终态沿用同条。
+- 每job短锁由既有 `BackgroundService.job_lock(job_id)->asyncio.Lock` 持有缓存，服务的create/update/stop/archive/cancel和协调器共同使用；协调器注入同一service，不另建锁管理器。调用关系禁止重入：持锁协调器只调用仓储/Runtime适配器，不调用会再次取锁的公开service写方法。create已生成ID后在写入前取得该锁。取消先从持久执行取得job_id，再持对应锁重读操作。
+- 复用既有 `BackgroundRuntimeAdapter`，不再增加RecoveryPort或恢复服务。其 `inspect_tree(run_id)->tuple[RunInspection,...]` 返回根及持久子树；根不存在返回空。`RunInspection`（单运行事实快照）字段固定为 `run:AgentRun, messages:tuple[RunMessage,...], cancellation:CancellationRecord|None, events:tuple[RunEvent,...], ledger:ToolCallLedger|None, has_driver:bool, pending_operation_count:int, pending_success:bool, pending_cancel:bool`。这是只读观测，不是第二份可写运行状态。
+- Runtime适配器从组合根注入现有RunRepository、RunCoordinator、CancellationService和ToolRecoveryService；必要时在RuntimeServices公开后两项，禁止取协调器私有_engine。每个单运行观察持该run既有取消gate；不跨树持多把gate，也不在gate内等待模型。`recover_commits(run_id)->None` 仅按原协议恢复已保存工具投影/成功/取消提交意图；无持久意图不做恢复，禁止调用resume或发工具。恢复后重新inspect再决定，不凭调用成功推断清理完成。
+
+- 后台根运行来源使用 RunOriginKind.SCHEDULED='scheduled'，reference_id必填且等于execution_id；immediate/scheduled/catchup/coalesced仍由后台执行trigger_kind区分，不强塞进Runtime枚举。旧user/assistant_followup序列化语义保持，旧文件不补scheduled。
+- RunCoordinator新增is_run_driving(run_id)->bool纯读查询，统一驱动登记以真实run_id为键（包括submit/start_prepared/resume），仅返回存在且未done的Task。RunInspection.has_driver取该查询与CancellationService.has_driver的或，覆盖已经登记调度但尚未进入引擎的窗口；取消清理句柄由pending_operation_count/cancellation独立反映，不用业务数据库猜运行中。
+
+- 新增只读latest_failure_execution(job_id, context_epoch)->ExecutionDetail|None，按settled_at,id倒序选同job/epoch已settled且outcome为failed/interrupted/needs_attention的最近记录；只把该记录ID、状态、安全error_code/error_message加入请求，不带历史正文。单job唯一活动执行使preparing期间不会新增其它活动轮次的失败；查询在构造首次冻结请求前、同job锁内进行，request保存后禁止重查替换该输入。无需增加快照字段或分页遍历。
+
+- artifact_exists_for_execution(execution_id,artifact_id)->bool供结果解析只读核对产物归属；settle_execution同事务还需对result.artifact_ids核对background_artifacts.execution_id精确等于本次执行，不能仅信预查。子产物在阶段5按根execution登记，不把其他轮次artifact_id冒充本轮结果。
+
+- background通知deliver_after=null表示silent（仍可站内读取），非空表示最早系统投递时间；native候选/领取/手动重试均核对非空且<=now。其他通知kind原有null语义不变，不能用全通知统一非空条件误屏蔽提醒或跟进。

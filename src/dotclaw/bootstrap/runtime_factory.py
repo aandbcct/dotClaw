@@ -64,6 +64,8 @@ class RuntimeServices:
     agent_registry: AgentRegistry
     """所有可用 Identity 的目录，供 SessionInteractionService 路由与校验。"""
     run_watch_service: RunWatchService | None = None
+    cancellation_service: CancellationService | None = None
+    tool_recovery: ToolRecoveryService | None = None
 
 
 def build_runtime_services(
@@ -143,6 +145,8 @@ def build_runtime_services(
         approval_repository=approval_repository,
         agent_registry=agent_registry,
         run_watch_service=watch_service,
+        cancellation_service=cancellation_service,
+        tool_recovery=tool_recovery,
     )
 
 

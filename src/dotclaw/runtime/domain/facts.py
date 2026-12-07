@@ -34,6 +34,7 @@ class RunOriginKind(StrEnum):
 
     USER = "user"
     ASSISTANT_FOLLOWUP = "assistant_followup"
+    SCHEDULED = "scheduled"
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,8 @@ class RunOrigin:
             raise ValueError("user origin 不允许 reference_id")
         if self.kind is RunOriginKind.ASSISTANT_FOLLOWUP and (not self.reference_id or not self.reference_id.strip()):
             raise ValueError("assistant_followup origin 必须包含 reference_id")
+        if self.kind is RunOriginKind.SCHEDULED and (not self.reference_id or not self.reference_id.strip()):
+            raise ValueError("scheduled origin 必须包含 execution_id")
 
     def to_dict(self) -> JSONMap:
         return {"kind": self.kind.value, "reference_id": self.reference_id}

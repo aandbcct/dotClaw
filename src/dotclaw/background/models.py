@@ -277,6 +277,112 @@ class JobDetail:
 
 
 @dataclass(frozen=True)
+class BackgroundJobSnapshot:
+    """领取时冻结的完整任务定义与关联事务标题。"""
+
+    job: BackgroundJob
+    task_title: str | None
+
+    def to_dict(self) -> dict:
+        job = self.job
+        return {
+            "schema_version": 1,
+            "job": {
+                "id": job.id,
+                "version": job.version,
+                "created_at": job.created_at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                "updated_at": job.updated_at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                "title": job.title,
+                "objective": job.objective,
+                "instructions": job.instructions,
+                "expected_output": job.expected_output,
+                "constraints": list(job.constraints),
+                "input_refs": [{"kind": item.kind.value, "value": item.value, "label": item.label} for item in job.input_refs],
+                "source": {"entry": job.source.entry.value, "session_id": job.source.session_id, "run_id": job.source.run_id, "call_id": job.source.call_id},
+                "task_id": job.task_id,
+                "schedule": schedule_to_dict(job.schedule),
+                "valid_until": job.valid_until.isoformat(timespec="microseconds").replace("+00:00", "Z") if job.valid_until else None,
+                "occurrence_ttl_seconds": job.occurrence_ttl_seconds,
+                "continuity": job.continuity.value,
+                "context_epoch": job.context_epoch,
+                "notification_mode": job.notification_mode.value,
+                "lifecycle": job.lifecycle.value,
+                "next_fire_at": job.next_fire_at.isoformat(timespec="microseconds").replace("+00:00", "Z") if job.next_fire_at else None,
+                "blocked_execution_id": job.blocked_execution_id,
+            },
+            "task_title": self.task_title,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict) -> BackgroundJobSnapshot:
+        expected = {"schema_version", "job", "task_title"}
+        if not isinstance(value, dict) or set(value) != expected or type(value["schema_version"]) is not int or value["schema_version"] != 1:
+            raise ValueError("后台任务快照容器字段无效")
+        data = value["job"]
+        job_keys = {"id", "version", "created_at", "updated_at", "title", "objective", "instructions", "expected_output", "constraints", "input_refs", "source", "task_id", "schedule", "valid_until", "occurrence_ttl_seconds", "continuity", "context_epoch", "notification_mode", "lifecycle", "next_fire_at", "blocked_execution_id"}
+        if not isinstance(data, dict) or set(data) != job_keys:
+            raise ValueError("后台任务快照字段无效")
+
+        def required_string(name: str) -> str:
+            item = data[name]
+            if not isinstance(item, str):
+                raise ValueError(f"后台任务快照 {name} 必须为字符串")
+            return item
+
+        def parse_time(name: str, *, nullable: bool = False) -> datetime | None:
+            item = data[name]
+            if item is None and nullable:
+                return None
+            if not isinstance(item, str):
+                raise ValueError(f"后台任务快照 {name} 必须为时间字符串")
+            parsed = datetime.fromisoformat(item.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                raise ValueError(f"后台任务快照 {name} 缺少时区")
+            return parsed.astimezone(UTC)
+
+        if type(data["version"]) is not int or data["version"] < 1 or type(data["context_epoch"]) is not int or data["context_epoch"] < 1:
+            raise ValueError("后台任务快照版本字段无效")
+        if not isinstance(data["constraints"], list) or len(data["constraints"]) > 32 or any(not isinstance(item, str) or len(item) > 2000 for item in data["constraints"]):
+            raise ValueError("后台任务快照 constraints 无效")
+        if not isinstance(data["input_refs"], list) or len(data["input_refs"]) > 64:
+            raise ValueError("后台任务快照 input_refs 无效")
+        refs = []
+        for item in data["input_refs"]:
+            if not isinstance(item, dict) or set(item) != {"kind", "value", "label"}:
+                raise ValueError("后台任务快照 input_ref 字段无效")
+            refs.append(InputRef(InputRefKind(item["kind"]), item["value"], item["label"]))
+        source_data = data["source"]
+        if not isinstance(source_data, dict) or set(source_data) != {"entry", "session_id", "run_id", "call_id"}:
+            raise ValueError("后台任务快照 source 字段无效")
+        for name, maximum in (("title", 200), ("objective", 4000), ("instructions", 32000), ("expected_output", 8000)):
+            item = required_string(name)
+            if len(item) > maximum or name != "expected_output" and not item:
+                raise ValueError(f"后台任务快照 {name} 长度无效")
+        task_id = data["task_id"]
+        if task_id is not None and (not isinstance(task_id, str) or not task_id):
+            raise ValueError("后台任务快照 task_id 无效")
+        if value["task_title"] is not None and (not isinstance(value["task_title"], str) or len(value["task_title"]) > 200):
+            raise ValueError("后台任务快照 task_title 无效")
+        ttl = data["occurrence_ttl_seconds"]
+        if ttl is not None and (type(ttl) is not int or ttl < 1):
+            raise ValueError("后台任务快照 occurrence_ttl_seconds 无效")
+        blocked = data["blocked_execution_id"]
+        if blocked is not None and (not isinstance(blocked, str) or not blocked):
+            raise ValueError("后台任务快照 blocked_execution_id 无效")
+        if not required_string("id"):
+            raise ValueError("后台任务快照 id 不能为空")
+        return cls(BackgroundJob(
+            required_string("id"), data["version"], parse_time("created_at"), parse_time("updated_at"),
+            required_string("title"), required_string("objective"), required_string("instructions"), required_string("expected_output"),
+            tuple(data["constraints"]), tuple(refs),
+            SourceRef(SourceEntry(source_data["entry"]), source_data["session_id"], source_data["run_id"], source_data["call_id"]),
+            task_id, schedule_from_dict(data["schedule"]), parse_time("valid_until", nullable=True), ttl,
+            Continuity(data["continuity"]), data["context_epoch"], NotificationMode(data["notification_mode"]),
+            JobLifecycle(data["lifecycle"]), parse_time("next_fire_at", nullable=True), blocked,
+        ), value["task_title"])
+
+
+@dataclass(frozen=True)
 class BackgroundExecution:
     id: str
     job_id: str
@@ -291,7 +397,7 @@ class BackgroundExecution:
     run_id: str
     request_json: str | None
     request_hash: str | None
-    job_snapshot: dict | None
+    job_snapshot: BackgroundJobSnapshot | None
     previous_execution_id: str | None
     effective_deadline: datetime | None
     timeout_at: datetime | None
@@ -299,7 +405,7 @@ class BackgroundExecution:
     settled_at: datetime | None
     outcome: ExecutionOutcome | None
     stop_reason: StopReason | None
-    result: ResultEnvelope | str | None
+    result: ResultEnvelope | None
     error_code: str | None
     error_message: str | None
     cancel_requested_at: datetime | None
@@ -325,7 +431,7 @@ class ExecutionDetail:
     settled_at: datetime | None
     outcome: ExecutionOutcome | None
     stop_reason: StopReason | None
-    result: ResultEnvelope | str | None
+    result: ResultEnvelope | None
     error_code: str | None
     error_message: str | None
     cancel_requested_at: datetime | None

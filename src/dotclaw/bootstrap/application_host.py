@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from dataclasses import replace
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +46,10 @@ from ..personal_tasks.followup_repository import SqliteFollowupRepository
 from ..personal_tasks.followup_service import FollowupService
 from ..personal_tasks.native_notification_dispatcher import NativeNotificationDispatcher
 from ..scheduler.reminder_scheduler import ReminderScheduler
+from ..agent.identity import AgentIdentity, load_agent_config
+from ..background.coordinator import BackgroundCoordinator
+from ..background.runtime_adapter import BackgroundRuntimeAdapter
+import yaml
 
 if TYPE_CHECKING:
     from ..assistant.followup_coordinator import FollowupCoordinator
@@ -95,6 +101,7 @@ class ApplicationHost:
         self._native_dispatcher: NativeNotificationDispatcher | None = None
         self._native_delivery: NativeNotificationPort | None = None
         self._reminder_scheduler: ReminderScheduler | None = None
+        self._background_coordinator: BackgroundCoordinator | None = None
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._assistant_service: AssistantService | None = None
@@ -130,6 +137,21 @@ class ApplicationHost:
         # ── 关键组件 ──
         self._llm_proxy = _build_llm(config, root)
         self._session_manager = SessionManager(config.session.directory)
+        session_root = _storage_root(root, config.session.directory).resolve()
+        runtime_root = _storage_root(root, config.runtime.directory).resolve()
+        legacy_run_dirs = tuple(path for path in session_root.iterdir() if path.is_dir() and (path / "agent_runs").exists())
+        if legacy_run_dirs:
+            manifest_path = runtime_root / "migration_manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else None
+            if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("status") != "complete"
+                    or not isinstance(manifest.get("run_hashes"), dict)
+                    or not isinstance(manifest.get("approval_hashes"), dict)
+                    or manifest.get("source_root") != str(session_root)
+                    or manifest.get("target_root") != str(runtime_root)):
+                raise RuntimeError(
+                    "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
+                    ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
+                )
         chat_models = self._llm_proxy.models_for_purpose("chat")
         if not chat_models:
             raise RuntimeError("chat 用途没有 active 模型")
@@ -166,13 +188,22 @@ class ApplicationHost:
         await task_repository.initialize()
         from ..background.service import BackgroundService
         from ..background.sqlite_repository import SqliteBackgroundRepository
+        background_repository = SqliteBackgroundRepository(task_repository)
 
-        background_root = Path(config.tools.policy.workspace_root).expanduser()
+        policy_root = Path(config.tools.policy.workspace_root).expanduser()
+        if not policy_root.is_absolute():
+            policy_root = root / policy_root
+        background_root = Path(config.background.workspace_root).expanduser()
         if not background_root.is_absolute():
             background_root = root / background_root
+        policy_root = policy_root.resolve()
+        background_root = background_root.resolve()
+        if not background_root.is_relative_to(policy_root):
+            raise ValueError("background.workspace_root 必须位于 tools.policy.workspace_root 内")
         background_service = BackgroundService(
-            SqliteBackgroundRepository(task_repository),
+            background_repository,
             workspace_root=background_root,
+            enabled=config.background.enabled,
         )
         self._background_service = background_service
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
@@ -228,6 +259,64 @@ class ApplicationHost:
             raise RuntimeError(
                 f"固定助理工具注册与白名单不匹配: {assistant_config_path}"
             )
+        background_identity_path = root / AGENT_CONFIG_DIRNAME / "background-default.yaml"
+        if background_identity_path.exists():
+            try:
+                raw_background_identity = yaml.safe_load(background_identity_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as error:
+                raise RuntimeError(f"后台默认 Identity 配置无效: {background_identity_path}") from error
+            if (not isinstance(raw_background_identity, dict)
+                    or raw_background_identity.get("agent_id") != "background-default"
+                    or not isinstance(raw_background_identity.get("allowed_tools", []), list)
+                    or not all(isinstance(name, str) and name for name in raw_background_identity.get("allowed_tools", []))
+                    or ("context_slot_ids" in raw_background_identity and (
+                        not isinstance(raw_background_identity["context_slot_ids"], list)
+                        or not all(isinstance(name, str) and name for name in raw_background_identity["context_slot_ids"])
+                    ))
+                    or ("max_loop_steps" in raw_background_identity and (
+                        type(raw_background_identity["max_loop_steps"]) is not int or raw_background_identity["max_loop_steps"] < 1
+                    ))
+                    or ("tool_repeat_failure_limit" in raw_background_identity and (
+                        type(raw_background_identity["tool_repeat_failure_limit"]) is not int or raw_background_identity["tool_repeat_failure_limit"] < 1
+                    ))
+                    or any(key in raw_background_identity and not isinstance(raw_background_identity[key], str)
+                           for key in ("agent_name", "workspace", "agent_prompt", "description"))
+                    or any(key in raw_background_identity and (
+                        not isinstance(raw_background_identity[key], list)
+                        or not all(isinstance(name, str) and name for name in raw_background_identity[key])
+                    ) for key in ("tags", "capabilities", "input_modes", "output_modes"))):
+                raise RuntimeError(f"后台默认 Identity 配置字段无效: {background_identity_path}")
+            background_identity = load_agent_config(path=background_identity_path)
+            if background_identity.agent_id != "background-default":
+                raise RuntimeError(f"后台默认 Identity 标识不匹配: {background_identity_path}")
+            if "max_loop_steps" not in raw_background_identity:
+                background_identity = replace(background_identity, max_loop_steps=20)
+            for name in background_identity.allowed_tools:
+                handler = self._tool_executor.registry.get(name)
+                if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
+                    raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
+                if handler is not None and handler.definition().side_effect.value != "none" and name not in {
+                    "builtin.files.write_text", "builtin.background.save_artifact",
+                }:
+                    raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
+        else:
+            names = set(self._tool_executor.registry.all_names())
+            default_tools = (
+                "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
+                "builtin.web.search", "builtin.background.save_artifact",
+            )
+            background_identity = AgentIdentity(
+                agent_id="background-default",
+                agent_name="后台执行",
+                allowed_tools=[name for name in default_tools if name in names],
+                agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
+                max_loop_steps=20,
+                context_slot_ids=("identity", "tools"),
+            )
+            self._agent_registry.register(background_identity)
+        background_model = config.background.model_id or preferred_model
+        if background_model not in chat_models:
+            raise RuntimeError(f"background.model_id 不属于 active chat 模型: {background_model}")
         memory_mgr, self._memory_dream = await _init_async(
             "记忆", _build_memory(config, self._llm_proxy, root)
         ) or (None, None)
@@ -255,6 +344,26 @@ class ApplicationHost:
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
             assistant_context_reader=assistant_context_reader,
+        )
+        if self._runtime_services.cancellation_service is None or self._runtime_services.tool_recovery is None:
+            raise RuntimeError("Runtime 后台恢复依赖未装配")
+        self._background_coordinator = BackgroundCoordinator(
+            background_repository,
+            background_service,
+            BackgroundRuntimeAdapter(
+                run_repository=self._runtime_services.run_repository,
+                coordinator=self._runtime_services.coordinator,
+                cancellation_service=self._runtime_services.cancellation_service,
+                tool_recovery=self._runtime_services.tool_recovery,
+                agent_registry=self._agent_registry,
+                background_identity=background_identity,
+                allowed_tool_names=tuple(background_identity.allowed_tools),
+                model_id=background_model,
+                workspace_root=background_root,
+            ),
+            max_concurrent=config.background.max_concurrent,
+            max_run_seconds=config.background.max_run_seconds,
+            enabled=config.background.enabled,
         )
         assistant_service.bind_run_repository(self._runtime_services.run_repository)
         # Host 启动时补偿未决成功提交（总体设计 §5.3）。
@@ -311,6 +420,7 @@ class ApplicationHost:
         self._reminder_scheduler = ReminderScheduler(
             self._reminder_service,
             followup_coordinator=self._followup_coordinator,
+            background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,
             followup_enabled=followup_enabled,
         )
