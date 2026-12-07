@@ -15,6 +15,7 @@ from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, 
 
 if TYPE_CHECKING:
     from ..runtime.domain.scope import ExecutionBinding, RunScope
+    from .file_access_guard import FileAccessGuard
     # HttpClient 协议由阶段二新增的 http_client.py 定义；此处仅用于类型标注，
     # 不在运行时导入，避免 base 模块过早依赖 httpx。
     from .http_client import HttpClient
@@ -220,6 +221,12 @@ class ToolExecutionContext:
 
     input_created_at: str = ""
     """本次 Run 对应的服务端用户输入消息时间。"""
+
+    file_access_guard: "FileAccessGuard | None" = None
+    """共享文件路径锁与运行内版本观察器。"""
+
+    available_tool_names: tuple[str, ...] = ()
+    """当前 Run 身份快照实际可调用的工具名。"""
 
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。

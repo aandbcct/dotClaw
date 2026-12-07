@@ -25,6 +25,7 @@ from .models import (
 from .repository import BackgroundRepository
 from .runtime_adapter import BackgroundRuntimeAdapter, RunInspection
 from .service import BackgroundService
+from .artifacts import BackgroundArtifactService
 
 
 class BackgroundCoordinator:
@@ -36,6 +37,7 @@ class BackgroundCoordinator:
         service: BackgroundService,
         runtime: BackgroundRuntimeAdapter,
         *,
+        artifact_service: BackgroundArtifactService,
         max_concurrent: int,
         max_run_seconds: int,
         enabled: bool = True,
@@ -43,6 +45,7 @@ class BackgroundCoordinator:
         self._repository = repository
         self._service = service
         self._runtime = runtime
+        self._artifacts = artifact_service
         self._max_concurrent = max_concurrent
         self._max_run_seconds = max_run_seconds
         self._enabled = enabled
@@ -144,6 +147,11 @@ class BackgroundCoordinator:
         if root.run.state.is_ended():
             if any(item.has_driver or item.pending_operation_count for item in inspections):
                 return False
+            _artifacts, artifacts_unavailable = await self._artifacts.reconcile(current, inspections)
+            if artifacts_unavailable:
+                await self._repository.settle_execution(current.id, ExecutionOutcome.NEEDS_ATTENTION, None,
+                    "artifact_unavailable", "产物文件缺失或内容已变化，未重写文件", now, True)
+                return False
             if any(not item.run.state.is_ended() for item in inspections[1:]):
                 await self._repository.settle_execution(current.id, ExecutionOutcome.INTERRUPTED, None, "child_run_unfinished", "委派子运行在宿主恢复后仍未终态", now, True)
                 return False
@@ -188,6 +196,11 @@ class BackgroundCoordinator:
             await self._repository.record_execution_attention(current.id, "后台执行等待审批", "该运行正在等待工具审批。", now)
             return False
         if any(item.has_driver or item.pending_operation_count for item in inspections):
+            return False
+        _artifacts, artifacts_unavailable = await self._artifacts.reconcile(current, inspections)
+        if artifacts_unavailable:
+            await self._repository.settle_execution(current.id, ExecutionOutcome.NEEDS_ATTENTION, None,
+                "artifact_unavailable", "产物文件缺失或内容已变化，未重写文件", now, True)
             return False
         if isinstance(root.run.state.mode, Suspended) or any(not item.run.state.is_ended() for item in inspections[1:]):
             await self._repository.settle_execution(current.id, ExecutionOutcome.INTERRUPTED, None, "delegation_unfinished", "委派树在宿主恢复后未完成", now, True)

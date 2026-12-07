@@ -6,6 +6,7 @@ from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.domain.scope import RunProfile
 
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +34,8 @@ from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
+from dotclaw.context.provider import _available_agents_text
+from dotclaw.agent.identity import AgentIdentity
 
 
 @dataclass
@@ -387,6 +390,33 @@ async def test_signal_payload_filtering_and_owner_key_isolation() -> None:
     assert instances[0].received_payloads == [False]
     assert instances[1].received_payloads == [True]
     assert [slot.refreshes for slot in instances] == [0, 1]
+
+
+def test_available_agents_filters_by_parent_tool_intersection() -> None:
+    """后台运行只展示与父运行实际工具有交集的委派目标。"""
+    execution = SimpleNamespace(
+        execution_binding=SimpleNamespace(allowed_tool_names=("builtin.files.read_text", "delegate")),
+        policy=SimpleNamespace(
+            agent_id="background-default",
+            policy_data={"tools": [{"name": "builtin.files.read_text"}, {"name": "delegate"}]},
+        ),
+    )
+    registry = SimpleNamespace(list_all=lambda: [
+        AgentIdentity(agent_id="background-default", agent_name="后台"),
+        AgentIdentity(agent_id="reader", agent_name="读取者", allowed_tools=["builtin.files.read_text"]),
+        AgentIdentity(agent_id="writer", agent_name="写入者", allowed_tools=["builtin.files.write_text"]),
+    ])
+    text = _available_agents_text(ContextDependencies(agent_registry=registry), execution)
+    assert "reader" in text
+    assert "writer" not in text
+    assert "background-default" not in text
+    ordinary_execution = SimpleNamespace(
+        execution_binding=None,
+        policy=SimpleNamespace(agent_id="personal-assistant", policy_data={"tools": []}),
+    )
+    ordinary_text = _available_agents_text(ContextDependencies(agent_registry=registry), ordinary_execution)
+    assert "writer" in ordinary_text
+    assert "background-default" in ordinary_text
 
 
 def test_legacy_approval_filter_removes_only_exact_fake_result_and_keeps_empty_result() -> None:

@@ -17,6 +17,7 @@ from dotclaw.background.models import (
     SourceRef,
     StopReason,
 )
+from dotclaw.background.artifacts import BackgroundArtifactService
 from dotclaw.background.schemas import CreateJobInput
 from dotclaw.background.service import BackgroundService
 from dotclaw.background.coordinator import BackgroundCoordinator
@@ -207,7 +208,7 @@ async def test_tick_never_restarts_dispatched_created_run(tmp_path):
     )
     runtime = _CoordinatorRuntime(RunInspection(run, (), None, (), None, False, 0, False, False))
     service = BackgroundService(repository, workspace_root=tmp_path)
-    await BackgroundCoordinator(repository, service, runtime, max_concurrent=1, max_run_seconds=30).tick()
+    await BackgroundCoordinator(repository, service, runtime, artifact_service=BackgroundArtifactService(repository, tmp_path), max_concurrent=1, max_run_seconds=30).tick()
     settled = await repository.load_execution_record(execution.id)
     assert runtime.scheduled == []
     assert settled.outcome is ExecutionOutcome.INTERRUPTED
@@ -232,14 +233,15 @@ async def test_tick_caps_recovered_preparing_runs_and_disabled_mode_does_not_sta
         await repository.enqueue_due_job(receipt.id, now, False)
         executions.append(await repository.claim_execution(receipt.id, now))
     runtime = _CoordinatorRuntime()
-    coordinator = BackgroundCoordinator(repository, service, runtime, max_concurrent=1, max_run_seconds=30)
+    artifacts = BackgroundArtifactService(repository, tmp_path)
+    coordinator = BackgroundCoordinator(repository, service, runtime, artifact_service=artifacts, max_concurrent=1, max_run_seconds=30)
     await coordinator.tick()
     states = {item.state for item in await repository.list_unsettled_executions()}
     assert len(runtime.scheduled) == 1
     assert ExecutionState.DISPATCHED in states and ExecutionState.PREPARING in states
 
     next_runtime = _CoordinatorRuntime()
-    disabled = BackgroundCoordinator(repository, service, next_runtime, max_concurrent=1, max_run_seconds=30, enabled=False)
+    disabled = BackgroundCoordinator(repository, service, next_runtime, artifact_service=artifacts, max_concurrent=1, max_run_seconds=30, enabled=False)
     await disabled.tick()
     assert next_runtime.scheduled == []
 

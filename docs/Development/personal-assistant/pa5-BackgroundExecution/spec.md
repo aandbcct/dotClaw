@@ -333,7 +333,7 @@ BackgroundRepository（业务持久端口）提供上述 CRUD 对应事务，以
 
 普通任务完成/partial/failed/expired/interrupted/needs_attention 各次结算只生成一条站内通知；用户主动 cancelled 不弹系统通知，但保留站内记录；superseded 只留执行历史，不生成通知。周期 each 每次结果通知，silent 只保存站内记录。queued 不通知。已领取执行按冻结 notification_mode 交付，修改仅影响后续；消息明确区分部分完成与失败，不把模型完整性当事实准确性。
 
-v7 在 notifications 增加 kind=`background`、`background_execution_id`（唯一可空外键）、`deliver_after`；扩大现有 kind CHECK，迁移时保留所有旧 ID/成员/投递记录与约束。后台通知不要求 notification_members 中存在事务成员；关联事务仅用于跳转。业务执行 settle、结果索引和通知插入同一 SQLite 事务，唯一 execution_id 保证补交付不重复通知。
+v7 在 notifications 增加 kind=`background`、`background_execution_id`（唯一可空外键）、`deliver_after`；扩大现有 kind CHECK，迁移时保留所有旧 ID/成员/投递记录与约束。后台通知不要求 notification_members 中存在事务成员；关联事务仅用于跳转。产物索引先按成功账本回执幂等补齐；业务执行 settle、结果保存和通知插入同一 SQLite 事务，结算时再次核对产物归属，唯一 execution_id 保证补交付不重复通知。
 
 站内立即可查；Windows 系统通知复用既有 dispatcher、渠道接受状态及失败处理。按现有用户联系时段计算 deliver_after，沿用应用时区；已配置用户时段优先，无设置默认 09:00—20:00。silent 不创建系统投递。后台通知点击深链进入后台执行详情，不固定进入助理。现有提醒/跟进通知不改变语义。
 
@@ -417,3 +417,13 @@ RunResult（运行结果）始终表示一个具备确定 scope 的运行，不�
 - artifact_exists_for_execution(execution_id,artifact_id)->bool供结果解析只读核对产物归属；settle_execution同事务还需对result.artifact_ids核对background_artifacts.execution_id精确等于本次执行，不能仅信预查。子产物在阶段5按根execution登记，不把其他轮次artifact_id冒充本轮结果。
 
 - background通知deliver_after=null表示silent（仍可站内读取），非空表示最早系统投递时间；native候选/领取/手动重试均核对非空且<=now。其他通知kind原有null语义不变，不能用全通知统一非空条件误屏蔽提醒或跟进。
+
+### 阶段 5 最小产物交付接口补充
+
+不扩展通用工具账本格式或新增工具恢复框架。save_artifact 以 NO_AUTO_RETRY/PRESENT 执行写入，返回严格 JSON 产物回执；Runtime 按既有流程将 output 保存为成功工具结果。后台协调在运行树退出驱动且完成未决提交补偿后、业务结算前读取这些可信账本结果，核验文件并幂等补 SQLite 索引。索引不在 handler 内抢先写入。落盘后、结果入账前崩溃仍为未知效果，不自动重写；不声称覆盖这一不可原子化窗口。
+
+回执版本1固定包含 schema_version、artifact_id、execution_id、relative_path、display_name、mime_type、size_bytes、sha256；身份由工具上下文定位根运行及其执行，不接受模型指定 execution_id。仅消费工具名 builtin.background.save_artifact、成功账本状态及匹配根执行的回执；同一 artifact_id 多次成功写入按 observed_at、run_id、call_id 选择最后回执，旧版本不重复补交付。产物记录 created_at 取该持久结果 observed_at，重试不取当前时刻。文件缺失/变化返回 artifact_unavailable，不能重写；仍有活跃驱动时不凭暂态文件差异提前结算失败。合法部分产物可保留。
+
+新增 BackgroundArtifactService（产物验证与索引交付服务），位于 background/artifacts.py，负责按根运行定位执行、构造/验证回执、核验与登记、按 artifact_id 安全读取下载内容。共享 FileAccessGuard（文件观察版本与短路径锁）在工具组合根仅创建一次，经 ToolExecutionContext 注入全部文件工具；普通工作台与后台共用路径锁。业务产物索引接口固定为 find_execution_by_run_id(root_run_id)、get_artifact(artifact_id)、register_artifact(artifact)，分别返回可空 BackgroundExecution、可空 BackgroundArtifact、BackgroundArtifact；登记相同版本幂等，活跃执行可按较新的持久证据更新，已结算执行禁止变更版本。不额外创建产物数据库或证据文件。
+
+save_artifact 的相对路径必须在工具预检阶段按冻结 artifact_root 解析，再经过既有 workspace.write 策略；handler 使用同一个解析结果。执行绑定的 workspace 根与当前全局根均须允许目标；绑定工具名单、当前身份与全局许可取交集。执行器重建上下文不得丢 scope/execution_binding/root_run_id。文件工具拒绝后台修改其它执行的产物目录；本执行已结算后也禁止写。下载读取先验证索引归属与原始字节 hash，返回数据及登记元信息，由阶段6固定 attachment 响应，不直接暴露任意服务器路径。

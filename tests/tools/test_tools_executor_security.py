@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 from dotclaw.tools.capability import resolve_workspace_path
 from dotclaw.tools.base import ToolExecutionContext
+from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunScopeKind
 from dotclaw.tools.decorator import ToolPolicy, get_tool_meta, tool
 from dotclaw.tools.executor import ToolExecutor
 from dotclaw.tools.function_handler import FunctionToolHandler
@@ -257,6 +258,30 @@ async def test_unattended_allow_does_not_bypass_assistant_ask_or_deny():
     assert deny_execution.is_error
     assert deny_execution.error_code == "POLICY_DENIED"
     assert _assistant_write_calls == ["exam"]
+
+
+async def test_frozen_tool_intersection_applies_to_preflight_and_execution():
+    executor = _executor()
+    context = ToolExecutionContext(
+        agentrun_id="run-1",
+        scope=RunScope(RunScopeKind.BACKGROUND, "job-1", "execution-1"),
+        execution_binding=ExecutionBinding(os.getcwd(), None, ("e.read",), (), True),
+        available_tool_names=(),
+    )
+    preflight = await executor.preflight_for_runtime("e.read", {"path": "notes.txt"}, context)
+    result = await executor.execute_for_runtime("e.read", {"path": "notes.txt"}, context, approved=True)
+    assert preflight.is_error and preflight.error_code == "POLICY_DENIED"
+    assert result.is_error and result.error_code == "POLICY_DENIED"
+
+    context = ToolExecutionContext(
+        agentrun_id="run-1",
+        scope=RunScope(RunScopeKind.BACKGROUND, "job-1", "execution-1"),
+        execution_binding=ExecutionBinding(os.getcwd(), None, ("e.read",), (), True),
+        available_tool_names=("e.read",),
+    )
+    preflight = await executor.preflight_for_runtime("e.read", {"path": "notes.txt"}, context)
+    result = await executor.execute_for_runtime("e.read", {"path": "notes.txt"}, context, approved=True)
+    assert not preflight.is_error and not result.is_error
 
 
 async def test_journal_records_desensitized_summary_only():

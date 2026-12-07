@@ -128,7 +128,7 @@ class ContextProvider:
                 "knowledge_text": await _knowledge_text(self._dependencies, request.user_message.content) if "knowledge" in slots else "",
             }),
             ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {
-                "available_agents_text": _available_agents_text(self._dependencies) if "available_agents" in slots else "",
+                "available_agents_text": _available_agents_text(self._dependencies, execution) if "available_agents" in slots else "",
             }),
         }
 
@@ -353,13 +353,28 @@ def _user_info_text(dependencies: ContextDependencies) -> str:
     return "\n".join(lines)
 
 
-def _available_agents_text(dependencies: ContextDependencies) -> str:
+def _available_agents_text(dependencies: ContextDependencies, execution: RunExecutionView) -> str:
     """格式化全局 Agent 目录摘要。"""
     registry = dependencies.agent_registry
     if registry is None:
         return ""
     lines: list[str] = []
+    restricted = execution.execution_binding is not None
+    parent_tools = {
+        tool.get("name") for tool in execution.policy.policy_data.get("tools", [])
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+    }
+    if restricted:
+        parent_tools &= set(execution.execution_binding.allowed_tool_names)
+        parent_tools.discard("delegate")
     for agent in registry.list_all():
+        if restricted:
+            if agent.agent_id == execution.policy.agent_id:
+                continue
+            if agent.allowed_tools and not (set(agent.allowed_tools) & parent_tools):
+                continue
+            if not agent.allowed_tools and not parent_tools:
+                continue
         lines.append(f"- **{agent.agent_id}** ({agent.agent_name}): {agent.description or agent.agent_name}。能力：{', '.join(agent.capabilities) if agent.capabilities else '通用'}")
     return "## 可用子 Agent\n" + "\n".join(lines) if lines else ""
 

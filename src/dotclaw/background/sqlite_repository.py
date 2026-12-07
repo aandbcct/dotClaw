@@ -193,6 +193,64 @@ class SqliteBackgroundRepository:
                 (execution_id, artifact_id),
             ).fetchone() is not None
 
+    async def find_execution_by_run_id(self, root_run_id: str) -> BackgroundExecution | None:
+        return await asyncio.to_thread(self._find_execution_by_run_id, root_run_id)
+
+    def _find_execution_by_run_id(self, root_run_id: str) -> BackgroundExecution | None:
+        with self._tasks._connection_scope(snapshot=True) as connection:
+            row = connection.execute("SELECT * FROM background_executions WHERE run_id=?", (root_run_id,)).fetchone()
+            return self._decode_execution(row) if row else None
+
+    async def get_artifact(self, artifact_id: str) -> BackgroundArtifact | None:
+        return await asyncio.to_thread(self._get_artifact, artifact_id)
+
+    def _get_artifact(self, artifact_id: str) -> BackgroundArtifact | None:
+        with self._tasks._connection_scope(snapshot=True) as connection:
+            row = connection.execute("SELECT * FROM background_artifacts WHERE id=?", (artifact_id,)).fetchone()
+            return self._decode_artifact(row) if row else None
+
+    async def register_artifact(self, artifact: BackgroundArtifact) -> BackgroundArtifact:
+        return await asyncio.to_thread(self._register_artifact, artifact)
+
+    def _register_artifact(self, artifact: BackgroundArtifact) -> BackgroundArtifact:
+        with self._tasks._connection_scope(write=True) as connection:
+            run = connection.execute("SELECT state FROM background_executions WHERE id=?", (artifact.execution_id,)).fetchone()
+            if run is None:
+                raise BackgroundNotFound(artifact.execution_id)
+            current = connection.execute("SELECT * FROM background_artifacts WHERE id=?", (artifact.id,)).fetchone()
+            same_path = connection.execute("SELECT id FROM background_artifacts WHERE execution_id=? AND relative_path=?", (artifact.execution_id, artifact.relative_path)).fetchone()
+            if same_path is not None and same_path["id"] != artifact.id:
+                raise BackgroundConflict("同一执行路径对应了不同产物标识")
+            if current is not None:
+                stored = self._decode_artifact(current)
+                if stored.execution_id != artifact.execution_id:
+                    raise BackgroundConflict("产物标识已绑定到其他执行")
+                if stored == artifact:
+                    return stored
+                if artifact.created_at <= stored.created_at:
+                    raise BackgroundConflict("较旧或同一时刻的产物证据不能覆盖当前版本")
+                if run["state"] not in {"preparing", "dispatched"}:
+                    raise BackgroundConflict("非活动执行不能更改产物版本")
+                connection.execute("UPDATE background_artifacts SET relative_path=?,display_name=?,mime_type=?,size_bytes=?,sha256=?,created_at=? WHERE id=? AND execution_id=?",
+                    (artifact.relative_path, artifact.display_name, artifact.mime_type, artifact.size_bytes, artifact.sha256, self._stamp(artifact.created_at), artifact.id, artifact.execution_id))
+            else:
+                if run["state"] not in {"preparing", "dispatched"}:
+                    raise BackgroundConflict("非活动执行不能新增产物版本")
+                connection.execute("INSERT INTO background_artifacts(id,execution_id,relative_path,display_name,mime_type,size_bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (artifact.id, artifact.execution_id, artifact.relative_path, artifact.display_name, artifact.mime_type, artifact.size_bytes, artifact.sha256, self._stamp(artifact.created_at)))
+            return artifact
+
+    @classmethod
+    def _decode_artifact(cls, row: sqlite3.Row) -> BackgroundArtifact:
+        if (not isinstance(row["id"], str) or not isinstance(row["execution_id"], str)
+                or not isinstance(row["relative_path"], str) or not isinstance(row["display_name"], str)
+                or not isinstance(row["mime_type"], str) or row["mime_type"] not in {"text/markdown", "text/plain", "application/json", "text/csv", "text/html"}
+                or type(row["size_bytes"]) is not int or row["size_bytes"] < 0
+                or not isinstance(row["sha256"], str) or len(row["sha256"]) != 64
+                or any(char not in "0123456789abcdef" for char in row["sha256"])):
+            raise ValueError("后台产物记录字段无效")
+        return BackgroundArtifact(row["id"], row["execution_id"], row["relative_path"], row["display_name"], row["mime_type"], row["size_bytes"], row["sha256"], cls._date(row["created_at"]))
+
     async def list_jobs(self, query: JobQuery) -> JobPage:
         return await asyncio.to_thread(self._list_jobs, query)
 

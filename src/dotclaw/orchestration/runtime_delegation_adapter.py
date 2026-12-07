@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from typing import Protocol
 
 from ..runtime.application.dto import ConversationMessage, DelegationRequest, DelegationResult, DelegationSubmission, InputSnapshot, RunRequest, RunResult
@@ -57,6 +58,16 @@ class RuntimeDelegationAdapter(DelegationPort):
         identity = self._agent_registry.get(request.target_agent_id)
         if identity is None:
             raise ValueError("委派目标 Agent 不存在")
+        if parent.execution_binding is not None:
+            parent_tool_names = {
+                item.get("name") for item in parent.policy.policy_data.get("tools", [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
+            parent_tool_names &= set(parent.execution_binding.allowed_tool_names)
+            target_tool_names = set(identity.allowed_tools) if identity.allowed_tools else parent_tool_names
+            child_tool_names = parent_tool_names & target_tool_names
+            if not (child_tool_names - {"delegate"}):
+                raise ValueError("委派目标与父运行没有可用工具交集")
         key = json.dumps(["dotclaw-delegation-v1", request.parent_run_id,
                           request.source_tool_call_id or request.input_message.message_id], ensure_ascii=False)
         child_id = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
@@ -102,6 +113,8 @@ class RuntimeDelegationAdapter(DelegationPort):
             parent.profile.allow_model_fallback,
         )
         binding: ExecutionBinding | None = parent.execution_binding
+        if binding is not None:
+            binding = replace(binding, allowed_tool_names=tuple(sorted(child_tool_names)))
         child_request = RunRequest(
             scope=child_scope,
             lease_id=f"delegation-{child_id}",

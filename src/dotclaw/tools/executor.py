@@ -75,6 +75,7 @@ class ToolExecutor:
         unattended_allow_profiles: set[str] | None = None,
         agent_policy_resolver: "Callable[[str], dict[str, str] | None] | None" = None,
         http_client: "HttpClient | None" = None,
+        file_access_guard: Any | None = None,
     ):
         self._registry = registry
         self._approval = approval_manager or ApprovalManager()
@@ -98,6 +99,7 @@ class ToolExecutor:
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
         # 仅供网络 Tool 的固定 Provider 使用，Agent 不可见、不可覆盖。
         self._http_client = http_client
+        self._file_access_guard = file_access_guard
 
     @property
     def registry(self) -> ToolRegistry:
@@ -364,15 +366,69 @@ class ToolExecutor:
         else:
             validated = arguments
 
-        # ② Capability Broker：翻译资源请求。
-        requests = self._broker.resolve(
-            definition, validated, self._policy_scope.workspace_root
-        )
+        # ② 固定执行绑定后翻译资源请求，确保预检与执行检查同一目标。
+        scope = self._effective_scope(execution_context)
+        binding = execution_context.execution_binding if execution_context is not None else None
+        if binding is not None:
+            available_tool_names = execution_context.available_tool_names if execution_context is not None else ()
+            if name not in available_tool_names or name not in binding.allowed_tool_names:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="工具不在当前身份与冻结执行许可交集中",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+        if binding is not None and binding.workspace_root is not None:
+            binding_root = Path(binding.workspace_root).expanduser().resolve()
+            global_root = Path(self._policy_scope.workspace_root).expanduser().resolve()
+            if not binding_root.is_relative_to(global_root):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="冻结工作区超出全局工作区范围",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+        if binding is not None and binding.artifact_root is not None and name == "builtin.background.save_artifact":
+            relative_path = validated.get("relative_path") if isinstance(validated, dict) else getattr(validated, "relative_path")
+            if not isinstance(relative_path, str) or Path(relative_path).is_absolute():
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.INVALID_ARGUMENTS, message="产物路径必须是相对路径",
+                    error_type=ToolErrorType.VALIDATION, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            artifact_root = Path(binding.artifact_root).expanduser().resolve()
+            if binding.workspace_root is None or not artifact_root.is_relative_to(Path(binding.workspace_root).expanduser().resolve()):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="冻结产物目录超出执行工作区",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            resolved = (artifact_root / relative_path).resolve()
+            if resolved == artifact_root or not resolved.is_relative_to(artifact_root):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="产物路径超出冻结产物目录",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            if isinstance(validated, dict):
+                validated = {**validated, "relative_path": str(resolved)}
+            else:
+                validated = validated.model_copy(update={"relative_path": str(resolved)})
+        elif binding is not None and binding.workspace_root is not None and definition.policy_profile in {
+            ToolPolicy.WORKSPACE_READ.value, ToolPolicy.WORKSPACE_WRITE.value,
+        }:
+            field = definition.path_param or "path"
+            requested = validated.get(field) if isinstance(validated, dict) else getattr(validated, field)
+            binding_root = Path(binding.workspace_root).expanduser().resolve()
+            supplied = Path(requested).expanduser()
+            resolved = (supplied if supplied.is_absolute() else binding_root / supplied).resolve()
+            if not resolved.is_relative_to(binding_root):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="文件路径超出冻结工作区",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            if isinstance(validated, dict):
+                validated = {**validated, field: str(resolved)}
+            else:
+                validated = validated.model_copy(update={field: str(resolved)})
+        requests = self._broker.resolve(definition, validated, scope.workspace_root)
         summary = _summarize_requests(requests)
         approval_operation_keys = self._approval_operation_keys(requests)
 
-        # ③ Policy Engine：计算决策（按当前 Run 的 Agent 冻结作用域，P1 修复）。
-        scope = self._effective_scope(execution_context)
+        # ③ Policy Engine：全局、身份与冻结运行范围取交集。
         outcome = self._policy_engine.evaluate(requests, scope)
         if outcome.decision is PolicyDecision.DENY:
             result = ToolResult.from_error(
@@ -543,9 +599,14 @@ class ToolExecutor:
                 approved=execution_context.approved,
                 input_message_id=execution_context.input_message_id,
                 input_created_at=execution_context.input_created_at,
+                scope=execution_context.scope,
+                execution_binding=execution_context.execution_binding,
+                root_run_id=execution_context.root_run_id,
+                file_access_guard=self._file_access_guard,
+                available_tool_names=execution_context.available_tool_names,
                 http_client=http_client,
             )
-        return ToolExecutionContext(timeout=timeout, http_client=http_client)
+        return ToolExecutionContext(timeout=timeout, http_client=http_client, file_access_guard=self._file_access_guard)
 
     def _finish(
         self,

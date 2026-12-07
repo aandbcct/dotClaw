@@ -86,6 +86,7 @@ class ToolExecutorAdapter(ToolPort):
             approved=invocation.approved,
             input_message_id=execution.input_message_id,
             input_created_at=execution.input_created_at,
+            available_tool_names=tuple(item["name"] for item in execution.policy.policy_data.get("tools", [])),
         )
 
     async def describe_recovery(self, call: ToolCall, execution: RunExecutionView) -> ToolRecoveryContract:

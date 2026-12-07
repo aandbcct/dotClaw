@@ -43,6 +43,8 @@ class AgentPolicyResolver(RunPolicyPort):
             ToolDefinition(definition.name, definition.description, definition.parameters)
             for definition in self._allowed_definitions(identity)
         )
+        if request.execution_binding is None or request.execution_binding.artifact_root is None:
+            tools = tuple(tool for tool in tools if tool.name != "builtin.background.save_artifact")
         if request.execution_binding is not None:
             allowed = set(request.execution_binding.allowed_tool_names)
             tools = tuple(tool for tool in tools if tool.name in allowed)

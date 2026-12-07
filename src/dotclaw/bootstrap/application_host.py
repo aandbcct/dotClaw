@@ -49,6 +49,7 @@ from ..scheduler.reminder_scheduler import ReminderScheduler
 from ..agent.identity import AgentIdentity, load_agent_config
 from ..background.coordinator import BackgroundCoordinator
 from ..background.runtime_adapter import BackgroundRuntimeAdapter
+from ..background.artifacts import BackgroundArtifactService
 import yaml
 
 if TYPE_CHECKING:
@@ -102,6 +103,7 @@ class ApplicationHost:
         self._native_delivery: NativeNotificationPort | None = None
         self._reminder_scheduler: ReminderScheduler | None = None
         self._background_coordinator: BackgroundCoordinator | None = None
+        self._background_artifact_service: BackgroundArtifactService | None = None
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._assistant_service: AssistantService | None = None
@@ -206,6 +208,8 @@ class ApplicationHost:
             enabled=config.background.enabled,
         )
         self._background_service = background_service
+        background_artifact_service = BackgroundArtifactService(background_repository, background_root)
+        self._background_artifact_service = background_artifact_service
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
         self._reminder_service = ReminderService(task_repository, timezone=task_timezone)
         self._followup_service = FollowupService(SqliteFollowupRepository(task_path), timezone=task_timezone)
@@ -241,6 +245,7 @@ class ApplicationHost:
                 http_client=self._http_client,
                 assistant_service=assistant_service,
                 background_service=background_service,
+                background_artifact_service=self._background_artifact_service,
             ),
             on_fail=CRITICAL,
         )
@@ -250,7 +255,7 @@ class ApplicationHost:
         }
         background_tool_names = {
             name for name in self._tool_executor.registry.all_names()
-            if name.startswith("builtin.background.")
+            if name.startswith(("builtin.background.jobs.", "builtin.background.executions."))
         }
         if (
             assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS)
@@ -268,6 +273,7 @@ class ApplicationHost:
             if (not isinstance(raw_background_identity, dict)
                     or raw_background_identity.get("agent_id") != "background-default"
                     or not isinstance(raw_background_identity.get("allowed_tools", []), list)
+                    or not raw_background_identity.get("allowed_tools")
                     or not all(isinstance(name, str) and name for name in raw_background_identity.get("allowed_tools", []))
                     or ("context_slot_ids" in raw_background_identity and (
                         not isinstance(raw_background_identity["context_slot_ids"], list)
@@ -304,11 +310,12 @@ class ApplicationHost:
             default_tools = (
                 "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
                 "builtin.web.search", "builtin.background.save_artifact",
+                "delegate",
             )
             background_identity = AgentIdentity(
                 agent_id="background-default",
                 agent_name="后台执行",
-                allowed_tools=[name for name in default_tools if name in names],
+                allowed_tools=[name for name in default_tools if name == "delegate" or name in names],
                 agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
                 max_loop_steps=20,
                 context_slot_ids=("identity", "tools"),
@@ -358,9 +365,11 @@ class ApplicationHost:
                 agent_registry=self._agent_registry,
                 background_identity=background_identity,
                 allowed_tool_names=tuple(background_identity.allowed_tools),
+                registered_tool_names=tuple(self._tool_executor.registry.all_names()),
                 model_id=background_model,
                 workspace_root=background_root,
             ),
+            artifact_service=background_artifact_service,
             max_concurrent=config.background.max_concurrent,
             max_run_seconds=config.background.max_run_seconds,
             enabled=config.background.enabled,
@@ -571,6 +580,12 @@ class ApplicationHost:
         if self._followup_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._followup_service
+
+    @property
+    def background_artifact_service(self) -> BackgroundArtifactService:
+        if self._background_artifact_service is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._background_artifact_service
 
     @property
     def scheduler_enabled(self) -> bool:

@@ -43,7 +43,7 @@ from dotclaw.runtime.application.dto import (
     ToolResultStatus,
 )
 from dotclaw.runtime.domain.context import ContextOwner
-from dotclaw.runtime.domain.scope import RunScope, RunProfile
+from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunProfile
 from dotclaw.runtime.domain.control import AgentAction
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot,
@@ -80,7 +80,11 @@ class FixedPolicy(RunPolicyPort):
             "policy-v1",
             "model",
             5,
-            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": 128,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{"name": "builtin.files.read_text"}, {"name": "delegate"}],
+            },
         )
 
 
@@ -650,7 +654,7 @@ async def test_engine_resume_delegation_with_cancelled_child_writes_result_messa
 async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_root(tmp_path: Path) -> None:
     """真实准备保留父及根归属，启动前没有子能力调用。"""
     notifier = RunChangeNotifier()
-    target = AgentIdentity(agent_id="target-agent", agent_name="目标 Agent")
+    target = AgentIdentity(agent_id="target-agent", agent_name="目标 Agent", allowed_tools=["builtin.files.read_text", "delegate"])
     registry = AgentRegistry()
     registry.register(target)
     repository = RunRepositoryAdapter(tmp_path)
@@ -663,7 +667,10 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
         history_compactor=UnexpectedHistoryCompactor(), run_change_notifier=notifier)
     coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     adapter.bind_coordinator(coordinator)
-    parent_request = replace(_request(), lease_id="lease", root_run_id="root-run", run_id="parent-run")
+    parent_request = replace(
+        _request(), lease_id="lease", root_run_id="root-run", run_id="parent-run",
+        execution_binding=ExecutionBinding(None, None, ("builtin.files.read_text", "delegate"), (), False),
+    )
     await engine.prepare_run(parent_request)
     request = DelegationRequest(parent_run_id="parent-run", root_run_id="root-run", target_agent_id=target.agent_id,
         input_message=ConversationMessage("delegation", MessageRole.USER, "执行子任务", ""),
@@ -672,6 +679,8 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
         submission = await adapter.prepare(request)
     child = await repository.find_run(submission.child_run_id)
     assert child is not None
+    assert child.execution_binding is not None
+    assert child.execution_binding.allowed_tool_names == ("builtin.files.read_text", "delegate")
     assert isinstance(child.state.mode, Created)
     assert (child.parent_run_id, child.root_run_id, child.agent_id) == ("parent-run", "root-run", target.agent_id)
     assert await adapter.result(child.run_id) is None

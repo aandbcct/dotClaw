@@ -63,6 +63,7 @@ class AgentDescriptor(Protocol):
     agent_name: str
     description: str
     capabilities: list[str]
+    allowed_tools: list[str]
 
 
 class AgentDirectoryPort(Protocol):

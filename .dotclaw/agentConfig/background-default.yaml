@@ -7,7 +7,9 @@ allowed_tools:
   - builtin.files.read_text
   - builtin.files.write_text
   - builtin.files.list_directory
+  - builtin.background.save_artifact
   - builtin.web.search
+  - delegate
 context_slot_ids:
   - identity
   - tools

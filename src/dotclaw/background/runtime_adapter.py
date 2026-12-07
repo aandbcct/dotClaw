@@ -52,6 +52,7 @@ class BackgroundRuntimeAdapter:
         agent_registry: AgentRegistry,
         background_identity: AgentIdentity,
         allowed_tool_names: tuple[str, ...],
+        registered_tool_names: tuple[str, ...],
         model_id: str,
         workspace_root: Path,
     ) -> None:
@@ -62,6 +63,7 @@ class BackgroundRuntimeAdapter:
         self._agents = agent_registry
         self._identity = background_identity
         self._allowed_tool_names = allowed_tool_names
+        self._registered_tool_names = registered_tool_names
         self._model_id = model_id
         self._workspace_root = workspace_root.resolve()
 
@@ -76,9 +78,18 @@ class BackgroundRuntimeAdapter:
         prompt = build_background_prompt(job, snapshot.task_title, latest_failure, previous_progress)
         scope = RunScope(RunScopeKind.BACKGROUND, job.id, execution.id)
         slots = ["identity", "tools", "conversation", "run_messages"]
-        if "delegate" in self._allowed_tool_names and any(identity.agent_id != self._identity.agent_id for identity in self._agents.list_all()):
+        parent_tools = set(self._allowed_tool_names) & set(self._registered_tool_names)
+        parent_tools.discard("delegate")
+        eligible_targets = [
+            identity for identity in self._agents.list_all()
+            if identity.agent_id != self._identity.agent_id
+            and parent_tools & (set(identity.allowed_tools) if identity.allowed_tools else parent_tools)
+        ]
+        if "delegate" in self._allowed_tool_names and eligible_targets:
             slots.append("available_agents")
-        allowed_tools = self._allowed_tool_names
+        allowed_tools = self._allowed_tool_names if eligible_targets else tuple(
+            name for name in self._allowed_tool_names if name != "delegate"
+        )
         return RunRequest(
             scope=scope,
             lease_id=f"background:{execution.id}",
