@@ -1,0 +1,13 @@
+{
+  "id": "session-parent",
+  "title": "父运行会话",
+  "agent_id": "fixture-agent",
+  "model": "fixture-model",
+  "created_at": "2026-12-07T19:32:04.047478",
+  "updated_at": "2026-12-07T19:32:04.047496",
+  "conversations": [],
+  "conversation_version": 0,
+  "active_compression_version": 0,
+  "history_compressions": [],
+  "archived": false
+}

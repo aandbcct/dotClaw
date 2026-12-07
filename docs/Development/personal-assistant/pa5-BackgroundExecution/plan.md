@@ -1,0 +1,207 @@
+# 运行归属与后台执行开发计划
+
+日期：2026-12-07。状态：实施中。依据 [scope.md](scope.md) 与 [spec.md](spec.md)。同一开发窗口、同一分支完成一个 PR；内部按以下依赖阶段提交与验收。当前分支为 `feat/assistant2`，文档外工作区在规划核对时无改动；实施前重新核对，不能覆盖他人修改。
+
+## 1. 执行约束与交付责任
+
+- spec 是接口、模型、状态、时间与故障行为的唯一技术契约；本计划不重复定义第二套字段。工程师不得以“更方便”改为会话伪装、内存定时任务、全历史注入或自动重跑中断任务。
+- 先实现可测契约与适配器，再切真实调用方。每阶段门槛通过才进入依赖它的下一阶段；允许同一阶段内独立文件并行，但不因此省略整合验证。
+- 新增代码注释用中文；严格类型，不能通过宽泛 dict/Any 绕过模型。外部输入校验在边界，内部不堆叠无依据检查；错误有明确记录和出口。
+- 当前已进入实施，按实际验收更新实施项。实现人员在本文件勾选实际完成项，并创建 verification.md 保存真实命令、结果和证据路径，不能将计划用例标为已通过。
+
+## 2. 阶段 0：冻结当前行为与迁移样本
+
+**目标**：确认真实调用面与旧数据格式，建立后续回归依据，不先改运行代码。
+
+- [x] 阅读当前 AGENTS.md 与变更状态；记录 git commit、分支、运行目录、SQLite user_version、启用身份和工具名单，只记配置结构，不输出密钥。
+- [x] 核对 spec 涉及的现有路径：runtime/application、runtime/domain、runtime/adapters、context、bootstrap、orchestration、session、tools、assistant、personal_tasks、channel/web、trace/eval、frontend。
+- [x] 建立测试 fixture：普通会话成功/失败/挂起/取消、固定助理聊天、跟进 pending/running/成功/重试、父子委派、成功提交中断、取消提交中断、工具账本未决。静态迁移样本与现有故障测试构造点共同覆盖，详见 verification；使用脱敏临时数据，不复制用户真实隐私。
+- [x] 盘点每个 session_id 的职责，标成运行定位、真实聊天业务、来源引用或历史证据。禁止全仓替换 session_id。
+- [x] 运行必要基线测试，记录现有失败；新失败归本次修复，既有失败需有证据说明，不能以增加 skip/xfail 消除。
+
+**验证**：原有 runtime_v2、assistant、orchestration、context、personal_tasks、tools、channel/web 核心测试；前端现有 assistant/task/notification 流程。进入阶段 1 前必须有可加载的旧样本与调用方清单。
+
+## 3. 阶段 1：归属模型、端口与运行文件兼容
+
+依赖阶段 0。实现 spec §2、§9，暂不接新后台任务业务。
+
+**新增**：`runtime/domain/scope.py`、`runtime/adapters/legacy_codec.py`、`runtime/migrate_storage.py`；`tests/runtime_v2/test_run_scope.py`、`test_run_storage_migration.py`。
+
+**修改**：domain/facts.py、context.py、events.py、cancellation.py、tool_recovery.py；application/dto.py、ports.py、execution.py；文件/内存运行仓储、检查点/审批仓储、_file_support.py；config/settings.py。
+
+- [ ] 实现 RunScope（运行归属描述）、InputSnapshot（冻结输入）、RunProfile（执行策略）、ExecutionBinding（工具绑定）及严格序列化，scope 三元组 key 无碰撞。
+- [ ] 所有运行事实与控制端口按 spec 从 session_id 迁移到 scope；保留真实会话投影字段，测试内存与文件适配器共享契约。
+- [ ] 新根目录按 run_id 寻址；不存在返回 None，归属不符拒绝，损坏失败，不能扫描旧目录静默兜底。
+- [ ] 实现离线 --check/--apply、备份清单、staging 发布、重复运行校验；旧 JSON 字节和哈希不做全文替换。
+- [ ] 实现唯一 legacy 解码入口；旧成功/取消/工具意图与跟进冻结请求全部覆盖；新增运行文件按 spec §9 的 v5 容器/存储标记写入，保留工具账本独立语义版本。
+- [ ] 保持成功提交原有提交权和顺序，只将真实会话投影改为可选；后台业务数据库尚不接入此协议。
+
+**门槛**：T01 的序列化/存储部分、T03 的提交协议单测、T22—T23 的离线迁移 fixture；旧运行文件迁移前后可读事实一致。运行锁、真实入口与兼容 API 在阶段 2 验证；阶段 1—2 为同一次不可独立发布的运行切换，不要求此时通过依赖后续协调器的整体验收。
+
+## 4. 阶段 2：通用协调、入口与既有跟进/委派迁移
+
+依赖阶段 1。实现 spec §2.3，保持既有产品行为。
+
+**新增/替换**：`runtime/application/run_coordinator.py` 替代 session_run_coordinator.py；必要受信 profile 构建放在各业务适配器，不新增通用插件注册层。
+
+**修改**：engine.py、request_factory.py、approval_service.py、cancellation_service.py、run_watch_service.py、agent_policy_resolver.py、session_conversation_projector.py；context/provider.py、defaults.py、contracts.py、slots.py、slot_manager.py、plan_configuration.py；bootstrap/runtime_factory.py、session_interaction.py、application_host.py；assistant/service.py、followup_runner.py、followup_coordinator.py；orchestration/runtime_delegation_adapter.py、dispatcher.py 及相关任务模型；会话 Web/CLI、trace/eval 与测试调用方。
+
+- [ ] 按 scope.key 互斥；同会话 FIFO 保持，跟进检查与助理聊天分离，取消不等待长时间的运行锁。
+- [ ] 引擎中的助理来源输入约束移至受信跟进适配器；通用输入 role 与来源追溯仍有精确类型，不接受随意伪造请求。
+- [ ] 跟进提示词、无工具策略、单轮限制、时限与结果解释归跟进业务；通用策略/上下文核心不 import 助理模块。
+- [ ] ContextOwner/缓存按 scope 定位；后台禁止隐式 memory/user_info/history 载入，聊天原有上下文不减少。
+- [ ] 新子运行不创建 Session；父子 scope、parent/root、稳定子 run_id、权限交集和结果回灌保持。原有子会话可回看，新子运行通过 spec §7 的通用 run events 入口从父步骤进入，不伪造 session URL。
+- [ ] 更新观察/取消/审批定位与会话删除；保留旧会话 HTTP 响应适配，不把后台或来源关联当作会话子文件删除。
+- [ ] 迁移完真实调用方后删除旧协调器与导出；历史格式兼容仅保留在 legacy_codec，不留下新代码调用旧入口。
+
+**门槛**：T01—T06、T22—T23、T24 的旧入口兼容/子运行观察部分，以及 T20 的原工作台行为基线；后台权限部分留阶段 5、后台 Web 控制限制留阶段 6。原工作台聊天/审批/父子取消/恢复、助理对话/跟进均通过，必须有“固定助理会话不存在仍能提交跟进”的受控测试。
+
+## 5. 阶段 3：后台模型、SQLite 与两入口委托
+
+依赖阶段 1—2。实现 spec §3、§6，调度启动开关暂关闭。
+
+**新增**：background/models.py、schemas.py、repository.py、sqlite_repository.py、service.py；tools/background_tools.py；scheduler/calendar_rules.py 的规则校验/首个时点计算；测试目录 `tests/background/`（纳入 pyproject testpaths）。
+
+**修改**：personal_tasks/sqlite_repository.py 的 v7 迁移入口及事务删除关联；reminder_rules.py 抽取已有日历纯函数并保持提醒回归；tools/discovery.py/注册装配、默认工作台与助理身份工具清单；bootstrap/_host_components.py、application_host.py；前端工具回执引用类型。
+
+- [ ] 按 spec 建表、约束、索引与严格 JSON 模型，业务 ID 与原事务 ID 分离，task_id 可空。
+- [ ] 写入幂等回执与操作在同一 SQLite 事务完成；模型和网页不能提供伪造 source。
+- [ ] create/update/stop/archive/list/get 共享服务，模型仅提交所支持的结构；不把“目标够不够好”编写为关键词规则。
+- [ ] 默认值、字段限制、时间校验、epoch 重置、可选事务删除行为确定执行，不留给每个入口自行决定。
+- [ ] 实现 tool get/list 与明确 ID 修改；重名不自动选择，无支持能力不谎报“已开始”。
+- [ ] 独立默认身份不持有创建后台任务的工具，杜绝递归注册任务。
+
+**门槛**：T07、T10 的服务/工具契约，T08 的时间输入校验，T21 的外键行为，T25 的迁移/SQL 约束；HTTP 路由在阶段 6 验证，共用服务命令以 fixture 核对。重放写请求不生成第二任务；全新、v6 与更早版本升级 fixture 均可升级。真实调度 T08—T09 留阶段 4。
+
+## 6. 阶段 4：调度、执行适配与交付一致性
+
+依赖阶段 3。实现 spec §4，使用受控 Runtime adapter 先覆盖全部状态，再接真实运行协调器。
+
+**新增**：background/coordinator.py、runtime_adapter.py、prompt.py；tests/background/test_scheduler.py、test_execution_protocol.py、test_continuity.py。补齐阶段 3 的 scheduler/calendar_rules.py 反向定位与 due_range。
+
+**修改**：scheduler/reminder_scheduler.py 或 Host 同一调度器装配新的独立 tick 回调，不改提醒离线行为；background 仓储事务；CancellationOrigin（取消来源枚举）与控制适配。
+
+- [ ] 扫描、合并 queued、推进 next_fire_at 同事务；不增加重复扫描水位。单实例 tick 锁，默认 2 个根执行；不新增每任务常驻协程或内存 job store 事实源。
+- [ ] 领取冻结任务版本、epoch、前次进展引用；prepare/dispatched/start 按 spec 顺序，不在事务里执行模型。
+- [ ] 加入逐边界 fault injection，覆盖 request 保存前后、prepare 前后、dispatched 前后、运行终态与业务结算前后。
+- [ ] 独立模式不读旧进展；延续模式只读同 epoch 有效记录；失败不覆盖，任务实质修改后不沿用旧目标摘要。
+- [ ] 最终消息解析为规定结果；非法格式如实失败不自动重跑；artifact 引用校验，partial/blocked 不显示为完整成功。
+- [ ] 完成/停止/有效期/超时竞争使用通用控制事实裁定；取消意图保存后崩溃能重新交付。明确区分元数据、内容、时间变更对 queued 的影响，停止安排不取消 preparing，单次结算不覆盖 stopped/expired。
+- [ ] 启动恢复区分未开始领取与已提交执行；派发后不明状态绝不自动再跑；历史跟进原有恢复不受此新业务规则覆盖。
+
+**门槛**：T08—T16；产物引用先用仓储 fixture，T19 真实文件补交付留阶段 5。不真实调用外部工具即可确定性验证时间、重启、合并与结果幂等。调度不得在测试中靠真实 sleep 等待数分钟，使用注入时钟和显式 tick。
+
+## 7. 阶段 5：权限、文件冲突与产物
+
+依赖阶段 2、4。实现 spec §5。文件能力必须通过工具链，不允许后台协调直接替模型任意读写文件。
+
+**新增**：`tools/file_access_guard.py`（本应用文件版本检查与短路径锁）、后台产物工具（可放 background_tools.py 的独立受限注册集合）；tests/tools/test_background_file_guard.py、tests/background/test_artifacts.py。
+
+**修改**：tools/base.py、executor.py、policy.py、builtin/file_tool.py、runtime/adapters/tool_executor_adapter.py；身份配置与配置校验；委派 binding 传播。
+
+- [ ] 全局、身份、运行绑定权限取交集，不能通过 workspace 提示词或工具参数扩权；后台 shell/MCP 写入不作为绕过文件保护的入口。
+- [ ] 启动时加载配置、领取时冻结身份模型与工具名单，网页和模型不自选特权身份；显式开放受限 delegate，子 profile 不重新引入隐藏记忆。凭据仅引用既有配置，不将密钥加入请求或日志。
+- [ ] 默认产物按执行隔离；后台覆盖已有文件需本次成功读取的版本证据，版本比较与写入同路径锁；不同任务读旧版本后写入产生明确 file_changed。
+- [ ] 普通工作台写工具进入相同短路径锁但不强加后台读取流程，回归原行为；外部进程不在保证范围内，文档不声称全文件系统锁。
+- [ ] 未批准写操作保持既有 ask/deny；等待审批可查可停止，不自动批准；不新增后台复杂审批界面。
+- [ ] 产物保存、账本证据、索引补交付与下载服务可用，HTTP 下载阶段 6 接入；子运行产物归根执行，已结算产物不能被后续后台写入覆盖。文件不存在/hash 改变拒绝冒充旧产物；JSON/CSV/HTML 仅按安全文本下载。
+
+**门槛**：T17—T20；真实临时目录验证文件内容、版本和权限，包含父子调用；不以 mocked write 代替关键冲突验收。
+
+## 8. 阶段 6：Web、后台页面与通知
+
+依赖阶段 3—5。实现 spec §7—§8。
+
+**新增**：channel/web/background_routes.py、background_schemas.py；frontend/src/BackgroundTasks.tsx、BackgroundTaskDetail.tsx、useBackgroundTasks.ts 及测试。
+
+**修改**：Web app router；frontend App、工具结果引用、通知类型/中心/投递、事务详情相关链接；notification_models.py、notification_service.py、sqlite_repository.py、native_notification_dispatcher.py、Web 通知 schemas。
+
+- [ ] 任务列表/详情完整，不强制 task_id；两个聊天入口回执均能跳转。
+- [ ] 当前执行停止与停止未来安排分别操作；202 显示“正在停止”，从运行事实确认终态，重复点击和迟到响应不倒退状态。既有通用恢复/审批入口拒绝后台 scope 的本期不支持控制，不能绕过后台业务。
+- [ ] 动态轮询随页面生命周期停止；页面关闭不取消后台任务；错误和部分产物可查。
+- [ ] 后台通知没有事务成员也能列出、计数和投递；去重由 execution_id 保证，不依赖标题或时间比较。
+- [ ] 联系时段与 silent/each 生效，Windows 深链进入正确后台执行；旧提醒/跟进点击不回归。
+- [ ] 查询接口不具副作用，下载不能拼任意路径；删来源会话或事务后任务仍可查可执行。
+
+**门槛**：T21、T24 的后台 Web 控制限制、T25—T28；前端单元测试、TypeScript build 与真实浏览器路径通过。记录通知生成/渠道接受/实际系统弹窗三种证据，不能混为一谈。
+
+## 9. 阶段 7：整体验收、清理与交付
+
+依赖所有阶段。一个 PR 最终统一切换，无新旧后台双跑。
+
+- [ ] 在临时用户数据目录完成旧版数据迁移演练，包括失败中断、再次执行及备份恢复；不操作用户正式数据做破坏性试验。
+- [ ] 运行 T29、T30 的真实端到端；真实模型结果质量与确定性基础设施结果分别记录。
+- [ ] 核对运行时核心无 assistant/background 业务导入，无假会话创建；后端及前端调用方全部切换。
+- [ ] 执行最终回归与前端构建；实现后更新 README/Wiki 的运行存储、后台任务和权限配置使用说明，提供不含凭据的示例。
+- [ ] verification.md 记录 commit、环境、测试命令、结果、故障注入点、截图/工件路径及未验证限制。
+- [ ] 对照 scope/spec 逐项验收，未通过项不得以“后续优化”关闭。本期外事项只在 followups 的指向基线中记录，不混入实现。
+
+## 10. 验收矩阵
+
+| ID | 验证行为 / 必须观测到的结果 |
+| --- | --- |
+| T01 | 三种 scope 序列化、缓存/锁隔离；不同 kind 或 context 不串用，错误归属拒绝 |
+| T02 | 无 session.json 的真实非会话 prepare/start/result；消息、事件、检查点、取消可查 |
+| T03 | 成功提交各故障点补偿；有/无会话投影都不重复事件或消息 |
+| T04 | 同上下文串行、不同上下文并发；cancel 不被长运行锁阻塞 |
+| T05 | 助理聊天与跟进同时执行；跟进提示/权限/重试保持原行为且不借固定会话配置 |
+| T06 | 子运行独立 context、父结果回灌、父子取消；无伪造子会话，子权限不能扩大 |
+| T07 | 两入口创建相同契约；task_id 为空；无会话来源不伪造 session；幂等先于版本校验，重复 operation_key 返回原回执，换目标/操作冲突 409 |
+| T08 | immediate/at/daily/weekly/monthly/yearly；时区回拨、跳时、月底、闰日；无忙等或大量补跑 |
+| T09 | 同 job 活动一条+queued 一条；重叠多轮合并区间、原周期锚点不漂移 |
+| T10 | 更新 version 冲突；元数据保留 queued，内容更新 queued/epoch，时间变更才作废重排；当前快照不变，已领取单次不隐式增加执行 |
+| T11 | 所有 §4.3 提交边界崩溃：未开始可继续、派发后不自动重跑、终态仅补交付 |
+| T12 | 有效期/单轮 TTL/超时、排队过期；到期与成功竞争不能改写成功终态；禁用后台拒绝登记与领取但保留停止/交付，启用后按原游标补触发 |
+| T13 | 取消当前不停止周期，停止周期只取消 queued、不取消 preparing/dispatched；取消意图交付崩溃恢复，重复停止幂等，最终生命周期不倒退 |
+| T14 | independent 不带进展；continue 精确带同 epoch 最近有效进展，失败/无进展不覆盖 |
+| T15 | completed/partial/blocked/非法 JSON 分别呈现；未登记产物 ID 拒绝 |
+| T16 | 父子未清理完禁止该 job 新轮次；已退出驱动的历史不确定效果仅阻塞本 job，不永久占全局槽；等待审批可停止且不自动恢复 |
+| T17 | allow/ask/deny 与全局上限生效；secret 引用不含值，子身份不能绕过范围 |
+| T18 | 两任务读取同一文件后分别写：第一成功、第二 file_changed；新建竞争不静默覆盖 |
+| T19 | 文件写入后回执/索引中断：核验与补索引，不重发写入；子产物正确归根执行，后续后台执行不覆盖已结算产物，取消不宣称回滚 |
+| T20 | 普通工作台文件写/审批/委派回归；后台原始工具和子工具都经过文件保护 |
+| T21 | 任务/来源会话删除关联变化，不级联删除独立 job/产物；查询没有启动副作用 |
+| T22 | 旧普通/助理/跟进/父子样本迁移，ID 和历史哈希保持，可恢复旧未决投影 |
+| T23 | 迁移重复、损坏、重复 run_id、staging 中断与回滚，不能启动半迁移状态 |
+| T24 | Trace/Eval、Web 旧会话 API、取消/审批/恢复测试兼容；新接口只接受合法 scope；无会话子运行可观察，后台不能经通用入口恢复/审批 |
+| T25 | v6→v7 与全新数据库；通知没有 task 成员仍可查询，重复 settle 不重复通知 |
+| T26 | 页面停止按钮显示真实进度，列表/详情/下载/来源深链，断网恢复不重发业务 |
+| T27 | each/silent、联系时段、原生点击和重复投递，旧提醒/跟进行为不变 |
+| T28 | 前端 TypeScript build、路由与轮询清理；HTML 产物不在应用源下执行 |
+| T29 | 从助理交代“整理指定本地资料并生成 Markdown 报告”，不关联事务；关闭网页，后台产物完成后重新进入可查，原文件未越权修改 |
+| T30 | 从工作台登记近期单次/周期汇总，使用可控时钟或短测试周期完成多轮，验证延续、重叠、停止、过期；另以真实模型至少完成一轮，记录外部读取证据 |
+
+T29/T30 是本阶段选定的中性验收工作，不绑定 GitHub 或用户个人档案。受控测试使用合成资料；真实工具验收只能使用授权可读资料。真实结果未达目标时修提示词/输入契约并回归，不靠改测试期望宣称成功。
+
+## 11. 运行验证命令
+
+Windows 必须使用项目解释器；每轮执行测试前先核对：
+
+```powershell
+.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
+.venv\Scripts\python.exe -m pytest tests/runtime_v2 tests/context tests/orchestration tests/session
+.venv\Scripts\python.exe -m pytest tests/background tests/tools tests/assistant tests/personal_tasks tests/channel
+.venv\Scripts\python.exe -m pytest tests/trace tests/eval tests/benchmarks
+```
+
+阶段只运行与改动相关的组；阶段 7 在必要组通过后运行一次默认全量 `.venv\Scripts\python.exe -m pytest`。不能把历史 legacy 排除测试宣称全部通过。现有未修基线失败单独列出证据，最终合入前由负责人裁定是否阻塞。
+
+前端在 `frontend` 目录执行 `npm test -- --run`、`npm run build`；使用已有 package-lock 与依赖，不为本功能升级 React/工具链。最后运行 `git diff --check`。文档编写阶段不运行功能测试，不把这些命令写成已执行证据。
+
+## 12. 删除与兼容清单
+
+| 项目 | 删除条件 / 搜索验收 |
+| --- | --- |
+| session_run_coordinator.py 及旧导出 | 全部真实调用方使用通用协调器，T04—T06/T24 通过；rg SessionRunCoordinator 仅允许历史文档 |
+| runtime 核心的跟进特判/导入 | profile 与适配器承担原行为，T05 通过；rg assistant_followup/followup_system_prompt 检查核心，不允许业务分支 |
+| 通用运行 DTO/仓储 session_id 必需参数 | scope 替代且 T01—T04/T22 通过；真实会话适配、来源和 legacy codec 可保留字段 |
+| 新委派创建伪会话路径 | 新父子运行可观察可取消，T06/T24 通过；rg SessionManager.create 检查 delegation 链路 |
+| 旧运行目录作为活动写入源 | 完整迁移 manifest 与读取校验通过；不在本 PR 自动删除用户备份或原始目录 |
+| 历史 codec | 本 PR 保留，有真实存量读取者；只有以后全部数据转换且验证完成才删除 |
+| 重复后台状态/隐式重试分支 | SQLite 只持交付阶段，实际控制取 Runtime；T11/T16 证明不重复执行 |
+
+## 13. 推荐提交与最终门槛
+
+推荐顺序：基线 fixture → scope/存储/迁移 → 协调与跟进/委派迁移 → 后台数据与业务工具 → 调度与一致性 → 权限/文件/产物 → 页面/通知 → 整体验收及文档。提交可细拆，但不能合并掉阶段验证。
+
+交付必须同时具备：spec 所有模型与 API 实现、真实两入口可用、旧数据可迁移、后台任务独立可查可停、文件权限和冲突可验证、完整故障矩阵、实际场景结果、scope/spec/plan 无矛盾及 verification 证据。没有“由实现者自行决定”的关键分支；发现新事实由负责人更新唯一规格后再继续。

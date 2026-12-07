@@ -1,0 +1,47 @@
+{
+  "run_id": "run-followup",
+  "session_id": "personal-assistant",
+  "agent_id": "fixture-agent",
+  "parent_run_id": null,
+  "root_run_id": null,
+  "delegation_task_id": null,
+  "origin": {
+    "kind": "assistant_followup",
+    "reference_id": "fixture-followup"
+  },
+  "state": {
+    "mode": {
+      "type": "running",
+      "stage": "calling_llm"
+    },
+    "iteration": 0,
+    "retry_count": 0,
+    "truncate_count": 0,
+    "loop_fingerprint": ""
+  },
+  "started_at": "2026-11-12T00:00:00+00:00",
+  "ended_at": null,
+  "resume_count": 0,
+  "input_message_id": "input-run-followup",
+  "final_message_id": null,
+  "latest_checkpoint_id": null,
+  "active_context_version": null,
+  "staged_history_compressions": [],
+  "success_commit_intent": null,
+  "policy": {
+    "agent_id": "fixture-agent",
+    "identity_version": "fixture-policy",
+    "model_id": "fixture-model",
+    "max_iterations": 4,
+    "policy_data": {}
+  },
+  "statistics": {
+    "duration_ms": 0,
+    "llm_call_count": 0,
+    "tool_call_count": 0,
+    "tokens_in": 0,
+    "tokens_out": 0
+  },
+  "error": null,
+  "version": 4
+}

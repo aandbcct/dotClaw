@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "session_id": "session-ledger",
+  "run_id": "run-ledger",
+  "revision": 1,
+  "calls": [
+    {
+      "run_id": "run-ledger",
+      "call": {
+        "call_id": "fixture-call",
+        "name": "fixture_lookup",
+        "arguments": {
+          "query": "虚构查询"
+        }
+      },
+      "source_message_id": "assistant-run-ledger",
+      "ordinal": 0,
+      "kind": "ordinary",
+      "state": "started",
+      "attempt": 1,
+      "replay_policy": "no_auto_retry",
+      "side_effect": "unknown",
+      "replay_contract_version": "",
+      "idempotency_key": null,
+      "key_valid_until": null,
+      "retry_count": 0,
+      "recovery_max_retries": 0,
+      "recovery_initial_delay_s": 1.0,
+      "recovery_backoff_multiplier": 2.0,
+      "recovery_max_delay_s": 30.0,
+      "execution_scope": "",
+      "recovery_retry_not_before": null,
+      "last_execution_evidence": null,
+      "last_error": null,
+      "last_tool_error_code": null,
+      "last_tool_error_type": null,
+      "attempt_started_at": "2026-11-12T00:00:00+00:00",
+      "approval_id": null,
+      "approval_decision": null,
+      "child_run_id": null,
+      "result": null,
+      "uncertainty_reason": null,
+      "updated_at": "2026-11-12T00:00:00+00:00",
+      "approval_operation_keys": []
+    }
+  ],
+  "pending_projection": null
+}
