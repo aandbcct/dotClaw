@@ -1,5 +1,7 @@
 """真实回环HTTP验证观察断流、重连和取消回执，不访问外部模型。"""
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import asyncio
 import json
 import time
@@ -59,7 +61,7 @@ async def test_real_http_watch_disconnect_reconnect_and_cancellation_waits_for_c
     service.engine._run_repository.commit_cancellation = timed_commit
     work = asyncio.create_task(service.submit("session-live", "测试"))
     await model.started.wait()
-    run = await service.engine.active_run("session-live")
+    run = await service.engine.active_run(runtime_scope("session-live"))
     path = f"/api/v1/sessions/session-live/runs/{run.run_id}/events"
     try:
         async with _live_http_client(host, model.release) as client:
@@ -120,14 +122,14 @@ async def test_real_http_stale_target_never_cancels_new_run(tmp_path):
     service.engine._llm_port = model
     work = asyncio.create_task(service.coordinator.submit(_request("session-live")))
     await model.started.wait()
-    active = await service.engine.active_run("session-live")
+    active = await service.engine.active_run(runtime_scope("session-live"))
     try:
         async with _live_http_client(host, model.release) as client:
             old = await client.post("/api/v1/sessions/session-live/cancel", json={"run_id": previous.run_id})
             assert old.status_code == 200 and old.json()["outcome"] == "completed"
             assert old.json()["disposition"] == "already_ended"
             assert not model.cancel_observed.is_set()
-            assert await service.repository.load_cancellation("session-live", active.run_id) is None
+            assert await service.repository.load_cancellation(runtime_scope('session-live'), active.run_id) is None
             missing = await client.post("/api/v1/sessions/session-live/cancel", json={"run_id": "absent"})
             wrong = await client.post("/api/v1/sessions/other/cancel", json={"run_id": active.run_id})
             unspecified = await client.post("/api/v1/sessions/session-live/cancel", json={})
@@ -150,30 +152,32 @@ async def test_pending_success_is_not_recovered_or_announced_by_get_post_or_watc
     with pytest.raises(SuccessCommitInterrupted):
         await repository.commit_success(completed, final, event, intent)
     host, service = _http_host(tmp_path)
-    host.session_manager = _FakeSessionManager((completed.session_id,))
+    session_id = completed.projection_session_id
+    assert session_id is not None
+    host.session_manager = _FakeSessionManager((session_id,))
     # 控制入口若返回过早的终态，POST传输边界也必须按待提交事实屏蔽。
     async def premature(*args, **kwargs):
-        return RunResult(completed.run_id, completed.state)
+        return RunResult(completed.run_id, completed.scope, completed.state)
     service.submit = premature
     async with _live_http_client(host, asyncio.Event()) as client:
-        activity = await client.get(f"/api/v1/sessions/{completed.session_id}/activity?run_id={completed.run_id}")
+        activity = await client.get(f"/api/v1/sessions/{session_id}/activity?run_id={completed.run_id}")
         assert activity.json()["status"] == "running"
-        latest = await client.get(f"/api/v1/sessions/{completed.session_id}/activity")
+        latest = await client.get(f"/api/v1/sessions/{session_id}/activity")
         assert latest.json()["run_id"] == completed.run_id and latest.json()["status"] == "running"
-        occupied = await service.coordinator.submit(_request(completed.session_id))
+        occupied = await service.coordinator.submit(_request(session_id))
         assert occupied.error.code.value == "session_busy"
-        cancel = await client.post(f"/api/v1/sessions/{completed.session_id}/cancel", json={"run_id": completed.run_id})
+        cancel = await client.post(f"/api/v1/sessions/{session_id}/cancel", json={"run_id": completed.run_id})
         assert cancel.status_code == 409 and cancel.json()["error"]["code"] == "committing_success"
-        post = await client.post(f"/api/v1/sessions/{completed.session_id}/messages", json={"content": "触发过早结果"})
+        post = await client.post(f"/api/v1/sessions/{session_id}/messages", json={"content": "触发过早结果"})
         assert "event: run.completed" not in post.text and "event: stream.error" in post.text
-        async with client.stream("GET", f"/api/v1/sessions/{completed.session_id}/runs/{completed.run_id}/events") as response:
+        async with client.stream("GET", f"/api/v1/sessions/{session_id}/runs/{completed.run_id}/events") as response:
             _, snapshot = await _event(response.aiter_lines())
             assert snapshot["status"] == "running" and snapshot["event_sequence"] == 0
-    assert await repository.has_pending_success_commit(completed.session_id, completed.run_id)
+    assert await repository.has_pending_success_commit(completed.scope, completed.run_id)
     injector.enabled = False
     await repository.recover_pending_success_commits()
-    assert await service.engine.active_run(completed.session_id) is None
-    assert (await service.coordinator.submit(_request(completed.session_id))).state.outcome() is RunOutcome.COMPLETED
+    assert await service.engine.active_run(completed.scope) is None
+    assert (await service.coordinator.submit(_request(session_id))).state.outcome() is RunOutcome.COMPLETED
 
 
 async def test_pending_cancellation_retry_returns_202_and_replays_frozen_intent(tmp_path, monkeypatch):
@@ -182,7 +186,7 @@ async def test_pending_cancellation_retry_returns_202_and_replays_frozen_intent(
     repository = service.engine._run_repository
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     original = repository._delete_cancellation_intent_sync
     def interrupted(*args):
         raise OSError("意图删除前中断")
@@ -190,7 +194,7 @@ async def test_pending_cancellation_retry_returns_202_and_replays_frozen_intent(
     with pytest.raises(RunPersistenceError) as captured:
         await repository.commit_cancellation(_intent(run, record))
     assert isinstance(captured.value.__cause__, OSError)
-    assert (await repository.load_run_snapshot("session", "run")).state.is_ended()
+    assert (await repository.load_run_snapshot(runtime_scope("session"), "run")).state.is_ended()
     monkeypatch.setattr(repository, "_delete_cancellation_intent_sync", original)
     async with _live_http_client(host, asyncio.Event()) as client:
         before = await client.get("/api/v1/sessions/session/activity?run_id=run")
@@ -206,10 +210,10 @@ async def test_pending_cancellation_retry_returns_202_and_replays_frozen_intent(
         assert response.json()["request_id"] == record.request.request_id
         assert response.json()["outcome"] is None
         assert (await asyncio.wait_for(service.coordinator.wait_terminal("run"), 2)).state.outcome() is RunOutcome.CANCELLED
-    persisted = await repository.load_cancellation("session", "run")
+    persisted = await repository.load_cancellation(runtime_scope('session'), "run")
     assert persisted.request == record.request
-    assert len(await repository.load_events("session", "run")) == 2
-    assert await service.engine.active_run("session") is None
+    assert len(await repository.load_events(runtime_scope("session"), "run")) == 2
+    assert await service.engine.active_run(runtime_scope("session")) is None
     assert (await service.coordinator.submit(_request("session"))).state.outcome() is RunOutcome.COMPLETED
 
 
@@ -218,14 +222,14 @@ async def test_pending_cancellation_without_record_is_explicit_inconsistency(tmp
     repository = service.engine._run_repository
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     def interrupted(*args):
         raise OSError("保留意图")
     monkeypatch.setattr(repository, "_delete_cancellation_intent_sync", interrupted)
     with pytest.raises(RunPersistenceError) as captured:
         await repository.commit_cancellation(_intent(run, record))
     assert isinstance(captured.value.__cause__, OSError)
-    (tmp_path / "session" / "agent_runs" / "run" / "cancellation.json").unlink()
+    (tmp_path / "runs" / "run" / "cancellation.json").unlink()
     with pytest.raises(RuntimeError, match="持久化事实不一致"):
         await service.coordinator.cancel("run", "不允许伪造原请求")
 
@@ -235,7 +239,7 @@ async def test_storage_errors_are_500_not_ownership_denials_and_logs_are_sanitiz
     host, service = _http_host(tmp_path)
     await service.coordinator.prepare_run(replace(_request("session-live"), run_id="stored"))
     if failure == "corrupt":
-        (tmp_path / "session-live" / "agent_runs" / "stored" / "run.json").write_text("{PRIVATE_PAYLOAD", encoding="utf-8")
+        (tmp_path / "runs" / "stored" / "run.json").write_text("{PRIVATE_PAYLOAD", encoding="utf-8")
     else:
         def denied(*args):
             raise PermissionError(13, "PRIVATE_PERMISSION", "C:/PRIVATE_FILE/run.json")

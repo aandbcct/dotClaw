@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from pathlib import Path
 
 import pytest
@@ -21,9 +23,9 @@ class _FakeRunRepository:
     def __init__(self, runs: tuple[AgentRun, ...]) -> None:
         self.runs: tuple[AgentRun, ...] = runs
 
-    async def load_run_snapshot(self, session_id, run_id):
+    async def load_run_snapshot(self, scope, run_id):
         run = next((run for run in self.runs if run.run_id == run_id), None)
-        if run and run.session_id != session_id:
+        if run and run.scope != scope:
             raise ValueError("归属错误")
         return run
 
@@ -44,7 +46,7 @@ def _run(run_id: str, session_id: str = "session-1") -> AgentRun:
     """构造最小活动 Run。"""
     return AgentRun(
         run_id=run_id,
-        session_id=session_id,
+        scope=runtime_scope(session_id),
         agent_id="default",
         state=AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         started_at="2026-09-01T09:00:00+08:00",

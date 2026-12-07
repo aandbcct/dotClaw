@@ -19,6 +19,22 @@ from ..domain.tool_recovery import ToolCallLedger
 class InMemoryRunRepository:
     """以精确领域事实模拟 v4 Run 仓储，不参与生产持久化。"""
 
+    async def delete_projected_run(self, session_id: str, run_id: str) -> None:
+        """仅删除该真实会话已经完成的运行事实。"""
+        run = await self.find_run(run_id)
+        if run is None:
+            return
+        if run.projection_session_id != session_id:
+            raise ValueError("运行不属于待删除会话投影")
+        if (not run.state.is_ended()
+                or await self.has_pending_success_commit(run.scope, run_id)
+                or await self.has_pending_cancellation_commit(run.scope, run_id)):
+            raise ValueError("运行尚未完成，不能删除")
+        key = (run.scope, run_id)
+        for records in (self._runs, self._messages, self._context_versions, self._events,
+                        self._tool_ledgers, self._cancellations, self._cancellation_intents):
+            records.pop(key, None)
+
     def __init__(self, approval_repository: ApprovalRepository | None = None, checkpoint_repository: CheckpointRepository | None = None) -> None:
         """初始化隔离的内存事实表。"""
         self._approval_repository = approval_repository

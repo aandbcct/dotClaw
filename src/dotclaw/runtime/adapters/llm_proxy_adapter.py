@@ -74,7 +74,7 @@ class LLMProxyAdapter(LLMPort):
             stream=True,
             **proxy_options,
         )
-        log_context = bind_log_context(execution.session_id, execution.run_id)
+        log_context = bind_log_context(execution.projection_session_id, execution.run_id)
         log_context.__enter__()
         try:
             async for chunk in response:
@@ -84,7 +84,7 @@ class LLMProxyAdapter(LLMPort):
                         if output_port is not None:
                             await output_port.emit(
                                 LLMOutputEvent(
-                                    session_id=execution.session_id,
+                                    scope=execution.scope,
                                     run_id=execution.run_id,
                                     kind=LLMOutputKind.REASONING_DELTA,
                                     content=delta.content,
@@ -95,7 +95,7 @@ class LLMProxyAdapter(LLMPort):
                         if output_port is not None:
                             await output_port.emit(
                                 LLMOutputEvent(
-                                    session_id=execution.session_id,
+                                    scope=execution.scope,
                                     run_id=execution.run_id,
                                     kind=LLMOutputKind.RESPONSE_DELTA,
                                     content=delta.content,

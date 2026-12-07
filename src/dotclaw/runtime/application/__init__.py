@@ -12,7 +12,7 @@ from .history_compaction import ConversationBatch, HistoryCompactionRequest, His
 from .dto import ContextBundle, RunRequest, RunResult
 from .engine import RuntimeEngine
 from .ports import ApprovalRepository, CheckpointRepository, ContextCompactionPort, ContextPort, DelegationPort, HistoryCompactorPort, LLMPort, RunPolicyPort, RunRepository, TokenCounterPort, ToolPort
-from .session_run_coordinator import SessionRunCoordinator
+from .run_coordinator import RunCoordinator
 
 __all__ = [
     "ApprovalRepository",
@@ -40,6 +40,6 @@ __all__ = [
     "RunRequest",
     "RuntimeEngine",
     "RunResult",
-    "SessionRunCoordinator",
+    "RunCoordinator",
     "ToolPort",
 ]

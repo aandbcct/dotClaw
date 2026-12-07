@@ -260,6 +260,7 @@ class ApplicationHost:
             preferred_model=preferred_model,
             chat_models=chat_models,
             run_watch_service=self._runtime_services.run_watch_service,
+            system_prompt=config.agent.system_prompt,
         )
         self._assistant_entry_service = AssistantEntryService(
             session_interaction=self._session_interaction,
@@ -281,7 +282,7 @@ class ApplicationHost:
             from ..assistant.followup_coordinator import FollowupCoordinator
             from ..assistant.followup_runner import RuntimeFollowupRunner
 
-            runner = RuntimeFollowupRunner(self._runtime_services.coordinator, self._session_manager, self._followup_service)
+            runner = RuntimeFollowupRunner(self._runtime_services.coordinator, self._followup_service, preferred_model)
             self._followup_coordinator = FollowupCoordinator(self._followup_service, runner)
         if native_enabled:
             from ..channel.windows_notifications import WindowsNotificationDelivery

@@ -87,7 +87,7 @@ from .context_budget import ContextBudgetDecision, ContextBudgetPlanner, Context
 from .dto import (
     ContextBundle,
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     DelegationRequest,
     DelegationSubmission,
     RunRequest,
@@ -110,6 +110,7 @@ from ..domain.tool_recovery import (
     ToolOutcomeStatus,
     ToolRecoveryAction,
 )
+from ..domain.scope import RunScope
 from .tool_correction import ConsecutiveFailurePolicy, ToolRepeatPolicy, ToolGuardDecision, build_correction_context, canonical_call_key
 from .history_compaction import ConversationBatch, HistoryCompactorUnavailable, compact_in_batches, select_oldest_conversations
 from .ports import CheckpointRepository, ContextPort, DelegationPort, HistoryCompactorPort, InvalidLLMResponseError, LLMPort, LLMOutputPort, LLMUnavailableError, RunPersistenceError, RunPolicyPort, RunRepository, TokenCounterPort, ToolPort
@@ -195,7 +196,7 @@ class RuntimeEngine:
             parent = await self._run_repository.find_run(request.parent_run_id)
             if parent is None or parent.state.is_ended():
                 raise ValueError("父运行不存在或已结束，不能准备子运行")
-            if await self._run_repository.load_cancellation(parent.session_id, parent.run_id) is not None:
+            if await self._run_repository.load_cancellation(parent.scope, parent.run_id) is not None:
                 raise ValueError("父运行已请求取消，不能准备子运行")
             root = parent.root_run_id or parent.run_id
             if request.root_run_id is not None and request.root_run_id != root:
@@ -203,44 +204,37 @@ class RuntimeEngine:
             request = replace(request, root_run_id=root)
         if request.origin.kind.value == "user" and request.user_message.role is not MessageRole.USER:
             raise ValueError("普通运行冻结输入必须为用户消息")
-        if request.origin.kind.value == "assistant_followup" and (
-            request.agent_id != "personal-assistant"
-            or request.user_message.role is not MessageRole.SYSTEM
-            or request.conversation.messages
-            or request.conversation.compressed_history is not None
-            or request.parent_run_id is not None
-            or request.root_run_id is not None
-            or request.delegation_task_id is not None
-        ):
-            raise ValueError("后台跟进运行输入不满足受限运行契约")
         run_id = request.run_id or uuid.uuid4().hex
         request = replace(request, run_id=run_id, root_run_id=request.root_run_id or request.parent_run_id)
         async with self._cancellation_service.gate(run_id):
             existing_run = await self._run_repository.find_run(run_id)
             if existing_run is not None:
-                await self._tool_recovery.recover_projection(existing_run.session_id, run_id)
+                await self._tool_recovery.recover_projection(existing_run.scope, run_id)
             async def prepare() -> str:
                 existing = await self._run_repository.find_run(run_id)
                 if existing is not None:
-                    checkpoint = await self._checkpoint_repository.load(existing.session_id, run_id)
+                    checkpoint = await self._checkpoint_repository.load(existing.scope, run_id)
                     if isinstance(existing.state.mode, Created) and checkpoint is not None and checkpoint.pending.get("prepared_request") == request.to_dict():
                         return run_id
                     raise ValueError("运行标识已经被使用，不能重复准备")
                 policy = await self._policy_port.resolve(request)
-                run = AgentRun(run_id, request.session_id, request.agent_id, AgentRunState(Created()),
+                run = AgentRun(run_id, request.scope, request.agent_id, AgentRunState(Created()),
                     utc_now_iso(), policy, request.user_message.message_id, parent_run_id=request.parent_run_id,
                     root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
-                    latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin)
-                message_kind = RunMessageKind.SYSTEM_INPUT if request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
+                    latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin,
+                    projection_session_id=request.projection_session_id, profile=request.profile,
+                    execution_binding=request.execution_binding)
+                message_kind = RunMessageKind.SYSTEM_INPUT if request.user_message.role is MessageRole.SYSTEM else RunMessageKind.USER_INPUT
                 message = RunMessage(request.user_message.message_id, 1, message_kind,
                     request.user_message.role, request.user_message.content,
                     metadata={"created_at": request.user_message.created_at})
-                await self._run_repository.save_messages(run.session_id, run_id, (message,))
+                await self._run_repository.save_messages(run.scope, run_id, (message,))
                 await self._run_repository.create_run(run)
                 await self._checkpoint_repository.save(RunCheckpoint(f"checkpoint-{run_id}", run_id,
-                    run.session_id, 1, 0, 1,
+                    run.scope, 1, 0, 1,
                     pending={"prepared_request": request.to_dict()},
-                    budget=RunBudget(policy.max_iterations).to_dict(), action=AgentAction.INVOKE_LLM))
+                    budget=RunBudget(policy.max_iterations).to_dict(), action=AgentAction.INVOKE_LLM,
+                    profile=request.profile, execution_binding=request.execution_binding))
                 self._run_change_notifier.notify(run_id)
                 return run_id
             return await _await_control(prepare())
@@ -261,26 +255,26 @@ class RuntimeEngine:
                     return run, None, (), 0
                 if run.state.is_ended():
                     return run, None, (), 0
-                record = await self._run_repository.load_cancellation(run.session_id, run_id)
+                record = await self._run_repository.load_cancellation(run.scope, run_id)
                 if record is None and run.parent_run_id:
                     parent = await self._run_repository.find_run(run.parent_run_id)
-                    parent_record = await self._run_repository.load_cancellation(parent.session_id, parent.run_id) if parent else None
+                    parent_record = await self._run_repository.load_cancellation(parent.scope, parent.run_id) if parent else None
                     if parent_record is not None:
                         await self._request_cancel_locked(run_id, "父运行已请求停止", CancellationOrigin.PARENT, parent_record.request.request_id)
-                        record = await self._run_repository.load_cancellation(run.session_id, run_id)
+                        record = await self._run_repository.load_cancellation(run.scope, run_id)
                 if record is not None:
                     return run, None, (), 0
                 if not isinstance(run.state.mode, Created):
                     raise ValueError("只有 Created 运行可以首次启动")
-                checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
                 if checkpoint is None or "prepared_request" not in checkpoint.pending:
                     raise ValueError("Created 运行缺少冻结准备请求")
                 request = _prepared_request_from_dict(require_json_map(checkpoint.pending["prepared_request"]))
-                if (request.run_id, request.session_id, request.agent_id, request.parent_run_id, request.root_run_id, request.delegation_task_id) != (run_id, run.session_id, run.agent_id, run.parent_run_id, run.root_run_id, run.delegation_task_id):
+                if (request.run_id, request.scope, request.agent_id, request.parent_run_id, request.root_run_id, request.delegation_task_id) != (run_id, run.scope, run.agent_id, run.parent_run_id, run.root_run_id, run.delegation_task_id):
                     raise ValueError("准备请求与运行归属不一致")
-                messages = await self._run_repository.load_messages(run.session_id, run_id)
+                messages = await self._run_repository.load_messages(run.scope, run_id)
                 initial = next((message for message in messages if message.message_id == run.input_message_id), None)
-                expected_kind = RunMessageKind.SYSTEM_INPUT if request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
+                expected_kind = RunMessageKind.SYSTEM_INPUT if request.user_message.role is MessageRole.SYSTEM else RunMessageKind.USER_INPUT
                 expected_role = MessageRole.SYSTEM if expected_kind is RunMessageKind.SYSTEM_INPUT else MessageRole.USER
                 if initial is None or (request.user_message.message_id, request.user_message.role, request.user_message.content, initial.kind) != (run.input_message_id, expected_role, initial.content, expected_kind):
                     raise ValueError("准备请求输入与运行归属不一致")
@@ -315,14 +309,14 @@ class RuntimeEngine:
         try:
             if output_port is not None:
                 try:
-                    await output_port.on_run_accepted(RunAcceptedEvent(run.session_id, run_id))
+                    await output_port.on_run_accepted(RunAcceptedEvent(run.scope, run_id))
                 except Exception as error:
-                    logger.warning("run.accepted.notify_failed diagnostic=%s", exception_diagnostic(error), extra={"session_id": run.session_id, "run_id": run_id})
+                    logger.warning("run.accepted.notify_failed diagnostic=%s", exception_diagnostic(error), extra={"session_id": run.scope, "run_id": run_id})
             result = await self._drive(execution, run, messages, (), event_number, output_port)
             await self._release_run_context_if_terminal(result)
             return result
         except RunPersistenceError as error:
-            return RunResult(run_id, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+            return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         finally:
             await self._unregister_driver(run_id)
 
@@ -332,9 +326,9 @@ class RuntimeEngine:
             run = await self._run_repository.find_run(run_id)
             if run is None:
                 return None
-            if await self._run_repository.has_pending_cancellation_commit(run.session_id, run_id) or await self._run_repository.has_pending_success_commit(run.session_id, run_id):
+            if await self._run_repository.has_pending_cancellation_commit(run.scope, run_id) or await self._run_repository.has_pending_success_commit(run.scope, run_id):
                 state = AgentRunState(Running(RunStage.CALLING_LLM)) if run.state.is_ended() else run.state
-                return RunResult(run_id, state)
+                return RunResult(run_id, run.scope, state)
             return await self._result_from_run(run)
 
     async def recover_success_commit(self, run_id: str) -> RunResult | None:
@@ -342,27 +336,27 @@ class RuntimeEngine:
         run = await self._run_repository.find_run(run_id)
         if run is None:
             return None
-        recovered = await self._run_repository.load_run(run.session_id, run_id)
+        recovered = await self._run_repository.load_run(run.scope, run_id)
         if recovered is None:
             return None
         return await self._result_from_run(recovered)
 
     async def _result_from_run(self, run: AgentRun) -> RunResult:
         """把已提交运行摘要和消息投影为应用结果，不推进业务。"""
-        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
         final = next((message for message in messages if message.message_id == run.final_message_id), None)
         approval_id = run.state.mode.control_id if isinstance(run.state.mode, Suspended) and run.state.mode.reason is SuspendReason.APPROVAL else None
         child_id = run.state.mode.control_id if isinstance(run.state.mode, Suspended) and run.state.mode.reason is SuspendReason.DELEGATION else None
-        return RunResult(run.run_id, run.state,
+        return RunResult(run.run_id, run.scope, run.state,
             ConversationMessage(final.message_id, final.role, final.content, run.ended_at or "") if final else None,
             run.error, approval_id, child_id)
 
     async def _pending_success_result_locked(self, run: AgentRun) -> RunResult | None:
         """调用方持gate；既有成功意图保留提交权，业务恢复与放弃均不能覆盖。"""
-        if not await self._run_repository.has_pending_success_commit(run.session_id, run.run_id):
+        if not await self._run_repository.has_pending_success_commit(run.scope, run.run_id):
             return None
         state = AgentRunState(Running(RunStage.CALLING_LLM)) if run.state.is_ended() else run.state
-        return RunResult(run.run_id, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE,
+        return RunResult(run.run_id, run.scope, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE,
             "运行正在保存结果，暂不能恢复或放弃，请等待提交完成"))
 
     async def resolve_approval(
@@ -374,19 +368,19 @@ class RuntimeEngine:
         """先持久化账本审批决定，再恢复执行或收口已受理取消。"""
         record = await self._approval_service.find(approval_id)
         if record is None:
-            return RunResult("", AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "审批记录不存在"))
+            raise LookupError("审批记录不存在")
         run = await self._run_repository.find_run(record.run_id)
         if run is None:
-            return RunResult(record.run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "审批关联运行不存在"))
+            raise RunPersistenceError("审批关联运行不存在")
         cancellation = None
         async with self._cancellation_service.gate(run.run_id):
-            await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+            await self._tool_recovery.recover_projection(run.scope, run.run_id)
             run = await self._run_repository.find_run(run.run_id)
             if run is None:
                 raise RunPersistenceError("审批投影后运行不存在")
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
-            ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
+            ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
             if ledger is not None and cancellation is None:
                 call = next((item for item in ledger.calls if item.approval_id == approval_id), None)
                 if call is not None and (call.approval_decision is not None or not run.state.is_ended()):
@@ -395,22 +389,22 @@ class RuntimeEngine:
             if committing_result is not None:
                 return committing_result
             if run.state.is_ended():
-                cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                 if cancellation is None or cancellation.phase is CancellationPhase.SETTLED:
                     return await self._result_from_run(run)
             if checkpoint is not None and ledger is None and cancellation is None:
-                messages = await self._run_repository.load_messages(run.session_id, run.run_id)
-                events = await self._run_repository.load_events(run.session_id, run.run_id)
+                messages = await self._run_repository.load_messages(run.scope, run.run_id)
+                events = await self._run_repository.load_events(run.scope, run.run_id)
                 try:
                     await self._tool_recovery.import_legacy(run, checkpoint, messages, events)
                 except ValueError as error:
                     raise RunPersistenceError(str(error)) from error
-                checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                 await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             elif ledger is None and cancellation is None:
                 raise RunPersistenceError("审批关联运行缺少工具账本和活动检查点")
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
-            run = await self._run_repository.load_run(run.session_id, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
+            run = await self._run_repository.load_run(run.scope, run.run_id)
             if run is None:
                 raise RunPersistenceError("审批决定后运行不存在")
         if cancellation is not None:
@@ -432,28 +426,28 @@ class RuntimeEngine:
         """
         child_run: AgentRun | None = await self._run_repository.find_run(child_run_id)
         if child_run is None or child_run.parent_run_id is None:
-            return RunResult("", AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "子运行不存在或缺少父运行关联"))
+            raise LookupError("子运行不存在或缺少父运行关联")
         # 子运行由适配器创建在独立目标 Session，需经跨 Session 定位父运行取得其所属 Session。
         parent_run_id: str = child_run.parent_run_id
         parent_run: AgentRun | None = await self._run_repository.find_run(parent_run_id)
         if parent_run is None:
-            return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "父运行不存在"))
+            raise RunPersistenceError("委派父运行不存在")
         cancellation_requested = False
         async with self._cancellation_service.gate(parent_run.run_id):
             committing_result = await self._pending_success_result_locked(parent_run)
             if committing_result is not None:
                 return committing_result
-            await self._tool_recovery.recover_projection(parent_run.session_id, parent_run_id)
+            await self._tool_recovery.recover_projection(parent_run.scope, parent_run_id)
             latest = await self._run_repository.find_run(parent_run_id)
             if latest is None:
-                return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "父运行不存在"))
+                raise RunPersistenceError("委派父运行不存在")
             parent_run = latest
             committing_result = await self._pending_success_result_locked(parent_run)
             if committing_result is not None:
                 return committing_result
             if parent_run.state.is_ended():
                 return await self._result_from_run(parent_run)
-            cancellation_requested = await self._run_repository.load_cancellation(parent_run.session_id, parent_run_id) is not None
+            cancellation_requested = await self._run_repository.load_cancellation(parent_run.scope, parent_run_id) is not None
             if cancellation_requested:
                 checkpoint = None
                 ledger = None
@@ -462,57 +456,57 @@ class RuntimeEngine:
                 blocked = self._resources_blocked_result_locked(parent_run)
                 if blocked is not None:
                     return blocked
-                checkpoint = await self._checkpoint_repository.load(parent_run.session_id, parent_run_id)
+                checkpoint = await self._checkpoint_repository.load(parent_run.scope, parent_run_id)
                 if checkpoint is None:
-                    return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "父运行或检查点不存在"))
+                    raise RunPersistenceError("父运行或检查点不存在")
                 state = parent_run.state
-                ledger = await self._run_repository.load_tool_ledger(parent_run.session_id, parent_run_id)
+                ledger = await self._run_repository.load_tool_ledger(parent_run.scope, parent_run_id)
         if cancellation_requested:
             return await self.complete_cancellation(parent_run_id)
-        session_id: str = parent_run.session_id
+        scope = parent_run.scope
         if ledger is None and isinstance(state.mode, Suspended) and state.mode.reason is SuspendReason.DELEGATION:
             async with self._cancellation_service.gate(parent_run_id):
-                await self._tool_recovery.recover_projection(parent_run.session_id, parent_run_id)
-                latest = await self._run_repository.load_run(parent_run.session_id, parent_run_id)
+                await self._tool_recovery.recover_projection(parent_run.scope, parent_run_id)
+                latest = await self._run_repository.load_run(parent_run.scope, parent_run_id)
                 if latest is None:
                     raise RunPersistenceError("旧委派迁移时父运行不存在")
                 if latest.state.is_ended():
                     return await self._result_from_run(latest)
-                current_checkpoint = await self._checkpoint_repository.load(parent_run.session_id, parent_run_id)
+                current_checkpoint = await self._checkpoint_repository.load(parent_run.scope, parent_run_id)
                 if current_checkpoint is None:
                     raise RunPersistenceError("旧委派迁移时父运行检查点不存在")
-                if await self._run_repository.load_cancellation(latest.session_id, latest.run_id) is not None:
-                    return RunResult(parent_run_id, latest.state, control_status="cancelling")
-                ledger = await self._run_repository.load_tool_ledger(latest.session_id, latest.run_id)
+                if await self._run_repository.load_cancellation(latest.scope, latest.run_id) is not None:
+                    return RunResult(parent_run_id, latest.scope, latest.state, control_status="cancelling")
+                ledger = await self._run_repository.load_tool_ledger(latest.scope, latest.run_id)
                 if ledger is None:
                     if not (isinstance(latest.state.mode, Suspended) and latest.state.mode.reason is SuspendReason.DELEGATION):
-                        return RunResult(parent_run_id, latest.state)
-                    messages = await self._run_repository.load_messages(latest.session_id, latest.run_id)
-                    events = await self._run_repository.load_events(latest.session_id, latest.run_id)
+                        return RunResult(parent_run_id, latest.scope, latest.state)
+                    messages = await self._run_repository.load_messages(latest.scope, latest.run_id)
+                    events = await self._run_repository.load_events(latest.scope, latest.run_id)
                     try:
                         await self._tool_recovery.import_legacy(latest, current_checkpoint, messages, events)
                     except ValueError as error:
                         raise RunPersistenceError(str(error)) from error
-                parent_run = await self._run_repository.load_run(latest.session_id, latest.run_id)
+                parent_run = await self._run_repository.load_run(latest.scope, latest.run_id)
                 if parent_run is None:
                     raise RunPersistenceError("旧委派迁移后父运行不存在")
                 if parent_run.state.is_ended():
                     return await self._result_from_run(parent_run)
-                checkpoint = await self._checkpoint_repository.load(latest.session_id, latest.run_id)
+                checkpoint = await self._checkpoint_repository.load(latest.scope, latest.run_id)
                 if checkpoint is None:
                     raise RunPersistenceError("旧委派迁移后父运行检查点不存在")
-                ledger = await self._run_repository.load_tool_ledger(latest.session_id, latest.run_id)
+                ledger = await self._run_repository.load_tool_ledger(latest.scope, latest.run_id)
                 if ledger is None:
                     raise RunPersistenceError("旧委派迁移后工具账本不存在")
                 state = parent_run.state
         if ledger is None and not (isinstance(state.mode, Suspended) and state.mode.reason is SuspendReason.DELEGATION):
-            return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "父运行不处于 delegation 挂起"))
+            return RunResult(parent_run_id, parent_run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "父运行不处于 delegation 挂起"))
         expected_child_id = checkpoint.pending.get("child_run_id")
         if not isinstance(expected_child_id, str) and isinstance(state.mode, Suspended) and state.mode.reason is SuspendReason.DELEGATION:
             expected_child_id = state.mode.control_id
         if isinstance(expected_child_id, str) and child_run_id != expected_child_id:
             return RunResult(
-                parent_run_id, parent_run.state,
+                parent_run_id, parent_run.scope, parent_run.state,
                 error=RunError(RunErrorCode.INVALID_STATE, "委派回调子运行与父检查点关联不匹配"),
             )
         batch_id = checkpoint.pending.get("tool_batch_id")
@@ -523,16 +517,16 @@ class RuntimeEngine:
         ), None) if ledger is not None and isinstance(batch_id, str) else None
         if uncertain_record is not None:
             async with self._cancellation_service.gate(parent_run_id):
-                await self._tool_recovery.recover_projection(parent_run.session_id, parent_run_id)
-                latest = await self._run_repository.load_run(parent_run.session_id, parent_run_id)
+                await self._tool_recovery.recover_projection(parent_run.scope, parent_run_id)
+                latest = await self._run_repository.load_run(parent_run.scope, parent_run_id)
                 if latest is None:
                     raise RunPersistenceError("委派不确定结果收口时父运行不存在")
                 if latest.state.is_ended():
                     return await self._result_from_run(latest)
-                if await self._run_repository.load_cancellation(latest.session_id, latest.run_id) is not None:
-                    return RunResult(parent_run_id, latest.state, control_status="cancelling")
-                current_checkpoint = await self._checkpoint_repository.load(parent_run.session_id, parent_run_id)
-                current_ledger = await self._run_repository.load_tool_ledger(parent_run.session_id, parent_run_id)
+                if await self._run_repository.load_cancellation(latest.scope, latest.run_id) is not None:
+                    return RunResult(parent_run_id, latest.scope, latest.state, control_status="cancelling")
+                current_checkpoint = await self._checkpoint_repository.load(parent_run.scope, parent_run_id)
+                current_ledger = await self._run_repository.load_tool_ledger(parent_run.scope, parent_run_id)
                 if current_checkpoint is None or current_ledger is None:
                     raise RunPersistenceError("委派不确定结果收口时账本或检查点不存在")
                 current_record = next(item for item in current_ledger.calls if item.call.call_id == uncertain_record.call.call_id)
@@ -541,24 +535,24 @@ class RuntimeEngine:
                         latest, current_record.call.call_id,
                         current_record.uncertainty_reason or "uncertain_outcome", current_checkpoint,
                     )
-                    failed = await self._run_repository.load_run(latest.session_id, latest.run_id)
+                    failed = await self._run_repository.load_run(latest.scope, latest.run_id)
                     if failed is None:
                         raise RunPersistenceError("委派不确定结果收口后父运行不存在")
-                    return RunResult(parent_run_id, failed.state, error=failed.error)
+                    return RunResult(parent_run_id, failed.scope, failed.state, error=failed.error)
                 parent_run, checkpoint, ledger, state = latest, current_checkpoint, current_ledger, latest.state
         child_result = await self._delegation_port.result(child_run_id) if self._delegation_port is not None else None
         if child_result is None:
             # 子运行尚未结束：父运行继续挂起，不修改任何持久化状态。
-            return RunResult(parent_run_id, parent_run.state, child_run_id=child_run_id)
+            return RunResult(parent_run_id, parent_run.scope, parent_run.state, child_run_id=child_run_id)
         if ledger is not None:
             async with self._cancellation_service.gate(parent_run_id):
-                await self._tool_recovery.recover_projection(parent_run.session_id, parent_run_id)
-                latest = await self._run_repository.load_run(parent_run.session_id, parent_run_id)
+                await self._tool_recovery.recover_projection(parent_run.scope, parent_run_id)
+                latest = await self._run_repository.load_run(parent_run.scope, parent_run_id)
                 if latest is None:
                     raise ValueError("委派结果提交时父运行不存在")
                 if latest.state.is_ended():
                     return await self._result_from_run(latest)
-                current_checkpoint = await self._checkpoint_repository.load(parent_run.session_id, parent_run_id)
+                current_checkpoint = await self._checkpoint_repository.load(parent_run.scope, parent_run_id)
                 if current_checkpoint is None:
                     raise ValueError("委派结果提交时父运行检查点不存在")
                 waiting_for_child = (
@@ -572,14 +566,14 @@ class RuntimeEngine:
                     and current_checkpoint.pending.get("child_run_id") == child_run_id
                 )
                 if not waiting_for_child and not resuming_batch:
-                    return RunResult(parent_run_id, latest.state)
-                cancellation = await self._run_repository.load_cancellation(parent_run.session_id, parent_run_id)
+                    return RunResult(parent_run_id, latest.scope, latest.state)
+                cancellation = await self._run_repository.load_cancellation(parent_run.scope, parent_run_id)
                 if cancellation is not None:
-                    return RunResult(parent_run_id, latest.state, control_status="cancelling")
-                current_ledger = await self._run_repository.load_tool_ledger(parent_run.session_id, parent_run_id)
+                    return RunResult(parent_run_id, latest.scope, latest.state, control_status="cancelling")
+                current_ledger = await self._run_repository.load_tool_ledger(parent_run.scope, parent_run_id)
                 record = next((item for item in current_ledger.calls if item.kind is ToolCallKind.DELEGATION and item.child_run_id == child_run_id), None) if current_ledger else None
                 if record is None:
-                    return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "账本中不存在该子运行关联"))
+                    return RunResult(parent_run_id, parent_run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "账本中不存在该子运行关联"))
                 child_output = child_result.output or (child_result.error.message if child_result.error is not None else "delegation 未返回输出")
                 if record.result is not None and (
                     record.result.message_kind is not RunMessageKind.DELEGATION_RESULT
@@ -597,26 +591,33 @@ class RuntimeEngine:
                     )
                     await _await_control(self._tool_recovery.commit_outcome(latest, record.call.call_id, outcome, current_checkpoint))
             return await self.resume_run(parent_run_id, output_port)
-        messages = list(await self._run_repository.load_messages(session_id, parent_run_id))
+        messages = list(await self._run_repository.load_messages(parent_run.scope, parent_run_id))
         input_message = next((message for message in messages if message.message_id == parent_run.input_message_id), None)
         if input_message is None:
-            return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "缺少运行输入消息"))
-        context_versions: tuple[ContextVersion, ...] = await self._run_repository.load_context_versions(session_id, parent_run_id)
+            return RunResult(parent_run_id, parent_run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "缺少运行输入消息"))
+        context_versions: tuple[ContextVersion, ...] = await self._run_repository.load_context_versions(parent_run.scope, parent_run_id)
         active_context_version: ContextVersion | None = next(
             (item for item in context_versions if item.version == parent_run.active_context_version),
             None,
         )
         if active_context_version is None:
-            return RunResult(parent_run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "父运行活动 Context Version 不存在"))
+            return RunResult(parent_run_id, parent_run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "父运行活动 Context Version 不存在"))
+        if parent_run.profile is None:
+            raise RunPersistenceError("父运行缺少冻结 RunProfile，不能恢复委派")
         request: RunRequest = RunRequest(
-            session_id=session_id,
+            scope=parent_run.scope,
             lease_id="delegation-resume",
             agent_id=parent_run.agent_id,
-            user_message=ConversationMessage(input_message.message_id, MessageRole.SYSTEM if parent_run.origin.kind.value == "assistant_followup" else MessageRole.USER, input_message.content, _input_created_at(input_message)),
-            conversation=_conversation_from_context_version(active_context_version),
+            user_message=ConversationMessage(input_message.message_id, input_message.role, input_message.content, _input_created_at(input_message)),
+            input_snapshot=_input_snapshot_from_context_version(active_context_version),
+            profile=parent_run.profile,
+            projection_session_id=parent_run.projection_session_id,
+            execution_binding=parent_run.execution_binding,
             model_id=parent_run.policy.model_id,
             parent_run_id=parent_run.parent_run_id, root_run_id=parent_run.root_run_id, delegation_task_id=parent_run.delegation_task_id, origin=parent_run.origin,
         )
+        if parent_run.profile is None:
+            raise RunPersistenceError("父运行缺少冻结 RunProfile，不能恢复委派")
         execution: RunExecution = RunExecution(
             run_id=parent_run.run_id,
             request=request,
@@ -644,7 +645,6 @@ class RuntimeEngine:
             metadata={
                 "child_run_id": child_run_id,
                 "target_agent_id": pending.get("target_agent_id"),
-                "target_session_id": pending.get("target_session_id"),
             },
         )
         messages.append(result_message)
@@ -659,7 +659,7 @@ class RuntimeEngine:
         )
         if completion_transition is None:
             # 非法迁移（child_run_id 不匹配等）：父运行不变，返回失败。
-            return RunResult(parent_run.run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "状态机拒绝 DelegationCompleted 迁移"))
+            return RunResult(parent_run.run_id, parent_run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "状态机拒绝 DelegationCompleted 迁移"))
         execution.update_state(completion_transition.state, completion_transition.action)
         source_tool_call_id = pending.get("source_tool_call_id")
         if isinstance(source_tool_call_id, str):
@@ -695,33 +695,30 @@ class RuntimeEngine:
         finally:
             await self._unregister_driver(parent_run.run_id)
 
-    async def get_approval_session_id(self, approval_id: str) -> str | None:
-        """返回包括已决定审批在内的所属 Session，供协调器取得同一租约。"""
+    async def get_approval_scope(self, approval_id: str) -> RunScope | None:
+        """返回审批关联运行的 scope。"""
         record = await self._approval_service.find(approval_id)
-        return record.session_id if record is not None else None
+        return record.scope if record is not None else None
 
-    async def get_delegation_session_id(self, child_run_id: str) -> str | None:
-        """返回 delegation 父运行所属 Session，供协调器获取同一把租约锁。
-
-        子运行由适配器创建在独立目标 Session，故需经父运行标识跨 Session 反查其父 Session。
-        """
+    async def get_delegation_scope(self, child_run_id: str) -> RunScope | None:
+        """返回 delegation 父运行的 scope。"""
         child_run: AgentRun | None = await self._run_repository.find_run(child_run_id)
         if child_run is None or child_run.parent_run_id is None:
             return None
         parent_run: AgentRun | None = await self._run_repository.find_run(child_run.parent_run_id)
-        return parent_run.session_id if parent_run is not None else None
+        return parent_run.scope if parent_run is not None else None
 
-    async def get_run_session_id(self, run_id: str) -> str | None:
-        """返回运行所属 Session，供取消操作遵守单 Session 串行约束。"""
+    async def get_run_scope(self, run_id: str) -> RunScope | None:
+        """返回运行 scope。"""
         run: AgentRun | None = await self._run_repository.find_run(run_id)
-        return run.session_id if run is not None else None
+        return run.scope if run is not None else None
 
     async def recover_cancellations(self) -> tuple[str, ...]:
         """宿主已补偿冻结意图；本阶段恢复投影并登记取消，不自动恢复业务。"""
         runs = await self._run_repository.list_runs()
         requested = {}
         for run in runs:
-            record = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            record = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if record is not None and record.phase is not CancellationPhase.SETTLED:
                 requested[run.run_id] = record
             if run.parent_run_id and self._delegation_port is not None:
@@ -738,19 +735,19 @@ class RuntimeEngine:
                 continue
             async with self._cancellation_service.gate(run.run_id):
                 async def recover_control() -> None:
-                    await self._tool_recovery.recover_projection(run.session_id, run.run_id)
-                    record = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                    await self._tool_recovery.recover_projection(run.scope, run.run_id)
+                    record = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     if record is None:
                         parent_record = requested.get(run.parent_run_id)
                         await self._request_cancel_locked(run.run_id, "宿主恢复未完成的取消或未启动子运行",
                             CancellationOrigin.PARENT if parent_record else CancellationOrigin.HOST_SHUTDOWN,
                             parent_record.request.request_id if parent_record else None)
-                        record = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                        record = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     requested[run.run_id] = record
                     if self._cancellation_service.has_driver(run.run_id):
                         return
-                    events = await self._run_repository.load_events(run.session_id, run.run_id)
-                    ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+                    events = await self._run_repository.load_events(run.scope, run.run_id)
+                    ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                     open_llm = False
                     for event in events:
                         if event.event_type is RunEventType.LLM_STARTED:
@@ -777,7 +774,7 @@ class RuntimeEngine:
                     if (record.phase, record.effect, record.diagnostic_code) != (phase, effect, diagnostic):
                         updated = replace(record, revision=record.revision + 1, phase=phase, effect=effect,
                             diagnostic_code=diagnostic, updated_at=utc_now_iso())
-                        await self._run_repository.save_cancellation(run.session_id, updated, expected_revision=record.revision)
+                        await self._run_repository.save_cancellation(run.scope, updated, expected_revision=record.revision)
                         requested[run.run_id] = updated
                     self._run_change_notifier.notify(run.run_id)
                 await _await_control(recover_control())
@@ -790,26 +787,26 @@ class RuntimeEngine:
         async with self._cancellation_service.gate(run_id):
             async def confirm() -> None:
                 run = await self._run_repository.find_run(run_id)
-                record = await self._run_repository.load_cancellation(run.session_id, run_id) if run else None
+                record = await self._run_repository.load_cancellation(run.scope, run_id) if run else None
                 if run is None or run.state.is_ended() or record is None or record.phase is not CancellationPhase.BLOCKED:
                     raise ValueError("只有已请求取消且BLOCKED的非终态运行可人工确认")
                 if self._cancellation_service.has_driver(run_id) or any(not handle.task.done() for handle in self._cancellation_service.pending_operations(run_id)):
                     raise ValueError("运行仍有驱动或在途能力，拒绝人工确认")
-                events = await self._run_repository.load_events(run.session_id, run_id)
+                events = await self._run_repository.load_events(run.scope, run_id)
                 await self._event(run, len(events), RunEventType.CANCELLATION_CLEANUP_CONFIRMED, (),
                     "人工确认资源已经停止", {"request_id": record.request.request_id, "manual": True, "reason": reason})
                 self._cancellation_service.confirm_cleanup(run_id)
-                await self._run_repository.save_cancellation(run.session_id, replace(record, revision=record.revision + 1,
+                await self._run_repository.save_cancellation(run.scope, replace(record, revision=record.revision + 1,
                     phase=CancellationPhase.DRAINING, diagnostic_code=None, pending_operation_ids=(), updated_at=utc_now_iso()), expected_revision=record.revision)
                 self._run_change_notifier.notify(run_id)
             await _await_control(confirm())
         return await self.complete_cancellation(run_id)
 
-    async def active_run(self, session_id: str) -> AgentRun | None:
-        """返回唯一未完整提交终态的占用Run，保留其原领域状态。"""
-        runs: tuple[AgentRun, ...] = await self._run_repository.list_active_runs(session_id)
+    async def active_run(self, scope: RunScope) -> AgentRun | None:
+        """返回唯一未完整提交终态的 scope 占用 Run。"""
+        runs: tuple[AgentRun, ...] = await self._run_repository.list_active_runs(scope)
         if len(runs) > 1:
-            raise RuntimeError("同一 Session 存在多个未终态 Run")
+            raise RuntimeError("同一 scope 存在多个未终态 Run")
         return runs[0] if runs else None
 
     async def resume_run(
@@ -825,7 +822,10 @@ class RuntimeEngine:
         """
         async with self._cancellation_service.gate(run_id):
             if self._cancellation_service.has_driver(run_id):
-                return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "运行已有活动驱动"))
+                run = await self._run_repository.find_run(run_id)
+                if run is None:
+                    raise LookupError("运行不存在")
+                return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "运行已有活动驱动"))
             self._cancellation_service.reserve_driver(run_id)
         run: AgentRun | None = None
         reserved = True
@@ -833,10 +833,10 @@ class RuntimeEngine:
         try:
             run = await self._run_repository.find_run(run_id)
             if run is None:
-                return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "Run 不存在或已结束，无法恢复"))
+                raise LookupError("Run 不存在，无法恢复")
             if isinstance(run.state.mode, Created):
                 if frozen_request is not None:
-                    checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                    checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
                     if checkpoint is None or checkpoint.pending.get("prepared_request") != frozen_request.to_dict():
                         raise ValueError("恢复请求与 Runtime 的完整准备请求不一致")
                 await self._unregister_driver(run_id)
@@ -847,7 +847,7 @@ class RuntimeEngine:
             result, cancellation_pending = await self._resume_reserved_run(run_id, run, output_port, frozen_request)
         except RunPersistenceError as error:
             state = run.state if run is not None else AgentRunState(mode=Ended(RunOutcome.FAILED))
-            result = RunResult(run_id, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+            result = RunResult(run_id, run.scope, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         finally:
             if reserved:
                 await self._unregister_driver(run_id)
@@ -855,7 +855,7 @@ class RuntimeEngine:
             try:
                 return await self.complete_cancellation(run_id)
             except RunPersistenceError as error:
-                return RunResult(run_id, result.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+                return RunResult(run_id, run.scope, result.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         return result
 
     async def _resume_reserved_run(
@@ -870,24 +870,24 @@ class RuntimeEngine:
             committing_result = await self._pending_success_result_locked(run)
             if committing_result is not None:
                 return committing_result, False
-            await _await_control(self._tool_recovery.recover_projection(run.session_id, run_id))
+            await _await_control(self._tool_recovery.recover_projection(run.scope, run_id))
             run = await _await_control(self._run_repository.find_run(run_id))
             if run is None:
                 raise RunPersistenceError("恢复投影后运行不存在")
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run_id)
             if cancellation is None:
-                ledger = await self._run_repository.load_tool_ledger(run.session_id, run_id)
+                ledger = await self._run_repository.load_tool_ledger(run.scope, run_id)
                 rejected = next(
                     (item for item in ledger.calls if item.state is ToolCallState.WAITING_APPROVAL
                      and item.approval_decision is False and item.result is None),
                     None,
                 ) if ledger is not None else None
                 if rejected is not None and not run.state.is_ended():
-                    checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                    checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
                     if checkpoint is None:
                         raise RunPersistenceError("旧拒绝审批缺少活动检查点")
                     await self._tool_recovery.materialize_rejected_approval(run, rejected.call.call_id, checkpoint)
-                    run = await self._run_repository.load_run(run.session_id, run_id)
+                    run = await self._run_repository.load_run(run.scope, run_id)
                     if run is None:
                         raise RunPersistenceError("补齐拒绝审批后运行不存在")
             blocked = self._resources_blocked_result_locked(run)
@@ -896,12 +896,12 @@ class RuntimeEngine:
         if run.state.is_ended():
             return await self._result_from_run(run), False
         if cancellation is not None:
-            return RunResult(run_id, run.state, control_status="cancelling"), True
-        checkpoint: RunCheckpoint | None = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            return RunResult(run_id, run.scope, run.state, control_status="cancelling"), True
+        checkpoint: RunCheckpoint | None = await self._checkpoint_repository.load(run.scope, run.run_id)
         # 恢复边界（阶段4）：依 checkpoint 当前 action 恢复，而非硬编码 Running(CALLING_LLM)。
         # checkpoint.action 是状态机在挂起/中断点保存的下一项动作，决定恢复后的初始动作与阶段。
         if checkpoint is None or checkpoint.active_context_version is None or checkpoint.action not in (AgentAction.INVOKE_LLM, AgentAction.EXECUTE_TOOLS):
-            return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "Run 缺少可恢复的 checkpoint")), False
+            return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "Run 缺少可恢复的 checkpoint")), False
         resume_action: AgentAction = checkpoint.action
         resume_stage: RunStage = RunStage.EXECUTING_TOOLS if resume_action is AgentAction.EXECUTE_TOOLS else RunStage.CALLING_LLM
         # EXECUTE_TOOLS 节点在持久化时把待执行工具调用写入 checkpoint.pending；恢复时取回并交给主循环重放工具轮。
@@ -910,18 +910,18 @@ class RuntimeEngine:
             if resume_action is AgentAction.EXECUTE_TOOLS and checkpoint.tool_ledger_revision is None
             else ()
         )
-        versions: tuple[ContextVersion, ...] = await self._run_repository.load_context_versions(run.session_id, run.run_id)
+        versions: tuple[ContextVersion, ...] = await self._run_repository.load_context_versions(run.scope, run.run_id)
         version: ContextVersion | None = next((item for item in versions if item.version == checkpoint.active_context_version), None)
         if version is None:
-            return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "checkpoint 引用的 Context Version 不存在")), False
-        messages: tuple[RunMessage, ...] = await self._run_repository.load_messages(run.session_id, run.run_id)
-        events: tuple[RunEvent, ...] = await self._run_repository.load_events(run.session_id, run.run_id)
+            return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "checkpoint 引用的 Context Version 不存在")), False
+        messages: tuple[RunMessage, ...] = await self._run_repository.load_messages(run.scope, run.run_id)
+        events: tuple[RunEvent, ...] = await self._run_repository.load_events(run.scope, run.run_id)
         if resume_action is AgentAction.EXECUTE_TOOLS and checkpoint.tool_ledger_revision is None:
-            existing_ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+            existing_ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
             if existing_ledger is None:
                 async with self._cancellation_service.gate(run_id):
-                    current_run = await self._run_repository.load_run(run.session_id, run.run_id)
-                    current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    current_run = await self._run_repository.load_run(run.scope, run.run_id)
+                    current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if current_run is None or current_checkpoint is None:
                         raise RunPersistenceError("旧格式导入时运行或检查点不存在")
                     if current_run.state.is_ended():
@@ -933,11 +933,11 @@ class RuntimeEngine:
                     except ValueError as error:
                         raise RunPersistenceError(str(error)) from error
                     run = current_run
-                    checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if checkpoint is None or checkpoint.tool_ledger_revision is None:
                         raise RunPersistenceError("旧格式导入未生成新账本检查点")
-                    messages = await self._run_repository.load_messages(run.session_id, run.run_id)
-                    events = await self._run_repository.load_events(run.session_id, run.run_id)
+                    messages = await self._run_repository.load_messages(run.scope, run.run_id)
+                    events = await self._run_repository.load_events(run.scope, run.run_id)
                     resume_action = checkpoint.action
                     resume_stage = RunStage.EXECUTING_TOOLS
                     batch_id = checkpoint.pending.get("tool_batch_id")
@@ -949,17 +949,22 @@ class RuntimeEngine:
             batch_id = checkpoint.pending.get("tool_batch_id")
             source = next((item for item in messages if item.message_id == batch_id), None)
             if source is None or not source.tool_calls:
-                return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "账本工具批次缺少原始助手调用")), False
+                return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "账本工具批次缺少原始助手调用")), False
             resume_pending_calls = source.tool_calls
         input_message: RunMessage | None = next((item for item in messages if item.message_id == run.input_message_id), None)
         if input_message is None:
-            return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "Run 缺少用户输入消息")), False
+            return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "Run 缺少用户输入消息")), False
+        if frozen_request is None and run.profile is None:
+            raise RunPersistenceError("运行缺少冻结 RunProfile，不能恢复")
         request: RunRequest = frozen_request or RunRequest(
-            run.session_id,
+            run.scope,
             "resume-run",
             run.agent_id,
-            ConversationMessage(input_message.message_id, MessageRole.SYSTEM if run.origin.kind.value == "assistant_followup" else MessageRole.USER, input_message.content, _input_created_at(input_message)),
-            _conversation_from_context_version(version),
+            ConversationMessage(input_message.message_id, input_message.role, input_message.content, _input_created_at(input_message)),
+            _input_snapshot_from_context_version(version),
+            run.profile,
+            run.projection_session_id,
+            run.execution_binding,
             run_id=run.run_id,
             model_id=run.policy.model_id,
             parent_run_id=run.parent_run_id, root_run_id=run.root_run_id, delegation_task_id=run.delegation_task_id, origin=run.origin,
@@ -985,29 +990,29 @@ class RuntimeEngine:
             tool_batch_id=checkpoint.pending.get("tool_batch_id") if isinstance(checkpoint.pending.get("tool_batch_id"), str) else None,
         )
         async with self._cancellation_service.gate(run.run_id):
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
             self._cancellation_service.bind_driver(run.run_id, execution.cancellation, cancellation.request if cancellation else None)
             if cancellation is None:
                 self._cancellation_service.assert_resources_settled(run.run_id)
             # 绑定前的快照可能已因控制请求变化；保留取消与资源重读后再继续。
-            run = await self._run_repository.load_run(run.session_id, run.run_id) or run
+            run = await self._run_repository.load_run(run.scope, run.run_id) or run
         if cancellation is not None:
-            return RunResult(run_id, run.state, control_status="cancelling"), True
+            return RunResult(run_id, run.scope, run.state, control_status="cancelling"), True
         resumed = replace(resumed, state=run.state, resume_count=run.resume_count + 1)
         execution.state = resumed.state
         if checkpoint.tool_ledger_revision is not None:
-            ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+            ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
             if ledger is None:
                 raise RunPersistenceError("新格式检查点引用的工具账本不存在")
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id) or checkpoint
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id) or checkpoint
             resume_pending_calls = tuple(
                 item.call for item in ledger.calls
                 if item.source_message_id == checkpoint.pending.get("tool_batch_id")
             )
-        events = await self._run_repository.load_events(run.session_id, run.run_id)
+        events = await self._run_repository.load_events(run.scope, run.run_id)
         if any(event.sequence != index for index, event in enumerate(events, start=1)):
             raise RunPersistenceError("恢复运行事件序号不连续")
-        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
         if any(message.sequence != index for index, message in enumerate(messages, start=1)):
             raise RunPersistenceError("恢复运行消息序号不连续")
         execution.message_cursor = len(messages)
@@ -1022,30 +1027,21 @@ class RuntimeEngine:
 
     async def _validate_frozen_resume_request(self, request: RunRequest, run: AgentRun) -> None:
         """核对外部持久化的完整请求与 Runtime 已创建运行事实一致。"""
-        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
         initial = next((message for message in messages if message.message_id == run.input_message_id), None)
         if (
             request.run_id != run.run_id
-            or request.session_id != run.session_id
+            or request.scope != run.scope
             or request.agent_id != run.agent_id
             or request.parent_run_id != run.parent_run_id
             or request.root_run_id != run.root_run_id
             or request.delegation_task_id != run.delegation_task_id
             or request.model_id != run.policy.model_id
             or request.origin != run.origin
-            or request.conversation.session_id != run.session_id
             or initial is None
             or request.user_message.message_id != run.input_message_id
             or request.user_message.role != initial.role
             or request.user_message.content != initial.content
-            or request.origin.kind.value == "assistant_followup" and (
-                request.user_message.role is not MessageRole.SYSTEM
-                or request.conversation.messages
-                or request.conversation.compressed_history is not None
-                or request.parent_run_id is not None
-                or request.root_run_id is not None
-                or request.delegation_task_id is not None
-            )
         ):
             raise ValueError("完整恢复请求与 Runtime 已创建运行事实不匹配")
     async def abandon_run(self, run_id: str) -> RunResult:
@@ -1056,11 +1052,11 @@ class RuntimeEngine:
                 committing_result = await self._pending_success_result_locked(target)
                 if committing_result is not None:
                     return committing_result
-                await self._tool_recovery.recover_projection(target.session_id, run_id)
+                await self._tool_recovery.recover_projection(target.scope, run_id)
                 target = await _await_control(self._run_repository.find_run(run_id))
                 if target is None:
                     raise ValueError("放弃运行投影后运行不存在")
-            cancellation = await self._run_repository.load_cancellation(target.session_id, run_id) if target else None
+            cancellation = await self._run_repository.load_cancellation(target.scope, run_id) if target else None
             children = await self._run_repository.list_child_runs(run_id)
             if any(not child.state.is_ended() for child in children):
                 raise ValueError("运行仍有未结束子运行，请先取消子树，不能直接放弃")
@@ -1074,17 +1070,29 @@ class RuntimeEngine:
         """显式放弃未结束 Run：经状态机收口为 AgentRunState(mode=Ended(ABANDONED)) 并删除检查点。"""
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         if run is None or run.state.is_ended():
-            return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "Run 不存在或已结束，无法放弃"))
-        checkpoint: RunCheckpoint | None = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            raise LookupError("Run 不存在或已结束，无法放弃")
+        checkpoint: RunCheckpoint | None = await self._checkpoint_repository.load(run.scope, run.run_id)
         event_sequence: int = checkpoint.event_sequence if checkpoint is not None else 0
+        if run.profile is None:
+            raise RunPersistenceError("运行缺少冻结 RunProfile，不能放弃")
+        input_message = next(
+            (message for message in await self._run_repository.load_messages(run.scope, run_id)
+             if message.message_id == run.input_message_id),
+            None,
+        )
+        if input_message is None:
+            raise RunPersistenceError("运行缺少冻结输入消息，不能放弃")
         execution: RunExecution = RunExecution(
             run.run_id,
             RunRequest(
-                run.session_id,
+                run.scope,
                 "abandon",
                 run.agent_id,
-                ConversationMessage(run.input_message_id, MessageRole.SYSTEM if run.origin.kind.value == "assistant_followup" else MessageRole.USER, "", ""),
-                ConversationSnapshot(run.session_id, (), 0),
+                ConversationMessage(run.input_message_id, input_message.role, input_message.content, ""),
+                InputSnapshot((), 0),
+                run.profile,
+                run.projection_session_id,
+                run.execution_binding,
                 origin=run.origin,
             ),
             run.policy,
@@ -1093,7 +1101,7 @@ class RuntimeEngine:
         )
         abandon_transition = await self._apply_transition(execution, run, AbandonRequested(), event_sequence)
         if abandon_transition is None:
-            return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "放弃被状态机拒绝"))
+            return RunResult(run_id, run.scope, AgentRunState(mode=Ended(RunOutcome.FAILED)), error=RunError(RunErrorCode.INVALID_STATE, "放弃被状态机拒绝"))
         abandoned: AgentRun = replace(
             run,
             state=abandon_transition.state,
@@ -1102,9 +1110,9 @@ class RuntimeEngine:
         )
         await self._run_repository.save_run(abandoned)
         self._run_change_notifier.notify(abandoned.run_id)
-        await self._checkpoint_repository.delete(run.session_id, run.run_id)
+        await self._checkpoint_repository.delete(run.scope, run.run_id)
         await self._event(abandoned, event_sequence, RunEventType.RUN_ABANDONED, ())
-        result: RunResult = RunResult(run.run_id, abandon_transition.state, error=abandoned.error)
+        result: RunResult = RunResult(run.run_id, run.scope, abandon_transition.state, error=abandoned.error)
         await self._release_run_context_if_terminal(result)
         return result
 
@@ -1113,13 +1121,13 @@ class RuntimeEngine:
         try:
             self._cancellation_service.assert_resources_settled(run.run_id)
         except RunOperationCleanupError as error:
-            return RunResult(run.run_id, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+            return RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         return None
 
     async def _register_driver(self, execution: RunExecution) -> None:
         """先预留唯一驱动权，再绑定新建或恢复的执行现场。"""
         async with self._cancellation_service.gate(execution.run_id):
-            record = await self._run_repository.load_cancellation(execution.request.session_id, execution.run_id)
+            record = await self._run_repository.load_cancellation(execution.request.scope, execution.run_id)
             self._cancellation_service.reserve_driver(execution.run_id)
             try:
                 self._cancellation_service.bind_driver(execution.run_id, execution.cancellation, record.request if record else None)
@@ -1150,10 +1158,10 @@ class RuntimeEngine:
         run = await self._run_repository.find_run(run_id)
         if run is None:
             return CancellationReceipt(run_id, CancellationDisposition.NOT_FOUND, None, 0, None, None)
-        current = await self._run_repository.load_cancellation(run.session_id, run_id)
-        if await self._run_repository.has_pending_success_commit(run.session_id, run_id):
+        current = await self._run_repository.load_cancellation(run.scope, run_id)
+        if await self._run_repository.has_pending_success_commit(run.scope, run_id):
             return CancellationReceipt(run_id, CancellationDisposition.COMMITTING_SUCCESS, None, 0, None, None)
-        if await self._run_repository.has_pending_cancellation_commit(run.session_id, run_id):
+        if await self._run_repository.has_pending_cancellation_commit(run.scope, run_id):
             if current is None:
                 raise RuntimeError("取消提交意图缺少原请求记录，持久化事实不一致")
             self._cancellation_service.signal(current.request)
@@ -1170,7 +1178,7 @@ class RuntimeEngine:
             operations = self._cancellation_service.pending_operations(run_id)
             effect = CancellationEffect.LOCAL_ONLY
             if operations:
-                events = await self._run_repository.load_events(run.session_id, run_id)
+                events = await self._run_repository.load_events(run.scope, run_id)
                 names = {event.data.get("call_id"): event.data.get("tool_name") for event in events if event.event_type is RunEventType.TOOL_STARTED}
                 local_tools = {"builtin.process.execute", "builtin.files.read_text", "builtin.files.write_text",
                     "builtin.files.list_directory", "builtin.memory.read", "builtin.memory.write",
@@ -1179,7 +1187,7 @@ class RuntimeEngine:
                     # 只声明已知的本地清理范围；不承诺撤销命令已发出的远端副作用。
                     effect = CancellationEffect.REMOTE_UNKNOWN
             current = CancellationRecord(request, 1, CancellationPhase.REQUESTED, (), (), effect, None, now)
-            await self._run_repository.save_cancellation(run.session_id, current, expected_revision=0)
+            await self._run_repository.save_cancellation(run.scope, current, expected_revision=0)
             disposition = CancellationDisposition.ACCEPTED
         else:
             disposition = CancellationDisposition.ALREADY_REQUESTED
@@ -1194,7 +1202,7 @@ class RuntimeEngine:
             run = await _await_control(self._run_repository.find_run(run_id))
             if run is None:
                 return None
-            record = await self._run_repository.load_cancellation(run.session_id, run_id)
+            record = await self._run_repository.load_cancellation(run.scope, run_id)
             if record is None or record.phase is CancellationPhase.SETTLED:
                 return record
             operations = self._cancellation_service.pending_operations(run_id)
@@ -1212,7 +1220,7 @@ class RuntimeEngine:
             updated = replace(record, revision=record.revision + 1, phase=phase, pending_operation_ids=operation_ids,
                 pending_child_run_ids=child_ids, diagnostic_code=diagnostic, updated_at=utc_now_iso())
             async def save_progress() -> None:
-                await self._run_repository.save_cancellation(run.session_id, updated, expected_revision=record.revision)
+                await self._run_repository.save_cancellation(run.scope, updated, expected_revision=record.revision)
                 self._run_change_notifier.notify(run_id)
             await _await_control(save_progress())
             return updated
@@ -1225,31 +1233,31 @@ class RuntimeEngine:
             if run is None:
                 raise ValueError("取消运行不存在")
             if self._cancellation_service.has_driver(run_id):
-                return RunResult(run_id, run.state, error=RunError(RunErrorCode.CANCELLED, "驱动仍在收尾取消"), control_status="cancelling")
-            await _await_control(self._tool_recovery.recover_projection(run.session_id, run_id))
-            run = await _await_control(self._run_repository.load_run(run.session_id, run_id))
+                return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "驱动仍在收尾取消"), control_status="cancelling")
+            await _await_control(self._tool_recovery.recover_projection(run.scope, run_id))
+            run = await _await_control(self._run_repository.load_run(run.scope, run_id))
             if run is None:
                 raise ValueError("取消投影后运行不存在")
-            pending_cancel_commit = await self._run_repository.has_pending_cancellation_commit(run.session_id, run_id)
+            pending_cancel_commit = await self._run_repository.has_pending_cancellation_commit(run.scope, run_id)
             if run.state.is_ended() and not pending_cancel_commit:
                 recovered_result = await self._result_from_run(run)
             else:
-                record = await self._run_repository.load_cancellation(run.session_id, run_id)
+                record = await self._run_repository.load_cancellation(run.scope, run_id)
                 if record is None:
                     raise ValueError("运行尚未请求取消")
             if pending_cancel_commit:
-                ledger = await self._run_repository.load_tool_ledger(run.session_id, run_id)
+                ledger = await self._run_repository.load_tool_ledger(run.scope, run_id)
                 if ledger is not None:
-                    checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                    checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
                     if checkpoint is None and any(item.state not in {
                         ToolCallState.SUCCEEDED, ToolCallState.FAILED, ToolCallState.CANCELLED,
                     } for item in ledger.calls):
                         raise RunPersistenceError("待取消提交的新格式运行缺少工具检查点")
                     if checkpoint is not None:
                         await _await_control(self._tool_recovery.cancel_unfinished(run, checkpoint))
-                await _await_control(self._run_repository.recover_cancellation_commit(run.session_id, run_id))
-                run = await _await_control(self._run_repository.load_run(run.session_id, run_id))
-                record = await self._run_repository.load_cancellation(run.session_id, run_id)
+                await _await_control(self._run_repository.recover_cancellation_commit(run.scope, run_id))
+                run = await _await_control(self._run_repository.load_run(run.scope, run_id))
+                record = await self._run_repository.load_cancellation(run.scope, run_id)
                 if run.state.is_ended():
                     if record is not None and record.phase is CancellationPhase.SETTLED:
                         self._cancellation_service.clear_settled(run_id)
@@ -1263,9 +1271,9 @@ class RuntimeEngine:
             await self._release_run_context_if_terminal(recovered_result)
             return recovered_result
         await self.refresh_cancellation_progress(run_id)
-        current_progress = await self._run_repository.load_cancellation(run.session_id, run_id)
+        current_progress = await self._run_repository.load_cancellation(run.scope, run_id)
         if self._cancellation_service.pending_operations(run_id) or current_progress.diagnostic_code == "orphaned_tool_cleanup_unverified":
-            return RunResult(run_id, run.state, error=RunError(RunErrorCode.CANCELLED, "资源清理尚未完成"), control_status="cancelling")
+            return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "资源清理尚未完成"), control_status="cancelling")
         children = await self._run_repository.list_child_runs(run_id)
         pending_children = tuple(child for child in children if not child.state.is_ended())
         if pending_children and self._delegation_port is None:
@@ -1274,25 +1282,25 @@ class RuntimeEngine:
             await self._delegation_port.cancel(child.run_id, record.request.reason, record.request.request_id)
             await self._delegation_port.wait_terminal(child.run_id)
         async with self._cancellation_service.gate(run_id):
-            run = await _await_control(self._run_repository.load_run(run.session_id, run_id))
-            record = await self._run_repository.load_cancellation(run.session_id, run_id)
+            run = await _await_control(self._run_repository.load_run(run.scope, run_id))
+            record = await self._run_repository.load_cancellation(run.scope, run_id)
             if self._cancellation_service.has_driver(run_id):
-                return RunResult(run_id, run.state, error=RunError(RunErrorCode.CANCELLED, "驱动仍在收尾取消"), control_status="cancelling")
-            await _await_control(self._tool_recovery.recover_projection(run.session_id, run_id))
-            run = await _await_control(self._run_repository.load_run(run.session_id, run_id))
+                return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "驱动仍在收尾取消"), control_status="cancelling")
+            await _await_control(self._tool_recovery.recover_projection(run.scope, run_id))
+            run = await _await_control(self._run_repository.load_run(run.scope, run_id))
             if run is None:
                 raise ValueError("取消终态投影前运行不存在")
             if run.state.is_ended():
-                return RunResult(run_id, run.state, error=run.error)
+                return RunResult(run_id, run.scope, run.state, error=run.error)
             if record is None:
                 raise ValueError("取消请求在收尾期间消失")
-            ledger = await self._run_repository.load_tool_ledger(run.session_id, run_id)
+            ledger = await self._run_repository.load_tool_ledger(run.scope, run_id)
             if ledger is not None:
-                checkpoint = await self._checkpoint_repository.load(run.session_id, run_id)
+                checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
                 if checkpoint is None:
                     raise RunPersistenceError("新格式取消运行缺少工具检查点")
                 await _await_control(self._tool_recovery.cancel_unfinished(run, checkpoint))
-            events = await self._run_repository.load_events(run.session_id, run_id)
+            events = await self._run_repository.load_events(run.scope, run_id)
             pending = []
             open_llm = False
             open_tools = {}
@@ -1309,7 +1317,7 @@ class RuntimeEngine:
                     open_llm = False
             now = utc_now_iso()
             def add(event_type: RunEventType, data: JSONMap) -> None:
-                pending.append(RunEvent(run_id, len(events) + len(pending) + 1, event_type, now, data=data))
+                pending.append(RunEvent(run_id, run.scope, len(events) + len(pending) + 1, event_type, now, data=data))
             if open_llm:
                 add(RunEventType.LLM_COMPLETED, {"completion_kind": "cancelled"})
             for call_id, started in open_tools.items():
@@ -1336,7 +1344,7 @@ class RuntimeEngine:
                 self._cancellation_service.clear_settled(run_id)
                 self._run_change_notifier.notify(run_id)
             await _await_control(commit_control())
-        result = RunResult(run_id, cancelled_state, error=cancelled.error)
+        result = RunResult(run_id, run.scope, cancelled_state, error=cancelled.error)
         await self._release_run_context_if_terminal(result)
         return result
 
@@ -1369,7 +1377,7 @@ class RuntimeEngine:
             messages.append(RunMessage(
                 execution.request.user_message.message_id,
                 sequence,
-                RunMessageKind.SYSTEM_INPUT if execution.request.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT,
+                RunMessageKind.SYSTEM_INPUT if execution.request.user_message.role is MessageRole.SYSTEM else RunMessageKind.USER_INPUT,
                 execution.request.user_message.role,
                 execution.request.user_message.content,
                 metadata={"created_at": execution.request.user_message.created_at},
@@ -1430,21 +1438,21 @@ class RuntimeEngine:
         """不再调用模型，原子保存预算终态并优先处理已受理取消。"""
         cancellation = None
         async with self._cancellation_service.gate(run.run_id):
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if cancellation is None:
-                latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                latest = await self._run_repository.load_run(run.scope, run.run_id)
+                checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                 if latest is None or checkpoint is None:
                     raise ValueError("预算终止前运行或检查点不存在")
                 await self._tool_recovery.commit_iteration_limit(
                     latest, checkpoint, execution.budget.max_iterations, execution.state.iteration,
                 )
-                final = await self._run_repository.load_run(run.session_id, run.run_id)
+                final = await self._run_repository.load_run(run.scope, run.run_id)
                 if final is None:
                     raise ValueError("预算终态提交后运行不存在")
                 execution.update_state(final.state, AgentAction.FINALIZE)
                 self._run_change_notifier.notify(run.run_id)
-                return RunResult(run.run_id, final.state, error=final.error)
+                return RunResult(run.run_id, run.scope, final.state, error=final.error)
         return await self.complete_cancellation(run.run_id)
 
     async def _execute_tools_action(
@@ -1474,24 +1482,24 @@ class RuntimeEngine:
             for call in tool_calls
         }
         async with self._cancellation_service.gate(run.run_id):
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
             if checkpoint is None:
                 raise ValueError("规划工具批次时检查点不存在")
-            await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+            await self._tool_recovery.recover_projection(run.scope, run.run_id)
             tool_run = replace(run, state=execution.state)
             await self._tool_recovery.plan_batch(tool_run, source_message, contracts, checkpoint)
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
             if checkpoint is None:
                 raise ValueError("工具批次投影后检查点不存在")
-            latest = await self._run_repository.load_run(run.session_id, run.run_id)
+            latest = await self._run_repository.load_run(run.scope, run.run_id)
             if latest is None:
                 raise ValueError("工具批次投影后运行不存在")
             plan = await self._tool_recovery.reconcile(latest, checkpoint, contracts)
             execution.tool_batch_id = source_message.message_id
         terminal = await self._resume_tool_batch(execution, plan, contracts)
-        refreshed = await self._run_repository.load_run(run.session_id, run.run_id)
-        persisted_messages = await self._run_repository.load_messages(run.session_id, run.run_id)
-        persisted_events = await self._run_repository.load_events(run.session_id, run.run_id)
+        refreshed = await self._run_repository.load_run(run.scope, run.run_id)
+        persisted_messages = await self._run_repository.load_messages(run.scope, run.run_id)
+        persisted_events = await self._run_repository.load_events(run.scope, run.run_id)
         if refreshed is None:
             raise ValueError("账本工具批次结束后运行不存在")
         messages[:] = persisted_messages
@@ -1520,8 +1528,8 @@ class RuntimeEngine:
                                 f"工具恢复契约与冻结记录不一致：{decision.reason}"), checkpoint,
                         )
                     else:
-                        current = await self._run_repository.load_run(run.session_id, run.run_id)
-                        current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                        current = await self._run_repository.load_run(run.scope, run.run_id)
+                        current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                         if current is None or current_checkpoint is None:
                             raise ValueError("收口恢复结果时运行或检查点不存在")
                         if decision.reason == "retry_budget_exhausted" or record.side_effect.value == "none":
@@ -1536,24 +1544,24 @@ class RuntimeEngine:
                             await self._tool_recovery.block_uncertain(current, record.call.call_id, decision.reason, current_checkpoint)
                 if decision.reason not in {"recovery_contract_changed", "recovery_scope_missing"}:
                     if record.kind is ToolCallKind.DELEGATION:
-                        latest = await self._run_repository.load_run(run.session_id, run.run_id)
+                        latest = await self._run_repository.load_run(run.scope, run.run_id)
                         if latest is None:
                             raise ValueError("委派未知结果收口后运行不存在")
                         if latest.state.is_ended():
                             execution.update_state(latest.state, AgentAction.FINALIZE)
                             self._run_change_notifier.notify(run.run_id)
-                            return RunResult(run.run_id, latest.state, error=latest.error)
+                            return RunResult(run.run_id, run.scope, latest.state, error=latest.error)
                     run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
                     continue
-                latest = await self._run_repository.load_run(run.session_id, run.run_id)
+                latest = await self._run_repository.load_run(run.scope, run.run_id)
                 if latest is None:
                     raise ValueError("阻断工具恢复后运行不存在")
                 error = latest.error or RunError(RunErrorCode.TOOL_OUTCOME_UNCERTAIN, decision.reason)
                 execution.update_state(latest.state, AgentAction.FINALIZE)
                 self._run_change_notifier.notify(run.run_id)
-                return RunResult(run.run_id, latest.state, error=error)
+                return RunResult(run.run_id, run.scope, latest.state, error=error)
             if decision.action is ToolRecoveryAction.WAIT_APPROVAL:
-                return RunResult(run.run_id, run.state, approval_id=record.approval_id)
+                return RunResult(run.run_id, run.scope, run.state, approval_id=record.approval_id)
             if decision.action is ToolRecoveryAction.RESUME_CHILD:
                 if self._delegation_port is None or record.child_run_id is None:
                     raise ValueError("待恢复委派缺少子运行端口或稳定子 ID")
@@ -1562,10 +1570,10 @@ class RuntimeEngine:
                     await self._delegation_port.resume(record.child_run_id)
                     child_result = await self._delegation_port.result(record.child_run_id)
                 if child_result is None:
-                    latest = await self._run_repository.load_run(run.session_id, run.run_id)
+                    latest = await self._run_repository.load_run(run.scope, run.run_id)
                     if latest is None:
                         raise ValueError("恢复委派子运行后父运行不存在")
-                    return RunResult(run.run_id, latest.state, child_run_id=record.child_run_id)
+                    return RunResult(run.run_id, run.scope, latest.state, child_run_id=record.child_run_id)
                 child_output = child_result.output or (
                     child_result.error.message if child_result.error is not None else "delegation 未返回输出"
                 )
@@ -1582,14 +1590,14 @@ class RuntimeEngine:
                     execution_evidence=ToolExecutionEvidence.RETURNED,
                 )
                 async with self._cancellation_service.gate(run.run_id):
-                    latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                    current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    latest = await self._run_repository.load_run(run.scope, run.run_id)
+                    current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if latest is None or current_checkpoint is None:
                         raise ValueError("提交恢复到的委派结果时父运行或检查点不存在")
-                    cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                    cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     if cancellation is not None:
-                        return RunResult(run.run_id, latest.state, control_status="cancelling")
-                    current_ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+                        return RunResult(run.run_id, run.scope, latest.state, control_status="cancelling")
+                    current_ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                     current_record = next(item for item in current_ledger.calls if item.call.call_id == record.call.call_id)
                     if current_record.result is None:
                         await _await_control(self._tool_recovery.commit_outcome(
@@ -1601,8 +1609,8 @@ class RuntimeEngine:
                         or current_record.result.child_outcome is not child_result.outcome
                     ):
                         raise ValueError("恢复到的委派结果与账本终态不一致")
-                    run = await self._run_repository.load_run(run.session_id, run.run_id)
-                    checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    run = await self._run_repository.load_run(run.scope, run.run_id)
+                    checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if run is None or checkpoint is None:
                         raise ValueError("委派结果提交后父运行或检查点不存在")
                 continue
@@ -1611,60 +1619,60 @@ class RuntimeEngine:
             if decision.action is ToolRecoveryAction.RETRY:
                 if record.recovery_retry_not_before is None:
                     async with self._cancellation_service.gate(run.run_id):
-                        latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                        current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                        latest = await self._run_repository.load_run(run.scope, run.run_id)
+                        current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                         if latest is None or current_checkpoint is None:
                             raise ValueError("初始化工具重试期限时运行或检查点不存在")
-                        if await self._run_repository.load_cancellation(run.session_id, run.run_id) is not None:
-                            return RunResult(run.run_id, latest.state, control_status="cancelling")
+                        if await self._run_repository.load_cancellation(run.scope, run.run_id) is not None:
+                            return RunResult(run.run_id, run.scope, latest.state, control_status="cancelling")
                         await self._tool_recovery.record_interruption(
                             latest, record.call.call_id, record.last_execution_evidence,
                             record.last_error or RunError(RunErrorCode.TOOL_FAILURE, "恢复 STARTED 工具调用"),
                             current_checkpoint,
                         )
-                    ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+                    ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                     record = next(item for item in ledger.calls if item.call.call_id == record.call.call_id)
                 due = datetime.fromisoformat(record.recovery_retry_not_before)
                 while due > datetime.now(UTC):
                     if execution.cancellation.cancelled:
-                        return RunResult(run.run_id, run.state, control_status="cancelling")
+                        return RunResult(run.run_id, run.scope, run.state, control_status="cancelling")
                     await asyncio.sleep(min((due - datetime.now(UTC)).total_seconds(), 0.1))
             if record.kind is ToolCallKind.DELEGATION:
                 if self._delegation_port is None:
                     raise ValueError("当前 Runtime 未装配 DelegationPort")
                 request = _delegation_request(
-                    run.run_id, run.root_run_id or run.run_id, run.agent_id, run.session_id, record.call,
+                    run.run_id, run.root_run_id or run.run_id, run.agent_id, run.scope, record.call,
                 )
                 if request is None:
                     raise ValueError("委派账本记录缺少 delegate 调用")
                 async with self._cancellation_service.gate(run.run_id):
-                    latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                    current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
-                    cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                    latest = await self._run_repository.load_run(run.scope, run.run_id)
+                    current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
+                    cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     if latest is None or current_checkpoint is None:
                         raise ValueError("准备委派子运行前父运行或检查点不存在")
                     if cancellation is not None:
-                        return RunResult(run.run_id, latest.state, control_status="cancelling")
+                        return RunResult(run.run_id, run.scope, latest.state, control_status="cancelling")
                     if record.state is ToolCallState.PENDING:
                         await self._tool_recovery.begin_attempt(latest, record.call.call_id, current_checkpoint)
                 submission = await self._delegation_port.prepare(request)
                 async with self._cancellation_service.gate(run.run_id):
-                    latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                    current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    latest = await self._run_repository.load_run(run.scope, run.run_id)
+                    current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if latest is None or current_checkpoint is None:
                         raise ValueError("准备委派子运行后父运行或检查点不存在")
-                    cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                    cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     await self._tool_recovery.attach_child(latest, record.call.call_id, submission.child_run_id, current_checkpoint)
-                    suspended = await self._run_repository.load_run(run.session_id, run.run_id)
+                    suspended = await self._run_repository.load_run(run.scope, run.run_id)
                     if suspended is None:
                         raise ValueError("关联委派子运行后父运行不存在")
                 if cancellation is not None:
-                    return RunResult(run.run_id, suspended.state, child_run_id=submission.child_run_id, control_status="cancelling")
+                    return RunResult(run.run_id, run.scope, suspended.state, child_run_id=submission.child_run_id, control_status="cancelling")
                 await self._delegation_port.resume(submission.child_run_id)
-                suspended = await self._run_repository.load_run(run.session_id, run.run_id)
+                suspended = await self._run_repository.load_run(run.scope, run.run_id)
                 if suspended is None:
                     raise ValueError("关联子运行后父运行不存在")
-                return RunResult(run.run_id, suspended.state, child_run_id=submission.child_run_id)
+                return RunResult(run.run_id, run.scope, suspended.state, child_run_id=submission.child_run_id)
             step = await self._execute_one_tool(execution, run, record, checkpoint)
             if step.kind is not ToolStepKind.COMPLETED:
                 return step.run_result
@@ -1674,7 +1682,7 @@ class RuntimeEngine:
             raise ValueError("工具批次检查点缺少批次标识")
         async with self._cancellation_service.gate(run.run_id):
             await self._tool_recovery.complete_batch(run, batch_id, checkpoint)
-        final_run = await self._run_repository.load_run(run.session_id, run.run_id)
+        final_run = await self._run_repository.load_run(run.scope, run.run_id)
         if final_run is None:
             raise ValueError("工具批次完成后运行不存在")
         execution.update_state(final_run.state, AgentAction.INVOKE_LLM)
@@ -1710,7 +1718,7 @@ class RuntimeEngine:
                 async with self._cancellation_service.gate(run.run_id):
                     await self._tool_recovery.wait_approval(run, record.call.call_id, approval_id, checkpoint, operation_keys=operation_keys)
                 latest, _, _, _ = await self._reload_tool_execution(execution, run.run_id)
-                return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, latest.state, approval_id=approval_id))
+                return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, run.scope, latest.state, approval_id=approval_id))
             if preflight_result.status is ToolResultStatus.FAILED:
                 if preflight_result.execution_evidence is not ToolExecutionEvidence.NOT_STARTED:
                     raise ValueError("工具预检失败必须明确 NOT_STARTED 执行证据")
@@ -1730,18 +1738,18 @@ class RuntimeEngine:
                     execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 )
                 async with self._cancellation_service.gate(run.run_id):
-                    cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                    cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                     if cancellation is not None:
                         return ToolStepResult(ToolStepKind.CANCEL_PENDING, run_result=RunResult(
-                            run.run_id, run.state,
+                            run.run_id, run.scope, run.state,
                             error=RunError(RunErrorCode.CANCELLED, cancellation.request.reason),
                             control_status="cancelling",
                         ))
-                    latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                    current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                    latest = await self._run_repository.load_run(run.scope, run.run_id)
+                    current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                     if latest is None or current_checkpoint is None:
                         raise ValueError("提交预检结果前运行或检查点不存在")
-                    current_ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+                    current_ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                     current_record = next(item for item in current_ledger.calls if item.call.call_id == record.call.call_id)
                     if current_record.state is ToolCallState.STARTED:
                         await self._tool_recovery.commit_outcome(latest, record.call.call_id, outcome, current_checkpoint)
@@ -1750,17 +1758,17 @@ class RuntimeEngine:
                 await self._reload_tool_execution(execution, run.run_id)
                 return ToolStepResult(ToolStepKind.COMPLETED, outcome=outcome)
         async with self._cancellation_service.gate(run.run_id):
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if cancellation is not None:
                 return ToolStepResult(ToolStepKind.CANCEL_PENDING,
-                    run_result=RunResult(run.run_id, run.state,
+                    run_result=RunResult(run.run_id, run.scope, run.state,
                         error=RunError(RunErrorCode.CANCELLED, cancellation.request.reason),
                         control_status="cancelling"))
-            latest = await self._run_repository.load_run(run.session_id, run.run_id)
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            latest = await self._run_repository.load_run(run.scope, run.run_id)
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
             if latest is None or checkpoint is None:
                 raise ValueError("开始工具调用前运行或检查点不存在")
-            current_ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+            current_ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
             current_record = next(item for item in current_ledger.calls if item.call.call_id == record.call.call_id)
             admission = await self._check_tool_admission(latest, current_record, operation_keys)
             if not admission.allowed:
@@ -1770,7 +1778,7 @@ class RuntimeEngine:
             if latest_for_guard is None:
                 current_contract = await self._tool_port.describe_recovery(record.call, execution.view())
                 await self._tool_recovery.begin_attempt(latest, record.call.call_id, checkpoint, current_contract)
-                started = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+                started = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                 record = next(item for item in started.calls if item.call.call_id == record.call.call_id)
                 run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
         if latest_for_guard is not None:
@@ -1786,16 +1794,16 @@ class RuntimeEngine:
             )
         except RunOperationCancelled:
             return ToolStepResult(ToolStepKind.CANCEL_PENDING,
-                run_result=RunResult(run.run_id, run.state, error=RunError(RunErrorCode.CANCELLED, "工具执行已取消"), control_status="cancelling"))
+                run_result=RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "工具执行已取消"), control_status="cancelling"))
         except RunOperationCleanupError as error:
             return ToolStepResult(ToolStepKind.CANCEL_PENDING,
-                run_result=RunResult(run.run_id, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)), control_status="cancelling"))
+                run_result=RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)), control_status="cancelling"))
         if result.status is ToolResultStatus.APPROVAL_REQUIRED:
             approval_id = result.approval_id or uuid.uuid5(uuid.NAMESPACE_URL, f"dotclaw:approval:{run.run_id}:{record.call.call_id}").hex
             async with self._cancellation_service.gate(run.run_id):
                 await self._tool_recovery.wait_approval(run, record.call.call_id, approval_id, checkpoint, operation_keys=result.approval_operation_keys)
             latest, _, _, _ = await self._reload_tool_execution(execution, run.run_id)
-            return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, latest.state, approval_id=approval_id))
+            return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, run.scope, latest.state, approval_id=approval_id))
         if result.execution_evidence in {None, ToolExecutionEvidence.UNKNOWN} or (
             result.status is ToolResultStatus.COMPLETED
             and result.execution_evidence is not ToolExecutionEvidence.RETURNED
@@ -1815,15 +1823,15 @@ class RuntimeEngine:
                 tool_error_type=result.tool_error_type, origin=ToolOutcomeOrigin.EXECUTION,
                 execution_evidence=ToolExecutionEvidence.UNKNOWN)
             async with self._cancellation_service.gate(run.run_id):
-                cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                 if cancellation is not None:
                     return ToolStepResult(ToolStepKind.CANCEL_PENDING, run_result=RunResult(
-                        run.run_id, run.state,
+                        run.run_id, run.scope, run.state,
                         error=RunError(RunErrorCode.CANCELLED, cancellation.request.reason),
                         control_status="cancelling",
                     ))
-                latest = await self._run_repository.load_run(run.session_id, run.run_id)
-                current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+                latest = await self._run_repository.load_run(run.scope, run.run_id)
+                current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                 if latest is None or current_checkpoint is None:
                     raise ValueError("提交未知工具结果前运行或检查点不存在")
                 await self._tool_recovery.block_uncertain(latest, record.call.call_id, "tool_effect_unknown", current_checkpoint, outcome=uncertain)
@@ -1843,7 +1851,7 @@ class RuntimeEngine:
 
     async def _check_tool_admission(self, run: AgentRun, record, operation_keys: tuple[str, ...] = ()) -> ToolGuardDecision:
         """按账本派生限制执行强制准入，再调用可替换重复策略。"""
-        ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
         if ledger is None:
             raise ValueError("工具准入检查缺少调用账本")
         raw_policy = run.policy.policy_data.get("tool_correction")
@@ -1873,18 +1881,18 @@ class RuntimeEngine:
             ToolEffectCertainty.KNOWN, tool_error_code=code, origin=ToolOutcomeOrigin.GUARD,
             execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         async with self._cancellation_service.gate(run.run_id):
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if cancellation is not None:
                 return ToolStepResult(ToolStepKind.CANCEL_PENDING, run_result=RunResult(
-                    run.run_id, run.state,
+                    run.run_id, run.scope, run.state,
                     error=RunError(RunErrorCode.CANCELLED, cancellation.request.reason),
                     control_status="cancelling",
                 ))
-            latest = await self._run_repository.load_run(run.session_id, run.run_id)
-            current_checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            latest = await self._run_repository.load_run(run.scope, run.run_id)
+            current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
             if latest is None or current_checkpoint is None:
                 raise ValueError("提交工具准入结果前运行或检查点不存在")
-            current_ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+            current_ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
             current = next(item for item in current_ledger.calls if item.call.call_id == record.call.call_id)
             if current.state is ToolCallState.STARTED:
                 await self._tool_recovery.commit_outcome(latest, record.call.call_id, outcome, current_checkpoint)
@@ -1906,10 +1914,10 @@ class RuntimeEngine:
 
     async def _reload_tool_execution(self, execution: RunExecution, run_id: str) -> tuple[AgentRun, tuple[RunMessage, ...], RunCheckpoint, int]:
         """投影后同步真实运行、消息、检查点与下一事件序号到驱动现场。"""
-        run = await self._run_repository.load_run(execution.request.session_id, run_id)
-        messages = await self._run_repository.load_messages(execution.request.session_id, run_id)
-        checkpoint = await self._checkpoint_repository.load(execution.request.session_id, run_id)
-        events = await self._run_repository.load_events(execution.request.session_id, run_id)
+        run = await self._run_repository.load_run(execution.request.scope, run_id)
+        messages = await self._run_repository.load_messages(execution.request.scope, run_id)
+        checkpoint = await self._checkpoint_repository.load(execution.request.scope, run_id)
+        events = await self._run_repository.load_events(execution.request.scope, run_id)
         if run is None or checkpoint is None:
             raise ValueError("工具投影后运行或检查点不存在")
         execution.update_state(run.state, checkpoint.action)
@@ -1937,14 +1945,14 @@ class RuntimeEngine:
         返回 (run, sequence, event_number, pending_calls, terminal)：终态（收尾 / 失败 / 取消 /
         中断）时 ``terminal`` 非 None；否则 ``pending_calls`` 为模型请求的工具调用，主循环继续。
         """
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         try:
             prepared: _PreparedContext = await self._cancellation_service.run_operation(execution.run_id, RunOperationKind.CONTEXT, lambda: self._prepare_context(execution, run, messages))
         except RunOperationCancelled:
             return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
         except RunOperationCleanupError as error:
             await self.refresh_cancellation_progress(run.run_id)
-            return run, sequence, event_number, (), RunResult(run.run_id, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+            return run, sequence, event_number, (), RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         except HistoryCompactorUnavailable as error:
             await self._checkpoint_repository.save(
                 _compaction_checkpoint(run, execution, event_number, sequence),
@@ -1965,7 +1973,7 @@ class RuntimeEngine:
             run = await self._persist_staged_candidate(run, execution, prepared.candidate, context_version.version)
         execution.activate_context_version(context_version)
         await self._run_repository.set_active_context_version(
-            run.session_id,
+            run.scope,
             run.run_id,
             context_version.version,
         )
@@ -1987,7 +1995,7 @@ class RuntimeEngine:
             return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
         except RunOperationCleanupError as error:
             await self.refresh_cancellation_progress(run.run_id)
-            return run, sequence, event_number, (), RunResult(run.run_id, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
+            return run, sequence, event_number, (), RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         except InvalidLLMResponseError:
             if execution.cancellation.cancelled:
                 return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
@@ -2000,8 +2008,9 @@ class RuntimeEngine:
             execution.mark_response_streamed()
         if not response.content.strip() and not response.tool_calls:
             return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型未返回有效回答，请查看执行记录或稍后重新发送。", RunErrorCode.EMPTY_MODEL_RESPONSE)
-        if execution.request.origin.kind.value == "assistant_followup" and response.tool_calls:
-            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "后台跟进检查不得调用工具。", RunErrorCode.INVALID_STATE)
+        bound_tools = {tool.name for tool in context.tools}
+        if any(call.name not in bound_tools for call in response.tool_calls):
+            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型请求了冻结上下文未绑定的工具。", RunErrorCode.INVALID_STATE)
         sequence += 1
         run = _with_llm_statistics(run, response)
         final: bool = not response.tool_calls
@@ -2032,18 +2041,19 @@ class RuntimeEngine:
         """执行 FINALIZE 动作：状态机已由 ``LLMResponseProduced(final=True)`` 迁移到 ``Ended(COMPLETED)``，
         此处直接使用 ``execution.state``（来自 ``transition()`` 的返回态）收口对话与 Run，不再重新构造终态。"""
         async with self._cancellation_service.gate(run.run_id):
-            record = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            record = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if record is None:
                 return await _await_control(self._finalize_action_locked(execution, run, response_message, event_number))
         return await self.complete_cancellation(run.run_id)
 
     async def _finalize_action_locked(self, execution: RunExecution, run: AgentRun, response_message: RunMessage, event_number: int) -> RunResult:
         """调用方已持 gate，成功意图保留提交权直到提交完成。"""
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         self._cancellation_service.assert_resources_settled(run.run_id)
         completed = replace(run, state=execution.state, ended_at=utc_now_iso(), final_message_id=response_message.message_id)
         completed_event: RunEvent = RunEvent(
             run_id=run.run_id,
+            scope=run.scope,
             sequence=event_number + 1,
             event_type=RunEventType.RUN_COMPLETED,
             occurred_at=utc_now_iso(),
@@ -2054,7 +2064,7 @@ class RuntimeEngine:
             latest_candidate_id=_latest_staged_candidate_id(completed),
             target_outcome=RunOutcome.COMPLETED,
             run_id=run.run_id,
-            session_id=run.session_id,
+            projection_session_id=run.projection_session_id,
         )
         await self._run_repository.commit_success(
             completed,
@@ -2064,9 +2074,10 @@ class RuntimeEngine:
         )
         self._run_change_notifier.notify(run.run_id)
         if success_intent.latest_candidate_id is not None:
-            self._context_port.request_refresh("history_compressions", ContextOwner.SESSION, run.session_id)
+            self._context_port.request_refresh("history_compressions", ContextOwner.SCOPE, run.scope.key)
         return RunResult(
             run.run_id,
+            run.scope,
             execution.state,
             ConversationMessage(response_message.message_id, MessageRole.ASSISTANT, response_message.content, completed.ended_at or ""),
             has_streamed_response=execution.has_streamed_response,
@@ -2132,14 +2143,14 @@ class RuntimeEngine:
         batches: tuple[ConversationBatch, ...] = await _conversation_batches(
             self._token_counter,
             _tokenizer_encoding(execution.policy.policy_data),
-            execution.request.conversation.messages,
+            execution.request.input_snapshot.messages,
         )
         selected: tuple[ConversationBatch, ...] = select_oldest_conversations(batches)
         if not selected:
             raise ContextBudgetRejected("上下文超限且至少必须保留一条最新 Conversation 原文")
         previous_summary: str = (
-            execution.request.conversation.compressed_history.content
-            if execution.request.conversation.compressed_history is not None else ""
+            execution.request.input_snapshot.compressed_history.content
+            if execution.request.input_snapshot.compressed_history is not None else ""
         )
         summary_result = await compact_in_batches(
             self._history_compactor,
@@ -2173,7 +2184,7 @@ class RuntimeEngine:
         candidate: StagedHistoryCompression = StagedHistoryCompression(
             candidate_id=f"history-{run.run_id}-{len(execution.staged_history_compressions) + 1}",
             status=StagedHistoryCompressionStatus.STAGED,
-            session_baseline_version=execution.request.conversation.version,
+            session_baseline_version=execution.request.input_snapshot.version,
             covered_through_conversation_id=selected[-1].conversation_id,
             source_hash=source_hash,
             summary_hash=_hash_text(summary_result.summary),
@@ -2189,7 +2200,7 @@ class RuntimeEngine:
         context_version: int,
     ) -> AgentRun:
         """以活动版本引用保存控制信息，摘要正文只保留在 Context Version 中。"""
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         finalized: StagedHistoryCompression = replace(candidate, context_version=context_version)
         candidates: list[StagedHistoryCompression] = []
         existing: StagedHistoryCompression
@@ -2200,7 +2211,7 @@ class RuntimeEngine:
             )
         candidates.append(finalized)
         saved: tuple[StagedHistoryCompression, ...] = tuple(candidates)
-        await self._run_repository.save_staged_history_compressions(run.session_id, run.run_id, saved)
+        await self._run_repository.save_staged_history_compressions(run.scope, run.run_id, saved)
         execution.staged_history_compressions = saved
         return replace(run, staged_history_compressions=saved)
 
@@ -2211,9 +2222,9 @@ class RuntimeEngine:
         messages: list[RunMessage],
     ) -> None:
         """原子保存运行完整消息，并同步给下一轮 ContextPort。"""
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         stored_messages: tuple[RunMessage, ...] = tuple(messages)
-        await self._run_repository.save_messages(run.session_id, run.run_id, stored_messages)
+        await self._run_repository.save_messages(run.scope, run.run_id, stored_messages)
         execution.replace_run_messages(stored_messages)
 
     async def _handoff_target_action(
@@ -2245,7 +2256,7 @@ class RuntimeEngine:
                     raise ValueError("委派父运行不存在")
                 if current.state.is_ended():
                     return await self._result_from_run(current)
-                cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                 if cancellation is None:
                     async def prepare_and_associate():
                         submission: DelegationSubmission = await self._delegation_port.prepare(request)
@@ -2264,13 +2275,12 @@ class RuntimeEngine:
                                 "task_id": submission.task_id,
                                 "child_run_id": child_run_id,
                                 "target_agent_id": request.target_agent_id,
-                                "target_session_id": submission.target_session_id,
                             },
                         )
                         checkpoint = RunCheckpoint(
                             checkpoint_id=f"checkpoint-{run.run_id}",
                             run_id=run.run_id,
-                            session_id=run.session_id,
+                            scope=run.scope,
                             checkpoint_sequence=1,
                             event_sequence=next_event_sequence,
                             message_sequence=sequence,
@@ -2279,7 +2289,6 @@ class RuntimeEngine:
                                 "child_run_id": child_run_id,
                                 "source_tool_call_id": tool_call.call_id,
                                 "target_agent_id": request.target_agent_id,
-                                "target_session_id": submission.target_session_id,
                                 "tool_calls": [],
                             },
                             budget=execution.budget.to_dict(),
@@ -2296,12 +2305,12 @@ class RuntimeEngine:
                         )
                         await self._run_repository.save_run(suspended_run)
                         self._run_change_notifier.notify(suspended_run.run_id)
-                        return child_run_id, RunResult(run.run_id, submit_transition.state, child_run_id=child_run_id)
+                        return child_run_id, RunResult(run.run_id, run.scope, submit_transition.state, child_run_id=child_run_id)
                     child_run_id, result = await _await_control(prepare_and_associate())
             if cancellation is not None:
                 return await self.complete_cancellation(run.run_id)
             async with self._cancellation_service.gate(run.run_id):
-                cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+                cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
                 if cancellation is None:
                     await _await_control(self._delegation_port.start(child_run_id))
             if cancellation is not None:
@@ -2313,10 +2322,10 @@ class RuntimeEngine:
                 if not child.state.is_ended():
                     await self._delegation_port.cancel(child.run_id, "委派准备或启动失败", None)
                     await self._delegation_port.wait_terminal(child.run_id)
-            latest = await self._run_repository.load_run(run.session_id, run.run_id)
-            events = await self._run_repository.load_events(run.session_id, run.run_id)
+            latest = await self._run_repository.load_run(run.scope, run.run_id)
+            events = await self._run_repository.load_events(run.scope, run.run_id)
             if isinstance(latest.state.mode, Suspended):
-                return RunResult(run.run_id, latest.state, error=RunError(RunErrorCode.TOOL_FAILURE, f"委派启动失败：{error}"))
+                return RunResult(run.run_id, run.scope, latest.state, error=RunError(RunErrorCode.TOOL_FAILURE, f"委派启动失败：{error}"))
             execution.state = latest.state
             number = await self._tool_completed_event(latest, len(events), tool_call, None, ToolAuditStatus.FAILED, _safe_error_summary(error))
             return await self._fail(execution, latest, tuple(messages), number, f"delegation 提交失败：{error}", RunErrorCode.TOOL_FAILURE)
@@ -2331,10 +2340,11 @@ class RuntimeEngine:
         data: JSONMap | None = None,
     ) -> int:
         """追加引用已保存消息的事件并返回下一序号。"""
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         next_sequence: int = sequence + 1
         event: RunEvent = RunEvent(
             run.run_id,
+            run.scope,
             next_sequence,
             event_type,
             utc_now_iso(),
@@ -2342,7 +2352,7 @@ class RuntimeEngine:
             summary,
             data or {},
         )
-        await self._run_repository.append_event(run.session_id, event)
+        await self._run_repository.append_event(run.scope, event)
         self._run_change_notifier.notify(run.run_id)
         return next_sequence
 
@@ -2362,7 +2372,7 @@ class RuntimeEngine:
     ) -> ContextVersion:
         """仅在实际输入内容变化时构造并追加下一版上下文事实。"""
         existing_versions: tuple[ContextVersion, ...] = await self._run_repository.load_context_versions(
-            run.session_id,
+            run.scope,
             run.run_id,
         )
         slots: tuple[ContextSlotSnapshot, ...] = _context_slots_from_bundle(execution.request, context, messages)
@@ -2385,7 +2395,7 @@ class RuntimeEngine:
             tool_schema_hash=tool_schema_hash,
         )
         await self._run_repository.append_context_version(
-            run.session_id,
+            run.scope,
             run.run_id,
             context_version,
         )
@@ -2393,13 +2403,13 @@ class RuntimeEngine:
 
     async def _finish_cancelled(self, run: AgentRun, reason: str) -> RunResult:
         """活驱动只报告取消已受理，终态由释放 Session 租约后的协调器收尾。"""
-        record = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+        record = await self._run_repository.load_cancellation(run.scope, run.run_id)
         if record is None:
             await self.request_cancel(run.run_id, reason or "运行已取消")
-        current = await self._run_repository.load_run(run.session_id, run.run_id)
+        current = await self._run_repository.load_run(run.scope, run.run_id)
         if current is None:
             raise ValueError("取消驱动退出时运行不存在")
-        return RunResult(run.run_id, current.state,
+        return RunResult(run.run_id, run.scope, current.state,
             error=RunError(RunErrorCode.CANCELLED, reason or "运行已取消"), control_status="cancelling")
 
     async def _suspend_on_unavailable(
@@ -2420,13 +2430,13 @@ class RuntimeEngine:
             return await self.complete_cancellation(run.run_id)
         error: RunError = RunError(RunErrorCode.LLM_FAILURE, reason, retryable=True)
         # 不修改 run.state：保留既有非终态与检查点，使 Run 可被 resume_run 恢复。
-        return RunResult(run.run_id, run.state, error=error)
+        return RunResult(run.run_id, run.scope, run.state, error=error)
 
     async def _fail(self, execution: RunExecution, run: AgentRun, messages: tuple[RunMessage, ...], event_sequence: int, message: str, code: RunErrorCode = RunErrorCode.INVALID_STATE) -> RunResult:
         """终态决定与取消受理共享同一 gate。"""
         async with self._cancellation_service.gate(run.run_id):
-            await self._tool_recovery.recover_projection(run.session_id, run.run_id)
-            cancellation = await self._run_repository.load_cancellation(run.session_id, run.run_id)
+            await self._tool_recovery.recover_projection(run.scope, run.run_id)
+            cancellation = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if cancellation is None:
                 return await _await_control(self._fail_locked(execution, run, messages, event_sequence, message, code))
         return await self.complete_cancellation(run.run_id)
@@ -2441,17 +2451,17 @@ class RuntimeEngine:
         code: RunErrorCode = RunErrorCode.INVALID_STATE,
     ) -> RunResult:
         """持久化失败终态且不投影 Conversation；状态经 ``transition()`` 收口为 ``Ended(FAILED)``。"""
-        ledger = await self._run_repository.load_tool_ledger(run.session_id, run.run_id)
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
         if ledger is not None:
-            checkpoint = await self._checkpoint_repository.load(run.session_id, run.run_id)
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
             failure_error = RunError(code, message)
             await self._tool_recovery.commit_run_failure(run, failure_error, checkpoint)
-            failed = await self._run_repository.load_run(run.session_id, run.run_id)
+            failed = await self._run_repository.load_run(run.scope, run.run_id)
             if failed is None:
                 raise ValueError("工具失败投影后运行记录不存在")
             execution.update_state(failed.state, AgentAction.FINALIZE)
             self._run_change_notifier.notify(failed.run_id)
-            return RunResult(failed.run_id, failed.state, error=failure_error)
+            return RunResult(failed.run_id, failed.scope, failed.state, error=failure_error)
         failure_event: "AgentRunEvent" = (
             ToolBatchFailed() if (isinstance(execution.state.mode, Running) and execution.state.mode.stage is RunStage.EXECUTING_TOOLS) else LLMCallFailed()
         )
@@ -2463,9 +2473,9 @@ class RuntimeEngine:
         failed = replace(run, state=failed_state, ended_at=utc_now_iso(), error=error)
         await self._run_repository.save_run(failed)
         self._run_change_notifier.notify(failed.run_id)
-        await self._checkpoint_repository.delete(run.session_id, run.run_id)
+        await self._checkpoint_repository.delete(run.scope, run.run_id)
         await self._event(run, event_sequence, RunEventType.RUN_FAILED, ())
-        return RunResult(run.run_id, failed_state, error=error)
+        return RunResult(run.run_id, run.scope, failed_state, error=error)
 
     async def _persist_running_transition(
         self,
@@ -2488,7 +2498,7 @@ class RuntimeEngine:
         ``EXECUTE_TOOLS`` 节点还需把待执行工具调用写入 checkpoint.pending，使恢复能重放工具轮而非
         退化回重调 LLM（旧路径在工具执行期间 checkpoint 仍是 INVOKE_LLM，恢复被迫重调 LLM）。
         """
-        await self._tool_recovery.recover_projection(run.session_id, run.run_id)
+        await self._tool_recovery.recover_projection(run.scope, run.run_id)
         persisted = replace(run, state=state)
         await self._run_repository.save_run(persisted)
         self._run_change_notifier.notify(persisted.run_id)
@@ -2499,7 +2509,7 @@ class RuntimeEngine:
         checkpoint = RunCheckpoint(
             checkpoint_id=f"checkpoint-{run.run_id}",
             run_id=run.run_id,
-            session_id=run.session_id,
+            scope=run.scope,
             checkpoint_sequence=1,
             event_sequence=event_sequence,
             message_sequence=message_sequence,
@@ -2570,7 +2580,7 @@ def _llm_checkpoint(
     return RunCheckpoint(
         checkpoint_id=f"checkpoint-{run.run_id}",
         run_id=run.run_id,
-        session_id=run.session_id,
+        scope=run.scope,
         checkpoint_sequence=1,
         event_sequence=event_sequence,
         message_sequence=message_sequence,
@@ -2595,7 +2605,7 @@ def _compaction_checkpoint(
     return RunCheckpoint(
         checkpoint_id=f"checkpoint-{run.run_id}",
         run_id=run.run_id,
-        session_id=run.session_id,
+        scope=run.scope,
         checkpoint_sequence=1,
         event_sequence=event_sequence,
         message_sequence=message_sequence,
@@ -2640,7 +2650,7 @@ def _token_request(
     tokenizer_encoding: str,
 ) -> TokenCountRequest:
     """从实际 ContextBundle 还原精确计数的全部输入组成。"""
-    compressed: HistoryCompressionSnapshot | None = request.conversation.compressed_history
+    compressed: HistoryCompressionSnapshot | None = request.input_snapshot.compressed_history
     summary_message: str = _history_summary_message(compressed.content) if compressed is not None else ""
     system_contents: tuple[str, ...] = tuple(
         message.content
@@ -2648,7 +2658,7 @@ def _token_request(
         if message.role is MessageRole.SYSTEM and message.content != summary_message
     )
     history_messages: tuple[ConversationMessage, ...] = tuple(
-        message for message in request.conversation.messages if message.role is not MessageRole.SYSTEM
+        message for message in request.input_snapshot.messages if message.role is not MessageRole.SYSTEM
     )
     input_run_messages: tuple[RunMessage, ...] = tuple(
         message for message in run_messages if message.message_id != request.user_message.message_id
@@ -2723,14 +2733,14 @@ def _request_with_compressed_history(
     remaining: list[ConversationMessage] = []
     current_conversation_id: str = ""
     message: ConversationMessage
-    for message in request.conversation.messages:
+    for message in request.input_snapshot.messages:
         if message.role is MessageRole.SYSTEM:
             continue
         if message.role is MessageRole.USER:
             current_conversation_id = message.message_id
         if current_conversation_id not in selected_ids:
             remaining.append(message)
-    previous: HistoryCompressionSnapshot | None = request.conversation.compressed_history
+    previous: HistoryCompressionSnapshot | None = request.input_snapshot.compressed_history
     compression_version: int = 1 if previous is None else previous.compression_version + 1
     compressed: HistoryCompressionSnapshot = HistoryCompressionSnapshot(
         compression_version=compression_version,
@@ -2738,13 +2748,12 @@ def _request_with_compressed_history(
         content=summary,
         content_hash=_hash_text(summary),
     )
-    conversation: ConversationSnapshot = ConversationSnapshot(
-        request.session_id,
+    snapshot: InputSnapshot = InputSnapshot(
         tuple(remaining),
-        request.conversation.version,
+        request.input_snapshot.version,
         compressed,
     )
-    return replace(request, conversation=conversation)
+    return replace(request, input_snapshot=snapshot)
 
 
 def _history_summary_message(summary: str) -> str:
@@ -2760,11 +2769,11 @@ def _context_slots_from_bundle(
     """将当前有效 system、Session 和 Run 贡献转换为可审计 Slot 快照。"""
     if not context.metadata.slot_snapshots:
         system_content: str = "\n\n".join(message.content for message in context.messages if message.role is MessageRole.SYSTEM)
-        history_text: str = request.conversation.compressed_history.content if request.conversation.compressed_history is not None else ""
-        conversation_content: ConversationMessagesSlotContent = ConversationMessagesSlotContent(tuple(ConversationSlotMessage(message.message_id, message.role, message.content, message.created_at) for message in request.conversation.messages if message.role is not MessageRole.SYSTEM))
+        history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
+        conversation_content: ConversationMessagesSlotContent = ConversationMessagesSlotContent(tuple(ConversationSlotMessage(message.message_id, message.role, message.content, message.created_at) for message in request.input_snapshot.messages if message.role is not MessageRole.SYSTEM))
         return (
             ContextSlotSnapshot("context_port", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if system_content else ContextSlotStatus.EMPTY, 0, TextSlotContent(system_content), _hash_text(system_content) if system_content else ""),
-            ContextSlotSnapshot("history_compressions", ContextOwner.SESSION, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if history_text else ContextSlotStatus.EMPTY, 1, TextSlotContent(history_text), _hash_text(history_text) if history_text else ""),
+            ContextSlotSnapshot("history_compressions", ContextOwner.SCOPE, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if history_text else ContextSlotStatus.EMPTY, 1, TextSlotContent(history_text), _hash_text(history_text) if history_text else ""),
             ContextSlotSnapshot("conversation", ContextOwner.RUN, ContextContributionKind.CONVERSATION_MESSAGES, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if conversation_content.messages else ContextSlotStatus.EMPTY, 2, conversation_content, _hash_json_value([message.to_dict() for message in conversation_content.messages]) if conversation_content.messages else ""),
         )
     return context.metadata.slot_snapshots
@@ -2801,16 +2810,16 @@ def _is_same_context_version(
     )
 
 
-def _conversation_from_context_version(context_version: ContextVersion) -> ConversationSnapshot:
+def _input_snapshot_from_context_version(context_version: ContextVersion) -> InputSnapshot:
     """从 v4 的 Conversation 与摘要 Slot 重建审批恢复历史视图。"""
     conversation_slot: ContextSlotSnapshot | None = next((slot for slot in context_version.slots if slot.contribution_kind is ContextContributionKind.CONVERSATION_MESSAGES), None)
     if conversation_slot is None or not isinstance(conversation_slot.content, ConversationMessagesSlotContent):
-        return ConversationSnapshot("", (), 0)
+        return InputSnapshot((), 0)
     history_slot: ContextSlotSnapshot | None = next((slot for slot in context_version.slots if slot.contribution_kind is ContextContributionKind.HISTORY_COMPRESSIONS), None)
     summary: str = history_slot.content.text if history_slot is not None and isinstance(history_slot.content, TextSlotContent) else ""
     messages: tuple[ConversationMessage, ...] = tuple(ConversationMessage(message.message_id, message.role, message.content, message.created_at) for message in conversation_slot.content.messages)
     compression: HistoryCompressionSnapshot | None = HistoryCompressionSnapshot(1, "", summary, _hash_text(summary)) if summary else None
-    return ConversationSnapshot("", messages, 0, compression)
+    return InputSnapshot(messages, 0, compression)
 
 
 def _hash_text(content: str) -> str:
@@ -2913,7 +2922,7 @@ def _delegation_request(
     parent_run_id: str,
     root_run_id: str,
     source_agent_id: str,
-    source_session_id: str,
+    scope: RunScope,
     call: ToolCall,
 ) -> DelegationRequest | None:
     """将模型的 delegate 调用转换为 Runtime 独立的委托请求。"""
@@ -2929,6 +2938,7 @@ def _delegation_request(
         parent_run_id=parent_run_id,
         root_run_id=root_run_id,
         target_agent_id=target_agent_id,
+        scope=scope,
         input_message=ConversationMessage(
             message_id=f"delegation-request-{parent_run_id}-{call.call_id}",
             role=MessageRole.USER,
@@ -2936,7 +2946,6 @@ def _delegation_request(
             created_at=utc_now_iso(),
         ),
         source_agent_id=source_agent_id,
-        source_session_id=source_session_id,
         source_tool_call_id=call.call_id,
     )
 

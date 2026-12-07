@@ -1,5 +1,7 @@
 """取消记录、提交恢复与成功竞争的阶段 A 契约。"""
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import json
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
@@ -26,8 +28,7 @@ NOW = "2026-11-06T00:00:00+00:00"
 
 
 def _run() -> AgentRun:
-    return AgentRun("run", "session", "agent", AgentRunState(Running(RunStage.CALLING_LLM)), NOW,
-                    AgentPolicySnapshot("agent", "identity", "model", 4), "input")
+    return AgentRun('run', runtime_scope('session'), 'agent', AgentRunState(Running(RunStage.CALLING_LLM)), NOW, AgentPolicySnapshot('agent', 'identity', 'model', 4), 'input', projection_session_id='session')
 
 
 def _record() -> CancellationRecord:
@@ -38,8 +39,8 @@ def _record() -> CancellationRecord:
 def _intent(run: AgentRun, record: CancellationRecord, approvals: tuple[str, ...] = ()) -> CancellationCommitIntent:
     settled = replace(record, revision=record.revision + 1, phase=CancellationPhase.SETTLED, settled_at=NOW)
     cancelled = replace(run, state=AgentRunState(Ended(RunOutcome.CANCELLED)), ended_at=NOW)
-    events = (RunEvent(run.run_id, 1, RunEventType.CANCEL_REQUESTED, NOW),
-              RunEvent(run.run_id, 2, RunEventType.RUN_CANCELLED, NOW))
+    events = (RunEvent(run.run_id, run.scope, 1, RunEventType.CANCEL_REQUESTED, NOW),
+              RunEvent(run.run_id, run.scope, 2, RunEventType.RUN_CANCELLED, NOW))
     return CancellationCommitIntent(record.request.request_id, cancelled, events, approvals, settled)
 
 
@@ -51,30 +52,30 @@ def repository(request, tmp_path):
 async def test_revision_request_identity_and_settlement(repository) -> None:
     run, record = _run(), _record()
     await repository.create_run(run)
-    assert await repository.load_cancellation("session", "run") is None
-    await repository.save_cancellation("session", record, expected_revision=0)
+    assert await repository.load_cancellation(runtime_scope('session'), "run") is None
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     assert await repository.list_pending_cancellations() == (record,)
     with pytest.raises(ValueError):
-        await repository.save_cancellation("session", record, expected_revision=0)
+        await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     with pytest.raises(ValueError):
-        await repository.save_cancellation("session", replace(record, revision=2), expected_revision=1)
+        await repository.save_cancellation(runtime_scope("session"), replace(record, revision=2), expected_revision=1)
     with pytest.raises(ValueError):
-        await repository.save_cancellation("session", replace(record, request=replace(record.request, reason="覆盖"), revision=2,
+        await repository.save_cancellation(runtime_scope("session"), replace(record, request=replace(record.request, reason="覆盖"), revision=2,
                                            phase=CancellationPhase.DRAINING), expected_revision=1)
     with pytest.raises(FileNotFoundError):
-        await repository.save_cancellation("wrong", record, expected_revision=0)
+        await repository.save_cancellation(runtime_scope("wrong"), record, expected_revision=0)
     intent = _intent(run, record)
     await repository.commit_cancellation(intent)
     await repository.commit_cancellation(intent)
     await repository.recover_pending_cancellation_commits()
-    assert await repository.load_run("session", "run") == intent.run
-    assert await repository.load_events("session", "run") == intent.events
-    assert await repository.load_cancellation("session", "run") == intent.settled_record
+    assert await repository.load_run(runtime_scope("session"), "run") == intent.run
+    assert await repository.load_events(runtime_scope("session"), "run") == intent.events
+    assert await repository.load_cancellation(runtime_scope('session'), "run") == intent.settled_record
     assert await repository.list_pending_cancellations() == ()
 
 
 async def test_child_query_uses_persisted_relationship(repository) -> None:
-    child = replace(_run(), run_id="child", session_id="child-session", parent_run_id="run")
+    child = replace(_run(), run_id="child", scope=runtime_scope("child-session"), projection_session_id="child-session", parent_run_id="run")
     await repository.create_run(_run())
     await repository.create_run(child)
     assert await repository.list_child_runs("run") == (child,)
@@ -86,8 +87,8 @@ async def test_single_run_recovery_never_replays_other_runs(repository, monkeypa
     other_record = replace(record, request=replace(record.request, run_id="other", request_id="other-request"))
     await repository.create_run(run)
     await repository.create_run(other)
-    await repository.save_cancellation("session", record, expected_revision=0)
-    await repository.save_cancellation("session", other_record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), other_record, expected_revision=0)
     async def failed(intent):
         raise OSError("意图写入后中断")
     with monkeypatch.context() as patch:
@@ -98,42 +99,42 @@ async def test_single_run_recovery_never_replays_other_runs(repository, monkeypa
                 await repository.commit_cancellation(intent)
             if not isinstance(repository, InMemoryRunRepository):
                 assert isinstance(captured.value.__cause__, OSError)
-    assert await repository.has_pending_cancellation_commit("session", "run")
-    assert await repository.has_pending_cancellation_commit("session", "other")
-    await repository.recover_cancellation_commit("session", "run")
-    await repository.recover_cancellation_commit("session", "run")
-    assert not await repository.has_pending_cancellation_commit("session", "run")
-    assert await repository.has_pending_cancellation_commit("session", "other")
-    assert await repository.load_run("session", "other") == other
-    await repository.recover_cancellation_commit("session", "missing")
+    assert await repository.has_pending_cancellation_commit(runtime_scope('session'), "run")
+    assert await repository.has_pending_cancellation_commit(runtime_scope('session'), "other")
+    await repository.recover_cancellation_commit(runtime_scope('session'), "run")
+    await repository.recover_cancellation_commit(runtime_scope('session'), "run")
+    assert not await repository.has_pending_cancellation_commit(runtime_scope('session'), "run")
+    assert await repository.has_pending_cancellation_commit(runtime_scope('session'), "other")
+    assert await repository.load_run(runtime_scope("session"), "other") == other
+    await repository.recover_cancellation_commit(runtime_scope('session'), "missing")
 
 
 async def test_pending_success_is_query_only_and_blocks_request(repository) -> None:
     run = _run()
     await repository.create_run(run)
-    success = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, run.run_id, run.session_id)
-    assert not await repository.has_pending_success_commit("session", "run")
-    await repository.save_success_commit_intent("session", "run", success)
-    assert await repository.has_pending_success_commit("session", "run")
+    success = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, run.run_id, run.projection_session_id)
+    assert not await repository.has_pending_success_commit(runtime_scope('session'), "run")
+    await repository.save_success_commit_intent(runtime_scope('session'), "run", success)
+    assert await repository.has_pending_success_commit(runtime_scope('session'), "run")
     with pytest.raises(ValueError):
-        await repository.save_cancellation("session", _record(), expected_revision=0)
+        await repository.save_cancellation(runtime_scope("session"), _record(), expected_revision=0)
 
 
 async def test_cancel_request_blocks_success_reservation(repository) -> None:
     run = _run()
     await repository.create_run(run)
-    await repository.save_cancellation("session", _record(), expected_revision=0)
-    success = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, run.run_id, run.session_id)
+    await repository.save_cancellation(runtime_scope("session"), _record(), expected_revision=0)
+    success = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, run.run_id, run.projection_session_id)
     with pytest.raises(ValueError, match="取消已保留"):
-        await repository.save_success_commit_intent("session", "run", success)
-    assert not await repository.has_pending_success_commit("session", "run")
+        await repository.save_success_commit_intent(runtime_scope('session'), "run", success)
+    assert not await repository.has_pending_success_commit(runtime_scope('session'), "run")
 
 
 async def test_existing_terminal_event_blocks_cancellation(repository) -> None:
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
-    await repository.append_event("session", RunEvent("run", 1, RunEventType.RUN_COMPLETED, NOW))
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
+    await repository.append_event(runtime_scope("session"), RunEvent("run", runtime_scope("session"), 1, RunEventType.RUN_COMPLETED, NOW))
     intent = _intent(run, record)
     intent = replace(intent, events=tuple(replace(event, sequence=event.sequence + 1) for event in intent.events))
     expected_error = ValueError if isinstance(repository, InMemoryRunRepository) else RunPersistenceError
@@ -146,20 +147,20 @@ async def test_existing_terminal_event_blocks_cancellation(repository) -> None:
 async def test_event_conflict_rejected_before_intent(repository) -> None:
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
-    await repository.append_event("session", RunEvent("run", 1, RunEventType.RUN_STARTED, NOW))
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
+    await repository.append_event(runtime_scope("session"), RunEvent("run", runtime_scope("session"), 1, RunEventType.RUN_STARTED, NOW))
     expected_error = ValueError if isinstance(repository, InMemoryRunRepository) else RunPersistenceError
     with pytest.raises(expected_error) as captured:
         await repository.commit_cancellation(_intent(run, record))
     if not isinstance(repository, InMemoryRunRepository):
         assert isinstance(captured.value.__cause__, ValueError)
-    assert (await repository.load_run("session", "run")).state == run.state
+    assert (await repository.load_run(runtime_scope("session"), "run")).state == run.state
 
 
 async def test_missing_approval_dependency_and_wrong_ownership(repository, tmp_path) -> None:
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     intent = _intent(run, record, ("approval",))
     expected_error = ValueError if isinstance(repository, InMemoryRunRepository) else RunPersistenceError
     with pytest.raises(expected_error, match="未注入审批") as captured:
@@ -167,25 +168,25 @@ async def test_missing_approval_dependency_and_wrong_ownership(repository, tmp_p
     if not isinstance(repository, InMemoryRunRepository):
         assert isinstance(captured.value.__cause__, ValueError)
     approvals = ApprovalRepositoryAdapter(tmp_path)
-    await approvals.create(ApprovalRecord("approval", "other", "session", ApprovalStatus.PENDING, NOW))
+    await approvals.create(ApprovalRecord('approval', 'other', runtime_scope('session'), ApprovalStatus.PENDING, NOW))
     repository._approval_repository = approvals
     expected_error = ValueError if isinstance(repository, InMemoryRunRepository) else RunPersistenceError
     with pytest.raises(expected_error, match="审批不属于") as captured:
         await repository.commit_cancellation(intent)
     if not isinstance(repository, InMemoryRunRepository):
         assert isinstance(captured.value.__cause__, ValueError)
-    assert await repository.load_events("session", "run") == ()
+    assert await repository.load_events(runtime_scope("session"), "run") == ()
 
 
 @pytest.mark.parametrize("point", ["intent", "event", "approval", "checkpoint", "run", "settled", "delete"])
 async def test_file_recovery_after_every_commit_boundary(tmp_path, monkeypatch, point) -> None:
     approvals = ApprovalRepositoryAdapter(tmp_path)
-    await approvals.create(ApprovalRecord("approval", "run", "session", ApprovalStatus.PENDING, NOW))
+    await approvals.create(ApprovalRecord('approval', 'run', runtime_scope('session'), ApprovalStatus.PENDING, NOW))
     repository = RunRepositoryAdapter(tmp_path, approval_repository=approvals)
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
-    directory = tmp_path / "session" / "agent_runs" / "run"
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
+    directory = tmp_path / "runs" / "run"
     (directory / "checkpoint.json").write_text("{}", encoding="utf-8")
     intent = _intent(run, record, ("approval",))
     method = {"intent": "_prepare_cancellation_commit_sync", "event": "_ensure_cancellation_events_sync",
@@ -212,9 +213,9 @@ async def test_file_recovery_after_every_commit_boundary(tmp_path, monkeypatch, 
     recovered = RunRepositoryAdapter(tmp_path, approval_repository=ApprovalRepositoryAdapter(tmp_path))
     await recovered.recover_pending_cancellation_commits()
     await recovered.recover_pending_cancellation_commits()
-    assert await recovered.load_run("session", "run") == intent.run
-    assert await recovered.load_events("session", "run") == intent.events
-    assert await recovered.load_cancellation("session", "run") == intent.settled_record
+    assert await recovered.load_run(runtime_scope("session"), "run") == intent.run
+    assert await recovered.load_events(runtime_scope("session"), "run") == intent.events
+    assert await recovered.load_cancellation(runtime_scope('session'), "run") == intent.settled_record
     assert not (directory / "checkpoint.json").exists()
     assert not (directory / "cancel_commit.json").exists()
     assert (await recovered._approval_repository.load("approval")).status is ApprovalStatus.CONSUMED
@@ -231,9 +232,9 @@ async def test_failed_request_write_and_request_survives_restart(tmp_path, monke
     with monkeypatch.context() as patch:
         patch.setattr(file_module, "write_json_atomic", failed)
         with pytest.raises(OSError):
-            await repository.save_cancellation("session", _record(), expected_revision=0)
-    assert await repository.load_cancellation("session", "run") is None
-    await repository.save_cancellation("session", _record(), expected_revision=0)
+            await repository.save_cancellation(runtime_scope("session"), _record(), expected_revision=0)
+    assert await repository.load_cancellation(runtime_scope('session'), "run") is None
+    await repository.save_cancellation(runtime_scope("session"), _record(), expected_revision=0)
     assert await RunRepositoryAdapter(tmp_path).list_pending_cancellations() == (_record(),)
 
 
@@ -243,10 +244,10 @@ async def test_cancel_event_batch_failure_preserves_original_file(tmp_path, monk
     repository = RunRepositoryAdapter(tmp_path)
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
-    previous = RunEvent("run", 1, RunEventType.RUN_STARTED, NOW)
-    await repository.append_event("session", previous)
-    path = tmp_path / "session" / "agent_runs" / "run" / "events.jsonl"
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
+    previous = RunEvent("run", runtime_scope("session"), 1, RunEventType.RUN_STARTED, NOW)
+    await repository.append_event(runtime_scope("session"), previous)
+    path = tmp_path / "runs" / "run" / "events.jsonl"
     original_bytes = json.dumps(previous.to_dict(), ensure_ascii=False).encode("utf-8") + line_ending
     path.write_bytes(original_bytes)
     intent = _intent(run, record)
@@ -277,15 +278,15 @@ async def test_cancel_event_batch_failure_preserves_original_file(tmp_path, monk
             await repository.commit_cancellation(intent)
         assert isinstance(captured.value.__cause__, OSError)
     assert path.read_bytes() == original_bytes
-    assert await repository.load_events("session", "run") == (previous,)
+    assert await repository.load_events(runtime_scope("session"), "run") == (previous,)
     assert path.with_name("cancel_commit.json").exists()
     assert not tuple(path.parent.glob(".events.cancel.*.tmp"))
     recovered = RunRepositoryAdapter(tmp_path)
     await recovered.recover_pending_cancellation_commits()
     after_recovery = path.read_bytes()
     assert after_recovery.startswith(original_bytes)
-    assert await recovered.load_events("session", "run") == (previous,) + intent.events
-    assert await recovered.load_run("session", "run") == intent.run
+    assert await recovered.load_events(runtime_scope("session"), "run") == (previous,) + intent.events
+    assert await recovered.load_run(runtime_scope("session"), "run") == intent.run
     await recovered.commit_cancellation(intent)
     await recovered.recover_pending_cancellation_commits()
     assert path.read_bytes() == after_recovery
@@ -296,12 +297,12 @@ async def test_memory_checkpoint_dependency_is_explicit() -> None:
     run = replace(_run(), latest_checkpoint_id="checkpoint")
     record = _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     intent = _intent(run, record)
     with pytest.raises(ValueError, match="未注入检查点"):
         await repository.commit_cancellation(intent)
     assert not repository._cancellation_intents
-    assert await repository.load_events("session", "run") == ()
+    assert await repository.load_events(runtime_scope("session"), "run") == ()
     deleted = []
     async def delete(*key):
         deleted.append(key)
@@ -319,24 +320,24 @@ async def test_memory_recovery_retains_fixed_intent_after_checkpoint_failure() -
     repository = InMemoryRunRepository(checkpoint_repository=SimpleNamespace(delete=delete))
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     intent = _intent(run, record)
     with pytest.raises(OSError):
         await repository.commit_cancellation(intent)
     assert repository._cancellation_intents
-    assert await repository.load_run("session", "run") == run
+    assert await repository.load_run(runtime_scope("session"), "run") == run
     await repository.recover_pending_cancellation_commits()
     await repository.recover_pending_cancellation_commits()
     assert not repository._cancellation_intents
-    assert await repository.load_run("session", "run") == intent.run
-    assert await repository.load_events("session", "run") == intent.events
+    assert await repository.load_run(runtime_scope("session"), "run") == intent.run
+    assert await repository.load_events(runtime_scope("session"), "run") == intent.events
 
 
 async def test_recovery_rejects_modified_existing_event(tmp_path, monkeypatch) -> None:
     repository = RunRepositoryAdapter(tmp_path)
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     intent = _intent(run, record)
     def failed(*args):
         raise OSError("提交终态前中断")
@@ -344,7 +345,7 @@ async def test_recovery_rejects_modified_existing_event(tmp_path, monkeypatch) -
     with pytest.raises(RunPersistenceError) as captured:
         await repository.commit_cancellation(intent)
     assert isinstance(captured.value.__cause__, OSError)
-    path = tmp_path / "session" / "agent_runs" / "run" / "events.jsonl"
+    path = tmp_path / "runs" / "run" / "events.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines()
     event = json.loads(lines[0])
     event["data"] = {"冲突": True}
@@ -352,17 +353,17 @@ async def test_recovery_rejects_modified_existing_event(tmp_path, monkeypatch) -
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="冲突"):
         await RunRepositoryAdapter(tmp_path).recover_pending_cancellation_commits()
-    assert (await repository.load_run("session", "run")).state == run.state
+    assert (await repository.load_run(runtime_scope("session"), "run")).state == run.state
 
 
 async def test_both_intents_are_rejected_by_success_and_cancel_recovery(tmp_path) -> None:
     repository = RunRepositoryAdapter(tmp_path)
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     intent = _intent(run, record)
     repository._prepare_cancellation_commit_sync(intent)
-    directory = tmp_path / "session" / "agent_runs" / "run"
+    directory = tmp_path / "runs" / "run"
     (directory / "success_commit.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="冲突"):
         await repository.recover_pending_cancellation_commits()

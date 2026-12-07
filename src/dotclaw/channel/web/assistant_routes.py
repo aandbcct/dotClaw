@@ -34,7 +34,7 @@ async def assistant_session_detail(host: ApplicationHost, session: Session) -> S
         for conversation in session.conversations:
             if not conversation.agent_run_ids:
                 continue
-            run = await host.run_repository.load_run(session.id, conversation.agent_run_ids[0])
+            run = await host.session_interaction.get_run(session.id, conversation.agent_run_ids[0])
             if run is None:
                 continue
             notification = links.get(run.input_message_id)

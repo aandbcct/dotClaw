@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +25,7 @@ from dotclaw.runtime.application.cancellation_service import CancellationService
 from dotclaw.runtime.application.dto import (
     ContextBundle,
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     RunRequest,
     RunResult,
     ToolInvocation,
@@ -154,7 +157,7 @@ class AssistantBatchToolPort(ToolPort):
     async def execute(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolResult:
         context = ChannelToolContext(
             agentrun_id=invocation.run_id,
-            session_id=execution.session_id,
+            session_id=execution.projection_session_id,
             agent_id=execution.policy.agent_id,
             tool_call_id=invocation.call.call_id,
             attempt=invocation.attempt,
@@ -221,11 +224,14 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     assistant_service.bind_run_repository(engine._run_repository)
     message = ConversationMessage("assistant-user-input", MessageRole.USER, "把两项事务改名", _INPUT_CREATED_AT)
     request = RunRequest(
-        "personal-assistant",
+        runtime_scope("personal-assistant"),
         "assistant-lease",
         "personal-assistant",
         message,
-        ConversationSnapshot("personal-assistant", (), 0),
+        InputSnapshot((), 0),
+        RunProfile((), "", 8, True),
+        "personal-assistant",
+        None,
     )
 
     result: RunResult = await engine.execute(request)
@@ -235,7 +241,7 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     assert [(run_id, message_id, created_at.isoformat()) for run_id, message_id, created_at in reader.references] == [
         (result.run_id, message.message_id, _INPUT_CREATED_AT),
     ] * 3
-    stored_input = await engine._run_repository.load_messages("personal-assistant", result.run_id)
+    stored_input = await engine._run_repository.load_messages(runtime_scope("personal-assistant"), result.run_id)
     assert stored_input[0].metadata["created_at"] == _INPUT_CREATED_AT
     saved_first, _ = await task_repository.get_detail(first.task.id)
     saved_second, _ = await task_repository.get_detail(second.task.id)

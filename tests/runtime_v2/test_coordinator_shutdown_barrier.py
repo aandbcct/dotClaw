@@ -11,25 +11,36 @@ from dotclaw.runtime.domain.state import RunOutcome
 from tests.runtime_v2.test_delegation_lifecycle import _stack, _node
 from tests.runtime_v2.test_delegation_port import ParentChildLLM, BlockingChildLLM
 from tests.runtime_v2.test_runtime_engine import BlockedLLM, ApprovalLLM, ApprovalTool
-from dotclaw.runtime.application.session_run_coordinator import SessionBusyError
+from dotclaw.runtime.application.run_coordinator import SessionBusyError
 from tests.runtime_v2.test_delegation_lifecycle import _prepared_child
 
 
-async def _queue_on_held_session(coordinator, session_id, operation, monkeypatch):
-    """真实持有Session锁，事件证明被测调用已进入取锁路径，不依赖调度sleep。"""
-    original = coordinator._get_lock
-    lock = await original(session_id)
-    await lock.acquire()
+async def _queue_on_held_session(coordinator, scope, operation, monkeypatch):
+    """真实持有 scope 锁，事件证明被测调用已进入取锁路径。"""
+    key = scope.key
+    original_fifo = coordinator._get_lock
+    original_state = coordinator._get_scope_lock
+    fifo_lock = await original_fifo(key)
+    state_lock = await original_state(key)
+    await fifo_lock.acquire()
+    await state_lock.acquire()
     queued = asyncio.Event()
-    async def get_lock(identifier):
-        found = await original(identifier)
-        if identifier == session_id:
+    async def observe(getter, identifier):
+        found = await getter(identifier)
+        identifier_key = identifier.key if hasattr(identifier, "key") else identifier
+        if identifier_key == key:
             queued.set()
         return found
-    monkeypatch.setattr(coordinator, "_get_lock", get_lock)
+    async def get_fifo_lock(identifier):
+        return await observe(original_fifo, identifier)
+    async def get_state_lock(identifier):
+        return await observe(original_state, identifier)
+    monkeypatch.setattr(coordinator, "_get_lock", get_fifo_lock)
+    monkeypatch.setattr(coordinator, "_get_scope_lock", get_state_lock)
     task = asyncio.create_task(operation())
     await asyncio.wait_for(queued.wait(), 2)
-    return lock, task
+    await asyncio.sleep(0)
+    return (fifo_lock, state_lock), task
 
 
 @pytest.mark.parametrize("entry", ["prepare", "submit", "submit_prepared"])
@@ -47,12 +58,13 @@ async def test_shutdown_rejects_queued_new_run_without_materializing_it(tmp_path
             return await coordinator.prepare_run(request)
         if entry == "submit":
             return await coordinator.submit(request)
-        return await coordinator.submit_prepared(request.session_id, factory)
-    lock, task = await _queue_on_held_session(coordinator, request.session_id, operation, monkeypatch)
+        return await coordinator.submit_prepared(request.scope, factory)
+    locks, task = await _queue_on_held_session(coordinator, request.scope, operation, monkeypatch)
     try:
         await coordinator.shutdown(0.01)
     finally:
-        lock.release()
+        for lock in locks:
+            lock.release()
     with pytest.raises(RuntimeError, match="停止"):
         await task
     assert await repository.find_run(request.run_id) is None
@@ -86,11 +98,12 @@ async def test_shutdown_rejects_queued_business_recovery(tmp_path, monkeypatch, 
     monkeypatch.setattr(engine, method, guarded_engine_entry)
     async def operation():
         return await getattr(coordinator, method)(*arguments)
-    lock, task = await _queue_on_held_session(coordinator, request.session_id, operation, monkeypatch)
+    locks, task = await _queue_on_held_session(coordinator, request.scope, operation, monkeypatch)
     try:
         await coordinator.shutdown(0.01)
     finally:
-        lock.release()
+        for lock in locks:
+            lock.release()
     with pytest.raises(RuntimeError, match="停止"):
         await task
     await asyncio.gather(*tuple(coordinator._cancellation_jobs.values()))
@@ -107,11 +120,12 @@ async def test_shutdown_rejects_scheduled_driver_that_was_waiting_for_session(tm
     await coordinator.prepare_run(request)
     async def operation():
         return await coordinator.start_prepared(request.run_id)
-    lock, task = await _queue_on_held_session(coordinator, request.session_id, operation, monkeypatch)
+    locks, task = await _queue_on_held_session(coordinator, request.scope, operation, monkeypatch)
     try:
         await coordinator.shutdown(0.01)
     finally:
-        lock.release()
+        for lock in locks:
+            lock.release()
     with pytest.raises(RuntimeError, match="停止"):
         await task
     await asyncio.gather(*tuple(coordinator._cancellation_jobs.values()))
@@ -157,7 +171,7 @@ async def test_abandon_parent_with_live_child_is_rejected_without_releasing_occu
     with pytest.raises(ValueError, match="先取消子树"):
         await (engine if entry == "engine" else coordinator).abandon_run(request.run_id)
     assert (await repository.find_run(request.run_id)).state.is_waiting_delegation()
-    assert (await engine.active_run(request.session_id)).run_id == request.run_id
+    assert (await engine.active_run(request.scope)).run_id == request.run_id
     assert not (await repository.find_run(parent.child_run_id)).state.is_ended()
     await coordinator.cancel(request.run_id, "放弃被拒绝后正常取消子树")
     assert (await asyncio.wait_for(coordinator.wait_terminal(request.run_id), 2)).state.outcome() is RunOutcome.CANCELLED
@@ -222,7 +236,7 @@ async def test_public_child_prepare_serializes_with_parent_abandon(tmp_path, mon
 async def test_internal_child_prepare_refuses_busy_session_without_waiting_under_parent_gate(tmp_path):
     engine, _, coordinator, adapter, _ = _stack(tmp_path)
     request, submission = await _prepared_child(engine, adapter)
-    lock = await coordinator._get_lock(submission.target_session_id)
+    lock = await coordinator._get_scope_lock(request.scope.key)
     await lock.acquire()
     try:
         async with engine._cancellation_service.gate("parent"):
@@ -230,6 +244,6 @@ async def test_internal_child_prepare_refuses_busy_session_without_waiting_under
             assert (await asyncio.wait_for(adapter.prepare(request), 1)).child_run_id == submission.child_run_id
             with pytest.raises(SessionBusyError, match="不能持父gate等待"):
                 await asyncio.wait_for(coordinator._prepare_child_run_locked(
-                    replace(_node("another", "parent", "parent"), session_id=submission.target_session_id)), 1)
+                    replace(_node("another", "parent", "parent"), scope=request.scope)), 1)
     finally:
         lock.release()

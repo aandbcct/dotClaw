@@ -5,11 +5,11 @@ from .domain.facts import AgentRun
 from .domain.control import AgentAction
 from .domain.state import AgentRunState
 from .application.engine import RuntimeEngine
-from .application.session_run_coordinator import SessionRunCoordinator
+from .application.run_coordinator import RunCoordinator
 
 __all__ = [
     "RuntimeEngine",
-    "SessionRunCoordinator",
+    "RunCoordinator",
     "AgentAction",
     "RunRequest",
     "RunResult",

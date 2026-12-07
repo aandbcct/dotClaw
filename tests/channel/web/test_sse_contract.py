@@ -1,6 +1,9 @@
 """GUI v0.1 SSE 消息流契约测试。"""
 
 from __future__ import annotations
+
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dataclasses import replace
 from dotclaw.runtime.application.run_watch_service import RunObservation, RunWatchCursor, RunWatchService
 from dotclaw.runtime.application.ports import RUN_SESSION_MISMATCH_REASON
 from dotclaw.runtime.domain.facts import AgentRun, AgentPolicySnapshot
@@ -28,7 +31,7 @@ from dotclaw.runtime.application.dto import (
     RunAcceptedEvent,
 )
 from dotclaw.runtime.application.ports import LLMOutputPort
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.domain.cancellation import CancellationDisposition
 from dotclaw.runtime.domain.facts import MessageRole, RunError, RunErrorCode
 from dotclaw.runtime.domain.state import (
@@ -102,7 +105,7 @@ class _FakeSessionInteraction:
 
     async def snapshot_run(self, session_id, run_id):
         """消息流替身以预设结果构造不含未决意图的事实。"""
-        run = AgentRun(run_id, session_id, "default", self.result.state, "test", AgentPolicySnapshot("default", "v", "model", 10), "input")
+        run = AgentRun(run_id, runtime_scope(session_id), 'default', self.result.state, 'test', AgentPolicySnapshot('default', 'v', 'model', 10), 'input', projection_session_id=session_id)
         return RunObservation(run, (), (), None, RunWatchCursor(), False, "test-host")
 
     async def submit(
@@ -130,12 +133,12 @@ class _FakeSessionInteraction:
                 raise self.submit_error
             if output_port is not None:
                 if self.result.run_id and (self.result.error is None or self.result.error.code is not RunErrorCode.SESSION_BUSY):
-                    await output_port.on_run_accepted(RunAcceptedEvent(session_id, self.result.run_id))
+                    await output_port.on_run_accepted(RunAcceptedEvent(runtime_scope(session_id), self.result.run_id))
                 for event in self.output_events:
                     await output_port.emit(event)
             if self.block_before_finish:
                 await self.allow_finish.wait()
-            return self.result
+            return replace(self.result, scope=runtime_scope(session_id))
         finally:
             self.active_submissions -= 1
             self.completed.set()
@@ -211,6 +214,7 @@ def _completed_result(
     """构造成功终态结果。"""
     return RunResult(
         run_id=run_id,
+        scope=runtime_scope("session-1"),
         state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
         final_message=ConversationMessage(
             "answer-1",
@@ -244,13 +248,13 @@ async def test_sse_adapter_preserves_delta_order_and_ignores_empty_content() -> 
     """输出适配器只转发非空增量，并保持 Runtime 交付顺序。"""
     adapter = SSEOutputAdapter(queue_capacity=4)
     await adapter.emit(
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.REASONING_DELTA, "思考")
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.REASONING_DELTA, "思考")
     )
     await adapter.emit(
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.RESPONSE_DELTA, "")
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.RESPONSE_DELTA, "")
     )
     await adapter.emit(
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.RESPONSE_DELTA, "回答")
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.RESPONSE_DELTA, "回答")
     )
     await adapter.finish(
         SSEEvent(
@@ -308,13 +312,13 @@ async def test_disconnect_drops_pending_and_future_deltas_without_blocking() -> 
     """订阅断开后输出端口必须立即退化为丢弃，不能阻塞后台 Run。"""
     adapter = SSEOutputAdapter(queue_capacity=1)
     await adapter.emit(
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.RESPONSE_DELTA, "已排队")
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.RESPONSE_DELTA, "已排队")
     )
     adapter.disconnect()
 
     await asyncio.wait_for(
         adapter.emit(
-            LLMOutputEvent("session-1", "run-1", LLMOutputKind.RESPONSE_DELTA, "断连后")
+            LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.RESPONSE_DELTA, "断连后")
         ),
         timeout=0.1,
     )
@@ -373,8 +377,8 @@ async def test_message_endpoint_streams_deltas_then_one_completed_terminal() -> 
     """成功请求先确认，再输出增量，最后输出一个完成事件。"""
     host, interaction = _host(_completed_result(), "session-1")
     interaction.output_events = (
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.REASONING_DELTA, "想"),
-        LLMOutputEvent("session-1", "run-1", LLMOutputKind.RESPONSE_DELTA, "答"),
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.REASONING_DELTA, "想"),
+        LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.RESPONSE_DELTA, "答"),
     )
 
     async with _client(host) as client:
@@ -411,6 +415,7 @@ async def test_http_200_with_session_busy_is_a_failed_run() -> None:
     """SSE 已开始后的业务失败必须由终态事件表达，不能把 200 当成功。"""
     result = RunResult(
         run_id="run-active",
+        scope=runtime_scope("session-1"),
         state=AgentRunState(mode=Ended(RunOutcome.FAILED)),
         error=RunError(
             RunErrorCode.SESSION_BUSY,
@@ -451,6 +456,7 @@ async def test_http_200_with_session_busy_is_a_failed_run() -> None:
         (
             RunResult(
                 run_id="run-cancelled",
+                scope=runtime_scope("session-1"),
                 state=AgentRunState(mode=Ended(RunOutcome.CANCELLED)),
             ),
             "run.cancelled",
@@ -459,6 +465,7 @@ async def test_http_200_with_session_busy_is_a_failed_run() -> None:
         (
             RunResult(
                 run_id="run-approval",
+                scope=runtime_scope("session-1"),
                 state=AgentRunState(
                     mode=Suspended(
                         SuspendReason.APPROVAL,
@@ -474,6 +481,7 @@ async def test_http_200_with_session_busy_is_a_failed_run() -> None:
         (
             RunResult(
                 run_id="run-delegation",
+                scope=runtime_scope("session-1"),
                 state=AgentRunState(
                     mode=Suspended(
                         SuspendReason.DELEGATION,
@@ -487,13 +495,13 @@ async def test_http_200_with_session_busy_is_a_failed_run() -> None:
             "waiting_delegation",
         ),
         (
-            RunResult("run-cancelling", AgentRunState(mode=Running(RunStage.EXECUTING_TOOLS)),
+            RunResult("run-cancelling", runtime_scope("session-1"), AgentRunState(mode=Running(RunStage.EXECUTING_TOOLS)),
                 error=RunError(RunErrorCode.CANCELLED, "驱动仍在收尾取消"), control_status="cancelling"),
             "run.suspended",
             "cancelling",
         ),
         (
-            RunResult("run-recoverable", AgentRunState(mode=Running(RunStage.EXECUTING_TOOLS)),
+            RunResult("run-recoverable", runtime_scope("session-1"), AgentRunState(mode=Running(RunStage.EXECUTING_TOOLS)),
                 error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "工具结果待确认"), control_status="recoverable"),
             "run.suspended",
             "recoverable",
@@ -614,7 +622,7 @@ async def test_empty_response_crosses_proxy_engine_and_sse_without_success(tmp_p
 @pytest.mark.asyncio
 async def test_web_exception_logs_locations_and_chain_without_body(caplog) -> None:
     """异常日志有调用位置和类型，但不输出原始第三方错误文本。"""
-    result = RunResult("r", AgentRunState(mode=Ended(RunOutcome.FAILED)))
+    result = RunResult("r", runtime_scope("s"), AgentRunState(mode=Ended(RunOutcome.FAILED)))
     host, interaction = _host(result, "s")
     interaction.submit_error = RuntimeError("Authorization=SECRET_KEY raw_response=PRIVATE")
     logger = logging.getLogger("dotclaw.channel.web")
@@ -634,14 +642,14 @@ async def test_web_exception_logs_locations_and_chain_without_body(caplog) -> No
 @pytest.mark.asyncio
 async def test_acceptance_is_idempotent_and_not_a_terminal_event() -> None:
     adapter = SSEOutputAdapter()
-    await adapter.on_run_accepted(RunAcceptedEvent("s", "r"))
-    await adapter.on_run_accepted(RunAcceptedEvent("s", "r"))
+    await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "r"))
+    await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "r"))
     with pytest.raises(RuntimeError, match="不同运行"):
-        await adapter.on_run_accepted(RunAcceptedEvent("other", "other-run"))
+        await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("other"), "other-run"))
     with pytest.raises(ValueError, match="不能为空"):
-        await adapter.on_run_accepted(RunAcceptedEvent("", "r"))
+        await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), ""))
     await adapter.finish(SSEEvent("run.failed", {"run_id": "r"}))
-    await adapter.on_run_accepted(RunAcceptedEvent("s", "late-run"))
+    await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "late-run"))
     events = _parse_sse("".join([part async for part in adapter.stream()]))
     assert [event.event for event in events] == ["run.accepted", "run.failed"]
     assert events[0].data == {"session_id": "s", "run_id": "r"}
@@ -653,7 +661,7 @@ class _EngineInteraction(_FakeSessionInteraction):
     def __init__(self, engine, root, *, run_change_notifier) -> None:
         super().__init__(_completed_result())
         self.engine = engine
-        self.coordinator = SessionRunCoordinator(engine, run_change_notifier=run_change_notifier)
+        self.coordinator = RunCoordinator(engine, run_change_notifier=run_change_notifier)
         self.repository = RunRepositoryAdapter(root)
         self.watcher = RunWatchService(self.repository, engine._cancellation_service, run_change_notifier, "test-host")
         self.executing = False
@@ -679,20 +687,20 @@ class _EngineInteraction(_FakeSessionInteraction):
 
     async def get_run(self, session_id, run_id=None):
         try:
-            return await self.repository.load_run_snapshot(session_id, run_id) if run_id else await self.engine.active_run(session_id)
+            return await self.repository.load_run_snapshot(runtime_scope(session_id), run_id) if run_id else await self.engine.active_run(runtime_scope(session_id))
         except PermissionError as error:
             if error.args == (RUN_SESSION_MISMATCH_REASON,):
                 return None
             raise
 
     async def snapshot_run(self, session_id, run_id):
-        return await self.watcher.snapshot(session_id, run_id)
+        return await self.watcher.snapshot(runtime_scope(session_id), run_id)
 
     def watch_run(self, session_id, run_id, cursor=None):
         return self.watcher.watch(session_id, run_id, cursor)
 
     async def cancel_session(self, session_id, reason, *, expected_run_id):
-        await self.repository.load_run_snapshot(session_id, expected_run_id)
+        await self.repository.load_run_snapshot(runtime_scope(session_id), expected_run_id)
         return await self.coordinator.cancel(expected_run_id, reason)
 
 
@@ -745,7 +753,7 @@ async def test_real_http_accepts_before_model_tokens_and_survives_disconnect(tmp
                 assert accepted.event == "run.accepted"
                 run_id = accepted.data["run_id"]
                 assert not model.release.is_set() and not interaction.completed.is_set()
-                assert await interaction.repository.load_run("session-live", run_id) is not None
+                assert await interaction.repository.load_run(runtime_scope("session-live"), run_id) is not None
                 activity = await client.get(f"/api/v1/sessions/session-live/activity?run_id={run_id}")
                 assert activity.json()["run_id"] == run_id and activity.json()["status"] == "running"
                 if not disconnect:
@@ -764,7 +772,7 @@ async def test_real_http_accepts_before_model_tokens_and_survives_disconnect(tmp
                     model.release.set()
                 await asyncio.wait_for(interaction.completed.wait(), 3)
                 await asyncio.gather(*tuple(interaction.coordinator._cancellation_jobs.values()))
-                persisted = await interaction.repository.load_run("session-live", run_id)
+                persisted = await interaction.repository.load_run(runtime_scope("session-live"), run_id)
                 assert persisted.state.outcome() is (RunOutcome.CANCELLED if stop else RunOutcome.COMPLETED)
                 assert model.cancel_observed.is_set() is stop
                 assert model.cleanup_completed.is_set()

@@ -26,7 +26,7 @@ from typing import Any
 from ..runtime.application.approval_service import ApprovalService
 from ..runtime.application.cancellation_service import CancellationService
 from ..runtime.application.context_budget import TokenCountRequest, TokenCountResult
-from ..runtime.application.dto import ConversationSnapshot, DelegationRequest, RunRequest, RunResult, ToolRecoveryContract, ToolResult
+from ..runtime.application.dto import InputSnapshot, DelegationRequest, RunRequest, RunResult, ToolRecoveryContract, ToolResult
 from ..runtime.application.engine import RuntimeEngine
 from ..runtime.application.tool_recovery import ToolRecoveryService
 from ..runtime.application.history_compaction import HistoryCompactionRequest, HistoryCompactionResult
@@ -47,6 +47,7 @@ from ..runtime.application.ports import (
 from ..runtime.domain.events import RunEvent
 from ..runtime.domain.facts import AgentRun, RunCheckpoint, RunMessage, RunMessageKind
 from ..runtime.domain.state import AgentRunState, Created, Ended
+from ..runtime.domain.scope import RunScope, RunScopeKind, RunProfile
 from .fixtures import (
     FixtureApprovalRepository,
     FixtureConfigurationError,
@@ -78,7 +79,7 @@ class InMemoryCheckpointRepository:
 
     async def save(self, checkpoint: RunCheckpoint) -> None:
         """原子保存最新检查点。"""
-        self._checkpoints[(checkpoint.session_id, checkpoint.run_id)] = checkpoint
+        self._checkpoints[(checkpoint.scope, checkpoint.run_id)] = checkpoint
 
     async def load(self, session_id: str, run_id: str) -> RunCheckpoint | None:
         """加载指定运行的最新检查点。"""
@@ -99,11 +100,11 @@ class InMemoryCheckpointRepository:
         if target is not None:
             _validate_checkpoint_payload(target)
         reference = target if target is not None else base
-        if base is not None and target is not None and (base.session_id, base.run_id) != (target.session_id, target.run_id):
+        if base is not None and target is not None and (base.scope, base.run_id) != (target.scope, target.run_id):
             raise ValueError("工具检查点投影的 base/target 身份必须一致")
-        key = (reference.session_id, reference.run_id)
+        key = (reference.scope, reference.run_id)
         current = self._checkpoints.get(key)
-        if current is not None and (current.session_id, current.run_id) != key:
+        if current is not None and (current.scope, current.run_id) != key:
             raise ValueError("工具检查点存储容器身份不一致")
         if current == target:
             return
@@ -656,15 +657,15 @@ class EvalEnvironment:
                 result = await self.engine.resume_delegation(child_run_id, output_port)
                 continue
             break
-        run: AgentRun | None = await self.run_repository.load_run(request.session_id, result.run_id)
+        run: AgentRun | None = await self.run_repository.load_run(request.scope, result.run_id)
         messages: tuple[RunMessage, ...] = await self.run_repository.load_messages(
-            request.session_id, result.run_id
+            request.scope, result.run_id
         )
         events: tuple[RunEvent, ...] = await self.run_repository.load_events(
-            request.session_id, result.run_id
+            request.scope, result.run_id
         )
         context_versions: tuple[ContextVersion, ...] = await self.run_repository.load_context_versions(
-            request.session_id, result.run_id
+            request.scope, result.run_id
         )
         return EvalRunOutcome(
             run_id=result.run_id,
@@ -699,9 +700,10 @@ class EvalEnvironment:
         if parent is None:
             raise FixtureConfigurationError("委派父 Run 不存在")
         ended = fixture.outcome is not None
+        child_scope = RunScope(parent.scope.kind, parent.scope.owner_id, f"delegation:{submission.child_run_id}")
         child = AgentRun(
             run_id=submission.child_run_id,
-            session_id=fixture.target_session_id or submission.target_session_id,
+            scope=child_scope,
             agent_id=fixture.target_agent_id,
             state=AgentRunState(mode=Ended(fixture.outcome)) if ended else AgentRunState(mode=Created()),
             started_at="eval-fixture",
@@ -711,6 +713,9 @@ class EvalEnvironment:
             parent_run_id=parent.run_id,
             root_run_id=parent.root_run_id or parent.run_id,
             delegation_task_id=submission.task_id,
+            projection_session_id=None,
+            profile=parent.profile,
+            execution_binding=parent.execution_binding,
         )
         await self.run_repository.create_run(child)
         input_message = RunMessage(
@@ -720,19 +725,27 @@ class EvalEnvironment:
             request.input_message.role,
             request.input_message.content,
         )
-        await self.run_repository.save_messages(child.session_id, child.run_id, (input_message,))
+        await self.run_repository.save_messages(child.scope, child.run_id, (input_message,))
 
     def _build_request(self) -> RunRequest:
         """由 Case 的会话与输入消息构造执行请求。"""
-        conversation: ConversationSnapshot = ConversationSnapshot(
-            session_id=self.case.conversation_fixture.session_id,
-            messages=tuple(self.case.conversation_fixture.messages),
-            version=self.case.conversation_fixture.version,
+        scope = RunScope(RunScopeKind.SESSION, self.case.conversation_fixture.session_id,
+                         self.case.conversation_fixture.session_id)
+        profile = RunProfile(
+            ("identity", "tools", "skills", "available_agents", "user_info", "history_compressions",
+             "conversation", "memory", "knowledge", "run_messages", "assistant_context"),
+            str(self.case.policy_fixture.policy_data.get("system_prompt", "")),
+            self.case.policy_fixture.max_iterations,
+            bool(self.case.policy_fixture.policy_data.get("allow_model_fallback", True)),
         )
         return RunRequest(
-            session_id=self.case.conversation_fixture.session_id,
+            scope=scope,
             lease_id=f"eval-{self.case.case_id}",
             agent_id=self.case.agent_id,
             user_message=self.case.input,
-            conversation=conversation,
+            input_snapshot=InputSnapshot(tuple(self.case.conversation_fixture.messages), self.case.conversation_fixture.version),
+            profile=profile,
+            projection_session_id=self.case.conversation_fixture.session_id,
+            execution_binding=None,
+            model_id=self.case.policy_fixture.model_id,
         )

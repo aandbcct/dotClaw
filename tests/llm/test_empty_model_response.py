@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """空模型输出必须确定失败，不重发、不降级或成功投影。"""
 
 from collections.abc import AsyncIterator
@@ -100,8 +102,8 @@ async def test_empty_engine_result_is_failed_without_success_projection(tmp_path
     assert result.error.retryable is False
     repository = RunRepositoryAdapter(tmp_path)
     assert await repository.load_conversation("session-empty") == ()
-    assert (await repository.load_run("session-empty", result.run_id)).error == result.error
-    events = await repository.load_events("session-empty", result.run_id)
+    assert (await repository.load_run(runtime_scope("session-empty"), result.run_id)).error == result.error
+    events = await repository.load_events(runtime_scope("session-empty"), result.run_id)
     assert RunEventType.RUN_FAILED in [event.event_type for event in events]
     assert RunEventType.RUN_COMPLETED not in [event.event_type for event in events]
 

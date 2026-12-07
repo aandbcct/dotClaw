@@ -1,4 +1,4 @@
-"""以持久父子运行关系准备、启动和投影同进程委派。"""
+"""以父子运行关系准备和投影同进程委派。"""
 
 from __future__ import annotations
 
@@ -6,20 +6,20 @@ import json
 import uuid
 from typing import Protocol
 
-from ..runtime.application.dto import ConversationMessage, ConversationSnapshot, DelegationRequest, DelegationResult, DelegationSubmission, RunRequest, RunResult
+from ..runtime.application.dto import ConversationMessage, DelegationRequest, DelegationResult, DelegationSubmission, InputSnapshot, RunRequest, RunResult
 from ..runtime.application.ports import DelegationPort, RunRepository
 from ..runtime.domain.cancellation import CancellationOrigin, CancellationReceipt
 from ..runtime.domain.facts import AgentRun, MessageRole
+from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope
+from ..runtime.domain.context import ContextOwner
 from ..runtime.domain.state import Created, Running, Suspended
-from ..session.session import SessionManager
+from ..context.defaults import default_context_plan_configuration
 from .dispatcher import AgentDispatcher
 from .registry import AgentRegistry
 from .task import TaskSpecification
 
 
 class DelegationSubmissionPort(Protocol):
-    """子运行协调协议，不向适配器泄漏能力任务句柄。"""
-
     async def _prepare_child_run_locked(self, request: RunRequest) -> str: ...
     def schedule_prepared(self, run_id: str) -> None: ...
     def schedule_resume(self, run_id: str) -> None: ...
@@ -28,12 +28,11 @@ class DelegationSubmissionPort(Protocol):
 
 
 class RuntimeDelegationAdapter(DelegationPort):
-    """只持有仓储和业务投影依赖，不保存子驱动或第二份结果缓存。"""
+    """通过通用 Runtime 创建无会话投影的委派子运行。"""
 
-    def __init__(self, session_manager: SessionManager, agent_registry: AgentRegistry,
-                 dispatcher: AgentDispatcher, preferred_model: str, *, run_repository: RunRepository) -> None:
+    def __init__(self, agent_registry: AgentRegistry, dispatcher: AgentDispatcher,
+                 preferred_model: str, *, run_repository: RunRepository) -> None:
         self._coordinator: DelegationSubmissionPort | None = None
-        self._session_manager = session_manager
         self._agent_registry = agent_registry
         self._dispatcher = dispatcher
         self._preferred_model = preferred_model
@@ -49,64 +48,116 @@ class RuntimeDelegationAdapter(DelegationPort):
         if request.input_message.role is not MessageRole.USER:
             raise ValueError("委派输入必须为用户消息契约")
         parent = await self._run_repository.find_run(request.parent_run_id)
-        if parent is None or (parent.agent_id, parent.session_id) != (request.source_agent_id, request.source_session_id):
+        if parent is None or (parent.agent_id, parent.scope) != (request.source_agent_id, request.scope):
             raise ValueError("委派来源与持久父运行不一致")
         if request.root_run_id != (parent.root_run_id or parent.run_id):
             raise ValueError("委派根运行不一致")
+        if parent.profile is None:
+            raise ValueError("父运行缺少冻结 profile，不能安全委派")
         identity = self._agent_registry.get(request.target_agent_id)
         if identity is None:
             raise ValueError("委派目标 Agent 不存在")
-        key = json.dumps(["dotclaw-delegation-v1", request.parent_run_id, request.source_tool_call_id or request.input_message.message_id], ensure_ascii=False)
+        key = json.dumps(["dotclaw-delegation-v1", request.parent_run_id,
+                          request.source_tool_call_id or request.input_message.message_id], ensure_ascii=False)
         child_id = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+        child_scope = RunScope(parent.scope.kind, parent.scope.owner_id, f"delegation:{child_id}")
         existing = await self._run_repository.find_run(child_id)
         if existing is not None:
-            messages = await self._run_repository.load_messages(existing.session_id, child_id)
+            messages = await self._run_repository.load_messages(existing.scope, child_id)
             initial = next((message for message in messages if message.message_id == existing.input_message_id), None)
-            if (existing.parent_run_id, existing.root_run_id, existing.agent_id) != (parent.run_id, request.root_run_id, request.target_agent_id) or initial is None or (initial.role, initial.content) != (request.input_message.role, request.input_message.content) or not existing.delegation_task_id:
+            if (existing.scope, existing.parent_run_id, existing.root_run_id, existing.agent_id) != (child_scope, parent.run_id, request.root_run_id, request.target_agent_id) or initial is None or (initial.role, initial.content) != (request.input_message.role, request.input_message.content) or not existing.delegation_task_id:
                 raise ValueError("相同委派标识的目标、来源或输入契约冲突")
             await self._restore_projection(existing)
-            return DelegationSubmission(child_id, existing.delegation_task_id, existing.session_id)
-        session = await self._session_manager.create(title=f"委托-{identity.agent_name}", model=self._preferred_model, agent_id=identity.agent_id)
-        task = None
+            return DelegationSubmission(child_id, existing.delegation_task_id)
+
+        parent_projection = parent.projection_session_id
+        task = await self._dispatcher.start_v2_delegation(
+            parent.agent_id, parent.scope, parent_projection, parent.run_id,
+            identity.agent_id, child_scope, None,
+            TaskSpecification("Runtime delegation", request.input_message.content),
+        )
+        plan = default_context_plan_configuration()
+        target_slots = tuple(dict.fromkeys(
+            slot
+            for owner, owner_key in (
+                (ContextOwner.AGENT, identity.agent_id),
+                (ContextOwner.GLOBAL, "global"),
+                (ContextOwner.SCOPE, child_scope.key),
+                (ContextOwner.RUN, "pending-run"),
+            )
+            for slot in (
+                identity.context_slot_ids if owner is ContextOwner.AGENT and identity.context_slot_ids is not None
+                else plan.enabled_slot_ids(owner, owner_key)
+            )
+        ))
+        restricted = parent.execution_binding is not None or parent.scope.kind.value == "background"
+        if restricted:
+            permitted_slots = {"identity", "tools", "conversation", "run_messages", "available_agents"}
+            target_slots = tuple(slot for slot in target_slots
+                                 if slot in permitted_slots and slot in parent.profile.context_slots)
+        profile = RunProfile(
+            target_slots,
+            identity.resolve_system_prompt(),
+            identity.max_loop_steps,
+            parent.profile.allow_model_fallback,
+        )
+        binding: ExecutionBinding | None = parent.execution_binding
+        child_request = RunRequest(
+            scope=child_scope,
+            lease_id=f"delegation-{child_id}",
+            agent_id=identity.agent_id,
+            user_message=ConversationMessage(f"delegation-input-{child_id}", request.input_message.role,
+                                             request.input_message.content, request.input_message.created_at),
+            input_snapshot=InputSnapshot((), 0),
+            profile=profile,
+            projection_session_id=None,
+            execution_binding=binding,
+            parent_run_id=parent.run_id,
+            root_run_id=request.root_run_id,
+            run_id=child_id,
+            model_id=self._preferred_model,
+            delegation_task_id=task.task_id,
+        )
         try:
-            task = await self._dispatcher.start_v2_delegation(parent.agent_id, parent.session_id, parent.run_id,
-                identity.agent_id, session.id, TaskSpecification("Runtime v2 delegation", request.input_message.content))
-            child_request = RunRequest(session.id, f"delegation-{child_id}", identity.agent_id,
-                ConversationMessage(f"delegation-input-{child_id}", request.input_message.role, request.input_message.content, request.input_message.created_at),
-                ConversationSnapshot(session.id, (), 0), parent.run_id, request.root_run_id, child_id, self._preferred_model, task.task_id)
             await self._require_coordinator()._prepare_child_run_locked(child_request)
-            return DelegationSubmission(child_id, task.task_id, session.id)
-        except BaseException:
+        except Exception as error:
             child = await self._run_repository.find_run(child_id)
             if child is None:
-                if task is not None:
-                    await self._dispatcher.fail_v2_preparation(task.task_id, child_id, "准备失败：子运行未创建或启动")
-                await self._session_manager.delete(session.id)
-            else:
-                messages = await self._run_repository.load_messages(child.session_id, child_id)
-                initial = next((message for message in messages if message.message_id == child.input_message_id), None)
-                if (child.parent_run_id, child.root_run_id, child.agent_id) != (parent.run_id, request.root_run_id, request.target_agent_id) or initial is None or (initial.role, initial.content) != (request.input_message.role, request.input_message.content) or not child.delegation_task_id:
-                    raise ValueError("准备失败后发现的稳定子运行与本调用契约冲突")
-                try:
-                    await self._require_coordinator()._engine._prepare_run(child_request)
-                except ValueError:
-                    if not isinstance(child.state.mode, Created) or child.state.is_ended():
-                        raise
-                    await self._require_coordinator().cancel(child_id, "委派子运行准备不完整")
-                    await self._require_coordinator().wait_terminal(child_id)
-                    child = await self._run_repository.find_run(child_id)
-                    if child is None:
-                        raise ValueError("取消不完整委派子运行后记录不存在")
-                await self._restore_projection(child)
-                return DelegationSubmission(child_id, child.delegation_task_id, child.session_id)
-            raise
+                await self._dispatcher.fail_v2_preparation(task.task_id, child_id, str(error))
+                raise
+            await self._verify_child_fact(child, parent, request, child_id, child_scope, task.task_id, request.root_run_id)
+            try:
+                await self._require_coordinator()._prepare_child_run_locked(child_request)
+            except ValueError:
+                child = await self._run_repository.find_run(child_id)
+                if child is None:
+                    raise
+                await self._verify_child_fact(child, parent, request, child_id, child_scope, task.task_id, request.root_run_id)
+                if not isinstance(child.state.mode, Created) or child.state.is_ended():
+                    raise
+                coordinator = self._require_coordinator()
+                await coordinator.cancel(child_id, "委派子运行准备不完整", origin=CancellationOrigin.PARENT)
+                await coordinator.wait_terminal(child_id)
+                child = await self._run_repository.find_run(child_id)
+                if child is None:
+                    raise ValueError("取消不完整委派子运行后记录不存在")
+            await self._restore_projection(child)
+        return DelegationSubmission(child_id, task.task_id)
+
+    async def _verify_child_fact(self, child, parent, request, child_id, child_scope, task_id, root_run_id) -> None:
+        messages = await self._run_repository.load_messages(child.scope, child.run_id)
+        initial = next((message for message in messages if message.message_id == child.input_message_id), None)
+        if ((child.run_id, child.scope, child.parent_run_id, child.root_run_id, child.agent_id,
+             child.delegation_task_id) != (child_id, child_scope, parent.run_id, root_run_id,
+                                            request.target_agent_id, task_id)
+                or initial is None
+                or (initial.role, initial.content) != (request.input_message.role, request.input_message.content)):
+            raise ValueError("持久子运行与稳定委派契约冲突")
 
     async def start(self, child_run_id: str) -> None:
-        """只有协调器创建和持有实际驱动任务。"""
         self._require_coordinator().schedule_prepared(child_run_id)
 
     async def resume(self, child_run_id: str) -> None:
-        """按持久子状态分流调度；挂起等待由原审批/委派入口唤醒。"""
         child = await self._run_repository.find_run(child_run_id)
         if child is None:
             raise ValueError("待恢复委派子运行不存在")
@@ -115,10 +166,10 @@ class RuntimeDelegationAdapter(DelegationPort):
         if child.state.is_ended():
             return
         parent = await self._run_repository.find_run(child.parent_run_id) if child.parent_run_id else None
-        if parent is not None and await self._run_repository.load_cancellation(parent.session_id, parent.run_id) is not None:
+        if parent is not None and await self._run_repository.load_cancellation(parent.scope, parent.run_id) is not None:
             await coordinator.cancel(child.run_id, "父运行已请求停止", origin=CancellationOrigin.PARENT)
             return
-        if await self._run_repository.load_cancellation(child.session_id, child.run_id) is not None:
+        if await self._run_repository.load_cancellation(child.scope, child.run_id) is not None:
             await coordinator.cancel(child.run_id, "恢复发现子运行已有取消请求", origin=CancellationOrigin.PARENT)
             return
         if isinstance(child.state.mode, Created):
@@ -129,14 +180,15 @@ class RuntimeDelegationAdapter(DelegationPort):
             return
 
     async def result(self, child_run_id: str) -> DelegationResult | None:
-        """依据持久事实投影，不 await 或取消子驱动。"""
         run = await self._run_repository.find_run(child_run_id)
         if run is None:
             return None
         await self._restore_projection(run)
-        if await self._run_repository.has_pending_cancellation_commit(run.session_id, run.run_id) or await self._run_repository.has_pending_success_commit(run.session_id, run.run_id) or not run.state.is_ended():
+        if (await self._run_repository.has_pending_cancellation_commit(run.scope, run.run_id)
+                or await self._run_repository.has_pending_success_commit(run.scope, run.run_id)
+                or not run.state.is_ended()):
             return None
-        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
         final = next((message for message in messages if message.message_id == run.final_message_id), None)
         output = final.content if final else ""
         if run.delegation_task_id:
@@ -152,8 +204,8 @@ class RuntimeDelegationAdapter(DelegationPort):
         return result
 
     async def cancel(self, child_run_id: str, reason: str, parent_request_id: str | None) -> CancellationReceipt:
-        """只请求子运行停止，业务 Task 在其真实终态后结算。"""
-        return await self._require_coordinator().cancel(child_run_id, reason, origin=CancellationOrigin.PARENT, parent_request_id=parent_request_id)
+        return await self._require_coordinator().cancel(child_run_id, reason, origin=CancellationOrigin.PARENT,
+                                                        parent_request_id=parent_request_id)
 
     async def _restore_projection(self, run: AgentRun) -> None:
         if not run.delegation_task_id:
@@ -161,12 +213,14 @@ class RuntimeDelegationAdapter(DelegationPort):
         parent = await self._run_repository.find_run(run.parent_run_id) if run.parent_run_id else None
         if parent is None:
             raise ValueError("委派子运行缺少持久父运行")
-        messages = await self._run_repository.load_messages(run.session_id, run.run_id)
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
         initial = next((message for message in messages if message.message_id == run.input_message_id and message.role is MessageRole.USER), None)
         if initial is None:
             raise ValueError("委派子运行缺少持久输入")
-        await self._dispatcher.restore_v2_delegation(run.delegation_task_id, parent.agent_id, parent.session_id,
-            run.agent_id, run.session_id, initial.content)
+        await self._dispatcher.restore_v2_delegation(
+            run.delegation_task_id, parent.agent_id, parent.scope, parent.projection_session_id,
+            run.agent_id, run.scope, run.projection_session_id, initial.content,
+        )
 
     def _require_coordinator(self) -> DelegationSubmissionPort:
         if self._coordinator is None:

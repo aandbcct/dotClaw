@@ -230,9 +230,12 @@ export async function cancelSession(sessionId: string, runId: string): Promise<C
   );
 }
 
-export async function watchRunActivity(sessionId: string, runId: string,
+export async function watchRunActivity(sessionId: string | null, runId: string,
   onActivity: (activity: RunActivity) => void, signal: AbortSignal, cursor?: string): Promise<void> {
-  await streamRequest(`${API_ROOT}/sessions/${sessionId}/runs/${encodeURIComponent(runId)}/events`, {
+  const path = sessionId === null
+    ? `${API_ROOT}/runs/${encodeURIComponent(runId)}/events`
+    : `${API_ROOT}/sessions/${sessionId}/runs/${encodeURIComponent(runId)}/events`;
+  await streamRequest(path, {
     headers: cursor ? { "Last-Event-ID": cursor } : {},
   }, (event) => {
     if (event.event !== "run.snapshot") return;

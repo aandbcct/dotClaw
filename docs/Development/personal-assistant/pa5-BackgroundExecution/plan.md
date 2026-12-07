@@ -48,13 +48,13 @@
 
 **修改**：engine.py、request_factory.py、approval_service.py、cancellation_service.py、run_watch_service.py、agent_policy_resolver.py、session_conversation_projector.py；context/provider.py、defaults.py、contracts.py、slots.py、slot_manager.py、plan_configuration.py；bootstrap/runtime_factory.py、session_interaction.py、application_host.py；assistant/service.py、followup_runner.py、followup_coordinator.py；orchestration/runtime_delegation_adapter.py、dispatcher.py 及相关任务模型；会话 Web/CLI、trace/eval 与测试调用方。
 
-- [ ] 按 scope.key 互斥；同会话 FIFO 保持，跟进检查与助理聊天分离，取消不等待长时间的运行锁。
-- [ ] 引擎中的助理来源输入约束移至受信跟进适配器；通用输入 role 与来源追溯仍有精确类型，不接受随意伪造请求。
-- [ ] 跟进提示词、无工具策略、单轮限制、时限与结果解释归跟进业务；通用策略/上下文核心不 import 助理模块。
-- [ ] ContextOwner/缓存按 scope 定位；后台禁止隐式 memory/user_info/history 载入，聊天原有上下文不减少。
-- [ ] 新子运行不创建 Session；父子 scope、parent/root、稳定子 run_id、权限交集和结果回灌保持。原有子会话可回看，新子运行通过 spec §7 的通用 run events 入口从父步骤进入，不伪造 session URL。
-- [ ] 更新观察/取消/审批定位与会话删除；保留旧会话 HTTP 响应适配，不把后台或来源关联当作会话子文件删除。
-- [ ] 迁移完真实调用方后删除旧协调器与导出；历史格式兼容仅保留在 legacy_codec，不留下新代码调用旧入口。
+- [x] 按 scope.key 互斥；同会话 FIFO 保持，跟进检查与助理聊天分离，取消不等待长时间的运行锁。
+- [x] 引擎中的助理来源输入约束移至受信跟进适配器；通用输入 role 与来源追溯仍有精确类型，不接受随意伪造请求。
+- [x] 跟进提示词、无工具策略、单轮限制、时限与结果解释归跟进业务；通用策略/上下文核心不 import 助理模块。
+- [x] ContextOwner/缓存按 scope 定位；后台禁止隐式 memory/user_info/history 载入，聊天原有上下文不减少。
+- [x] 新子运行不创建 Session；父子 scope、parent/root、稳定子 run_id、权限交集和结果回灌保持。原有子会话可回看，新子运行通过 spec §7 的通用 run events 入口从父步骤进入，不伪造 session URL。
+- [x] 更新观察/取消/审批定位与会话删除；保留旧会话 HTTP 响应适配，不把后台或来源关联当作会话子文件删除。
+- [x] 迁移完真实调用方后删除旧协调器与导出；历史格式兼容仅保留在 legacy_codec，不留下新代码调用旧入口。
 
 **门槛**：T01—T06、T22—T23、T24 的旧入口兼容/子运行观察部分，以及 T20 的原工作台行为基线；后台权限部分留阶段 5、后台 Web 控制限制留阶段 6。原工作台聊天/审批/父子取消/恢复、助理对话/跟进均通过，必须有“固定助理会话不存在仍能提交跟进”的受控测试。
 

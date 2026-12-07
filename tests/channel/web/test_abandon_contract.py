@@ -11,16 +11,17 @@ import pytest
 
 from dotclaw.bootstrap.session_interaction import SessionInteractionService
 from dotclaw.runtime.adapters import CheckpointRepositoryAdapter
-from dotclaw.runtime.application.session_run_coordinator import RunNotRecoverableError, SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunNotRecoverableError, RunCoordinator
 from dotclaw.runtime.domain.state import AgentRunState, Suspended, SuspendReason, RunStage, RunOutcome
 from tests.channel.web.test_api_contract import _client, _host, _session
+from tests.runtime_v2.pa5_test_support import runtime_scope
 from tests.runtime_v2.test_e4_runtime_safety import _engine, _request, FlakyLLM, ScriptedCounter, ScriptedCompactor
 
 
 async def _fixture(tmp_path):
     notifier = RunChangeNotifier()
     engine, repository = _engine(tmp_path, ScriptedCounter(10), ScriptedCompactor(), FlakyLLM(), run_change_notifier=notifier)
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     active = await coordinator.submit(_request(1))
     host, _ = _host(_session("session-e4"), _session("other"))
     host.session_interaction = SessionInteractionService(host.session_manager, host.agent_registry, coordinator,
@@ -33,7 +34,7 @@ async def test_web_abandons_recoverable_keeps_record_and_accepts_next_request(tm
     original = engine.abandon_run
 
     async def locked_abandon(target):
-        assert await coordinator.is_session_executing("session-e4")
+        assert await coordinator.is_session_executing(runtime_scope("session-e4"))
         return await original(target)
 
     engine.abandon_run = locked_abandon
@@ -99,11 +100,11 @@ async def test_abandon_validation_and_execution_share_lock_against_resume(tmp_pa
     checking, release = asyncio.Event(), asyncio.Event()
     active_run = engine.active_run
 
-    async def blocked_check(session):
-        assert await coordinator.is_session_executing(session)
+    async def blocked_check(scope):
+        assert await coordinator.is_session_executing(scope)
         checking.set()
         await release.wait()
-        return await active_run(session)
+        return await active_run(scope)
 
     engine.active_run = blocked_check
     abandoned = asyncio.create_task(coordinator.abandon_run(run_id, only_recoverable=True))

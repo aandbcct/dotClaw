@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """Windows共享读取只做有界退避，不隐藏真正的磁盘或格式异常。"""
 
 import json
@@ -93,5 +95,5 @@ async def test_run_snapshot_does_not_multiply_read_retry_limit(tmp_path, monkeyp
     monkeypatch.setattr(storage.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(Path, "read_text", blocked)
     with pytest.raises(StoragePersistenceError) as captured:
-        await repository.load_run_snapshot("session", "run")
+        await repository.load_run_snapshot(runtime_scope("session"), "run")
     assert captured.value.__cause__ is error and len(calls) == 5

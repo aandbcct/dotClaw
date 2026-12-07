@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from ..domain.facts import ApprovalRecord, ApprovalStatus, utc_now_iso
+from ..domain.scope import RunScope
 from .ports import ApprovalRepository
 
 
@@ -15,12 +16,12 @@ class ApprovalService:
         """绑定审批持久化端口。"""
         self._repository: ApprovalRepository = repository
 
-    async def create(self, run_id: str, session_id: str, approval_id: str | None) -> ApprovalRecord:
+    async def create(self, run_id: str, scope: RunScope, approval_id: str | None) -> ApprovalRecord:
         """创建待处理审批记录；工具未指定 ID 时生成新的标识。"""
         record: ApprovalRecord = ApprovalRecord(
             approval_id=approval_id or uuid.uuid4().hex,
             run_id=run_id,
-            session_id=session_id,
+            scope=scope,
             status=ApprovalStatus.PENDING,
             created_at=utc_now_iso(),
         )

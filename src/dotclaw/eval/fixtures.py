@@ -397,7 +397,6 @@ class FixtureDelegationPort:
         return DelegationSubmission(
             child_run_id=fixture.child_run_id,
             task_id=fixture.task_id or f"task-{fixture.child_run_id}",
-            target_session_id=fixture.target_session_id or f"session-{fixture.target_agent_id}",
         )
 
     def _match_strict(self, request: DelegationRequest) -> DelegationFixture:

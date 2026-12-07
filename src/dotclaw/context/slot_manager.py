@@ -76,7 +76,7 @@ class ContextSlotManager:
         """在 Owner 终态释放对应生命周期的 Slot 实例。"""
         scopes: dict[ContextOwner, ContextCacheScope] = {
             ContextOwner.AGENT: ContextCacheScope.AGENT,
-            ContextOwner.SESSION: ContextCacheScope.SESSION,
+            ContextOwner.SCOPE: ContextCacheScope.SCOPE,
             ContextOwner.RUN: ContextCacheScope.RUN,
             ContextOwner.GLOBAL: ContextCacheScope.NONE,
         }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import dataclasses
 
 import pytest
@@ -343,17 +345,17 @@ def test_field_name_redaction_in_tool_args() -> None:
                    tool_calls=(ToolCall("c1", "invoke", {"api_key": "sk-abc123", "q": "test"}),)),
     )
     events = (
-        RunEvent("r1", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
-        RunEvent("r1", 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
+        RunEvent("r1", runtime_scope("sess-1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
+        RunEvent("r1", runtime_scope("sess-1"), 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
                  data={"call_index": 1, "model_id": "m", "context_version": 1}),
-        RunEvent("r1", 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
+        RunEvent("r1", runtime_scope("sess-1"), 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
                  message_ids=("m-llm",)),
-        RunEvent("r1", 4, RunEventType.TOOL_STARTED, "2026-01-01T00:00:03Z",
+        RunEvent("r1", runtime_scope("sess-1"), 4, RunEventType.TOOL_STARTED, "2026-01-01T00:00:03Z",
                  data={"call_id": "c1", "tool_name": "invoke",
                        "source_response_message_id": "m-llm"}),
-        RunEvent("r1", 5, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:04Z",
+        RunEvent("r1", runtime_scope("sess-1"), 5, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:04Z",
                  data={"call_id": "c1", "status": "completed"}),
-        RunEvent("r1", 6, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:05Z"),
+        RunEvent("r1", runtime_scope("sess-1"), 6, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:05Z"),
     )
     t = assemble_trace(run, events, msgs, ())
     if t.is_partial:

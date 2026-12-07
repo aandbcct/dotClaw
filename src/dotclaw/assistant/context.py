@@ -29,8 +29,9 @@ class AssistantContextReader:
         self._scheduler_enabled = scheduler_enabled
         self._notification_service = notification_service
 
-    async def read(self, session_id: str, input_ref: AssistantInputRef) -> str:
+    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         """返回版本化 JSON；数量和页内顺序严格保持有界。"""
+        input_ref = AssistantInputRef(run_id=run_id, message_id=message_id, created_at=created_at)
         if session_id != ASSISTANT_SESSION_ID:
             raise ValueError("助理上下文只允许读取固定助理会话")
         requests, request_total = await self._repository.list_requests(

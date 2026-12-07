@@ -43,7 +43,8 @@ flowchart TD
 | 后台根运行 | background / job_id / execution_id | 无 |
 | 新委派子运行 | 与父相同 kind、owner_id / `delegation:<child_run_id>` | 无；通过父子运行链接观察 |
 
-子运行有独立 context_id，避免父挂起占用阻塞子运行；父子生命周期通过 parent_run_id/root_run_id 管理。工作台既有历史子会话仍可回看，新委派不再伪造会话。后台同一 job 的串行由业务执行唯一约束保证，不通过所有后台任务共用一把锁实现。
+子运行有独立 context_id，避免父挂起占用阻塞子运行；父子生命周期通过 parent_run_id/root_run_id 管理。
+委派内存消息契约同步迁移：`TaskEndpointBinding`（委派端点绑定）使用 endpoint、identity_id、scope 及可空 projection_session_id；scope 是授权和活动端点定位依据，projection_session_id 只保留真实聊天展示关联，新子端点为 null。`TaskMessage`（委派通信事实）保存 sender_scope、sender_run_id，可空 sender_session_id 仅从端点真实投影字段取得。Dispatcher 的启动/恢复接收父子 scope 与可选真实投影；Broker 的发送、等待、活动查询、清理校验使用 identity_id + 完整 scope，不把 scope.key 放入 session_id。真实会话页面查询由会话适配器解析其 scope，来源链接取可选投影，子详情用 run_id。恢复历史委派时从已解码父子 Run 的 scope 与 projection_session_id 重建内存端点，不从客户端传入会话字符串推断权限，不新增一套持久委派迁移格式。工作台既有历史子会话仍可回看，新委派不再伪造会话。后台同一 job 的串行由业务执行唯一约束保证，不通过所有后台任务共用一把锁实现。
 
 ### 2.2 请求、结果与执行策略
 
@@ -387,3 +388,11 @@ v6→v7 同一事务创建表、通知约束迁移和索引校验；版本 0..5 
 必须覆盖：两入口、三归属、三时间模式、两进展模式、可空事务、原会话删除、关闭网页、失败/过期/停止、子运行权限、文件冲突与产物、跨存储故障注入、旧运行迁移和已有工作台恢复。具体用例编号与阶段门槛在 plan。
 
 本期不承诺跨进程安全、任意工具副作用 exactly-once、崩溃自动续跑、模型结论正确性、任意文档格式或自动事件依赖。单实例业务去重与运行提交恢复必须验证，不可用这些限制规避已确认功能。没有待开发者自行选择的关键模型；若实际代码与本文契约冲突，提交具体证据并原地修订文档后实施。
+
+### 运行结果的不存在边界
+
+RunResult（运行结果）始终表示一个具备确定 scope 的运行，不允许为了返回错误制造空 run_id 或虚构 scope。resolve_approval 找不到审批记录时抛 LookupError（查找失败），Web 在开始 SSE 前预查并返回 404 not_found；协调层仍保留该检查，其他调用方显式处理查找失败。审批存在但关联运行缺失属于存储不一致，抛现有 RunPersistenceError（运行存储错误），不得降为404。对其他运行入口同样区分不存在与已有运行失败，不将 scope 改成可空。
+
+会话删除的仓储接口固定为 RunRepository.delete_projected_run(session_id, run_id)：不存在幂等返回；核对真实projection_session_id及完整终态（无成功/取消提交意图）后删除该运行目录，内存实现同步删除事实。应用层持该会话scope编辑锁，按projection_session_id枚举全部运行并先检查全部可删除，再删除对应审批、逐个运行、最后会话目录与缓存；中途失败允许重试，不因会话目录不存在跳过统一运行根清理，不级联无投影子运行或来源关联后台任务。
+
+运行观察响应保留child_run_id表示当前等待目标，新增child_run_ids按持久delegation_submitted事件去重列出全部已提交子运行；前端父步骤内可展开各子运行，调用通用run events并在折叠/卸载时中止观察，终态父运行也可回看已完成子运行。

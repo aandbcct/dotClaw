@@ -7,6 +7,7 @@ from ..application.ports import RUN_SCOPE_MISMATCH_REASON
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 from hashlib import sha256
 from dataclasses import dataclass, replace
@@ -83,6 +84,20 @@ class SuccessCommitIntent:
 
 class RunRepositoryAdapter:
     """将运行摘要、消息、事件和 Conversation 投影写入本地目录的仓储适配器。"""
+
+    async def delete_projected_run(self, session_id: str, run_id: str) -> None:
+        """会话删除仅清理其真实投影，未决提交必须先完成。"""
+        run = await self.find_run(run_id)
+        if run is None:
+            return
+        if run.projection_session_id != session_id:
+            raise ValueError("运行不属于待删除会话投影")
+        if (not run.state.is_ended()
+                or await self.has_pending_success_commit(run.scope, run_id)
+                or await self.has_pending_cancellation_commit(run.scope, run_id)):
+            raise ValueError("运行尚未完成，不能删除")
+        path = self._run_path(run.scope, run_id).parent
+        await asyncio.to_thread(shutil.rmtree, path)
 
     def __init__(
         self,
@@ -1078,10 +1093,11 @@ class RunRepositoryAdapter:
         )
         if input_message is None:
             raise ValueError("成功运行必须引用已保存的用户输入消息")
-        expected_kind = RunMessageKind.SYSTEM_INPUT if run.origin.kind.value == "assistant_followup" else RunMessageKind.USER_INPUT
-        expected_role = MessageRole.SYSTEM if expected_kind is RunMessageKind.SYSTEM_INPUT else MessageRole.USER
-        if input_message.kind is not expected_kind or input_message.role is not expected_role:
-            raise ValueError("运行输入消息类型与来源不一致")
+        if (input_message.kind, input_message.role) not in {
+            (RunMessageKind.USER_INPUT, MessageRole.USER),
+            (RunMessageKind.SYSTEM_INPUT, MessageRole.SYSTEM),
+        }:
+            raise ValueError("运行输入消息类型与角色不一致")
         stored_final_message: RunMessage | None = next(
             (message for message in messages if message.message_id == final_message.message_id),
             None,

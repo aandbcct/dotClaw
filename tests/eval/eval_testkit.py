@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """PR4 测试共享工具：组装真实隔离 Run 的 Trace，并构造合成 Trace 覆盖特定 Span 状态。
 
 - ``tool_case`` / ``approval_required_case``：复用 PR3 隔离环境跑出真实 Trace；
@@ -153,7 +155,7 @@ async def run_case_to_trace(case) -> object:
 def _ev(seq: int, etype: RunEventType, data=None, message_ids=()) -> RunEvent:
     """构造一条运行事件。"""
     return RunEvent(
-        run_id="r1",
+        run_id="r1", scope=runtime_scope('r1'),
         sequence=seq,
         event_type=etype,
         occurred_at="2026-01-01T00:00:00Z",
@@ -178,7 +180,7 @@ def _agent_run(state, statistics=None, final_message_id=None) -> AgentRun:
     """构造最小但合法的 AgentRun。"""
     return AgentRun(
         run_id="r1",
-        session_id="s1",
+        scope=runtime_scope("s1"),
         agent_id=AGENT_ID,
         state=state,
         started_at="2026-01-01T00:00:00Z",

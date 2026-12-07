@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """EvalEnvironment 的隔离执行、默认拒绝真实依赖与环境间隔离。"""
 
 import os
@@ -79,7 +81,7 @@ async def test_environment_materializes_unfinished_fixture_child_before_parent_r
     child = await outcome.environment.run_repository.find_run("child-pending")
     assert child is not None
     assert isinstance(child.state.mode, Created)
-    child_messages = await outcome.environment.run_repository.load_messages(child.session_id, child.run_id)
+    child_messages = await outcome.environment.run_repository.load_messages(child.scope, child.run_id)
     assert len(child_messages) == 1
     assert child_messages[0].content == "任务：审阅\n\n目标：检查冻结材料"
 
@@ -361,9 +363,9 @@ async def test_two_environments_isolated() -> None:
     assert env1.scripted_llm.consumed == 1
     assert env2.scripted_llm.consumed == 1
     # 互不包含对方运行
-    run1 = await env1.run_repository.load_run(case.conversation_fixture.session_id, out1.run_id)
+    run1 = await env1.run_repository.load_run(case.conversation_fixture.scope, out1.run_id)
     assert run1 is not None
-    assert await env2.run_repository.load_run(case.conversation_fixture.session_id, out1.run_id) is None
+    assert await env2.run_repository.load_run(case.conversation_fixture.scope, out1.run_id) is None
     assert out1.run_id != out2.run_id
 
 

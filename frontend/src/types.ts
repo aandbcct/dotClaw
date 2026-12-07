@@ -254,6 +254,7 @@ export interface RunActivity {
   approval_id: string | null;
   approval_call_id?: string | null;
   child_run_id: string | null;
+  child_run_ids?: string[];
   tools: ToolExecution[];
   error?: ErrorEnvelope["error"] | null;
   steps?: RunStep[];

@@ -11,6 +11,9 @@ checkpoint action，再执行外部副作用」。验证两个驱动循环内部
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from pathlib import Path
 
 import pytest
@@ -28,7 +31,7 @@ from dotclaw.runtime.application.dto import (
     ContextBundle,
     ContextMetadata,
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     RunMessage,
     RunRequest,
     ToolInvocation,
@@ -168,7 +171,7 @@ class _PolicyPort:
 
 def _request(session_id: str) -> RunRequest:
     user = ConversationMessage("user-1", MessageRole.USER, "帮我查一下", "2026-07-17T00:00:00+00:00")
-    return RunRequest(session_id, "lease-1", "agent-1", user, ConversationSnapshot(session_id, (), 0))
+    return RunRequest(runtime_scope(session_id), "lease-1", "agent-1", user, InputSnapshot((), 0), RunProfile((), "", 8, True), session_id, None)
 
 
 async def test_execute_tools_checkpoint_persisted_before_tool_side_effect(tmp_path: Path) -> None:
@@ -187,7 +190,7 @@ async def test_execute_tools_checkpoint_persisted_before_tool_side_effect(tmp_pa
     # 恢复边界：崩溃点前的持久化检查点必须是 EXECUTE_TOOLS，而非旧路径遗留的 INVOKE_LLM。
     assert checkpoint.action is AgentAction.EXECUTE_TOOLS, f"检查点 action 应为 EXECUTE_TOOLS，实际 {checkpoint.action}"
     assert checkpoint.pending.get("pending_call_ids") == ["call-1"]
-    ledger = await RunRepositoryAdapter(tmp_path).load_tool_ledger("session-rb", tool.run_id)
+    ledger = await RunRepositoryAdapter(tmp_path).load_tool_ledger(runtime_scope("session-rb"), tool.run_id)
     assert ledger is not None and ledger.calls[0].call.arguments == {"q": "x"}
 
     run_repository = RunRepositoryAdapter(tmp_path)
@@ -217,7 +220,7 @@ async def test_execute_tools_recovery_blocks_unknown_effect_without_replaying(tm
 
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert result.error is None
-    ledger = await RunRepositoryAdapter(tmp_path).load_tool_ledger("session-rb2", tool.run_id)
+    ledger = await RunRepositoryAdapter(tmp_path).load_tool_ledger(runtime_scope("session-rb2"), tool.run_id)
     assert ledger is not None and ledger.calls[0].state.value == "uncertain"
     assert ledger.calls[0].result is not None and ledger.calls[0].result.effect_certainty.value == "unknown"
     assert resume_tool.calls == 0

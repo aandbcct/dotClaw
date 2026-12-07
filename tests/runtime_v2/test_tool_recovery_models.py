@@ -1,3 +1,6 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunScope
+
 """工具恢复账本领域模型的静态契约覆盖。"""
 
 from dataclasses import replace
@@ -42,7 +45,7 @@ from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 def _run() -> AgentRun:
     return AgentRun(
         run_id="run-1",
-        session_id="session-1",
+        scope=runtime_scope("session-1"),
         agent_id="agent-1",
         state=AgentRunState(Running(RunStage.EXECUTING_TOOLS)),
         started_at="2026-11-12T00:00:00+00:00",
@@ -102,23 +105,23 @@ def test_legacy_construction_defaults_and_approval_compatibility() -> None:
     assert record.replay_policy is ToolReplayPolicy.NO_AUTO_RETRY
     assert record.side_effect is ToolSideEffect.UNKNOWN
     assert record.recovery_max_retries == 0
-    old_consumed = ApprovalRecord("approval-1", "run-1", "session-1", ApprovalStatus.CONSUMED, "2026-11-12T00:00:00+00:00")
+    old_consumed = ApprovalRecord('approval-1', 'run-1', runtime_scope('session-1'), ApprovalStatus.CONSUMED, '2026-11-12T00:00:00+00:00')
     assert old_consumed.decision is None
     assert ApprovalRecord(**old_consumed.__dict__) == old_consumed
 
 
 def test_ledger_rejects_unknown_schema_and_duplicate_call_identity() -> None:
     record = _record()
-    ledger = ToolCallLedger("session-1", "run-1", 1, (record,))
+    ledger = ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (record,))
     assert ToolCallLedger.from_dict(ledger.to_dict()) == ledger
     unsupported = ledger.to_dict()
     unsupported["schema_version"] = 3
     with pytest.raises(ValueError, match="版本"):
         ToolCallLedger.from_dict(unsupported)
     with pytest.raises(ValueError, match="call_id"):
-        ToolCallLedger("session-1", "run-1", 1, (record, record))
+        ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (record, record))
     with pytest.raises(ValueError, match="run_id"):
-        ToolCallLedger("session-1", "run-1", 1, (replace(record, run_id="other-run"),))
+        ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (replace(record, run_id='other-run'),))
 
 
 def test_record_decoder_requires_updated_at_and_result_kind_matches_call_kind() -> None:
@@ -151,25 +154,15 @@ def test_record_rejects_boolean_counters_and_invalid_recovery_budget() -> None:
 def test_nested_pending_projection_round_trip_preserves_new_checkpoint_and_approval_fields() -> None:
     run = _run()
     message = RunMessage("assistant-1", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(ToolCall("call-1", "lookup", {}),))
-    checkpoint = RunCheckpoint(
-        "checkpoint-1", "run-1", "session-1", 2, 5, 3,
-        {"tool_batch_id": "assistant-1", "pending_call_ids": ["call-1"]}, {},
-        AgentAction.EXECUTE_TOOLS, tool_ledger_revision=2, replay_context=True,
-    )
-    base_checkpoint = RunCheckpoint(
-        "checkpoint-base", "run-1", "session-1", 1, 4, 2, {}, {},
-        AgentAction.INVOKE_LLM, tool_ledger_revision=1, replay_context=False,
-    )
-    approval = ApprovalRecord(
-        "approval-1", "run-1", "session-1", ApprovalStatus.APPROVED, "2026-11-12T00:00:00+00:00",
-        call_id="call-1", decision=True, resolved_at="2026-11-12T00:00:01+00:00",
-    )
+    checkpoint = RunCheckpoint('checkpoint-1', 'run-1', runtime_scope('session-1'), 2, 5, 3, {'tool_batch_id': 'assistant-1', 'pending_call_ids': ['call-1']}, {}, AgentAction.EXECUTE_TOOLS, tool_ledger_revision=2, replay_context=True)
+    base_checkpoint = RunCheckpoint('checkpoint-base', 'run-1', runtime_scope('session-1'), 1, 4, 2, {}, {}, AgentAction.INVOKE_LLM, tool_ledger_revision=1, replay_context=False)
+    approval = ApprovalRecord('approval-1', 'run-1', runtime_scope('session-1'), ApprovalStatus.APPROVED, '2026-11-12T00:00:00+00:00', call_id='call-1', decision=True, resolved_at='2026-11-12T00:00:01+00:00')
     event = RunEvent(
-        "run-1", 5, RunEventType.TOOL_RECOVERY_BLOCKED, "2026-11-12T00:00:02+00:00",
+        "run-1", run.scope, 5, RunEventType.TOOL_RECOVERY_BLOCKED, "2026-11-12T00:00:02+00:00",
         data={"call_id": "call-1", "reason": "provider_changed", "attempt": 1},
     )
     intent = ToolProjectionIntent("commit-1", 2, (message,), (event,), checkpoint, run, run, base_checkpoint, approval)
-    ledger = ToolCallLedger("session-1", "run-1", 2, (_record(),), intent)
+    ledger = ToolCallLedger(runtime_scope('session-1'), 'run-1', 2, (_record(),), intent)
     assert ToolCallLedger.from_dict(ledger.to_dict()) == ledger
     malformed = ledger.to_dict()
     malformed_intent = malformed["pending_projection"]
@@ -180,16 +173,13 @@ def test_nested_pending_projection_round_trip_preserves_new_checkpoint_and_appro
 
 
 def test_checkpoint_and_approval_new_fields_keep_old_defaults() -> None:
-    checkpoint = RunCheckpoint("checkpoint-1", "run-1", "session-1", 1, 0, 0, {}, {}, AgentAction.INVOKE_LLM)
+    checkpoint = RunCheckpoint('checkpoint-1', 'run-1', runtime_scope('session-1'), 1, 0, 0, {}, {}, AgentAction.INVOKE_LLM)
     assert checkpoint.tool_ledger_revision is None
     assert checkpoint.replay_context is None
-    approved = ApprovalRecord(
-        "approval-1", "run-1", "session-1", ApprovalStatus.APPROVED, "2026-11-12T00:00:00+00:00",
-        call_id="call-1", decision=True, resolved_at="2026-11-12T00:00:01+00:00",
-    )
+    approved = ApprovalRecord('approval-1', 'run-1', runtime_scope('session-1'), ApprovalStatus.APPROVED, '2026-11-12T00:00:00+00:00', call_id='call-1', decision=True, resolved_at='2026-11-12T00:00:01+00:00')
     assert approved.to_dict()["decision"] is True
     with pytest.raises(ValueError, match="call_id"):
-        ApprovalRecord("approval-2", "run-1", "session-1", ApprovalStatus.APPROVED, "2026-11-12T00:00:00+00:00", decision=True, resolved_at="2026-11-12T00:00:01+00:00")
+        ApprovalRecord('approval-2', 'run-1', runtime_scope('session-1'), ApprovalStatus.APPROVED, '2026-11-12T00:00:00+00:00', decision=True, resolved_at='2026-11-12T00:00:01+00:00')
 
 
 def test_transition_graph_covers_waiting_approval_and_rejects_unlisted_edges() -> None:
@@ -257,7 +247,7 @@ def test_recovery_contract_and_plan_use_typed_decisions_and_next_sequences() -> 
         recovery_max_retries=2,
         execution_scope='{"workspace_root":"/workspace"}',
     )
-    ledger = ToolCallLedger("session-1", "run-1", 1, (_record(),))
+    ledger = ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (_record(),))
     plan = ToolRecoveryPlan(_run(), (), None, ledger, 3, 2, (ToolRecoveryDecision("call-1", ToolRecoveryAction.RETRY, "keyed"),))
     assert contract.policy is ToolReplayPolicy.KEYED_IDEMPOTENT
     assert plan.next_event_sequence == 3
@@ -301,15 +291,15 @@ async def test_legacy_import_requires_full_source_and_exact_empty_result(tmp_pat
     call = ToolCall("call-legacy", "lookup", {"query": "x"})
     source = RunMessage("assistant-1", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(call,))
     result = RunMessage("result-1", 2, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, "", "call-legacy", "lookup")
-    await runs.save_messages(run.session_id, run.run_id, (source, result))
+    await runs.save_messages(run.scope, run.run_id, (source, result))
     events = (
-        RunEvent(run.run_id, 1, RunEventType.TOOL_STARTED, "2026-11-12T00:00:01+00:00", (source.message_id,), data={"call_id": call.call_id, "tool_name": call.name, "source_response_message_id": source.message_id}),
-        RunEvent(run.run_id, 2, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", (result.message_id,), data={"call_id": call.call_id, "tool_name": call.name, "status": "completed", "result_message_id": result.message_id}),
+        RunEvent(run.run_id, run.scope, 1, RunEventType.TOOL_STARTED, "2026-11-12T00:00:01+00:00", (source.message_id,), data={"call_id": call.call_id, "tool_name": call.name, "source_response_message_id": source.message_id}),
+        RunEvent(run.run_id, run.scope, 2, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", (result.message_id,), data={"call_id": call.call_id, "tool_name": call.name, "status": "completed", "result_message_id": result.message_id}),
     )
     for event in events:
-        await runs.append_event(run.session_id, event)
+        await runs.append_event(run.scope, event)
     checkpoint = RunCheckpoint(
-        "legacy-checkpoint", run.run_id, run.session_id, 1, 2, 2,
+        "legacy-checkpoint", run.run_id, run.scope, 1, 2, 2,
         {"tool_calls": [call.to_dict()]}, {}, AgentAction.EXECUTE_TOOLS,
     )
     await checkpoints.save(checkpoint)
@@ -318,10 +308,10 @@ async def test_legacy_import_requires_full_source_and_exact_empty_result(tmp_pat
 
     assert ledger.calls[0].state is ToolCallState.SUCCEEDED
     assert ledger.calls[0].result is not None and ledger.calls[0].result.output == ""
-    migrated = await checkpoints.load(run.session_id, run.run_id)
+    migrated = await checkpoints.load(run.scope, run.run_id)
     assert migrated is not None and "tool_calls" not in migrated.pending
-    assert await runs.load_messages(run.session_id, run.run_id) == (source, result)
-    assert await runs.load_events(run.session_id, run.run_id) == events
+    assert await runs.load_messages(run.scope, run.run_id) == (source, result)
+    assert await runs.load_events(run.scope, run.run_id) == events
 
 
 async def test_legacy_import_does_not_infer_success_from_unmatched_result(tmp_path: Path) -> None:
@@ -333,10 +323,10 @@ async def test_legacy_import_does_not_infer_success_from_unmatched_result(tmp_pa
     await runs.create_run(run)
     call = ToolCall("call-legacy", "lookup", {"query": "x"})
     source = RunMessage("assistant-1", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(call,))
-    await runs.save_messages(run.session_id, run.run_id, (source,))
-    event = RunEvent(run.run_id, 1, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", data={"call_id": call.call_id, "status": "completed", "result_message_id": "missing-result"})
+    await runs.save_messages(run.scope, run.run_id, (source,))
+    event = RunEvent(run.run_id, run.scope, 1, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", data={"call_id": call.call_id, "status": "completed", "result_message_id": "missing-result"})
     checkpoint = RunCheckpoint(
-        "legacy-checkpoint", run.run_id, run.session_id, 1, 1, 1,
+        "legacy-checkpoint", run.run_id, run.scope, 1, 1, 1,
         {"tool_calls": [call.to_dict()]}, {}, AgentAction.EXECUTE_TOOLS,
     )
     await checkpoints.save(checkpoint)
@@ -353,7 +343,7 @@ async def test_legacy_import_refuses_new_format_checkpoint_without_ledger(tmp_pa
     recovery = ToolRecoveryService(runs, CheckpointRepositoryAdapter(tmp_path), ApprovalService(approvals))
     run = _run()
     checkpoint = RunCheckpoint(
-        "new-checkpoint", run.run_id, run.session_id, 1, 0, 0,
+        "new-checkpoint", run.run_id, run.scope, 1, 0, 0,
         {"tool_batch_id": "assistant-1", "pending_call_ids": []}, {}, AgentAction.EXECUTE_TOOLS,
     )
 
@@ -377,9 +367,10 @@ async def test_legacy_suspended_delegation_imports_verified_child_as_waiting_chi
     parent_input = RunMessage("input-1", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "父任务")
     source = RunMessage("assistant-1", 2, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(call,))
     await runs.create_run(parent)
-    await runs.save_messages(parent.session_id, parent.run_id, (parent_input, source))
+    await runs.save_messages(parent.scope, parent.run_id, (parent_input, source))
     child = replace(
-        _run(), run_id="child-1", session_id="child-session", agent_id="agent-child",
+        _run(), run_id="child-1", scope=RunScope(parent.scope.kind, parent.scope.owner_id, "delegation:child-1"),
+        projection_session_id=None, agent_id="agent-child",
         parent_run_id=parent.run_id, root_run_id=parent.run_id, delegation_task_id="task-1",
         input_message_id="child-input",
     )
@@ -387,19 +378,19 @@ async def test_legacy_suspended_delegation_imports_verified_child_as_waiting_chi
         "child-input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "任务：检查\n\n目标：检查目标",
     )
     await runs.create_run(child)
-    await runs.save_messages(child.session_id, child.run_id, (child_input,))
+    await runs.save_messages(child.scope, child.run_id, (child_input,))
     events = (
-        RunEvent(parent.run_id, 1, RunEventType.DELEGATION_REQUESTED, "2026-11-12T00:00:01+00:00", data={
+        RunEvent(parent.run_id, parent.scope, 1, RunEventType.DELEGATION_REQUESTED, "2026-11-12T00:00:01+00:00", data={
             "tool_call_id": call.call_id, "target_agent_id": "agent-child",
         }),
-        RunEvent(parent.run_id, 2, RunEventType.DELEGATION_SUBMITTED, "2026-11-12T00:00:02+00:00", data={
+        RunEvent(parent.run_id, parent.scope, 2, RunEventType.DELEGATION_SUBMITTED, "2026-11-12T00:00:02+00:00", data={
             "child_run_id": child.run_id,
         }),
     )
     for event in events:
-        await runs.append_event(parent.session_id, event)
+        await runs.append_event(parent.scope, event)
     checkpoint = RunCheckpoint(
-        "legacy-delegation", parent.run_id, parent.session_id, 1, 2, 2,
+        "legacy-delegation", parent.run_id, parent.scope, 1, 2, 2,
         {"source_tool_call_id": call.call_id, "child_run_id": child.run_id}, {}, AgentAction.SUSPEND,
     )
     await checkpoints.save(checkpoint)
@@ -408,7 +399,7 @@ async def test_legacy_suspended_delegation_imports_verified_child_as_waiting_chi
 
     assert ledger.calls[0].state is ToolCallState.WAITING_CHILD
     assert ledger.calls[0].child_run_id == child.run_id
-    migrated = await checkpoints.load(parent.session_id, parent.run_id)
+    migrated = await checkpoints.load(parent.scope, parent.run_id)
     assert migrated is not None
     assert migrated.pending["tool_batch_id"] == source.message_id
     assert migrated.pending["pending_call_ids"] == [call.call_id]

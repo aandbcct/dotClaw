@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """纯快照、双游标和通知竞态的观察契约。"""
 
 import asyncio
@@ -53,13 +55,13 @@ async def test_snapshot_is_pure_and_strict_about_ownership(tmp_path, monkeypatch
         raise AssertionError("观察不得触发补偿")
     monkeypatch.setattr(repository, "load_run", forbidden)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "generation-one")
-    assert (await watcher.snapshot("session", "run")).generation == "generation-one"
+    assert (await watcher.snapshot(runtime_scope('session'), "run")).generation == "generation-one"
     with pytest.raises(PermissionError, match="run_session_mismatch"):
-        await watcher.snapshot("another-session", "run")
+        await watcher.snapshot(runtime_scope('another-session'), "run")
     with pytest.raises(FileNotFoundError):
-        await watcher.snapshot("session", "absent")
+        await watcher.snapshot(runtime_scope('session'), "absent")
     with pytest.raises(ValueError):
-        await watcher.snapshot("../session", "run")
+        await watcher.snapshot(runtime_scope('../session'), "run")
 
 
 @pytest.mark.parametrize("memory", [False, True])
@@ -67,22 +69,22 @@ async def test_active_occupancy_includes_pending_success_and_releases_complete_t
     repository = InMemoryRunRepository() if memory else RunRepositoryAdapter(tmp_path)
     completed = replace(_run(), state=AgentRunState(Ended(RunOutcome.COMPLETED)), ended_at=NOW)
     await repository.create_run(completed)
-    assert await repository.list_active_runs("session") == ()
+    assert await repository.list_active_runs(runtime_scope('session')) == ()
 
     intent = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, "run", "session")
     pending = replace(completed, success_commit_intent=intent)
     await repository.save_run(pending)
-    assert await repository.list_active_runs("session") == (pending,)
-    assert (await repository.load_run_snapshot("session", "run")).state.is_ended()
+    assert await repository.list_active_runs(runtime_scope('session')) == (pending,)
+    assert (await repository.load_run_snapshot(runtime_scope("session"), "run")).state.is_ended()
     await repository.save_run(completed)
-    assert await repository.list_active_runs("session") == ()
+    assert await repository.list_active_runs(runtime_scope('session')) == ()
 
 
 async def test_facade_does_not_hide_corrupt_storage_as_missing_target(tmp_path):
     engine, repository, coordinator, _, _ = _stack(tmp_path)
     await repository.create_run(_run())
     service = SessionInteractionService(SessionManager(tmp_path), AgentRegistry(), coordinator, run_repository=repository)
-    (tmp_path / "session" / "agent_runs" / "run" / "run.json").write_text("{invalid", encoding="utf-8")
+    (tmp_path / "runs" / "run" / "run.json").write_text("{invalid", encoding="utf-8")
     with pytest.raises(StoragePersistenceError) as captured:
         await service.get_run("session", "run")
     assert captured.value.__cause__ is not None
@@ -101,7 +103,7 @@ async def test_watch_version_before_snapshot_does_not_lose_a_wakeup(tmp_path, mo
         value = await original(session_id, run_id)
         if not changed:
             changed = True
-            await repository.append_event(session_id, RunEvent(run_id, 1, RunEventType.RUN_STARTED, NOW))
+            await repository.append_event(runtime_scope(session_id), RunEvent(run_id, runtime_scope(session_id), 1, RunEventType.RUN_STARTED, NOW))
             coordinator._notifier.notify(run_id)
         return value
     monkeypatch.setattr(watcher, "snapshot", snapshot)
@@ -146,19 +148,19 @@ async def test_success_intent_masks_terminal_without_recovery_or_fact_mutation(t
     with pytest.raises(SuccessCommitInterrupted):
         await repository.commit_success(completed, message, event, intent)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "one")
-    before = (tmp_path / completed.session_id / "agent_runs" / completed.run_id / "run.json").read_bytes()
-    observation = await watcher.snapshot(completed.session_id, completed.run_id)
+    before = (tmp_path / "runs" / completed.run_id / "run.json").read_bytes()
+    observation = await watcher.snapshot(completed.scope, completed.run_id)
     assert observation.run.state.is_ended() and observation.committing and not observation.terminal
     assert _observation_activity(observation).status == "running"
     assert observation.cursor.event_sequence == 0
-    assert (tmp_path / completed.session_id / "agent_runs" / completed.run_id / "run.json").read_bytes() == before
+    assert (tmp_path / "runs" / completed.run_id / "run.json").read_bytes() == before
 
 
 async def test_cancellation_intent_masks_settled_summary_until_intent_deleted(tmp_path, monkeypatch):
     repository = RunRepositoryAdapter(tmp_path)
     run, record = _run(), _record()
     await repository.create_run(run)
-    await repository.save_cancellation("session", record, expected_revision=0)
+    await repository.save_cancellation(runtime_scope("session"), record, expected_revision=0)
     original = repository._delete_cancellation_intent_sync
     def fail(*args):
         raise OSError("删除意图前中断")
@@ -167,13 +169,13 @@ async def test_cancellation_intent_masks_settled_summary_until_intent_deleted(tm
         await repository.commit_cancellation(_intent(run, record))
     assert isinstance(captured.value.__cause__, OSError)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "one")
-    observation = await watcher.snapshot("session", "run")
+    observation = await watcher.snapshot(runtime_scope('session'), "run")
     assert observation.run.state.is_ended() and not observation.terminal
     activity = _observation_activity(observation)
     assert activity.status == "cancelling" and activity.event_sequence == 1
     monkeypatch.setattr(repository, "_delete_cancellation_intent_sync", original)
-    await repository.recover_cancellation_commit("session", "run")
-    assert (await watcher.snapshot("session", "run")).terminal
+    await repository.recover_cancellation_commit(runtime_scope('session'), "run")
+    assert (await watcher.snapshot(runtime_scope('session'), "run")).terminal
 
 
 @pytest.mark.parametrize("point", [SuccessCommitFaultPoint.BEFORE_SESSION_PROJECTION, SuccessCommitFaultPoint.AFTER_RUN_FINALIZATION])
@@ -192,15 +194,15 @@ async def test_reserved_success_blocks_all_business_recovery_without_effects_or_
     request = _node("reserved")
     with pytest.raises(SuccessCommitInterrupted):
         await coordinator.submit(request)
-    run = await repository.load_run_snapshot(request.session_id, request.run_id)
+    run = await repository.load_run_snapshot(request.scope, request.run_id)
     if entry == "approval":
-        await engine._approval_service._repository.create(ApprovalRecord("pending-approval", run.run_id, run.session_id, ApprovalStatus.PENDING, NOW))
+        await engine._approval_service._repository.create(ApprovalRecord("pending-approval", run.run_id, run.scope, ApprovalStatus.PENDING, NOW))
     if entry == "delegation":
         await repository.create_run(replace(_run(), run_id="completed-child", parent_run_id=run.run_id,
             state=AgentRunState(Ended(RunOutcome.COMPLETED)), ended_at=NOW))
-    path = tmp_path / request.session_id / "agent_runs" / request.run_id / "run.json"
+    path = tmp_path / "runs" / request.run_id / "run.json"
     before = path.read_bytes()
-    events = await repository.load_events(run.session_id, run.run_id)
+    events = await repository.load_events(run.scope, run.run_id)
     if entry == "resume":
         result = await coordinator.resume_run(run.run_id)
     elif entry == "start":
@@ -215,5 +217,5 @@ async def test_reserved_success_blocks_all_business_recovery_without_effects_or_
     assert result.error.code is RunErrorCode.PERSISTENCE_FAILURE and not result.state.is_ended()
     assert calls == 1
     assert path.read_bytes() == before
-    assert await repository.load_events(run.session_id, run.run_id) == events
-    assert await repository.has_pending_success_commit(run.session_id, run.run_id)
+    assert await repository.load_events(run.scope, run.run_id) == events
+    assert await repository.has_pending_success_commit(run.scope, run.run_id)

@@ -11,6 +11,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import DefaultDict
+from ..runtime.domain.scope import RunScope
 
 from .task import (
     Task,
@@ -115,7 +116,7 @@ class TaskMessageBroker:
         task_id: str,
         sender: TaskEndpoint,
         identity_id: str,
-        session_id: str,
+        scope: RunScope,
         run_id: str,
         message_type: TaskMessageType,
         payload: str,
@@ -123,7 +124,7 @@ class TaskMessageBroker:
         """校验端点和状态后追加一条普通或终态消息。"""
         async with self._lock:
             task: Task = self._get_task_locked(task_id)
-            self._validate_endpoint_locked(task, sender, identity_id, session_id)
+            self._validate_endpoint_locked(task, sender, identity_id, scope)
             recipient: TaskEndpoint = self._recipient_for(sender)
             self._validate_message_locked(task, sender, message_type)
             message: TaskMessage = self._append_message_locked(
@@ -138,11 +139,11 @@ class TaskMessageBroker:
         task_id: str,
         endpoint: TaskEndpoint,
         identity_id: str,
-        session_id: str,
+        scope: RunScope,
         timeout: float | None,
     ) -> TaskWaitResult:
         """等待新消息或终态，并推进调用端的消费游标。"""
-        await self._validate_access(task_id, endpoint, identity_id, session_id)
+        await self._validate_access(task_id, endpoint, identity_id, scope)
         available: list[TaskMessage] = await self._consume_available(task_id, endpoint)
         if available:
             task: Task = await self.get_task(task_id)
@@ -166,28 +167,28 @@ class TaskMessageBroker:
         async with self._lock:
             return self._get_task_locked(task_id)
 
-    async def active_task_for_source(self, session_id: str) -> Task | None:
-        """返回 source Session 的唯一活动 Task。"""
+    async def active_task_for_source(self, scope: RunScope) -> Task | None:
+        """返回 source scope 的唯一活动 Task。"""
         async with self._lock:
             for task in self._tasks.values():
-                if task.source.session_id == session_id and not task.status.is_terminal():
+                if task.source.scope == scope and not task.status.is_terminal():
                     return task
         return None
 
-    async def latest_task_for_source(self, session_id: str) -> Task | None:
-        """返回 source Session 最近创建的 Task，含终态，供 Harness 隐式解析。"""
+    async def latest_task_for_source(self, scope: RunScope) -> Task | None:
+        """返回 source scope 最近创建的 Task，含终态。"""
         async with self._lock:
             tasks: list[Task] = list(self._tasks.values())
             for task in reversed(tasks):
-                if task.source.session_id == session_id:
+                if task.source.scope == scope:
                     return task
         return None
 
-    async def _validate_access(self, task_id: str, endpoint: TaskEndpoint, identity_id: str, session_id: str) -> None:
+    async def _validate_access(self, task_id: str, endpoint: TaskEndpoint, identity_id: str, scope: RunScope) -> None:
         """在锁内校验调用端点。"""
         async with self._lock:
             task: Task = self._get_task_locked(task_id)
-            self._validate_endpoint_locked(task, endpoint, identity_id, session_id)
+            self._validate_endpoint_locked(task, endpoint, identity_id, scope)
 
     async def _consume_available(self, task_id: str, endpoint: TaskEndpoint) -> list[TaskMessage]:
         """读取并提交指定端点尚未消费的入站消息。"""
@@ -209,11 +210,11 @@ class TaskMessageBroker:
             raise KeyError(f"Task 不存在：{task_id}")
         return task
 
-    def _validate_endpoint_locked(self, task: Task, endpoint: TaskEndpoint, identity_id: str, session_id: str) -> None:
-        """验证 Identity 与 Session 的双重端点绑定。"""
+    def _validate_endpoint_locked(self, task: Task, endpoint: TaskEndpoint, identity_id: str, scope: RunScope) -> None:
+        """验证 Identity 与完整 scope 的端点绑定。"""
         binding: TaskEndpointBinding = task.binding_for(endpoint)
-        if binding.identity_id != identity_id or binding.session_id != session_id:
-            raise TaskAccessError("当前 Identity 或 Session 无权操作该 Task")
+        if binding.identity_id != identity_id or binding.scope != scope:
+            raise TaskAccessError("当前 Identity 或 scope 无权操作该 Task")
 
     def _validate_message_locked(self, task: Task, sender: TaskEndpoint, message_type: TaskMessageType) -> None:
         """验证消息在当前状态与端点下是否合法。"""
@@ -238,7 +239,8 @@ class TaskMessageBroker:
             sequence=sequence,
             sender=sender,
             recipient=recipient,
-            sender_session_id=task.binding_for(sender).session_id,
+            sender_scope=task.binding_for(sender).scope,
+            sender_session_id=task.binding_for(sender).projection_session_id,
             sender_run_id=sender_run_id,
             message_type=message_type,
             payload=payload,

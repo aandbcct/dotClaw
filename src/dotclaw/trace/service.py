@@ -28,9 +28,9 @@ class TraceService:
         run: AgentRun | None = await self._repository.find_run(run_id)
         if run is None:
             raise LookupError(f"找不到运行 {run_id}")
-        events: tuple[RunEvent, ...] = await self._repository.load_events(run.session_id, run_id)
-        messages: tuple[RunMessage, ...] = await self._repository.load_messages(run.session_id, run_id)
+        events: tuple[RunEvent, ...] = await self._repository.load_events(run.scope, run_id)
+        messages: tuple[RunMessage, ...] = await self._repository.load_messages(run.scope, run_id)
         context_versions: tuple[ContextVersion, ...] = await self._repository.load_context_versions(
-            run.session_id, run_id
+            run.scope, run_id
         )
         return assemble_trace(run, events, messages, context_versions)

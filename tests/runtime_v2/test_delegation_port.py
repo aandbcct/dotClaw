@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import asyncio
 import json
+from dataclasses import replace
 import pytest
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
@@ -21,7 +24,7 @@ from dotclaw.runtime.application.cancellation_service import CancellationService
 from dotclaw.runtime.application.engine import RuntimeEngine
 from tests.runtime_v2.tool_recovery_testkit import file_tool_recovery, ToolPortTestBase
 from dotclaw.runtime.application.ports import ContextPort, DelegationPort, LLMPort, LLMOutputPort, RunPolicyPort, ToolPort
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.application.dto import (
@@ -29,7 +32,7 @@ from dotclaw.runtime.application.dto import (
     ContextMetadata,
     ContextRefreshSignal,
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     DelegationRequest,
     DelegationResult,
     DelegationSubmission,
@@ -40,6 +43,7 @@ from dotclaw.runtime.application.dto import (
     ToolResultStatus,
 )
 from dotclaw.runtime.domain.context import ContextOwner
+from dotclaw.runtime.domain.scope import RunScope, RunProfile
 from dotclaw.runtime.domain.control import AgentAction
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot,
@@ -63,7 +67,6 @@ from dotclaw.runtime.domain.state import (
     Suspended,
     SuspendReason,
 )
-from dotclaw.session.session import SessionManager
 from tests.runtime_v2.context_budget_fakes import AlwaysWithinBudgetCounter, UnexpectedHistoryCompactor
 
 
@@ -227,12 +230,8 @@ class CompletedDelegation(DelegationPort):
         if self.repository is not None and await self.repository.find_run(self.child_run_id) is None:
             task_id = f"task-{self.child_run_id}"
             message = RunMessage(request.input_message.message_id, 1, RunMessageKind.USER_INPUT, MessageRole.USER, request.input_message.content)
-            await self.repository.save_messages("child-session", self.child_run_id, (message,))
-            await self.repository.create_run(AgentRun(
-                self.child_run_id, "child-session", request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(),
-                AgentPolicySnapshot(request.target_agent_id, "policy-v1", "model", 5), request.input_message.message_id,
-                parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id,
-            ))
+            await self.repository.save_messages(runtime_scope("child-session"), self.child_run_id, (message,))
+            await self.repository.create_run(AgentRun(self.child_run_id, runtime_scope('child-session'), request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
         return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}", "child-session")
 
     async def result(self, child_run_id: str) -> DelegationResult | None:
@@ -277,12 +276,8 @@ class OutcomeDelegation(DelegationPort):
         if self.repository is not None and await self.repository.find_run(self.child_run_id) is None:
             task_id = f"task-{self.child_run_id}"
             message = RunMessage(request.input_message.message_id, 1, RunMessageKind.USER_INPUT, MessageRole.USER, request.input_message.content)
-            await self.repository.save_messages("child-session", self.child_run_id, (message,))
-            await self.repository.create_run(AgentRun(
-                self.child_run_id, "child-session", request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(),
-                AgentPolicySnapshot(request.target_agent_id, "policy-v1", "model", 5), request.input_message.message_id,
-                parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id,
-            ))
+            await self.repository.save_messages(runtime_scope("child-session"), self.child_run_id, (message,))
+            await self.repository.create_run(AgentRun(self.child_run_id, runtime_scope('child-session'), request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
         return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}", "child-session")
 
     async def result(self, child_run_id: str) -> DelegationResult | None:
@@ -306,11 +301,14 @@ class OutcomeDelegation(DelegationPort):
 def _request() -> RunRequest:
     """构造父运行请求。"""
     return RunRequest(
-        "parent-session",
+        runtime_scope("parent-session"),
         "parent-lease",
         "parent-agent",
         ConversationMessage("input", MessageRole.USER, "请委托", ""),
-        ConversationSnapshot("parent-session", (), 0),
+        InputSnapshot((), 0),
+        RunProfile(("identity", "tools", "conversation", "run_messages", "available_agents"), "父运行提示", 8, True),
+        "parent-session",
+        None,
     )
 
 
@@ -339,7 +337,7 @@ async def test_engine_submits_delegation_and_suspends_parent(tmp_path: Path) -> 
     )
 
     result: RunResult = await engine.execute(_request())
-    events_path: Path = tmp_path / "parent-session" / "agent_runs" / result.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / result.run_id / "events.jsonl"
     events: list[JSONMap] = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
 
     # 提交后父运行挂起在 delegation，execute() 立即返回而非等待子运行结果。
@@ -357,7 +355,7 @@ async def test_engine_submits_delegation_and_suspends_parent(tmp_path: Path) -> 
     assert submitted_event["data"]["child_run_id"] == "child-run"
     assert submitted_event["data"]["call_id"] == "call-delegate"
     # 父运行持久化状态必须为 WAITING_DELEGATION，供后续 resume_delegation 恢复。
-    parent_run = await repository.load_run("parent-session", result.run_id)
+    parent_run = await repository.load_run(runtime_scope("parent-session"), result.run_id)
     assert parent_run is not None
     assert parent_run.state.is_waiting_delegation()
 
@@ -370,7 +368,7 @@ async def test_parent_resume_recovers_terminal_delegation_before_parent_commit(t
     registry.register(target)
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
-    adapter = RuntimeDelegationAdapter(SessionManager(tmp_path), registry, dispatcher, "model", run_repository=repository)
+    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository)
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
@@ -386,7 +384,7 @@ async def test_parent_resume_recovers_terminal_delegation_before_parent_commit(t
         history_compactor=UnexpectedHistoryCompactor(),
         run_change_notifier=notifier,
     )
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     adapter.bind_coordinator(coordinator)
 
     # 阶段1：提交即挂起，返回 WAITING_DELEGATION 与子运行标识。
@@ -399,7 +397,7 @@ async def test_parent_resume_recovers_terminal_delegation_before_parent_commit(t
     await adapter.wait_terminal(child_run_id)
     resumed: RunResult = await coordinator.resume_run(submit_result.run_id)
     assert resumed.state.outcome() is RunOutcome.COMPLETED
-    events_path: Path = tmp_path / "parent-session" / "agent_runs" / submit_result.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / submit_result.run_id / "events.jsonl"
     events: list[JSONMap] = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
     assert [event["event_type"] for event in events].count("delegation_submitted") == 1
     assert [event["event_type"] for event in events].count("delegation_completed") == 1
@@ -407,15 +405,15 @@ async def test_parent_resume_recovers_terminal_delegation_before_parent_commit(t
         event for event in events if event["event_type"] == "delegation_completed"
     )
     assert completed_event["data"]["outcome"] == RunOutcome.COMPLETED.value
-    result_messages = [message for message in await repository.load_messages("parent-session", submit_result.run_id) if message.kind.value == "delegation_result"]
-    child_run_paths = list(tmp_path.glob("*/agent_runs/*/run.json"))
+    result_messages = [message for message in await repository.load_messages(runtime_scope("parent-session"), submit_result.run_id) if message.kind.value == "delegation_result"]
+    child_run_paths = list(tmp_path.glob("runs/*/run.json"))
     child_runs = [json.loads(path.read_text(encoding="utf-8")) for path in child_run_paths if json.loads(path.read_text(encoding="utf-8")).get("parent_run_id") == submit_result.run_id]
 
     repeated: RunResult = await coordinator.resume_delegation(child_run_id)
 
     assert repeated.state.outcome() is RunOutcome.COMPLETED
     repeated_events: list[JSONMap] = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
-    repeated_result_messages = [message for message in await repository.load_messages("parent-session", submit_result.run_id) if message.kind.value == "delegation_result"]
+    repeated_result_messages = [message for message in await repository.load_messages(runtime_scope("parent-session"), submit_result.run_id) if message.kind.value == "delegation_result"]
     assert [event["event_type"] for event in repeated_events].count("delegation_completed") == 1
     assert len(repeated_result_messages) == len(result_messages) == 1
     assert len(child_runs) == 1
@@ -445,7 +443,7 @@ async def test_parent_resume_rechecks_child_after_resume_dispatch(tmp_path: Path
 
     assert resumed.state.outcome() is RunOutcome.COMPLETED
     assert delegation.result_calls == 2
-    messages = await repository.load_messages("parent-session", suspended.run_id)
+    messages = await repository.load_messages(runtime_scope("parent-session"), suspended.run_id)
     assert sum(message.kind is RunMessageKind.DELEGATION_RESULT for message in messages) == 1
 
 
@@ -475,7 +473,7 @@ async def test_engine_resume_delegation_rejects_mismatched_child_id(tmp_path: Pa
     # 构造一个归属同一父运行但标识不同的子运行（模拟错误回灌来源）。
     child_run = AgentRun(
         run_id="child-B",
-        session_id="parent-session",
+        scope=runtime_scope("parent-session"),
         agent_id="target-agent",
         state=AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         started_at=utc_now_iso(),
@@ -490,7 +488,7 @@ async def test_engine_resume_delegation_rejects_mismatched_child_id(tmp_path: Pa
     assert mismatch.error is not None and mismatch.error.code is RunErrorCode.INVALID_STATE
     assert mismatch.state.is_waiting_delegation()
     assert mismatch.state.mode.control_id == "child-A"
-    parent_run = await repository.load_run("parent-session", submit_result.run_id)
+    parent_run = await repository.load_run(runtime_scope("parent-session"), submit_result.run_id)
     assert parent_run is not None
     assert parent_run.state.is_waiting_delegation()
 
@@ -517,45 +515,36 @@ async def test_engine_resume_legacy_suspended_delegation_imports_and_closes_unce
         tool_recovery=file_tool_recovery(tmp_path),
         history_compactor=UnexpectedHistoryCompactor(),
     )
-    parent = AgentRun(
-        "parent-legacy", "parent-session", "parent-agent",
-        AgentRunState(Suspended(SuspendReason.DELEGATION, "child-legacy", RunStage.EXECUTING_TOOLS)),
-        utc_now_iso(), AgentPolicySnapshot("parent-agent", "policy-v1", "model", 5), "input",
-        root_run_id="parent-legacy",
-    )
+    parent = AgentRun('parent-legacy', runtime_scope('parent-session'), 'parent-agent', AgentRunState(Suspended(SuspendReason.DELEGATION, 'child-legacy', RunStage.EXECUTING_TOOLS)), utc_now_iso(), AgentPolicySnapshot('parent-agent', 'policy-v1', 'model', 5), 'input', root_run_id='parent-legacy')
     call = ToolCall("delegate-legacy", "delegate", {
         "target_agent_id": "target-agent", "title": "检查", "objective": "检查目标",
     })
     input_message = RunMessage("input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "父任务")
     source = RunMessage("assistant-legacy", 2, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(call,))
     await repository.create_run(parent)
-    await repository.save_messages(parent.session_id, parent.run_id, (input_message, source))
-    child = AgentRun(
-        "child-legacy", "child-session", "target-agent", AgentRunState(mode=Created()), utc_now_iso(),
-        AgentPolicySnapshot("target-agent", "policy-v1", "model", 5), "child-input",
-        parent_run_id=parent.run_id, root_run_id=parent.run_id, delegation_task_id="task-child-legacy",
-    )
+    await repository.save_messages(parent.scope, parent.run_id, (input_message, source))
+    child = AgentRun('child-legacy', runtime_scope('child-session'), 'target-agent', AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot('target-agent', 'policy-v1', 'model', 5), 'child-input', parent_run_id=parent.run_id, root_run_id=parent.run_id, delegation_task_id='task-child-legacy')
     child_content = "任务：检查\n\n目标：检查目标" if child_identity_valid else "不匹配的子任务"
     child_input = RunMessage("child-input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, child_content)
     await repository.create_run(child)
-    await repository.save_messages(child.session_id, child.run_id, (child_input,))
+    await repository.save_messages(child.scope, child.run_id, (child_input,))
     events = (
-        RunEvent(parent.run_id, 1, RunEventType.DELEGATION_REQUESTED, utc_now_iso(), data={
+        RunEvent(parent.run_id, parent.scope, 1, RunEventType.DELEGATION_REQUESTED, utc_now_iso(), data={
             "tool_call_id": call.call_id, "target_agent_id": "target-agent",
         }),
-        RunEvent(parent.run_id, 2, RunEventType.DELEGATION_SUBMITTED, utc_now_iso(), data={
+        RunEvent(parent.run_id, parent.scope, 2, RunEventType.DELEGATION_SUBMITTED, utc_now_iso(), data={
             "child_run_id": child.run_id,
         }),
     )
     for event in events:
-        await repository.append_event(parent.session_id, event)
+        await repository.append_event(parent.scope, event)
     await checkpoints.save(RunCheckpoint(
-        "legacy-parent-checkpoint", parent.run_id, parent.session_id, 1, 2, 2,
+        "legacy-parent-checkpoint", parent.run_id, parent.scope, 1, 2, 2,
         {"source_tool_call_id": call.call_id, "child_run_id": child.run_id}, {}, AgentAction.SUSPEND,
     ))
 
     first = await engine.resume_delegation(child.run_id)
-    ledger = await repository.load_tool_ledger(parent.session_id, parent.run_id)
+    ledger = await repository.load_tool_ledger(parent.scope, parent.run_id)
     assert ledger is not None and len(ledger.calls) == 1
     if child_identity_valid:
         second = await engine.resume_delegation(child.run_id)
@@ -571,14 +560,14 @@ async def test_engine_resume_legacy_suspended_delegation_imports_and_closes_unce
         assert ledger.calls[0].result.message_kind is RunMessageKind.DELEGATION_RESULT
         assert ledger.calls[0].result.child_outcome is None
         assert delegation.result_calls == 0
-        assert await checkpoints.load(parent.session_id, parent.run_id) is None
-        events = await repository.load_events(parent.session_id, parent.run_id)
+        assert await checkpoints.load(parent.scope, parent.run_id) is None
+        events = await repository.load_events(parent.scope, parent.run_id)
         assert any(event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED for event in events)
         assert any(event.event_type is RunEventType.RUN_FAILED for event in events)
         assert not any(event.event_type is RunEventType.DELEGATION_COMPLETED for event in events)
         result_message_count = sum(
             message.kind is RunMessageKind.DELEGATION_RESULT
-            for message in await repository.load_messages(parent.session_id, parent.run_id)
+            for message in await repository.load_messages(parent.scope, parent.run_id)
         )
         assert result_message_count == 1
         repeated = await engine.resume_delegation(child.run_id)
@@ -587,7 +576,7 @@ async def test_engine_resume_legacy_suspended_delegation_imports_and_closes_unce
         assert delegation.result_calls == 0
         assert sum(
             message.kind is RunMessageKind.DELEGATION_RESULT
-            for message in await repository.load_messages(parent.session_id, parent.run_id)
+            for message in await repository.load_messages(parent.scope, parent.run_id)
         ) == result_message_count
 
 
@@ -614,10 +603,10 @@ async def _submit_then_resume_with_outcome(tmp_path: Path, outcome: RunOutcome) 
     resumed: RunResult = await engine.resume_delegation(submit_result.child_run_id or "")
     # 非成功结局作为子运行结果回灌，再由父模型继续收口。
     assert resumed.state.outcome() is RunOutcome.COMPLETED
-    events_path: Path = tmp_path / "parent-session" / "agent_runs" / submit_result.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / submit_result.run_id / "events.jsonl"
     events: list[JSONMap] = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
     messages: tuple[JSONMap, ...] = tuple(
-        message.to_dict() for message in await repository.load_messages("parent-session", submit_result.run_id)
+        message.to_dict() for message in await repository.load_messages(runtime_scope("parent-session"), submit_result.run_id)
     )
     return resumed, events, messages
 
@@ -666,20 +655,19 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
     registry.register(target)
     repository = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
-    adapter = RuntimeDelegationAdapter(SessionManager(tmp_path), registry, dispatcher, "model", run_repository=repository)
+    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository)
     engine = RuntimeEngine(repository, CheckpointRepositoryAdapter(tmp_path), MinimalContext(), ParentChildLLM(),
         NoToolExecution(), FixedPolicy(), ApprovalService(ApprovalRepositoryAdapter(tmp_path)), CancellationService(),
         delegation_port=adapter, token_counter=AlwaysWithinBudgetCounter(),
         tool_recovery=file_tool_recovery(tmp_path),
         history_compactor=UnexpectedHistoryCompactor(), run_change_notifier=notifier)
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     adapter.bind_coordinator(coordinator)
-    parent_request = RunRequest("parent-session", "lease", "parent-agent", _request().user_message,
-        _request().conversation, root_run_id="root-run", run_id="parent-run")
+    parent_request = replace(_request(), lease_id="lease", root_run_id="root-run", run_id="parent-run")
     await engine.prepare_run(parent_request)
     request = DelegationRequest(parent_run_id="parent-run", root_run_id="root-run", target_agent_id=target.agent_id,
         input_message=ConversationMessage("delegation", MessageRole.USER, "执行子任务", ""),
-        source_agent_id="parent-agent", source_session_id="parent-session")
+        scope=parent_request.scope, source_agent_id="parent-agent")
     async with engine._cancellation_service.gate(parent_request.run_id):
         submission = await adapter.prepare(request)
     child = await repository.find_run(submission.child_run_id)
@@ -701,7 +689,7 @@ async def test_runtime_delegation_adapter_executes_real_child_run_through_coordi
     registry.register(target)
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
-    adapter = RuntimeDelegationAdapter(SessionManager(tmp_path), registry, dispatcher, "model", run_repository=repository)
+    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository)
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
@@ -717,20 +705,20 @@ async def test_runtime_delegation_adapter_executes_real_child_run_through_coordi
         history_compactor=UnexpectedHistoryCompactor(),
         run_change_notifier=notifier,
     )
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     adapter.bind_coordinator(coordinator)
 
     from tests.runtime_v2.test_runtime_engine import AcceptedOutput
 
     output = AcceptedOutput()
     result: RunResult = await coordinator.submit(_request(), output)
-    parent_run = await repository.load_run("parent-session", result.run_id)
+    parent_run = await repository.load_run(runtime_scope("parent-session"), result.run_id)
     # 阶段3：提交即挂起返回，不再内联等待子运行。
     assert result.state.is_waiting_delegation()
     assert result.child_run_id
     child_run_id: str = result.child_run_id or ""
     assert parent_run is not None
-    child_run_files: list[Path] = list(tmp_path.glob("*/agent_runs/*/run.json"))
+    child_run_files: list[Path] = list(tmp_path.glob("runs/*/run.json"))
     child_runs = [
         json.loads(path.read_text(encoding="utf-8"))
         for path in child_run_files
@@ -745,8 +733,8 @@ async def test_runtime_delegation_adapter_executes_real_child_run_through_coordi
     await adapter.wait_terminal(child_run_id)
     resumed: RunResult = await coordinator.resume_delegation(child_run_id, output)
     assert resumed.state.outcome() is RunOutcome.COMPLETED
-    assert [(event.session_id, event.run_id) for event in output.accepted] == [("parent-session", result.run_id)]
-    task = await dispatcher.broker.latest_task_for_source("parent-session")
+    assert [(event.scope, event.run_id) for event in output.accepted] == [(runtime_scope("parent-session"), result.run_id)]
+    task = await dispatcher.broker.latest_task_for_source(runtime_scope("parent-session"))
     assert task is not None
     assert task.status is TaskStatus.COMPLETED
 
@@ -759,7 +747,7 @@ async def test_parent_cancellation_propagates_to_real_delegated_child_run(tmp_pa
     registry.register(target)
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
-    adapter = RuntimeDelegationAdapter(SessionManager(tmp_path), registry, dispatcher, "model", run_repository=repository)
+    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository)
     llm = BlockingChildLLM()
     engine = RuntimeEngine(
         repository,
@@ -776,7 +764,7 @@ async def test_parent_cancellation_propagates_to_real_delegated_child_run(tmp_pa
         history_compactor=UnexpectedHistoryCompactor(),
         run_change_notifier=notifier,
     )
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     adapter.bind_coordinator(coordinator)
 
     parent_task: asyncio.Task[RunResult] = asyncio.create_task(coordinator.submit(_request()))
@@ -787,18 +775,18 @@ async def test_parent_cancellation_propagates_to_real_delegated_child_run(tmp_pa
 
     # 阶段3：父运行提交即挂起返回，取消后将挂起的父运行收口为取消终态。
     assert result.state.is_waiting_delegation()
-    parent_run = await repository.load_run("parent-session", llm.parent_run_id)
+    parent_run = await repository.load_run(runtime_scope("parent-session"), llm.parent_run_id)
     assert parent_run is not None
     assert parent_run.state.outcome() is RunOutcome.CANCELLED
     assert not engine._cancellation_service.pending_operations(llm.parent_run_id)
-    child_run_files: list[Path] = list(tmp_path.glob("*/agent_runs/*/run.json"))
+    child_run_files: list[Path] = list(tmp_path.glob("runs/*/run.json"))
     child_statuses: list[str] = [
         AgentRunState.from_dict(json.loads(path.read_text(encoding="utf-8"))["state"]).outcome().value
         for path in child_run_files
         if json.loads(path.read_text(encoding="utf-8"))["run_id"] != result.run_id
     ]
     assert child_statuses == [RunOutcome.CANCELLED.value]
-    task = await dispatcher.broker.latest_task_for_source("parent-session")
+    task = await dispatcher.broker.latest_task_for_source(runtime_scope("parent-session"))
     assert task is not None
     assert task.status is TaskStatus.CANCELLED
 
@@ -820,21 +808,24 @@ async def test_child_run_persists_parent_and_root_relationship(tmp_path: Path) -
         history_compactor=UnexpectedHistoryCompactor(),
     )
     child_request = RunRequest(
-        "child-session",
+        RunScope(runtime_scope("parent-session").kind, "parent-session", "delegation:test-child"),
         "child-lease",
         "target-agent",
         ConversationMessage("child-input", MessageRole.USER, "子任务", ""),
-        ConversationSnapshot("child-session", (), 0),
+        InputSnapshot((), 0),
+        RunProfile(("identity", "tools", "conversation", "run_messages", "available_agents"), "目标 Agent 提示", 8, True),
+        None,
+        None,
         parent_run_id="parent-run",
         root_run_id="root-run",
     )
 
-    await engine.prepare_run(RunRequest("parent-session", "parent-lease", "parent-agent",
+    await engine.prepare_run(RunRequest(runtime_scope("parent-session"), "parent-lease", "parent-agent",
         ConversationMessage("parent-input", MessageRole.USER, "父任务", ""),
-        ConversationSnapshot("parent-session", (), 0), root_run_id="root-run", run_id="parent-run"))
+        InputSnapshot((), 0), RunProfile(("identity", "tools", "conversation", "run_messages", "available_agents"), "父运行提示", 8, True), "parent-session", None, root_run_id="root-run", run_id="parent-run"))
 
     result: RunResult = await engine.execute(child_request)
-    run = await repository.load_run("child-session", result.run_id)
+    run = await repository.load_run(runtime_scope("child-session"), result.run_id)
     assert run is not None
     assert run.parent_run_id == "parent-run"
     assert run.root_run_id == "root-run"
@@ -864,7 +855,7 @@ async def test_engine_delegation_reaches_handoff_target_action(tmp_path: Path) -
     )
 
     result: RunResult = await engine.execute(_request())
-    events_path: Path = tmp_path / "parent-session" / "agent_runs" / result.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / result.run_id / "events.jsonl"
     events: list[JSONMap] = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
     event_types: list[str] = [event["event_type"] for event in events]
 
@@ -879,7 +870,7 @@ async def test_engine_delegation_reaches_handoff_target_action(tmp_path: Path) -
     # 提交后父运行持久化为 Suspended(DELEGATION)，HANDOFF_TARGET 动作已实际执行。
     assert result.state.is_waiting_delegation()
     assert result.child_run_id == "child-run"
-    parent_run = await repository.load_run("parent-session", result.run_id)
+    parent_run = await repository.load_run(runtime_scope("parent-session"), result.run_id)
     assert parent_run is not None
     assert parent_run.state.is_waiting_delegation()
     # delegation 端口必须收到由 HANDOFF_TARGET 动作提交的子运行请求。

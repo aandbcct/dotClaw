@@ -7,12 +7,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from dotclaw.runtime.application.dto import (
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     DelegationRequest,
     RunRequest,
     ToolInvocation,
 )
 from dotclaw.runtime.domain.facts import ApprovalRecord, ApprovalStatus, MessageRole
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 from dotclaw.eval.fixtures import FixtureConfigurationError
 from dotclaw.eval.models import FixtureMatchMode
 
@@ -45,11 +46,14 @@ NORMAL = FixtureMatchMode.NORMAL
 def _request(agent_id: str = "agent-eval") -> RunRequest:
     """构造最小运行请求。"""
     return RunRequest(
-        session_id="sess-eval",
+        scope=RunScope(RunScopeKind.SESSION, "sess-eval", "sess-eval"),
         lease_id="lease",
         agent_id=agent_id,
         user_message=make_input(),
-        conversation=ConversationSnapshot(session_id="sess-eval", messages=(), version=0),
+        input_snapshot=InputSnapshot(messages=(), version=0),
+        profile=RunProfile((), "", 8, True),
+        projection_session_id="sess-eval",
+        execution_binding=None,
     )
 
 

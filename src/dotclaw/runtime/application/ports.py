@@ -127,6 +127,9 @@ class RunRepository(Protocol):
     async def list_runs(self) -> tuple[AgentRun, ...]:
         """按 started_at、run_id 稳定枚举运行事实。"""
 
+    async def delete_projected_run(self, session_id: str, run_id: str) -> None:
+        """删除投影明确属于该会话的完整终态运行；不沿来源或父子关系级联。"""
+
     async def create_run(self, run: AgentRun) -> None:
         """创建运行摘要。"""
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import dataclasses
 
 import pytest
@@ -134,10 +136,10 @@ def test_context_information_lost_from_missing_context() -> None:
     from dotclaw.trace.models import TraceIssue, TraceIssueKind
     from tests.trace.helpers import make_run
 
-    run = make_run(ended=True)
+    run = make_run(ended=True, session_id="s1")
     events = (
-        RunEvent("r1", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
-        RunEvent("r1", 2, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:01Z"),
+        RunEvent("r1", runtime_scope("s1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
+        RunEvent("r1", runtime_scope("s1"), 2, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:01Z"),
     )
     t = assemble_trace(run, events, (), ())
     # 手动注入一个 missing_context_version Issue
@@ -176,17 +178,17 @@ def test_llm_invalid_action_from_conflicting_ref() -> None:
     from dotclaw.runtime.domain.facts import RunMessage, RunMessageKind, MessageRole
     from tests.trace.helpers import make_run
 
-    run = make_run(ended=True)
+    run = make_run(ended=True, session_id="s1")
     msgs = (
         RunMessage("m-llm", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, ""),
     )
     events = (
-        RunEvent("r1", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
-        RunEvent("r1", 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
+        RunEvent("r1", runtime_scope("s1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
+        RunEvent("r1", runtime_scope("s1"), 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
                  data={"call_index": 1, "model_id": "m", "context_version": 1}),
-        RunEvent("r1", 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
+        RunEvent("r1", runtime_scope("s1"), 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
                  data={}, message_ids=("m-llm",)),
-        RunEvent("r1", 4, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:03Z"),
+        RunEvent("r1", runtime_scope("s1"), 4, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:03Z"),
     )
     t = assemble_trace(run, events, msgs, ())
     # 找到 LLM Span 并注入 CONFLICTING_REFERENCE Issue
@@ -272,20 +274,20 @@ def test_unnecessary_approval() -> None:
 
     run = make_run(ended=True)
     events = (
-        RunEvent("r1", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
-        RunEvent("r1", 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
+        RunEvent("r1", runtime_scope("s1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:00Z"),
+        RunEvent("r1", runtime_scope("s1"), 2, RunEventType.LLM_STARTED, "2026-01-01T00:00:01Z",
                  data={"call_index": 1, "model_id": "m", "context_version": 1}),
-        RunEvent("r1", 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
+        RunEvent("r1", runtime_scope("s1"), 3, RunEventType.LLM_COMPLETED, "2026-01-01T00:00:02Z",
                  message_ids=("m-llm",)),
-        RunEvent("r1", 4, RunEventType.TOOL_STARTED, "2026-01-01T00:00:03Z",
+        RunEvent("r1", runtime_scope("s1"), 4, RunEventType.TOOL_STARTED, "2026-01-01T00:00:03Z",
                  data={"call_id": "c1", "tool_name": "oktool"}),
-        RunEvent("r1", 5, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:04Z",
+        RunEvent("r1", runtime_scope("s1"), 5, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:04Z",
                  data={"call_id": "c1", "status": "completed"}),
-        RunEvent("r1", 6, RunEventType.WAITING_APPROVAL, "2026-01-01T00:00:05Z",
+        RunEvent("r1", runtime_scope("s1"), 6, RunEventType.WAITING_APPROVAL, "2026-01-01T00:00:05Z",
                  data={"approval_id": "a1", "call_id": "c1"}),
-        RunEvent("r1", 7, RunEventType.APPROVAL_RESOLVED, "2026-01-01T00:00:06Z",
+        RunEvent("r1", runtime_scope("s1"), 7, RunEventType.APPROVAL_RESOLVED, "2026-01-01T00:00:06Z",
                  data={"approval_id": "a1", "approved": True}),
-        RunEvent("r1", 8, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:07Z"),
+        RunEvent("r1", runtime_scope("s1"), 8, RunEventType.RUN_COMPLETED, "2026-01-01T00:00:07Z"),
     )
     msgs = (
         RunMessage("m-llm", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "ok"),

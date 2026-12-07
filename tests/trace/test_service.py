@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 
 from .helpers import make_context_version, make_event, make_message, make_run
 
@@ -25,17 +27,17 @@ class RecordingRepository(InMemoryRunRepository):
         self.calls.append("find_run")
         return await super().find_run(run_id)
 
-    async def load_events(self, session_id: str, run_id: str):
+    async def load_events(self, scope, run_id: str):
         self.calls.append("load_events")
-        return await super().load_events(session_id, run_id)
+        return await super().load_events(scope, run_id)
 
-    async def load_messages(self, session_id: str, run_id: str):
+    async def load_messages(self, scope, run_id: str):
         self.calls.append("load_messages")
-        return await super().load_messages(session_id, run_id)
+        return await super().load_messages(scope, run_id)
 
-    async def load_context_versions(self, session_id: str, run_id: str):
+    async def load_context_versions(self, scope, run_id: str):
         self.calls.append("load_context_versions")
-        return await super().load_context_versions(session_id, run_id)
+        return await super().load_context_versions(scope, run_id)
 
 
 async def _populate(repo: InMemoryRunRepository) -> None:
@@ -51,10 +53,10 @@ async def _populate(repo: InMemoryRunRepository) -> None:
         make_message("msg-llm", 2, RunMessageKind.LLM_RESPONSE, content="answer"),
     )
     await repo.create_run(run)
-    await repo.save_messages("sess-1", "run-1", messages)
-    await repo.append_context_version("sess-1", "run-1", make_context_version(1))
+    await repo.save_messages(runtime_scope("sess-1"), "run-1", messages)
+    await repo.append_context_version(runtime_scope('sess-1'), "run-1", make_context_version(1))
     for event in events:
-        await repo.append_event("sess-1", event)
+        await repo.append_event(runtime_scope("sess-1"), event)
 
 
 async def test_get_trace_reconstructs_spans():

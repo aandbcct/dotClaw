@@ -18,10 +18,12 @@ from benchmarks.concurrency_stats import (
     ScenarioStats,
 )
 from benchmarks.concurrency_workloads import WorkloadConfig, FixedDelayLLM, FixedDelayTool
-from dotclaw.runtime.application.dto import ConversationMessage, ConversationSnapshot, RunRequest
+from dotclaw.runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.domain.facts import MessageRole
 from dotclaw.runtime.domain.state import RunOutcome
 from benchmarks.eval_baseline_models import BenchmarkSample, ConcurrencyScenario, ScheduleMode
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
 
 
 @pytest.mark.asyncio
@@ -29,8 +31,8 @@ async def test_real_benchmark_assembly_shares_notifier_and_executes(tmp_path: Pa
     """生产工作负载装配显式共享通知器，提交后可观察持久终态。"""
     coordinator, repository, manager, _, _ = _build_services(str(tmp_path), FixedDelayLLM(0), FixedDelayTool(0), 0)
     session = await manager.create(agent_id="default")
-    request = RunRequest(session.id, "benchmark-lease", "default",
-        ConversationMessage("input", MessageRole.USER, "session-0-run-0", ""), ConversationSnapshot(session.id, (), 0))
+    request = RunRequest(runtime_scope(session.id), "benchmark-lease", "default",
+        ConversationMessage("input", MessageRole.USER, "session-0-run-0", ""), InputSnapshot((), 0), RunProfile((), "", 8, True), session.id, None)
     assert coordinator._notifier is coordinator._engine._run_change_notifier
     result = await coordinator.submit(request)
     assert result.state.outcome() is RunOutcome.COMPLETED
@@ -82,6 +84,7 @@ class TestGlobalLockCoordinator:
                 from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome
                 return RunResult(
                     run_id=f"run-{session_id}",
+                    scope=runtime_scope(session_id),
                     state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
                 )
 

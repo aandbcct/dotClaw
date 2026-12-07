@@ -47,6 +47,7 @@ from ..domain.tool_recovery import (
     ToolOutcomeStatus,
     ToolProjectionIntent,
 )
+from ..domain.scope import RunScope
 from .approval_service import ApprovalService
 from .dto import ToolRecoveryContract, ToolRecoveryDecision, ToolRecoveryPlan
 from ..domain.tool_recovery import ToolRecoveryAction
@@ -71,8 +72,8 @@ class ToolRecoveryService:
         self._checkpoints = checkpoints
         self._approvals = approvals
 
-    async def recover_projection(self, session_id: str, run_id: str) -> None:
-        ledger = await self._runs.load_tool_ledger(session_id, run_id)
+    async def recover_projection(self, scope: RunScope, run_id: str) -> None:
+        ledger = await self._runs.load_tool_ledger(scope, run_id)
         if ledger is not None and ledger.pending_projection is not None:
             await self._apply_projection(ledger)
 
@@ -87,7 +88,7 @@ class ToolRecoveryService:
         self._assert_run(run, checkpoint)
         if run.state.is_ended():
             raise ValueError("已终态旧运行保持只读")
-        if await self._ledger(run.session_id, run.run_id) is not None:
+        if await self._ledger(run.scope, run.run_id) is not None:
             raise ValueError("已有工具账本的运行不能走旧格式导入")
         if checkpoint.tool_ledger_revision is not None or any(
             key in checkpoint.pending for key in ("tool_batch_id", "pending_call_ids")
@@ -280,7 +281,7 @@ class ToolRecoveryService:
                     if raw_child_id is None and checkpoint.pending.get("source_tool_call_id") == call.call_id:
                         raw_child_id = checkpoint.pending.get("child_run_id")
                     child = await self._runs.find_run(raw_child_id) if isinstance(raw_child_id, str) else None
-                    child_messages = await self._runs.load_messages(child.session_id, child.run_id) if child is not None else ()
+                    child_messages = await self._runs.load_messages(child.scope, child.run_id) if child is not None else ()
                     child_input = next((message for message in child_messages if child is not None and message.message_id == child.input_message_id), None)
                     args = call.arguments
                     expected_input = f"任务：{args.get('title')}\n\n目标：{args.get('objective')}"
@@ -313,7 +314,7 @@ class ToolRecoveryService:
                 if wait is not None and isinstance(approval_id, str):
                     approval_record = await self._approvals.find(approval_id)
                     if approval_record is not None:
-                        if (approval_record.run_id, approval_record.session_id) != (run.run_id, run.session_id) or approval_record.call_id not in {None, call.call_id}:
+                        if (approval_record.run_id, approval_record.scope) != (run.run_id, run.scope) or approval_record.call_id not in {None, call.call_id}:
                             raise ValueError("旧审批记录与等待事件关联不一致")
                         resolved_decision = decision[0] if decision is not None else approval_record.decision
                         if approval_record.decision is not None and decision is not None and approval_record.decision is not decision[0]:
@@ -358,13 +359,13 @@ class ToolRecoveryService:
         }
         base_run, base_checkpoint = await self._persistent_base(run)
         target_checkpoint = self._next_checkpoint(base_checkpoint, checkpoint, target_pending, AgentAction.EXECUTE_TOOLS, True)
-        ledger = ToolCallLedger(run.session_id, run.run_id, 1, tuple(records))
+        ledger = ToolCallLedger(run.scope, run.run_id, 1, tuple(records))
         return await self._commit_fact(ledger, base_run, base_run, base_checkpoint, target_checkpoint, approval=approval_projection)
 
     async def reconcile(self, run: AgentRun, checkpoint: RunCheckpoint, contracts: Mapping[str, ToolRecoveryContract]) -> ToolRecoveryPlan:
         """从账本和已投影事实重建当前批次决策；未知执行效果一律阻断。"""
-        await self.recover_projection(run.session_id, run.run_id)
-        ledger = await self._ledger(run.session_id, run.run_id)
+        await self.recover_projection(run.scope, run.run_id)
+        ledger = await self._ledger(run.scope, run.run_id)
         if ledger is None:
             if checkpoint.tool_ledger_revision is not None or "tool_batch_id" in checkpoint.pending:
                 raise ValueError("新格式检查点引用的工具账本不存在")
@@ -377,7 +378,7 @@ class ToolRecoveryService:
         batch = tuple(item for item in ledger.calls if item.source_message_id == batch_id)
         if not batch:
             raise ValueError("检查点引用的工具批次不在账本中")
-        source = next((item for item in await self._runs.load_messages(run.session_id, run.run_id) if item.message_id == batch_id), None)
+        source = next((item for item in await self._runs.load_messages(run.scope, run.run_id) if item.message_id == batch_id), None)
         if source is None or tuple(record.call for record in batch) != source.tool_calls:
             raise ValueError("工具账本与原始助手消息不一致")
         decisions: list[ToolRecoveryDecision] = []
@@ -452,8 +453,8 @@ class ToolRecoveryService:
             else:
                 action, reason = ToolRecoveryAction.BLOCK, record.uncertainty_reason or "uncertain_outcome"
             decisions.append(ToolRecoveryDecision(record.call.call_id, action, reason))
-        messages = await self._runs.load_messages(run.session_id, run.run_id)
-        events = await self._runs.load_events(run.session_id, run.run_id)
+        messages = await self._runs.load_messages(run.scope, run.run_id)
+        events = await self._runs.load_events(run.scope, run.run_id)
         return ToolRecoveryPlan(run, messages, checkpoint, ledger, len(events) + 1, len(messages) + 1, tuple(decisions))
 
     async def plan_batch(
@@ -464,16 +465,16 @@ class ToolRecoveryService:
         checkpoint: RunCheckpoint,
     ) -> ToolCallLedger:
         self._assert_run(run, checkpoint)
-        messages = await self._runs.load_messages(run.session_id, run.run_id)
+        messages = await self._runs.load_messages(run.scope, run.run_id)
         if source_message.kind is not RunMessageKind.LLM_RESPONSE or source_message.role is not MessageRole.ASSISTANT or source_message not in messages:
             raise ValueError("工具批次来源必须是已持久化的原始助手响应")
         if not source_message.tool_calls or len({call.call_id for call in source_message.tool_calls}) != len(source_message.tool_calls):
             raise ValueError("助手响应必须包含唯一工具调用")
-        existing = await self._ledger(run.session_id, run.run_id)
+        existing = await self._ledger(run.scope, run.run_id)
         if existing is not None:
             if existing.pending_projection is not None:
                 await self._apply_projection(existing)
-                existing = await self._ledger(run.session_id, run.run_id)
+                existing = await self._ledger(run.scope, run.run_id)
             records = tuple(item for item in existing.calls if item.source_message_id == source_message.message_id)
             if records:
                 if tuple(record.call for record in records) != source_message.tool_calls:
@@ -500,7 +501,7 @@ class ToolRecoveryService:
                 recovery_max_delay_s=contract.recovery_max_delay_s,
                 execution_scope=contract.execution_scope,
             ))
-        base_ledger = existing or ToolCallLedger(run.session_id, run.run_id, 1, tuple(records))
+        base_ledger = existing or ToolCallLedger(run.scope, run.run_id, 1, tuple(records))
         if existing is not None:
             base_ledger = replace(existing, calls=existing.calls + tuple(records))
         base_run, base_checkpoint = await self._persistent_base(run)
@@ -677,7 +678,7 @@ class ToolRecoveryService:
         messages: tuple[RunMessage, ...] = ()
         message_ids: tuple[str, ...] = ()
         if outcome.status is not ToolOutcomeStatus.CANCELLED:
-            existing_messages = await self._runs.load_messages(run.session_id, run.run_id)
+            existing_messages = await self._runs.load_messages(run.scope, run.run_id)
             message_id = outcome.message_id or f"tool-result-{uuid.uuid5(uuid.NAMESPACE_URL, run.run_id + ':' + call_id).hex}"
             message = RunMessage(message_id, len(existing_messages) + 1, outcome.message_kind, MessageRole.TOOL, format_tool_feedback(record.call, outcome), call_id, record.call.name)
             messages = (message,)
@@ -710,7 +711,7 @@ class ToolRecoveryService:
         )
         events = (event,)
         if approval is not None and outcome.status is ToolOutcomeStatus.FAILED and outcome.tool_error_code == "APPROVAL_DENIED":
-            existing = await self._runs.load_events(run.session_id, run.run_id)
+            existing = await self._runs.load_events(run.scope, run.run_id)
             already_resolved = any(item.event_type is RunEventType.APPROVAL_RESOLVED
                 and item.data.get("approval_id") == approval.approval_id
                 and item.data.get("approved") is False for item in existing)
@@ -746,7 +747,7 @@ class ToolRecoveryService:
                     elif not (isinstance(base_run.state.mode, Running) and base_run.state.mode.stage is RunStage.EXECUTING_TOOLS):
                         raise ValueError("委派结果只能从委派挂起或工具恢复阶段提交")
                 delegation_event = RunEvent(
-                    run.run_id, event.sequence + 1, RunEventType.DELEGATION_COMPLETED, utc_now_iso(),
+                    run.run_id, run.scope, event.sequence + 1, RunEventType.DELEGATION_COMPLETED, utc_now_iso(),
                     (outcome.message_id,), "委派子运行已完成",
                     {"child_run_id": record.child_run_id, "outcome": outcome.child_outcome.value if outcome.child_outcome else ""},
                 )
@@ -766,7 +767,7 @@ class ToolRecoveryService:
             return ledger
         now = utc_now_iso()
         calls = list(ledger.calls)
-        events = await self._runs.load_events(run.session_id, run.run_id)
+        events = await self._runs.load_events(run.scope, run.run_id)
         new_events: list[RunEvent] = []
         for record in unfinished:
             record.validate_transition(ToolCallState.CANCELLED)
@@ -780,7 +781,7 @@ class ToolRecoveryService:
             updated = replace(record, state=ToolCallState.CANCELLED, result=outcome, updated_at=now)
             calls[calls.index(record)] = updated
             new_events.append(RunEvent(
-                run.run_id, len(events) + len(new_events) + 1, RunEventType.TOOL_COMPLETED, now,
+                run.run_id, run.scope, len(events) + len(new_events) + 1, RunEventType.TOOL_COMPLETED, now,
                 message_ids=(record.source_message_id,), summary="工具调用因运行取消而收口",
                 data={"call_id": record.call.call_id, "tool_name": record.call.name,
                     "status": "cancelled", "effect_certainty": certainty.value,
@@ -809,7 +810,7 @@ class ToolRecoveryService:
             for item in calls
         ):
             raise ValueError("工具批次仍有调用缺少可回灌结果")
-        persisted_messages = await self._runs.load_messages(run.session_id, run.run_id)
+        persisted_messages = await self._runs.load_messages(run.scope, run.run_id)
         message_ids = {message.message_id for message in persisted_messages}
         if any(item.result.message_id not in message_ids for item in calls if item.result is not None):
             raise ValueError("工具批次结果消息尚未完成投影")
@@ -835,9 +836,9 @@ class ToolRecoveryService:
         updated = replace(record, state=ToolCallState.WAITING_APPROVAL, approval_id=approval_id, approval_decision=None, approval_operation_keys=operation_keys, updated_at=utc_now_iso())
         approval = await self._approvals.find(approval_id)
         if approval is None:
-            approval = ApprovalRecord(approval_id, run.run_id, run.session_id, ApprovalStatus.PENDING, utc_now_iso(), call_id=call_id)
+            approval = ApprovalRecord(approval_id, run.run_id, run.scope, ApprovalStatus.PENDING, utc_now_iso(), call_id=call_id)
         else:
-            if (approval.run_id, approval.session_id) != (run.run_id, run.session_id):
+            if (approval.run_id, approval.scope) != (run.run_id, run.scope):
                 raise ValueError("审批记录与工具调用运行不匹配")
             if approval.status is not ApprovalStatus.PENDING or approval.decision is not None:
                 raise ValueError("审批记录不处于待处理状态")
@@ -868,8 +869,8 @@ class ToolRecoveryService:
         return await self._commit_fact(replace(ledger, calls=calls), base_run, target_run, base_checkpoint, target_checkpoint, events=(event,), approval=approval)
 
     async def decide_approval(self, run: AgentRun, approval_id: str, approved: bool, checkpoint: RunCheckpoint | None) -> ToolCallLedger:
-        await self.recover_projection(run.session_id, run.run_id)
-        ledger = await self._ledger(run.session_id, run.run_id)
+        await self.recover_projection(run.scope, run.run_id)
+        ledger = await self._ledger(run.scope, run.run_id)
         if ledger is None:
             raise ValueError("审批决议关联的工具账本不存在")
         records = [item for item in ledger.calls if item.approval_id == approval_id]
@@ -877,7 +878,7 @@ class ToolRecoveryService:
             raise ValueError("审批 ID 未唯一关联账本调用")
         record = records[0]
         approval = await self._approvals.find(approval_id)
-        if approval is None or (approval.run_id, approval.session_id, approval.call_id) != (run.run_id, run.session_id, record.call.call_id):
+        if approval is None or (approval.run_id, approval.scope, approval.call_id) != (run.run_id, run.scope, record.call.call_id):
             raise ValueError("审批记录与账本调用身份不匹配")
         if approval.decision is not None and approval.decision is not approved:
             raise ValueError("审批仓储已保存相反决议")
@@ -950,7 +951,7 @@ class ToolRecoveryService:
         target_agent_id = record.call.arguments.get("target_agent_id")
         title = record.call.arguments.get("title")
         objective = record.call.arguments.get("objective")
-        child_messages = await self._runs.load_messages(child.session_id, child.run_id)
+        child_messages = await self._runs.load_messages(child.scope, child.run_id)
         initial = next((message for message in child_messages if message.message_id == child.input_message_id), None)
         expected_input = f"任务：{title}\n\n目标：{objective}"
         if child.agent_id != target_agent_id or initial is None or initial.role is not MessageRole.USER or initial.content != expected_input or not child.delegation_task_id:
@@ -971,10 +972,10 @@ class ToolRecoveryService:
         return await self._commit_fact(replace(ledger, calls=calls), base_run, target_run, base_checkpoint, target_checkpoint, events=(event,))
 
     async def commit_run_failure(self, run: AgentRun, error: RunError, checkpoint: RunCheckpoint | None) -> ToolCallLedger:
-        ledger = await self._ledger(run.session_id, run.run_id) or ToolCallLedger(run.session_id, run.run_id, 1, ())
+        ledger = await self._ledger(run.scope, run.run_id) or ToolCallLedger(run.scope, run.run_id, 1, ())
         if ledger.pending_projection is not None:
             await self._apply_projection(ledger)
-            ledger = await self._ledger(run.session_id, run.run_id) or ledger
+            ledger = await self._ledger(run.scope, run.run_id) or ledger
         base_run, base_checkpoint = await self._persistent_base(run)
         if isinstance(base_run.state.mode, Ended):
             if base_run.state.mode.outcome is RunOutcome.FAILED and base_run.error == error:
@@ -989,10 +990,10 @@ class ToolRecoveryService:
         self._assert_run(run, checkpoint)
         if limit <= 0 or iteration <= limit:
             raise ValueError("模型轮数预算终止参数无效")
-        ledger = await self._ledger(run.session_id, run.run_id) or ToolCallLedger(run.session_id, run.run_id, 1, ())
+        ledger = await self._ledger(run.scope, run.run_id) or ToolCallLedger(run.scope, run.run_id, 1, ())
         if ledger.pending_projection is not None:
             await self._apply_projection(ledger)
-            ledger = await self._ledger(run.session_id, run.run_id) or ledger
+            ledger = await self._ledger(run.scope, run.run_id) or ledger
         base_run, base_checkpoint = await self._persistent_base(run)
         if isinstance(base_run.state.mode, Ended):
             if base_run.state.mode.outcome is RunOutcome.FAILED and base_run.error is not None and base_run.error.code is RunErrorCode.ITERATION_LIMIT:
@@ -1091,17 +1092,17 @@ class ToolRecoveryService:
         *, messages: tuple[RunMessage, ...] = (), events: tuple[RunEvent, ...] = (),
         approval: ApprovalRecord | None = None,
     ) -> ToolCallLedger:
-        current = await self._runs.load_tool_ledger(ledger.session_id, ledger.run_id)
+        current = await self._runs.load_tool_ledger(ledger.scope, ledger.run_id)
         expected = 0 if current is None else current.revision
         if current is not None and current.pending_projection is not None:
             await self._apply_projection(current)
-            current = await self._runs.load_tool_ledger(ledger.session_id, ledger.run_id)
+            current = await self._runs.load_tool_ledger(ledger.scope, ledger.run_id)
             expected = current.revision
         if current is not None and current.revision != ledger.revision:
             raise ValueError("工具账本在投影构建期间已变化")
         ledger = replace(ledger, schema_version=2)
-        persisted_messages = await self._runs.load_messages(ledger.session_id, ledger.run_id)
-        persisted_events = await self._runs.load_events(ledger.session_id, ledger.run_id)
+        persisted_messages = await self._runs.load_messages(ledger.scope, ledger.run_id)
+        persisted_events = await self._runs.load_events(ledger.scope, ledger.run_id)
         if any(message.sequence != len(persisted_messages) + index for index, message in enumerate(messages, start=1)):
             raise ValueError("工具投影消息未从持久序号末尾连续追加")
         if any(event.sequence != len(persisted_events) + index for index, event in enumerate(events, start=1)):
@@ -1116,10 +1117,10 @@ class ToolRecoveryService:
         return await self._commit_projection(replace(ledger, revision=max(expected, 1)), intent, expected)
 
     def _build_projection(self, base_run: AgentRun, target_run: AgentRun, base_checkpoint: RunCheckpoint | None, target_checkpoint: RunCheckpoint | None, messages: tuple[RunMessage, ...], events: tuple[RunEvent, ...], approval: ApprovalRecord | None, revision: int) -> ToolProjectionIntent:
-        if (base_run.session_id, base_run.run_id) != (target_run.session_id, target_run.run_id):
+        if (base_run.scope, base_run.run_id) != (target_run.scope, target_run.run_id):
             raise ValueError("工具投影运行身份不一致")
         if target_checkpoint is not None:
-            if (target_checkpoint.session_id, target_checkpoint.run_id) != (base_run.session_id, base_run.run_id):
+            if (target_checkpoint.scope, target_checkpoint.run_id) != (base_run.scope, base_run.run_id):
                 raise ValueError("工具投影检查点归属不一致")
             if target_checkpoint.tool_ledger_revision != revision:
                 target_checkpoint = replace(target_checkpoint, tool_ledger_revision=revision)
@@ -1161,8 +1162,8 @@ class ToolRecoveryService:
         try:
             if intent.approval is not None:
                 await self._approvals.ensure_projection(intent.approval)
-            await self._runs.ensure_tool_messages(ledger.session_id, ledger.run_id, intent.messages)
-            await self._runs.ensure_tool_events(ledger.session_id, intent.events)
+            await self._runs.ensure_tool_messages(ledger.scope, ledger.run_id, intent.messages)
+            await self._runs.ensure_tool_events(ledger.scope, intent.events)
             await self._checkpoints.ensure_tool_checkpoint(intent.base_checkpoint, intent.checkpoint)
             await self._runs.ensure_tool_run(intent.base_run, intent.run)
             completed = replace(ledger, revision=ledger.revision + 1, pending_projection=None)
@@ -1173,23 +1174,23 @@ class ToolRecoveryService:
 
     async def _required_ledger(self, run: AgentRun, checkpoint: RunCheckpoint) -> ToolCallLedger:
         self._assert_run(run, checkpoint)
-        await self.recover_projection(run.session_id, run.run_id)
-        ledger = await self._ledger(run.session_id, run.run_id)
+        await self.recover_projection(run.scope, run.run_id)
+        ledger = await self._ledger(run.scope, run.run_id)
         if ledger is None:
             raise ValueError("工具调用账本不存在")
         return ledger
 
-    async def _ledger(self, session_id: str, run_id: str) -> ToolCallLedger | None:
-        ledger = await self._runs.load_tool_ledger(session_id, run_id)
-        if ledger is not None and (ledger.session_id, ledger.run_id) != (session_id, run_id):
+    async def _ledger(self, scope: RunScope, run_id: str) -> ToolCallLedger | None:
+        ledger = await self._runs.load_tool_ledger(scope, run_id)
+        if ledger is not None and (ledger.scope, ledger.run_id) != (scope, run_id):
             raise ValueError("工具账本归属不匹配")
         return ledger
 
     async def _persistent_base(self, run: AgentRun) -> tuple[AgentRun, RunCheckpoint | None]:
-        base_run = await self._runs.load_run(run.session_id, run.run_id)
+        base_run = await self._runs.load_run(run.scope, run.run_id)
         if base_run is None:
             raise ValueError("持久运行不存在")
-        base_checkpoint = await self._checkpoints.load(run.session_id, run.run_id)
+        base_checkpoint = await self._checkpoints.load(run.scope, run.run_id)
         return base_run, base_checkpoint
 
     def _next_checkpoint(self, base: RunCheckpoint | None, template: RunCheckpoint, pending: dict, action: AgentAction, replay_context: bool | None) -> RunCheckpoint:
@@ -1197,11 +1198,11 @@ class ToolRecoveryService:
         return replace(template, checkpoint_id=f"{template.run_id}-checkpoint-{sequence}", checkpoint_sequence=sequence, event_sequence=0, message_sequence=0, pending=pending, action=action, tool_ledger_revision=None, replay_context=replay_context)
 
     async def _event(self, run: AgentRun, event_type: RunEventType, data: dict, summary: str, message_ids: tuple[str, ...] = ()) -> RunEvent:
-        events = await self._runs.load_events(run.session_id, run.run_id)
-        return RunEvent(run.run_id, len(events) + 1, event_type, utc_now_iso(), message_ids, summary, data)
+        events = await self._runs.load_events(run.scope, run.run_id)
+        return RunEvent(run.run_id, run.scope, len(events) + 1, event_type, utc_now_iso(), message_ids, summary, data)
 
     def _assert_run(self, run: AgentRun, checkpoint: RunCheckpoint) -> None:
-        if (run.session_id, run.run_id) != (checkpoint.session_id, checkpoint.run_id):
+        if (run.scope, run.run_id) != (checkpoint.scope, checkpoint.run_id):
             raise ValueError("工具调用运行与检查点身份不一致")
 
     def _call(self, ledger: ToolCallLedger, call_id: str) -> ToolCallRecord:

@@ -23,7 +23,7 @@ _SCORER = ContextRetentionScorer()
 def _ctx_version(version: int, message_id: str) -> ContextVersion:
     snapshot = ContextSlotSnapshot(
         slot_id="conv",
-        owner=ContextOwner.SESSION,
+        owner=ContextOwner.SCOPE,
         contribution_kind=ContextContributionKind.CONVERSATION_MESSAGES,
         persistence_mode=ContextPersistenceMode.SNAPSHOT,
         status=ContextSlotStatus.INCLUDED,

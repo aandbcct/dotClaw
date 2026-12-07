@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import json
 import os
 from pathlib import Path
@@ -148,8 +150,8 @@ async def test_preflight_not_started_failure_is_recovered_with_corrected_argumen
     tool = _PreflightCorrectionTool()
     engine = _engine(tmp_path, llm, tool)
     result = await engine.execute(_request("preflight-correction"))
-    ledger = await engine._run_repository.load_tool_ledger("preflight-correction", result.run_id)
-    events = await engine._run_repository.load_events("preflight-correction", result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("preflight-correction"), result.run_id)
+    events = await engine._run_repository.load_events(runtime_scope("preflight-correction"), result.run_id)
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert [invocation.call.call_id for invocation in tool.calls] == ["corrected"]
     assert ledger is not None and ledger.calls[0].result is not None
@@ -216,10 +218,10 @@ async def test_file_engine_result_is_projected_once(tmp_path: Path) -> None:
     """文件仓储正常提交后结果消息、事件及调用统计各只出现一次。"""
     engine = _engine(tmp_path, ScriptedLLM([(ToolCall("once", "lookup", {}),), None]), ScriptedTool())
     result = await engine.execute(_request("projection-once"))
-    messages = await engine._run_repository.load_messages("projection-once", result.run_id)
-    events = await engine._run_repository.load_events("projection-once", result.run_id)
-    ledger = await engine._run_repository.load_tool_ledger("projection-once", result.run_id)
-    run = await engine._run_repository.load_run("projection-once", result.run_id)
+    messages = await engine._run_repository.load_messages(runtime_scope("projection-once"), result.run_id)
+    events = await engine._run_repository.load_events(runtime_scope("projection-once"), result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("projection-once"), result.run_id)
+    run = await engine._run_repository.load_run(runtime_scope("projection-once"), result.run_id)
     assert len([message for message in messages if message.kind.value == "tool_result"]) == 1
     assert len([event for event in events if event.event_type.value == "tool_completed"]) == 1
     assert ledger is not None and ledger.calls[0].retry_count == 0
@@ -274,7 +276,7 @@ async def test_approval_denial_blocks_reordered_and_same_resource_calls_but_allo
     result = await engine.resolve_approval("approval-targeted", approved=False)
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert [item.call.call_id for item in tool.calls] == ["safe"]
-    ledger = await engine._run_repository.load_tool_ledger("approval-denied-targeted", result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("approval-denied-targeted"), result.run_id)
     assert ledger is not None
     original_denial = [item for item in ledger.calls if item.approval_decision is False]
     followup_blocks = [
@@ -316,7 +318,7 @@ async def test_unknown_side_effect_blocks_tool_and_continues_other_tools(tmp_pat
     result = await engine.execute(_request("unknown-block"))
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert [item.call.call_id for item in tool.calls] == ["maybe", "safe"]
-    ledger = await engine._run_repository.load_tool_ledger("unknown-block", result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("unknown-block"), result.run_id)
     assert ledger is not None and ledger.calls[0].result is not None
     assert ledger.calls[0].result.status is ToolOutcomeStatus.UNCERTAIN
     assert ledger.calls[1].result is not None and ledger.calls[1].result.tool_error_code == "TOOL_BLOCKED_UNCERTAIN"
@@ -338,15 +340,15 @@ async def test_unknown_block_survives_engine_rebuild(tmp_path: Path) -> None:
     rebuilt_tool = _UnknownThenApprovalTool()
     rebuilt = _engine(tmp_path, rebuilt_llm, rebuilt_tool)
     result = await rebuilt.resolve_approval("resume-approval", approved=True)
-    events = await rebuilt._run_repository.load_events("unknown-engine-rebuild", result.run_id)
-    ledger = await rebuilt._run_repository.load_tool_ledger("unknown-engine-rebuild", result.run_id)
+    events = await rebuilt._run_repository.load_events(runtime_scope("unknown-engine-rebuild"), result.run_id)
+    ledger = await rebuilt._run_repository.load_tool_ledger(runtime_scope("unknown-engine-rebuild"), result.run_id)
     assert result.state.outcome() is RunOutcome.COMPLETED, (
         [(event.event_type.value, event.data.get("approval_id"), event.data.get("approved")) for event in events],
         [(call.call.call_id, call.state.value, call.approval_decision) for call in ledger.calls] if ledger else None,
     )
     assert [item.call.call_id for item in first_tool.calls] == ["uncertain"]
     assert [item.call.call_id for item in rebuilt_tool.calls] == ["pause-call", "safe-after-restart"]
-    ledger = await rebuilt._run_repository.load_tool_ledger("unknown-engine-rebuild", result.run_id)
+    ledger = await rebuilt._run_repository.load_tool_ledger(runtime_scope("unknown-engine-rebuild"), result.run_id)
     assert ledger is not None
     assert ledger.calls[0].result is not None and ledger.calls[0].result.status is ToolOutcomeStatus.UNCERTAIN
     blocked = next(item for item in ledger.calls if item.call.call_id == "write-after-restart")
@@ -373,10 +375,10 @@ async def test_projection_failure_is_compensated_after_recovery_service_rebuild(
     recovered = ToolRecoveryService(runs, checkpoints, approvals)
     await recovered.recover_projection("session-1", "run-1")
     await recovered.recover_projection("session-1", "run-1")
-    messages = await runs.load_messages("session-1", "run-1")
-    events = await runs.load_events("session-1", "run-1")
-    persisted_run = await runs.load_run("session-1", "run-1")
-    ledger = await runs.load_tool_ledger("session-1", "run-1")
+    messages = await runs.load_messages(runtime_scope("session-1"), "run-1")
+    events = await runs.load_events(runtime_scope("session-1"), "run-1")
+    persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
+    ledger = await runs.load_tool_ledger(runtime_scope("session-1"), "run-1")
     assert sum(message.kind.value == "tool_result" for message in messages) == 1
     assert sum(event.event_type.value == "tool_completed" for event in events) == 1
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 1

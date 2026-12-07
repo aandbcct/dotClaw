@@ -19,11 +19,10 @@ from dotclaw.runtime.domain.context import (
     TextSlotContent,
     ToolDefinitionsSlotContent,
 )
-from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind, RunOriginKind
+from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.control import AgentAction
 
-from ..assistant.models import AssistantInputRef
 from .contracts import ContextContribution, ContextOwnerSnapshot, ContextPlan, ContextSlotBinding
 from .plan_resolver import ContextPlanResolver
 from .ports import ContextDependencies, MemorySearchRecord
@@ -41,51 +40,29 @@ class ContextProvider:
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """加载当前有效 Slot，并把事实引用型消息直接还原到本次输入。"""
-        if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
-            system_prompt = _string_value(execution.policy.policy_data, "system_prompt")
-            messages = (
-                _context_message(execution.run_id, 1, MessageRole.SYSTEM, system_prompt),
-                _context_message(execution.run_id, 2, MessageRole.SYSTEM, request.user_message.content),
-                _context_message(execution.run_id, 3, MessageRole.ASSISTANT, "开始本次后台检查，仅依据系统提供的快照输出结构化决定。"),
-            )
-            return ContextBundle(messages, (), ContextMetadata(0, ("followup_snapshot",)))
         if execution.replay_active_context and execution.active_context_version is not None:
             return _bundle_from_active_version(execution)
         owner_data: dict[ContextOwner, ContextOwnerSnapshot] = await self._owner_data(request, execution)
         plan = self._resolver.resolve(owner_data)
-        is_assistant = request.agent_id == "personal-assistant"
-        assistant_slot_ids = {
-            "identity",
-            "tools",
-            "conversation",
-            "history_compressions",
-            "run_messages",
-            "assistant_context",
-        }
         plan = ContextPlan(tuple(
             binding
             for binding in plan.bindings
-            if (
-                binding.descriptor.slot_id in assistant_slot_ids
-                if is_assistant
-                else binding.descriptor.slot_id != "assistant_context"
-            )
+            if binding.descriptor.slot_id in request.profile.context_slots
         ))
-        if is_assistant and any(binding.descriptor.slot_id == "assistant_context" for binding in plan.bindings):
+        if any(binding.descriptor.slot_id == "assistant_context" for binding in plan.bindings):
             reader = self._dependencies.assistant_context_reader
             if reader is None:
                 raise RuntimeError("personal-assistant 已启用 assistant_context，但读取器未装配")
             created_at = datetime.fromisoformat(request.user_message.created_at.replace("Z", "+00:00"))
             if created_at.tzinfo is None or created_at.utcoffset() is None:
                 raise ValueError("助理上下文输入时间必须包含时区")
-            input_ref = AssistantInputRef(
-                run_id=execution.run_id,
-                message_id=request.user_message.message_id,
-                created_at=created_at,
-            )
             run_snapshot = owner_data[ContextOwner.RUN]
             run_data = dict(run_snapshot.data)
-            run_data["assistant_context_text"] = await reader.read(request.session_id, input_ref)
+            if request.projection_session_id is None:
+                raise ValueError("assistant_context 需要真实聊天投影目标")
+            run_data["assistant_context_text"] = await reader.read(
+                request.projection_session_id, execution.run_id, request.user_message.message_id, created_at
+            )
             run_snapshot = ContextOwnerSnapshot(run_snapshot.owner_key, run_data)
             owner_data[ContextOwner.RUN] = run_snapshot
             plan = ContextPlan(tuple(
@@ -98,7 +75,7 @@ class ContextProvider:
         snapshots: tuple[ContextSlotSnapshot, ...] = _snapshots(plan.bindings, contributions)
         context_run_messages = _filter_legacy_approval_results(execution.run_messages, execution.run_events)
         messages: tuple[RunMessage, ...] = _messages_from_contributions(execution.run_id, contributions, context_run_messages)
-        if is_assistant:
+        if "assistant_context" in request.profile.context_slots:
             _validate_assistant_model_input(
                 tuple(binding.descriptor.slot_id for binding in plan.bindings),
                 contributions,
@@ -131,14 +108,28 @@ class ContextProvider:
 
     async def _owner_data(self, request: RunRequest, execution: RunExecutionView) -> dict[ContextOwner, ContextOwnerSnapshot]:
         """在 Provider 边界读取 Owner 数据；Manager 永不读取外部领域数据。"""
-        is_assistant = request.agent_id == "personal-assistant"
+        slots = frozenset(request.profile.context_slots)
         policy_tools: JSONValue | None = execution.policy.policy_data.get("tools")
-        history_text: str = request.conversation.compressed_history.content if request.conversation.compressed_history is not None else ""
+        history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
         return {
-            ContextOwner.AGENT: ContextOwnerSnapshot(request.agent_id, {"system_prompt": _string_value(execution.policy.policy_data, "system_prompt"), "skills_text": "" if is_assistant else _skills_text(self._dependencies), "tools": policy_tools if isinstance(policy_tools, list) else []}),
-            ContextOwner.SESSION: ContextOwnerSnapshot(request.session_id, {"history_compression": history_text, "user_info_text": _user_info_text(self._dependencies)}),
-            ContextOwner.RUN: ContextOwnerSnapshot(execution.run_id, {"conversation_messages": [message.to_dict() for message in request.conversation.messages], "message_ids": [message.message_id for message in execution.run_messages], "memory_text": "" if is_assistant else await _memory_text(self._dependencies, request.user_message.content), "knowledge_text": "" if is_assistant else await _knowledge_text(self._dependencies, request.user_message.content)}),
-            ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {"available_agents_text": "" if is_assistant else _available_agents_text(self._dependencies)}),
+            ContextOwner.AGENT: ContextOwnerSnapshot(request.agent_id, {
+                "system_prompt": _string_value(execution.policy.policy_data, "system_prompt"),
+                "skills_text": _skills_text(self._dependencies) if "skills" in slots else "",
+                "tools": policy_tools if "tools" in slots and isinstance(policy_tools, list) else [],
+            }),
+            ContextOwner.SCOPE: ContextOwnerSnapshot(request.scope.key, {
+                "history_compression": history_text if "history_compressions" in slots else "",
+                "user_info_text": _user_info_text(self._dependencies) if "user_info" in slots else "",
+            }),
+            ContextOwner.RUN: ContextOwnerSnapshot(execution.run_id, {
+                "conversation_messages": [message.to_dict() for message in request.input_snapshot.messages] if "conversation" in slots else [],
+                "message_ids": [message.message_id for message in execution.run_messages] if "run_messages" in slots else [],
+                "memory_text": await _memory_text(self._dependencies, request.user_message.content) if "memory" in slots else "",
+                "knowledge_text": await _knowledge_text(self._dependencies, request.user_message.content) if "knowledge" in slots else "",
+            }),
+            ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {
+                "available_agents_text": _available_agents_text(self._dependencies) if "available_agents" in slots else "",
+            }),
         }
 
 
@@ -198,14 +189,21 @@ def _bundle_from_active_version(execution: RunExecutionView) -> ContextBundle:
     contributions.append(ContextContribution(ContextContributionKind.RUN_MESSAGE_REFERENCES, ContextSlotStatus.INCLUDED if fact_content.message_ids else ContextSlotStatus.EMPTY, fact_content))
     frozen: tuple[ContextContribution, ...] = tuple(contributions)
     messages = _messages_from_contributions(execution.run_id, frozen, context_run_messages)
-    if execution.policy.agent_id == "personal-assistant":
-        _validate_assistant_model_input(
-            (*tuple(slot.slot_id for slot in active), "run_messages"),
-            frozen,
-            execution.input_message_id,
-            context_run_messages,
-            messages,
+    if any(slot.slot_id == "assistant_context" for slot in active):
+        input_message = next(
+            (message for message in context_run_messages if message.message_id == execution.input_message_id),
+            None,
         )
+        if input_message is None:
+            raise ValueError("personal-assistant 缺少当前输入 RunMessage")
+        if input_message.role is MessageRole.USER:
+            _validate_assistant_model_input(
+                (*tuple(slot.slot_id for slot in active), "run_messages"),
+                frozen,
+                execution.input_message_id,
+                context_run_messages,
+                messages,
+            )
     if execution.action is AgentAction.INVOKE_LLM:
         _validate_tool_message_pairs(messages)
     return ContextBundle(messages, _tools_from_contributions(frozen), ContextMetadata(0, tuple(slot.slot_id for slot in active), slot_snapshots=active, fact_reference_message_ids=fact_content.message_ids))
@@ -221,7 +219,12 @@ def _validate_assistant_model_input(
     """确保个人助理调用模型前具有摘要和当前用户输入事实。"""
     by_slot = dict(zip(slot_ids, contributions, strict=True))
     assistant_context = by_slot.get("assistant_context")
-    if assistant_context is None or assistant_context.status is not ContextSlotStatus.INCLUDED or not isinstance(assistant_context.content, TextSlotContent) or not assistant_context.content.text:
+    if "assistant_context" in slot_ids and (
+        assistant_context is None
+        or assistant_context.status is not ContextSlotStatus.INCLUDED
+        or not isinstance(assistant_context.content, TextSlotContent)
+        or not assistant_context.content.text
+    ):
         raise ValueError("personal-assistant 缺少有效 assistant_context Slot")
     references = by_slot.get("run_messages")
     source = next((message for message in run_messages if message.message_id == input_message_id), None)

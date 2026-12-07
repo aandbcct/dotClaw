@@ -75,10 +75,6 @@ class InputSnapshot:
         }
 
 
-# 应用包初始化仍由阶段 2 的 Engine 引用此类型名；该别名不携带任何会话标识。
-ConversationSnapshot = InputSnapshot
-
-
 @dataclass(frozen=True)
 class RunRequest:
     """Application 提交给 RuntimeEngine 的单次运行请求。"""

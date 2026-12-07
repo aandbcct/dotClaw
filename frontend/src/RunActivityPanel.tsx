@@ -4,6 +4,7 @@ import { CopyButton } from "./MessageContent";
 import { ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import { AssistantBatchPreview } from "./AssistantBatchPreview";
 import type { AssistantPreviewState } from "./useAssistantResults";
+import { watchRunActivity } from "./api";
 
 interface RunActivityPanelProps {
   message: DisplayMessage; activities: RunActivity[]; canControl: boolean;
@@ -73,6 +74,7 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
                 {step.kind === "model" ? <div className="execution-event"><div className="tool-step-heading"><strong>模型调用</strong><span>{LABELS[step.status]}</span></div><StepTime start={step.started_at} end={step.completed_at} /></div> : <ToolStep tool={activity.tools.find((tool) => tool.call_id === step.call_id)} status={step.status} />}
               </li>) : activity.tools.map((tool) => <li className={`execution-step execution-step--${tool.status}`} key={tool.call_id}><ToolStep tool={tool} /></li>)}
             </ol>
+            {(activity.child_run_ids ?? (activity.child_run_id ? [activity.child_run_id] : [])).map((id) => <ChildRunObservation key={id} runId={id} />)}
             {activity.status === "waiting_approval" && <div className="approval-card" role="group" aria-label="工具审批"><div><strong>需要你的批准</strong>{batchApply ? <AssistantBatchPreview state={assistantPreview} onRetry={() => previewArgumentsValid ? onRetryAssistantPreview?.(runId) : onCheckStatus(runId)} /> : <ToolApprovalSummary tool={approvalTool} />}</div><button type="button" disabled={!controllable} onClick={() => onApprove(runId, false)}>拒绝</button><button type="button" disabled={!controllable || !approvalTool || !previewReady} onClick={() => onApprove(runId, true)}>批准并继续</button>{!approvalTool && <button type="button" onClick={() => onCheckStatus(runId)}>重新查询审批</button>}</div>}
             {activity.status === "waiting_delegation" && <div className="approval-card"><span>父任务正在等待子任务</span><button type="button" disabled={!controllable} onClick={() => onResumeDelegation(runId)}>继续父任务</button></div>}
             {activity.status === "recoverable" && <div className="approval-card"><span>可从已保存的检查点恢复；不会重放已丢失的逐字增量。</span><button type="button" disabled={!controllable || confirmingRunId === runId} onClick={() => onResumeRun(runId)}>恢复运行</button>
@@ -93,6 +95,35 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
     </div>}
   </div>;
 }
+function ChildRunObservation({ runId }: { runId: string }) {
+  const [open, setOpen] = useState(false);
+  const [activity, setActivity] = useState<RunActivity | null>(null);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setError("");
+    void watchRunActivity(null, runId, setActivity, controller.signal).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "读取子运行失败");
+    });
+    return () => controller.abort();
+  }, [open, runId, retry]);
+  return <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>查看子任务执行过程</summary>
+    {open && <>
+      <p className="run-id">运行 ID：{runId}</p>
+      {error && <p role="alert">{error}<button type="button" onClick={() => setRetry((value) => value + 1)}>重新查询</button></p>}
+      {!activity && !error && <p>正在读取执行记录…</p>}
+      {activity && <>
+        <p>{LABELS[activity.status] || activity.status}</p>
+        <ol className="execution-steps">{activity.tools.map((tool) => <li key={tool.call_id}><ToolStep tool={tool} /></li>)}</ol>
+        {(activity.child_run_ids ?? (activity.child_run_id ? [activity.child_run_id] : [])).map((id) => <ChildRunObservation key={id} runId={id} />)}
+      </>}
+    </>}
+  </details>;
+}
+
 function StepTime({ start, end }: { start: string; end: string }) {
   return start || end ? <span className="tool-time" title={[start, end].filter(Boolean).join(" → ")}>{start ? formatTime(start) : "未记录开始时间"}{end ? ` → ${formatTime(end)}` : ""}</span> : null;
 }

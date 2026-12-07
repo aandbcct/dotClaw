@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from dotclaw.runtime.adapters import ToolExecutorAdapter
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, RunRepositoryAdapter
 from dotclaw.runtime.application.approval_service import ApprovalService
@@ -11,7 +14,7 @@ from tests.runtime_v2.tool_recovery_testkit import file_tool_recovery
 from dotclaw.runtime.application.ports import ContextPort, LLMPort, LLMOutputPort, RunPolicyPort
 from dotclaw.runtime.application.execution import RunBudget, RunExecutionView
 from dotclaw.runtime.application.dto import (
-    ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, ConversationSnapshot,
+    ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot,
     RunRequest, ToolInvocation, ToolResultStatus,
 )
 from dotclaw.runtime.domain.facts import (
@@ -119,7 +122,7 @@ class ToolThenFinalLLM(LLMPort):
 def _request() -> RunRequest:
     """创建桥接集成测试的普通请求。"""
     user = ConversationMessage("input", MessageRole.USER, "执行工具", "")
-    return RunRequest("session", "lease", "agent", user, ConversationSnapshot("session", (), 0))
+    return RunRequest(runtime_scope("session"), "lease", "agent", user, InputSnapshot((), 0), RunProfile((), "", 8, True), "session", None)
 
 
 async def test_tool_executor_adapter_drives_engine_approval_resume_with_same_run_id(tmp_path) -> None:
@@ -151,7 +154,7 @@ async def test_tool_executor_adapter_drives_engine_approval_resume_with_same_run
 
     waiting = await engine.execute(_request())
     completed = await engine.resolve_approval(waiting.approval_id or "", True)
-    run = await repository.load_run("session", waiting.run_id)
+    run = await repository.load_run(runtime_scope("session"), waiting.run_id)
 
     assert waiting.state.is_waiting_approval()
     assert completed.state.outcome().value == "completed"

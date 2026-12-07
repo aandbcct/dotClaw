@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 import json
 from hashlib import sha256
 from dataclasses import replace
@@ -79,12 +81,12 @@ async def _prepare_pending_success(
     )
     checkpoint_repository: CheckpointRepositoryAdapter = CheckpointRepositoryAdapter(root)
     policy: AgentPolicySnapshot = AgentPolicySnapshot("agent-e5", "policy-e5", "model-e5", 4)
-    running: AgentRun = AgentRun("run-e5", session.id, "agent-e5", AgentRunState(mode=Running(RunStage.CALLING_LLM)), "", policy, "input-e5")
+    running: AgentRun = AgentRun('run-e5', runtime_scope(session.id), 'agent-e5', AgentRunState(mode=Running(RunStage.CALLING_LLM)), '', policy, 'input-e5')
     user_message: RunMessage = RunMessage("input-e5", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "测试问题")
     final_message: RunMessage = RunMessage("final-e5", 2, RunMessageKind.FINAL_RESPONSE, MessageRole.ASSISTANT, "测试回答")
     completed: AgentRun = replace(running, state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)), ended_at="2026-07-20T00:00:00+00:00", final_message_id=final_message.message_id)
     completed_event: RunEvent = RunEvent(
-        completed.run_id,
+        completed.run_id, completed.scope,
         1,
         RunEventType.RUN_COMPLETED,
         "2026-07-20T00:00:00+00:00",
@@ -95,21 +97,11 @@ async def _prepare_pending_success(
         latest_candidate_id=None,
         target_outcome=RunOutcome.COMPLETED,
         run_id=completed.run_id,
-        session_id=completed.session_id,
+        session_id=completed.projection_session_id,
     )
-    checkpoint: RunCheckpoint = RunCheckpoint(
-        checkpoint_id="checkpoint-e5",
-        run_id=completed.run_id,
-        session_id=completed.session_id,
-        checkpoint_sequence=1,
-        event_sequence=0,
-        message_sequence=2,
-        action=AgentAction.INVOKE_LLM,
-        pending={"phase": "finalizing", "iteration": 1},
-        budget={},
-    )
+    checkpoint: RunCheckpoint = RunCheckpoint(checkpoint_id='checkpoint-e5', run_id=completed.run_id, scope=completed.scope, checkpoint_sequence=1, event_sequence=0, message_sequence=2, action=AgentAction.INVOKE_LLM, pending={'phase': 'finalizing', 'iteration': 1}, budget={})
     await repository.create_run(running)
-    await repository.save_messages(session.id, running.run_id, (user_message, final_message))
+    await repository.save_messages(running.scope, running.run_id, (user_message, final_message))
     await checkpoint_repository.save(checkpoint)
     return repository, checkpoint_repository, session_manager, completed, final_message, completed_event, intent
 
@@ -129,13 +121,13 @@ async def test_success_commit_recovers_every_persistence_boundary_idempotently(t
         else:
             raise AssertionError("故障注入未中断成功提交")
 
-        assert await checkpoint_repository.load(completed.session_id, completed.run_id) is not None
+        assert await checkpoint_repository.load(completed.scope, completed.run_id) is not None
         injector.enabled = False
         await repository.recover_pending_success_commits()
         await repository.recover_pending_success_commits()
-        recovered: AgentRun | None = await repository.load_run(completed.session_id, completed.run_id)
-        session: Session | None = await session_manager.load(completed.session_id)
-        events_path: Path = root / completed.session_id / "agent_runs" / completed.run_id / "events.jsonl"
+        recovered: AgentRun | None = await repository.load_run(completed.scope, completed.run_id)
+        session: Session | None = await session_manager.load(completed.scope)
+        events_path: Path = root / "runs" / completed.run_id / "events.jsonl"
         events: list[JSONMap] = [
             require_json_map(json.loads(line))
             for line in events_path.read_text(encoding="utf-8").splitlines()
@@ -147,7 +139,7 @@ async def test_success_commit_recovers_every_persistence_boundary_idempotently(t
         assert session is not None
         assert len(session.conversations) == 1
         assert events == [completed_event.to_dict()]
-        assert await checkpoint_repository.load(completed.session_id, completed.run_id) is None
+        assert await checkpoint_repository.load(completed.scope, completed.run_id) is None
 
 
 async def test_success_commit_projects_only_latest_history_candidate(tmp_path: Path) -> None:
@@ -155,7 +147,7 @@ async def test_success_commit_projects_only_latest_history_candidate(tmp_path: P
     injector: FaultInjector = FaultInjector(SuccessCommitFaultPoint.BEFORE_SESSION_PROJECTION)
     injector.enabled = False
     repository, _, session_manager, completed, final_message, completed_event, _ = await _prepare_pending_success(tmp_path, injector)
-    session: Session | None = await session_manager.load(completed.session_id)
+    session: Session | None = await session_manager.load(completed.scope)
     assert session is not None
     history_conversation = session.add_conversation("旧问题", "旧回答", ["old-run"])
     await session_manager.save(session)
@@ -179,7 +171,7 @@ async def test_success_commit_projects_only_latest_history_candidate(tmp_path: P
     )
     history_slot: ContextSlotSnapshot = ContextSlotSnapshot(
         "history_compressions",
-        ContextOwner.SESSION,
+        ContextOwner.SCOPE,
         ContextContributionKind.HISTORY_COMPRESSIONS,
         ContextPersistenceMode.SNAPSHOT,
         status=ContextSlotStatus.INCLUDED,
@@ -187,23 +179,23 @@ async def test_success_commit_projects_only_latest_history_candidate(tmp_path: P
         content=TextSlotContent("最新压缩摘要"),
     )
     await repository.append_context_version(
-        completed.session_id,
+        completed.scope,
         completed.run_id,
         new_context_version(1, (history_slot,), "context-hash", "tool-hash"),
     )
-    await repository.save_staged_history_compressions(completed.session_id, completed.run_id, (older, latest))
+    await repository.save_staged_history_compressions(completed.scope, completed.run_id, (older, latest))
     completed = replace(completed, staged_history_compressions=(older, latest))
     intent: SuccessCommitIntent = SuccessCommitIntent(
         "conversation-run-e5",
         latest.candidate_id,
         RunOutcome.COMPLETED,
         completed.run_id,
-        completed.session_id,
+        completed.projection_session_id,
     )
 
     await repository.commit_success(completed, final_message, completed_event, intent)
-    projected: Session | None = await session_manager.load(completed.session_id)
-    recovered: AgentRun | None = await repository.load_run(completed.session_id, completed.run_id)
+    projected: Session | None = await session_manager.load(completed.projection_session_id)
+    recovered: AgentRun | None = await repository.load_run(completed.scope, completed.run_id)
 
     assert projected is not None
     assert len(projected.conversations) == 2

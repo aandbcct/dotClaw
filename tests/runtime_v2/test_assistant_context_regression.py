@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from dataclasses import dataclass, replace
 
 import pytest
@@ -24,7 +27,7 @@ from dotclaw.context import (
     default_context_plan_configuration,
 )
 from dotclaw.context.slots import AssistantContextSlot
-from dotclaw.runtime.application.dto import ConversationMessage, ConversationSnapshot, RunRequest
+from dotclaw.runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.application.execution import RunBudget, RunExecution
 from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextVersion
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
@@ -57,11 +60,14 @@ def _execution() -> RunExecution:
     user = ConversationMessage("input-1", MessageRole.USER, "现在查一下", "2026-11-23T09:30:00+08:00")
     history = ConversationMessage("history-1", MessageRole.ASSISTANT, "之前的回答", "2026-11-23T09:00:00+08:00")
     request = RunRequest(
-        "personal-assistant",
+        runtime_scope("personal-assistant"),
         "lease-1",
         "personal-assistant",
         user,
-        ConversationSnapshot("personal-assistant", (history,), 1),
+        InputSnapshot((history,), 1),
+        RunProfile(("assistant",), "个人助理系统提示", 10, True),
+        "personal-assistant",
+        None,
         run_id="run-assistant-1",
     )
     messages = (

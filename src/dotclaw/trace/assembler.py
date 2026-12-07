@@ -756,7 +756,7 @@ def assemble_trace(
     record_hash = _record_hash(run, events, messages, context_versions)
     source = RunTraceSource(
         run_id=run.run_id,
-        session_id=run.session_id,
+        session_id=run.projection_session_id,
         schema_version=SCHEMA_VERSION,
         is_partial=is_partial,
         record_hash=record_hash,

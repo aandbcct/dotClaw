@@ -1,5 +1,7 @@
 """工具恢复投影的静态回归样本；本阶段不执行这些样本。"""
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dataclasses import replace
 import json
 import uuid
@@ -37,14 +39,14 @@ class _FailingRunRepository(InMemoryRunRepository):
         await super().save_tool_ledger(ledger, expected_revision=expected_revision)
         self._fail(f"{stage}_after")
 
-    async def ensure_tool_messages(self, session_id: str, run_id: str, messages) -> None:
+    async def ensure_tool_messages(self, scope, run_id: str, messages) -> None:
         self._fail("messages")
-        await super().ensure_tool_messages(session_id, run_id, messages)
+        await super().ensure_tool_messages(scope, run_id, messages)
         self._fail("messages_after")
 
-    async def ensure_tool_events(self, session_id: str, events) -> None:
+    async def ensure_tool_events(self, scope, events) -> None:
         self._fail("events")
-        await super().ensure_tool_events(session_id, events)
+        await super().ensure_tool_events(scope, events)
         self._fail("events_after")
 
     async def ensure_tool_run(self, base_run, target_run) -> None:
@@ -81,17 +83,11 @@ class _FailingApprovalRepository(FixtureApprovalRepository):
 
 
 def _run() -> AgentRun:
-    return AgentRun(
-        "run-1", "session-1", "agent-1", AgentRunState(Running(RunStage.EXECUTING_TOOLS)),
-        "2026-11-12T00:00:00+00:00", AgentPolicySnapshot("agent-1", "v1", "model", 5), "input-1",
-    )
+    return AgentRun('run-1', runtime_scope('session-1'), 'agent-1', AgentRunState(Running(RunStage.EXECUTING_TOOLS)), '2026-11-12T00:00:00+00:00', AgentPolicySnapshot('agent-1', 'v1', 'model', 5), 'input-1')
 
 
 def _checkpoint() -> RunCheckpoint:
-    return RunCheckpoint(
-        "checkpoint-1", "run-1", "session-1", 1, 0, 2,
-        {"tool_batch_id": "assistant-1", "pending_call_ids": ["call-1"]}, {}, AgentAction.EXECUTE_TOOLS,
-    )
+    return RunCheckpoint('checkpoint-1', 'run-1', runtime_scope('session-1'), 1, 0, 2, {'tool_batch_id': 'assistant-1', 'pending_call_ids': ['call-1']}, {}, AgentAction.EXECUTE_TOOLS)
 
 
 async def _seed() -> tuple[_FailingRunRepository, _FailingCheckpointRepository, ApprovalService, ToolRecoveryService, AgentRun, RunCheckpoint]:
@@ -106,12 +102,12 @@ async def _seed() -> tuple[_FailingRunRepository, _FailingCheckpointRepository, 
         ToolCallKind.ORDINARY, ToolCallState.PENDING,
     )
     await runs.create_run(run)
-    await runs.save_messages("session-1", "run-1", (
+    await runs.save_messages(runtime_scope("session-1"), "run-1", (
         RunMessage("input-1", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "query"),
         RunMessage("assistant-1", 2, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(record.call,)),
     ))
     await checkpoints.save(checkpoint)
-    await runs.save_tool_ledger(ToolCallLedger("session-1", "run-1", 1, (record,)), expected_revision=0)
+    await runs.save_tool_ledger(ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (record,)), expected_revision=0)
     return runs, checkpoints, approvals, service, run, checkpoint
 
 
@@ -134,8 +130,8 @@ async def test_projection_intent_recovers_after_each_persisted_stage(failure_sta
         await resumed.recover_projection("session-1", "run-1")
         await resumed.recover_projection("session-1", "run-1")
 
-    committed = await runs.load_tool_ledger("session-1", "run-1")
-    events = await runs.load_events("session-1", "run-1")
+    committed = await runs.load_tool_ledger(runtime_scope("session-1"), "run-1")
+    events = await runs.load_events(runtime_scope("session-1"), "run-1")
     assert committed is not None and committed.pending_projection is None
     assert committed.calls[0].attempt == 1 and committed.calls[0].retry_count == 0
     assert len(events) == 1 and events[0].event_type is RunEventType.TOOL_STARTED
@@ -147,7 +143,7 @@ async def test_projection_intent_recovers_after_each_persisted_stage(failure_sta
     assert events[0].data["attempt"] == 1
     expected_commit_id = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["run-1", 2], ensure_ascii=False, separators=(",", ":"))).hex
     assert events[0].data["commit_id"] == expected_commit_id
-    persisted_run = await runs.load_run("session-1", "run-1")
+    persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 0
     assert await checkpoints.load("session-1", "run-1") == replace(
         checkpoint,
@@ -171,12 +167,12 @@ async def test_approval_projection_is_replayed_from_saved_intent() -> None:
         ToolCallKind.ORDINARY, ToolCallState.PENDING,
     )
     await runs.create_run(run)
-    await runs.save_messages("session-1", "run-1", (
+    await runs.save_messages(runtime_scope("session-1"), "run-1", (
         RunMessage("input-1", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "query"),
         RunMessage("assistant-1", 2, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(record.call,)),
     ))
     await checkpoints.save(checkpoint)
-    await runs.save_tool_ledger(ToolCallLedger("session-1", "run-1", 1, (record,)), expected_revision=0)
+    await runs.save_tool_ledger(ToolCallLedger(runtime_scope('session-1'), 'run-1', 1, (record,)), expected_revision=0)
 
     with pytest.raises(OSError, match="approval projection"):
         await service.wait_approval(run, "call-1", "approval-1", checkpoint)
@@ -184,9 +180,9 @@ async def test_approval_projection_is_replayed_from_saved_intent() -> None:
     resumed = ToolRecoveryService(runs, checkpoints, approvals)
     await resumed.recover_projection("session-1", "run-1")
     await resumed.recover_projection("session-1", "run-1")
-    committed = await runs.load_tool_ledger("session-1", "run-1")
+    committed = await runs.load_tool_ledger(runtime_scope("session-1"), "run-1")
     approval = await approvals.find("approval-1")
-    events = await runs.load_events("session-1", "run-1")
+    events = await runs.load_events(runtime_scope("session-1"), "run-1")
     assert committed is not None and committed.pending_projection is None
     assert approval is not None and approval.call_id == "call-1"
     assert len(events) == 1 and events[0].event_type is RunEventType.WAITING_APPROVAL
@@ -209,8 +205,8 @@ async def test_result_commit_adds_logical_call_stat_once_and_keeps_result_event_
     await service.commit_outcome(run, "call-1", outcome, checkpoint_after_start)
     await service.commit_outcome(run, "call-1", outcome, checkpoint_after_start)
 
-    persisted_run = await runs.load_run("session-1", "run-1")
-    events = await runs.load_events("session-1", "run-1")
+    persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
+    events = await runs.load_events(runtime_scope("session-1"), "run-1")
     assert started.attempt == 1
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 1
     assert events[-1].event_type is RunEventType.TOOL_COMPLETED
@@ -237,12 +233,12 @@ async def test_plan_batch_does_not_count_unexecuted_logical_calls() -> None:
         tool_calls=(ToolCall("call-1", "lookup", {"query": "x"}),),
     )
     await runs.create_run(run)
-    await runs.save_messages("session-1", "run-1", (source,))
+    await runs.save_messages(runtime_scope("session-1"), "run-1", (source,))
     await checkpoints.save(checkpoint)
 
     ledger = await service.plan_batch(run, source, {"call-1": ToolRecoveryContract()}, checkpoint)
 
-    persisted_run = await runs.load_run("session-1", "run-1")
+    persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
     assert ledger.calls[0].state is ToolCallState.PENDING
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 0
 
@@ -258,9 +254,9 @@ async def test_cancelled_call_without_result_does_not_increment_logical_call_sta
     )
     await service.commit_outcome(run, "call-1", outcome, checkpoint_after_start)
 
-    persisted_run = await runs.load_run("session-1", "run-1")
-    messages = await runs.load_messages("session-1", "run-1")
-    events = await runs.load_events("session-1", "run-1")
+    persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
+    messages = await runs.load_messages(runtime_scope("session-1"), "run-1")
+    events = await runs.load_events(runtime_scope("session-1"), "run-1")
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 0
     assert tuple(message.kind for message in messages) == (
         RunMessageKind.USER_INPUT, RunMessageKind.LLM_RESPONSE,

@@ -79,7 +79,8 @@ class ToolExecutorAdapter(ToolPort):
     def _context(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolExecutionContext:
         """把账本身份与稳定幂等键注入底层处理上下文。"""
         return ToolExecutionContext(
-            agentrun_id=invocation.run_id, session_id=execution.session_id,
+            agentrun_id=invocation.run_id, scope=execution.scope, session_id=execution.projection_session_id,
+            execution_binding=execution.execution_binding, root_run_id=execution.root_run_id,
             agent_id=execution.policy.agent_id, tool_call_id=invocation.call.call_id,
             attempt=invocation.attempt, idempotency_key=invocation.idempotency_key,
             approved=invocation.approved,
@@ -90,7 +91,8 @@ class ToolExecutorAdapter(ToolPort):
     async def describe_recovery(self, call: ToolCall, execution: RunExecutionView) -> ToolRecoveryContract:
         """从已注册工具读取冻结前恢复契约，未知工具按禁止重试处理。"""
         return self._executor.describe_recovery(call.name, ToolExecutionContext(
-            agentrun_id=execution.run_id, session_id=execution.session_id,
+            agentrun_id=execution.run_id, scope=execution.scope, session_id=execution.projection_session_id,
+            execution_binding=execution.execution_binding, root_run_id=execution.root_run_id,
             agent_id=execution.policy.agent_id,
             input_message_id=execution.input_message_id,
             input_created_at=execution.input_created_at,

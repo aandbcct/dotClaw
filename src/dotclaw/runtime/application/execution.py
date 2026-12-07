@@ -10,7 +10,7 @@ from ..domain.control import AgentAction
 from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
 from ..domain.facts import AgentPolicySnapshot, JSONMap, RunMessage, ToolCall
-from ..domain.scope import RunScope
+from ..domain.scope import ExecutionBinding, RunScope
 from dotclaw.runtime.domain.state import AgentRunState
 from .context_budget import ContextBudgetDecision
 from .dto import DelegationRequest, RunRequest
@@ -135,6 +135,8 @@ class RunExecution:
             replay_active_context=self.replay_active_context,
             scope=self.request.scope,
             projection_session_id=self.request.projection_session_id,
+            execution_binding=self.request.execution_binding,
+            root_run_id=self.request.root_run_id,
             input_message_id=self.request.user_message.message_id,
             input_created_at=self.request.user_message.created_at,
         )
@@ -210,6 +212,10 @@ class RunExecutionView:
     """是否要求 ContextPort 直接重放活动版本。"""
     projection_session_id: str | None = None
     """真实聊天投影目标；非会话运行保持为空。"""
+    execution_binding: ExecutionBinding | None = None
+    """受信适配器冻结的工具权限与文件根目录约束。"""
+    root_run_id: str | None = None
+    """委派树根运行标识。"""
     input_message_id: str = ""
     """本次 Run 的用户输入消息标识。"""
     input_created_at: str = ""
