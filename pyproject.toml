@@ -61,6 +61,7 @@ packages = ["src/dotclaw"]
 testpaths = [
     "tests/agent",
     "tests/assistant",
+    "tests/background",
     "tests/benchmarks",
     "tests/channel",
     "tests/context",

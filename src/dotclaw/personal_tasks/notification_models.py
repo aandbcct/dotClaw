@@ -31,7 +31,7 @@ class NotificationDelivery:
 @dataclass(frozen=True)
 class Notification:
     id: int
-    kind: Literal["reminder", "recovery_summary", "followup"]
+    kind: Literal["reminder", "recovery_summary", "followup", "background"]
     occurrence_id: str | None
     created_at: datetime
     read_at: datetime | None
@@ -42,6 +42,8 @@ class Notification:
     followup_check_id: str | None = None
     contact_keys: tuple[tuple[FollowupNodeKind, str], ...] = ()
     superseded_at: datetime | None = None
+    background_execution_id: str | None = None
+    deliver_after: datetime | None = None
 
 
 @dataclass(frozen=True)

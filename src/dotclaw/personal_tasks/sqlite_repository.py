@@ -113,7 +113,7 @@ class SqlitePersonalTaskRepository:
             overdue_count = sum(member.overdue for member in members)
             body = f"离线期间有 {missed_count} 件事务错过提醒，目前有 {overdue_count} 件事务已逾期"
         contact_keys = tuple((FollowupNodeKind(item["kind"]), item["basis_ref"]) for item in json.loads(row["contact_keys_json"])) if row["contact_keys_json"] else ()
-        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]))
+        return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]), row["background_execution_id"], self._date(row["deliver_after"]))
 
     @staticmethod
     def _encode(task: PersonalTask) -> tuple:
@@ -165,7 +165,11 @@ class SqlitePersonalTaskRepository:
     def _initialize_sync(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
+        initial_version = connection.execute("PRAGMA user_version").fetchone()[0]
+        foreign_keys_disabled = initial_version == 6
         try:
+            if foreign_keys_disabled:
+                connection.execute("PRAGMA foreign_keys=OFF")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
@@ -258,9 +262,53 @@ class SqlitePersonalTaskRepository:
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
                 connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                if initial_version != 6:
+                    connection.execute("COMMIT")
+                    connection.execute("PRAGMA foreign_keys=OFF")
+                    foreign_keys_disabled = True
+                    connection.execute("BEGIN IMMEDIATE")
+                self._migrate_background_v7(connection)
+                violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise sqlite3.IntegrityError("v7 迁移产生外键错误")
+                connection.execute("PRAGMA user_version=7")
+                version = 7
+            elif version == 7:
+                from .followup_repository import validate_followup_schema
+                from ..assistant.sqlite_repository import validate_assistant_schema
+
+                validate_followup_schema(connection)
+                validate_assistant_schema(connection)
+                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                for query in (
+                    "SELECT id,version,context_epoch,source_json,schedule_json FROM background_jobs LIMIT 0",
+                    "SELECT id,job_id,job_version,run_id,state,request_json,result_json FROM background_executions LIMIT 0",
+                    "SELECT operation_key,action,payload_hash,response_json,created_at FROM background_operations LIMIT 0",
+                    "SELECT id,execution_id,relative_path,sha256 FROM background_artifacts LIMIT 0",
+                    "SELECT id,kind,background_execution_id,deliver_after FROM notifications LIMIT 0",
+                ):
+                    connection.execute(query)
+                required_schema = {
+                    "background_jobs": ("check(version>=1)", "check(length(title) between 1 and 200)", "check(context_epoch>=1)", "on delete set null", "references background_executions(id) on delete restrict"),
+                    "background_executions": ("check(state in ('queued','preparing','dispatched','settled'))", "check((state='settled')=(outcome is not null))", "check((request_json is null)=(request_hash is null))", "run_id text not null unique", "references background_jobs(id) on delete restrict"),
+                    "background_operations": ("operation_key text primary key not null", "payload_hash text not null", "response_json text not null"),
+                    "background_artifacts": ("unique(execution_id,relative_path)", "on delete restrict"),
+                    "notifications": ("'background'", "background_execution_id text unique references background_executions(id) on delete restrict", "deliver_after text", "check((kind='background')=(background_execution_id is not null))"),
+                }
+                for table, fragments in required_schema.items():
+                    definition = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0].lower()
+                    if any(fragment not in definition for fragment in fragments):
+                        raise PersonalTaskStorageError(f"版本 7 数据表约束不完整：{table}")
+                index_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+                if not {"idx_background_jobs_due", "idx_background_jobs_task", "idx_background_executions_job", "idx_background_executions_deadline", "idx_background_one_active", "idx_background_one_queued", "idx_notifications_read"} <= index_names:
+                    raise PersonalTaskStorageError("版本 7 数据库索引不完整")
+                if connection.execute("PRAGMA foreign_key_check").fetchall():
+                    raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
             else:
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             connection.execute("COMMIT")
+            if foreign_keys_disabled:
+                connection.execute("PRAGMA foreign_keys=ON")
         except PersonalTaskStorageError:
             connection.rollback()
             raise
@@ -268,8 +316,65 @@ class SqlitePersonalTaskRepository:
             connection.rollback()
             raise PersonalTaskStorageError("初始化事务数据库失败") from error
         finally:
-            # 关闭连接会撤销仍未提交的事务，包括版本检查拒绝的初始化。
+            if connection.in_transaction:
+                connection.rollback()
+            if foreign_keys_disabled:
+                connection.execute("PRAGMA foreign_keys=ON")
             connection.close()
+
+    @staticmethod
+    def _migrate_background_v7(connection: sqlite3.Connection) -> None:
+        """同一 v7 事务内创建后台表并重建通知目标约束。"""
+        sequence_row = connection.execute("SELECT seq FROM sqlite_sequence WHERE name='notifications'").fetchone()
+        notification_sequence = sequence_row["seq"] if sequence_row is not None else 0
+        surviving_max_row = connection.execute("SELECT coalesce(max(id),0) FROM notifications").fetchone()
+        notification_sequence = max(notification_sequence, surviving_max_row[0])
+        schema = (
+            """CREATE TABLE background_jobs(
+                id TEXT PRIMARY KEY NOT NULL,version INTEGER NOT NULL CHECK(version>=1),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+                title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),objective TEXT NOT NULL CHECK(length(objective) BETWEEN 1 AND 4000),
+                instructions TEXT NOT NULL CHECK(length(instructions) BETWEEN 1 AND 32000),expected_output TEXT NOT NULL CHECK(length(expected_output)<=8000),
+                constraints_json TEXT NOT NULL,input_refs_json TEXT NOT NULL,source_json TEXT NOT NULL,
+                task_id TEXT REFERENCES personal_tasks(id) ON DELETE SET NULL,schedule_json TEXT NOT NULL,valid_until TEXT,
+                occurrence_ttl_seconds INTEGER CHECK(occurrence_ttl_seconds IS NULL OR occurrence_ttl_seconds>0),
+                continuity TEXT NOT NULL CHECK(continuity IN ('independent','continue')),context_epoch INTEGER NOT NULL CHECK(context_epoch>=1),
+                notification_mode TEXT NOT NULL CHECK(notification_mode IN ('each','silent')),
+                lifecycle TEXT NOT NULL CHECK(lifecycle IN ('active','stopped','finished','expired','archived')),
+                next_fire_at TEXT,blocked_execution_id TEXT REFERENCES background_executions(id) ON DELETE RESTRICT)""",
+            """CREATE TABLE background_executions(
+                id TEXT PRIMARY KEY NOT NULL,job_id TEXT NOT NULL REFERENCES background_jobs(id) ON DELETE RESTRICT,
+                job_version INTEGER NOT NULL CHECK(job_version>=1),context_epoch INTEGER NOT NULL CHECK(context_epoch>=1),
+                created_at TEXT NOT NULL,updated_at TEXT NOT NULL,trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('immediate','scheduled','catchup','coalesced')),
+                scheduled_first_at TEXT NOT NULL,scheduled_last_at TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('queued','preparing','dispatched','settled')),run_id TEXT NOT NULL UNIQUE,
+                request_json TEXT,request_hash TEXT,job_snapshot_json TEXT,previous_execution_id TEXT REFERENCES background_executions(id) ON DELETE RESTRICT,
+                effective_deadline TEXT,timeout_at TEXT,started_at TEXT,settled_at TEXT,
+                outcome TEXT CHECK(outcome IS NULL OR outcome IN ('completed','partial','failed','cancelled','expired','interrupted','superseded','needs_attention')),
+                stop_reason TEXT CHECK(stop_reason IS NULL OR stop_reason IN ('user','expired','timeout','host_shutdown')),
+                result_json TEXT,error_code TEXT,error_message TEXT,cancel_requested_at TEXT,
+                CHECK((state='settled')=(settled_at IS NOT NULL)),CHECK((state='settled')=(outcome IS NOT NULL)),
+                CHECK((request_json IS NULL)=(request_hash IS NULL)))""",
+            "CREATE INDEX idx_background_jobs_due ON background_jobs(lifecycle,next_fire_at,id)",
+            "CREATE INDEX idx_background_jobs_task ON background_jobs(task_id,created_at)",
+            "CREATE INDEX idx_background_executions_job ON background_executions(job_id,created_at,id)",
+            "CREATE INDEX idx_background_executions_deadline ON background_executions(state,effective_deadline)",
+            "CREATE UNIQUE INDEX idx_background_one_active ON background_executions(job_id) WHERE state IN ('preparing','dispatched')",
+            "CREATE UNIQUE INDEX idx_background_one_queued ON background_executions(job_id) WHERE state='queued'",
+            "CREATE TABLE background_operations(operation_key TEXT PRIMARY KEY NOT NULL,action TEXT NOT NULL,payload_hash TEXT NOT NULL,response_json TEXT NOT NULL,created_at TEXT NOT NULL)",
+            """CREATE TABLE background_artifacts(
+                id TEXT PRIMARY KEY NOT NULL,execution_id TEXT NOT NULL REFERENCES background_executions(id) ON DELETE RESTRICT,
+                relative_path TEXT NOT NULL,display_name TEXT NOT NULL,mime_type TEXT NOT NULL,size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
+                sha256 TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(execution_id,relative_path))""",
+        )
+        for statement in schema:
+            connection.execute(statement)
+        connection.execute("CREATE TABLE notifications_v7(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL CHECK(kind IN ('reminder','recovery_summary','followup','background')),occurrence_id TEXT UNIQUE REFERENCES reminder_occurrences(id) ON DELETE CASCADE,followup_check_id TEXT UNIQUE REFERENCES followup_checks(id) ON DELETE SET NULL,contact_keys_json TEXT,superseded_at TEXT,created_at TEXT NOT NULL,read_at TEXT,title TEXT NOT NULL,body TEXT NOT NULL,background_execution_id TEXT UNIQUE REFERENCES background_executions(id) ON DELETE RESTRICT,deliver_after TEXT,CHECK((kind='reminder')=(occurrence_id IS NOT NULL)),CHECK(kind!='followup' OR contact_keys_json IS NOT NULL),CHECK(followup_check_id IS NULL OR kind='followup'),CHECK(kind='followup' OR (contact_keys_json IS NULL AND superseded_at IS NULL)),CHECK((kind='background')=(background_execution_id IS NOT NULL)))")
+        connection.execute("INSERT INTO notifications_v7(id,kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body) SELECT id,kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body FROM notifications")
+        connection.execute("DROP TABLE notifications")
+        connection.execute("ALTER TABLE notifications_v7 RENAME TO notifications")
+        connection.execute("DELETE FROM sqlite_sequence WHERE name='notifications'")
+        connection.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('notifications',?)", (notification_sequence,))
+        connection.execute("CREATE INDEX idx_notifications_read ON notifications(read_at,id)")
 
     async def create(self, task: PersonalTask) -> PersonalTask:
         return await asyncio.to_thread(self._create_sync, task)

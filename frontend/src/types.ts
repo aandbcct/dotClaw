@@ -19,7 +19,7 @@ export interface Reminder { id: string; task_id: string; rule: ReminderRule; tim
 export interface ReminderList { items: Reminder[]; timezone: string; scheduler_enabled: boolean; last_scan_at: string | null; scan_lag_seconds: number | null; }
 export interface NotificationMember { task_id: string; title_snapshot: string; missed: boolean; overdue: boolean; current_status: string | null; current_is_overdue: boolean | null; }
 export interface NotificationDelivery { notification_id: number; channel: string; claim_id: string; status: "attempted" | "accepted" | "failed" | "skipped"; attempted_at: string; reported_at: string | null; error: string | null; attempt_count?: number; }
-export interface NotificationItem { id: number; kind: "reminder" | "recovery_summary" | "followup"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; }
+export interface NotificationItem { id: number; kind: "reminder" | "recovery_summary" | "followup" | "background"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; background_execution_id?: string | null; deliver_after?: string | null; }
 export interface NotificationList { items: NotificationItem[]; next_before_id: number | null; unread_count: number; watermark: number; }
 export interface NotificationChanges { items: NotificationItem[]; next_after_id: number; has_more: boolean; unread_count: number; watermark: number; }
 export interface NotificationCapabilities { system_channel: "windows" | "browser"; native_enabled: boolean; native_error: string | null; }
@@ -112,6 +112,7 @@ export interface AssistantResultSet {
   created_at: string;
 }
 export interface AssistantOperationError { code: string; message: string; }
+export interface BackgroundJobReference { id: string; version: number; lifecycle: "active" | "stopped" | "finished" | "expired" | "archived"; next_fire_at: string | null; href: string; }
 export interface AssistantBatchItemResult {
   index: number;
   outcome: "succeeded" | "failed";

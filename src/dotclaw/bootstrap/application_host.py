@@ -164,6 +164,17 @@ class ApplicationHost:
         task_timezone = ZoneInfo(config.personal_tasks.timezone)
         task_repository = SqlitePersonalTaskRepository(task_path, task_timezone)
         await task_repository.initialize()
+        from ..background.service import BackgroundService
+        from ..background.sqlite_repository import SqliteBackgroundRepository
+
+        background_root = Path(config.tools.policy.workspace_root).expanduser()
+        if not background_root.is_absolute():
+            background_root = root / background_root
+        background_service = BackgroundService(
+            SqliteBackgroundRepository(task_repository),
+            workspace_root=background_root,
+        )
+        self._background_service = background_service
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
         self._reminder_service = ReminderService(task_repository, timezone=task_timezone)
         self._followup_service = FollowupService(SqliteFollowupRepository(task_path), timezone=task_timezone)
@@ -198,6 +209,7 @@ class ApplicationHost:
                 self._skill_registry,
                 http_client=self._http_client,
                 assistant_service=assistant_service,
+                background_service=background_service,
             ),
             on_fail=CRITICAL,
         )
@@ -205,9 +217,13 @@ class ApplicationHost:
             name for name in self._tool_executor.registry.all_names()
             if name.startswith("builtin.assistant.")
         }
+        background_tool_names = {
+            name for name in self._tool_executor.registry.all_names()
+            if name.startswith("builtin.background.")
+        }
         if (
             assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS)
-            or set(assistant_identity.allowed_tools) != assistant_tool_names
+            or set(assistant_identity.allowed_tools) != assistant_tool_names | background_tool_names
         ):
             raise RuntimeError(
                 f"固定助理工具注册与白名单不匹配: {assistant_config_path}"

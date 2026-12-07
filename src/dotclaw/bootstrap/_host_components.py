@@ -152,6 +152,7 @@ def _build_tools(
     skill_registry: "SkillRegistryPort | None",
     http_client: "HttpClient | None" = None,
     assistant_service: "AssistantService | None" = None,
+    background_service: "BackgroundService | None" = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -185,6 +186,11 @@ def _build_tools(
         from dotclaw.tools.assistant_tools import register_assistant_tools
 
         register_assistant_tools(registry, assistant_service)
+
+    if background_service is not None:
+        from dotclaw.tools.background_tools import register_background_tools
+
+        register_background_tools(registry, background_service)
 
     for tool_name in config.tools.disabled_tools:
         registry.unregister(tool_name)

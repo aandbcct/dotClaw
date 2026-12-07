@@ -66,12 +66,12 @@
 
 **修改**：personal_tasks/sqlite_repository.py 的 v7 迁移入口及事务删除关联；reminder_rules.py 抽取已有日历纯函数并保持提醒回归；tools/discovery.py/注册装配、默认工作台与助理身份工具清单；bootstrap/_host_components.py、application_host.py；前端工具回执引用类型。
 
-- [ ] 按 spec 建表、约束、索引与严格 JSON 模型，业务 ID 与原事务 ID 分离，task_id 可空。
-- [ ] 写入幂等回执与操作在同一 SQLite 事务完成；模型和网页不能提供伪造 source。
-- [ ] create/update/stop/archive/list/get 共享服务，模型仅提交所支持的结构；不把“目标够不够好”编写为关键词规则。
-- [ ] 默认值、字段限制、时间校验、epoch 重置、可选事务删除行为确定执行，不留给每个入口自行决定。
-- [ ] 实现 tool get/list 与明确 ID 修改；重名不自动选择，无支持能力不谎报“已开始”。
-- [ ] 独立默认身份不持有创建后台任务的工具，杜绝递归注册任务。
+- [x] 按 spec 建表、约束、索引与严格 JSON 模型，业务 ID 与原事务 ID 分离，task_id 可空。
+- [x] 写入幂等回执与操作在同一 SQLite 事务完成；模型和网页不能提供伪造 source。
+- [x] create/update/stop/archive/list/get 共享服务，模型仅提交所支持的结构；不把“目标够不够好”编写为关键词规则。
+- [x] 默认值、字段限制、时间校验、epoch 重置、可选事务删除行为确定执行，不留给每个入口自行决定。
+- [x] 实现 tool get/list 与明确 ID 修改；重名不自动选择，无支持能力不谎报“已开始”。
+- [x] 独立默认身份不持有创建后台任务的工具，杜绝递归注册任务。
 
 **门槛**：T07、T10 的服务/工具契约，T08 的时间输入校验，T21 的外键行为，T25 的迁移/SQL 约束；HTTP 路由在阶段 6 验证，共用服务命令以 fixture 核对。重放写请求不生成第二任务；全新、v6 与更早版本升级 fixture 均可升级。真实调度 T08—T09 留阶段 4。
 

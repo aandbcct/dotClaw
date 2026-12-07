@@ -5,42 +5,11 @@ from datetime import UTC, date, datetime, time, timedelta
 import re
 from zoneinfo import ZoneInfo
 
-from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
 from .models import PersonalTask
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
-
-
-def _local_candidates(rule: ReminderRule, zone: ZoneInfo, after: datetime) -> datetime | None:
-    local_after = after.astimezone(zone)
-    values: dict[str, object] = {"timezone": zone}
-    kind = rule["kind"]
-    if kind == "daily":
-        hour, minute = map(int, rule["local_time"].split(":"))
-        values.update(hour=hour, minute=minute, second=0)
-    elif kind == "weekly":
-        hour, minute = map(int, rule["local_time"].split(":"))
-        values.update(day_of_week=",".join(str(day) for day in rule["weekdays"]), hour=hour, minute=minute, second=0)
-    elif kind == "monthly":
-        hour, minute = map(int, rule["local_time"].split(":"))
-        values.update(day=rule["day"], hour=hour, minute=minute, second=0)
-    elif kind == "yearly":
-        hour, minute = map(int, rule["local_time"].split(":"))
-        values.update(month=rule["month"], day=rule["day"], hour=hour, minute=minute, second=0)
-    else:
-        raise ValueError("非周期规则不能使用日历触发器")
-    trigger = CronTrigger(**values)
-    cursor = local_after
-    while True:
-        candidate = trigger.get_next_fire_time(None, cursor)
-        if candidate is None:
-            return None
-        utc_candidate = candidate.astimezone(UTC)
-        roundtrip = utc_candidate.astimezone(zone)
-        if roundtrip.replace(tzinfo=None) == candidate.replace(tzinfo=None) and candidate.fold == 0 and utc_candidate > after:
-            return utc_candidate
-        cursor = candidate + timedelta(seconds=1)
+from ..scheduler.calendar_rules import _local_candidates
 
 
 def validate_rule(rule: ReminderRule, task: PersonalTask, zone: ZoneInfo) -> None:
