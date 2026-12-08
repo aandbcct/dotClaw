@@ -308,6 +308,11 @@ class AssistantEntryService:
         """宿主关闭时先停止接受输入与择批。"""
         self._accepting = False
 
+    @property
+    def admission_lock(self) -> asyncio.Lock:
+        """仅供宿主与整理登记共用的短锁，不跨实际模型执行。"""
+        return self._lock
+
 
 def _stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")

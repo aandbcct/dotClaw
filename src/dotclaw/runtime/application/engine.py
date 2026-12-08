@@ -2679,11 +2679,22 @@ def _token_request(
     """从实际 ContextBundle 还原精确计数的全部输入组成。"""
     compressed: HistoryCompressionSnapshot | None = request.input_snapshot.compressed_history
     summary_message: str = _history_summary_message(compressed.content) if compressed is not None else ""
-    system_contents: tuple[str, ...] = tuple(
-        message.content
-        for message in context.messages
-        if message.role is MessageRole.SYSTEM and message.content != summary_message
-    )
+    if context.metadata.slot_snapshots:
+        # Provider会为运行事实重新编号；按贡献类型读取系统资料，避免SYSTEM输入重复计数。
+        system_contents: tuple[str, ...] = tuple(
+            slot.content.text
+            for slot in context.metadata.slot_snapshots
+            if slot.contribution_kind is ContextContributionKind.SYSTEM_CONTENT
+            and slot.status is ContextSlotStatus.INCLUDED
+            and isinstance(slot.content, TextSlotContent)
+        )
+    else:
+        system_contents = tuple(
+            message.content
+            for message in context.messages
+            if message.role is MessageRole.SYSTEM and message.content != summary_message
+            and message.message_id != request.user_message.message_id
+        )
     history_messages: tuple[ConversationMessage, ...] = tuple(
         message for message in request.input_snapshot.messages if message.role is not MessageRole.SYSTEM
     )

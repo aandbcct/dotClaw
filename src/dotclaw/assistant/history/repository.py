@@ -451,7 +451,10 @@ class SqliteAssistantHistoryRepository:
         connection.execute("INSERT INTO assistant_topic_embeddings(topic_id,summary_version,model_key,dimensions,vector_blob,state,error,updated_at) VALUES(?,?,'',0,NULL,'pending',NULL,?) ON CONFLICT(topic_id) DO UPDATE SET summary_version=excluded.summary_version,model_key='',dimensions=0,vector_blob=NULL,state='pending',error=NULL,updated_at=excluded.updated_at", (topic_id, version, now))
 
     def _obsolete(self, connection: sqlite3.Connection, batch: HistoryBatch, now: str) -> None:
-        connection.execute("UPDATE assistant_history_batches SET state='obsolete',finished_at=?,error_code='source_conflict',error_message='冻结来源或话题版本已改变' WHERE id=?", (now, batch.id))
+        message = "冻结来源或话题版本已改变"
+        if batch.error_code is not None:
+            message += f"；原故障[{batch.failure_stage}/{batch.error_code}]：{batch.error_message}"
+        connection.execute("UPDATE assistant_history_batches SET state='obsolete',finished_at=?,error_code='source_conflict',error_message=? WHERE id=?", (now, message, batch.id))
         if batch.kind == "incremental":
             connection.execute("UPDATE assistant_history_fragments SET process_state='pending',batch_id=NULL WHERE batch_id=? AND process_state IN ('claimed','failed')", (batch.id,))
 
@@ -527,6 +530,12 @@ class SqliteAssistantHistoryRepository:
         def write():
             with self.connection_scope(write=True) as connection:
                 batch = self._batch(self._owned(connection, "history_batches", batch_id, assistant_id))
+                if batch.state in ("prepared", "running"):
+                    try:
+                        self._validate_frozen(connection, batch)
+                    except HistoryConflict:
+                        self._obsolete(connection, batch, now)
+                        return self._batch(connection.execute("SELECT * FROM assistant_history_batches WHERE id=?", (batch.id,)).fetchone())
                 if batch.state == "prepared":
                     connection.execute("UPDATE assistant_history_batches SET state='running',attempt_started_at=COALESCE(attempt_started_at,?) WHERE id=?", (now, batch.id))
                 return self._batch(connection.execute("SELECT * FROM assistant_history_batches WHERE id=?", (batch.id,)).fetchone())

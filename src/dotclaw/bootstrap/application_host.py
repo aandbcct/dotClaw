@@ -37,6 +37,7 @@ from ..runtime.domain.scope import RunProfile
 from ..runtime.domain.context import ContextOwner
 from ..context.plan_resolver import build_context_plan_from_registry
 from ..assistant.history.context import AssistantHistoryContext
+from ..assistant.history.organizer import AssistantHistoryOrganizer
 from ..assistant.history.repository import SqliteAssistantHistoryRepository
 from ..assistant.history.service import AssistantHistoryService
 from ..tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
@@ -121,7 +122,9 @@ class ApplicationHost:
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
         self._assistant_history_service: AssistantHistoryService | None = None
+        self._assistant_history_organizer: AssistantHistoryOrganizer | None = None
         self._assistant_tick_task: asyncio.Task[None] | None = None
+        self._assistant_history_tick_task: asyncio.Task[None] | None = None
 
     # ── 构建 ──
 
@@ -457,7 +460,15 @@ class ApplicationHost:
             model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_tools,
         )
         await self._assistant_entry_service.recover()
+        self._assistant_history_organizer = AssistantHistoryOrganizer(
+            history_repository, history_service, coordinator=self._runtime_services.coordinator,
+            run_repository=self._runtime_services.run_repository, agent_id=assistant_identity.agent_id,
+            preferred_model=preferred_model, model_settings=assistant_model_settings,
+            admission_lock=self._assistant_entry_service.admission_lock,
+        )
+        await self._assistant_history_organizer.recover()
         self._assistant_tick_task = asyncio.create_task(self._run_assistant_ticks())
+        self._assistant_history_tick_task = asyncio.create_task(self._run_assistant_history_ticks())
         # ── 评测 Draft 服务（PR5：TraceToEvalCaseDraft 与目录 Dataset）──
         # 兼容测试以 SimpleNamespace 注入配置的场景：缺省回退到默认 Dataset 目录。
         eval_cfg = getattr(config, "eval", None)
@@ -620,6 +631,13 @@ class ApplicationHost:
         return self._assistant_history_service
 
     @property
+    def assistant_history_organizer(self) -> AssistantHistoryOrganizer:
+        """提供持久整理状态及显式重试入口。"""
+        if self._assistant_history_organizer is None:
+            raise RuntimeError("历史整理尚未初始化")
+        return self._assistant_history_organizer
+
+    @property
     def reminder_service(self) -> ReminderService:
         if self._reminder_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
@@ -681,6 +699,15 @@ class ApplicationHost:
             except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
                 logger.exception("助理接入补偿失败")
 
+    async def _run_assistant_history_ticks(self) -> None:
+        """整理有独立唤醒，不挂在提醒锁或前台接入补偿等待链中。"""
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await self.assistant_history_organizer.tick()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
+                logger.exception("助理历史整理推进失败")
+
     async def shutdown(self) -> None:
         """按依赖逆序关闭资源（总体设计 §5.3，启动就绪语义）。
 
@@ -691,6 +718,15 @@ class ApplicationHost:
         shutdown_error: Exception | None = None
         if self._assistant_entry_service is not None:
             self._assistant_entry_service.stop_accepting()
+        if self._assistant_history_organizer is not None:
+            self._assistant_history_organizer.stop_accepting()
+        if self._assistant_history_tick_task is not None:
+            self._assistant_history_tick_task.cancel()
+            try:
+                await self._assistant_history_tick_task
+            except asyncio.CancelledError:
+                pass
+            self._assistant_history_tick_task = None
         if self._assistant_tick_task is not None:
             self._assistant_tick_task.cancel()
             try:
@@ -711,6 +747,12 @@ class ApplicationHost:
                 await self._runtime_services.coordinator.shutdown(5.0)
             except Exception as error:
                 logger.error("运行关闭未完成: %s", error)
+        if self._assistant_history_organizer is not None:
+            try:
+                await self._assistant_history_organizer.shutdown()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError) as error:
+                shutdown_error = shutdown_error or error
+                logger.exception("历史整理持久收尾失败")
         if self._native_delivery is not None:
             try:
                 await asyncio.to_thread(self._native_delivery.close)
