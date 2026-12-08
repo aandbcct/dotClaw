@@ -38,7 +38,7 @@ async def test_time_context_maps_two_weeks_from_local_input_date(tmp_path):
     )
 
     context = json.loads(await reader.read(
-        "personal-assistant", input_ref.run_id, input_ref.message_id, input_ref.created_at,
+        "personal", input_ref.run_id, input_ref.message_id, input_ref.created_at,
     ))
     time_context = context["time"]
     dates = time_context["date_weekday_reference"]
@@ -100,7 +100,19 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
         now,
     )
     notifications = NotificationService(task_repository, clock=lambda: now)
-    await notifications.bind_input_link("current-notification-reply", "personal-assistant", applied.notification_id)
+    await notifications.bind_input_link("current-notification-reply", "personal", applied.notification_id)
+    # 通知绑定复用接受事务；回滚后不得留下关联，也不得提前提交。
+    connection = task_repository._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        notifications.bind_input_link_in_connection(
+            connection, "rolled-back-reply", "personal", applied.notification_id, now=now,
+        )
+        assert connection.in_transaction
+        connection.rollback()
+    finally:
+        connection.close()
+    assert await notifications.get_input_link("rolled-back-reply", "personal") is None
     reader = AssistantContextReader(
         assistant_service._repository,
         zone,
@@ -109,11 +121,12 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
     )
 
     current = json.loads(await reader.read(
-        "personal-assistant",
+        "personal",
         "reply-run", "current-notification-reply", now,
+        reply_notification=await notifications.get_followup_message(applied.notification_id),
     ))
     previous = json.loads(await reader.read(
-        "personal-assistant",
+        "personal",
         "other-run", "unlinked-input", now,
     ))
 

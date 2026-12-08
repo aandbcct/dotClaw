@@ -7,7 +7,7 @@ import pytest
 
 from dotclaw.assistant.followup_coordinator import FollowupCoordinator
 from dotclaw.assistant.followup_ports import FollowupRunResult, FollowupRunStatus
-from dotclaw.assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
+from dotclaw.assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_ID
 from dotclaw.personal_tasks.followup_models import FollowupCheckState, InvalidFollowupDecision
 
 
@@ -45,7 +45,7 @@ async def test_discovery_follows_startup_recovery_and_is_monotonic_throttled():
             return FollowupRunResult(
                 FollowupRunStatus.BUSY,
                 "check-1",
-                ASSISTANT_SESSION_ID,
+                ASSISTANT_ID,
                 ASSISTANT_AGENT_ID,
             )
 
@@ -112,7 +112,7 @@ async def test_apply_failure_classifies_only_invalid_business_decisions(
             return FollowupRunResult(
                 FollowupRunStatus.COMPLETED,
                 "check-1",
-                ASSISTANT_SESSION_ID,
+                ASSISTANT_ID,
                 ASSISTANT_AGENT_ID,
                 run_id,
                 "{}",

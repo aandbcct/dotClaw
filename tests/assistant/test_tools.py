@@ -18,22 +18,33 @@ from .test_service import NOW, add_user_run, make_context, make_service
 
 
 @pytest.mark.asyncio
-async def test_registered_tool_executes_real_service_and_rejects_wrong_identity(tmp_path):
+async def test_registered_tool_executes_for_bound_agent_without_fixed_session(tmp_path):
     service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     assert set(registry.all_names()) == set(ASSISTANT_TOOL_OPERATIONS)
+    contract = ToolExecutor(registry).describe_recovery("builtin.assistant.tasks.create", make_context())
+    recovery_scope = json.loads(contract.execution_scope)
+    assert recovery_scope["assistant_id"] == "personal"
+    assert "assistant_session_id" not in recovery_scope
+
 
     handler = registry.get("builtin.assistant.tasks.create")
     result = await handler.execute({"title": "通过注册工具创建"}, make_context())
     assert not result.is_error
     assert json.loads(result.output)["task_refs"][0]["title"] == "通过注册工具创建"
     assert len(await task_repository.list(None)) == 1
-    wrong_context = make_context(session_id="ordinary-session", call_id="bad", key="bad-key")
-    rejected = await handler.execute({"title": "不应创建"}, wrong_context)
+    ordinary_context = make_context(session_id="ordinary-session", call_id="ordinary", key="ordinary-key")
+    ordinary_context.agent_id = "another-bound-agent"
+    accepted = await handler.execute({"title": "普通工作台创建"}, ordinary_context)
+    assert not accepted.is_error
+    no_session = await handler.execute({"title": "无会话创建"}, make_context(call_id="no-session", key="no-session"))
+    assert not no_session.is_error
+    assert len(await task_repository.list(None)) == 3
+    rejected = await handler.execute({"title": "无运行来源"})
     assert rejected.is_error
     assert json.loads(rejected.output)["error"]["code"] == "configuration_error"
-    assert len(await task_repository.list(None)) == 1
+
 
 
 @pytest.mark.asyncio

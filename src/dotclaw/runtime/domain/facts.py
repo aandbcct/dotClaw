@@ -34,6 +34,7 @@ class RunOriginKind(StrEnum):
 
     USER = "user"
     ASSISTANT_FOLLOWUP = "assistant_followup"
+    ASSISTANT_HISTORY = "assistant_history"
     SCHEDULED = "scheduled"
     DELEGATION = "delegation"
 
@@ -54,6 +55,8 @@ class RunOrigin:
             raise ValueError("user origin 不允许 reference_id")
         if self.kind is RunOriginKind.ASSISTANT_FOLLOWUP and (not self.reference_id or not self.reference_id.strip()):
             raise ValueError("assistant_followup origin 必须包含 reference_id")
+        if self.kind is RunOriginKind.ASSISTANT_HISTORY and (not self.reference_id or not self.reference_id.strip()):
+            raise ValueError("assistant_history origin 必须包含 batch_id")
         if self.kind is RunOriginKind.SCHEDULED and (not self.reference_id or not self.reference_id.strip()):
             raise ValueError("scheduled origin 必须包含 execution_id")
         if self.kind is RunOriginKind.DELEGATION and (not self.reference_id or not self.reference_id.strip()):
@@ -306,10 +309,12 @@ class AgentRun:
     projection_session_id: str | None = None
     profile: RunProfile | None = None
     execution_binding: ExecutionBinding | None = None
+    prepared_request_hash: str | None = None
+    """完整冻结准备请求的规范哈希，用于补齐分步持久化。"""
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
-        return {
+        result: JSONMap = {
             "run_id": self.run_id,
             "scope": self.scope.to_dict(),
             "projection_session_id": self.projection_session_id,
@@ -336,6 +341,9 @@ class AgentRun:
             "statistics": self.statistics.to_dict(),
             "error": None if self.error is None else self.error.to_dict(),
         }
+        if self.prepared_request_hash is not None:
+            result["prepared_request_hash"] = self.prepared_request_hash
+        return result
 
 
 @dataclass(frozen=True)

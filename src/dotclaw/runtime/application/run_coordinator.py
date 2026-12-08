@@ -202,13 +202,13 @@ class RunCoordinator:
         if not self._accepting_submissions:
             raise RuntimeError("宿主已停止接受新运行和业务恢复")
 
-    def schedule_prepared(self, run_id: str) -> None:
+    def schedule_prepared(self, run_id: str, output_port: LLMOutputPort | None = None) -> None:
         """同步登记唯一驱动；适配器不创建或持有任务。"""
         existing = self._driver_tasks.get(run_id)
         if existing is not None:
             return
         self._assert_accepting_business()
-        task = asyncio.create_task(self._start_prepared_serial(run_id))
+        task = asyncio.create_task(self._start_prepared_serial(run_id, output_port))
         self._driver_tasks[run_id] = task
         task.add_done_callback(lambda completed: self._driver_done(run_id, completed))
 
@@ -241,20 +241,20 @@ class RunCoordinator:
             logging.getLogger(__name__).error("运行驱动失败 run_id=%s", run_id, exc_info=task.exception())
         self._notifier.notify(run_id)
 
-    async def _start_prepared_serial(self, run_id: str) -> RunResult:
+    async def _start_prepared_serial(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         scope = await self._engine.get_run_scope(run_id)
         if scope is None:
             raise ValueError("准备运行不存在")
         lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
-            result = await self._engine.start_prepared(run_id)
+            result = await self._engine.start_prepared(run_id, output_port)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(run_id)
             return result
 
-    async def start_prepared(self, run_id: str) -> RunResult:
-        self.schedule_prepared(run_id)
+    async def start_prepared(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
+        self.schedule_prepared(run_id, output_port)
         task = self._driver_tasks[run_id]
         return await asyncio.shield(task)
 

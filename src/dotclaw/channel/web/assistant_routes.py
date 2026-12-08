@@ -6,6 +6,7 @@ import logging
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...bootstrap.application_host import ApplicationHost
 from ...assistant.entry_service import AssistantSessionInvalidError, AssistantSessionMissingError
@@ -17,13 +18,60 @@ from ...assistant.service import (
     AssistantRequestSourceError,
 )
 from ...assistant.sqlite_repository import AssistantRequestConflict
+from ...assistant.history.repository import HistoryConflict, HistoryNotFound
 from ...personal_tasks.repository import PersonalTaskStorageError
 from ...runtime.domain.facts import MessageRole
+from ...runtime.domain.cancellation import CancellationDisposition
+from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
+from ...runtime.application.ports import RunPersistenceError
 from ...session.session import Session
 from .schemas import ReplyToNotificationResponse, SessionDetailResponse, SessionMessageResponse, WebErrorCode
 
 logger = logging.getLogger("dotclaw.channel.web.assistant")
 router = APIRouter()
+
+
+class AssistantCancelInput(BaseModel):
+    """独立助理当前运行的停止原因。"""
+
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="用户从助理入口停止运行", min_length=1, max_length=500)
+
+
+@router.post("/api/v1/assistant/runs/{run_id}/cancel")
+async def cancel_assistant_run(run_id: str, payload: AssistantCancelInput, request: Request) -> JSONResponse:
+    """只控制有真实助理轮次关联的当前前台运行。"""
+    try:
+        receipt = await request.app.state.host.assistant_entry_service.cancel(run_id, payload.reason)
+    except HistoryNotFound:
+        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行不存在")
+    except HistoryConflict:
+        return _error(409, WebErrorCode.SESSION_BUSY, "该运行不是当前前台轮次")
+    except (PersonalTaskStorageError, RunPersistenceError, OSError) as error:
+        logger.error("助理停止状态同步失败: %s", error)
+        return _error(503, WebErrorCode.INTERNAL_ERROR, "停止请求或原文同步暂时不可用，请查询原运行状态")
+    if receipt.disposition is CancellationDisposition.NOT_FOUND:
+        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行尚未准备成功")
+    if receipt.disposition is CancellationDisposition.COMMITTING_SUCCESS:
+        return _error(409, WebErrorCode.COMMITTING_SUCCESS, "运行正在提交结果，无法取消")
+    return JSONResponse(receipt.to_dict(), status_code=200 if receipt.disposition is CancellationDisposition.ALREADY_ENDED else 202)
+
+
+@router.post("/api/v1/assistant/runs/{run_id}/abandon")
+async def abandon_assistant_run(run_id: str, request: Request) -> JSONResponse:
+    """复用运行协调器的放弃条件，并在响应前补历史结算。"""
+    try:
+        result = await request.app.state.host.assistant_entry_service.abandon(run_id)
+    except HistoryNotFound:
+        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行不存在")
+    except (HistoryConflict, SessionBusyError):
+        return _error(409, WebErrorCode.SESSION_BUSY, "当前运行不能放弃")
+    except RunNotRecoverableError:
+        return _error(409, WebErrorCode.RUN_NOT_RECOVERABLE, "只能放弃当前可恢复运行")
+    except (PersonalTaskStorageError, RunPersistenceError, OSError) as error:
+        logger.error("助理放弃状态同步失败: %s", error)
+        return _error(503, WebErrorCode.INTERNAL_ERROR, "放弃请求或原文同步暂时不可用，请查询原运行状态")
+    return JSONResponse(result.to_dict())
 
 
 async def assistant_session_detail(host: ApplicationHost, session: Session) -> SessionDetailResponse:
@@ -104,11 +152,12 @@ async def get_assistant_results(
     request: Request,
     run_id: str = Query(min_length=1, max_length=200),
 ) -> AssistantRunResults | JSONResponse:
-    """按固定会话归属返回已持久化回执与结果快照。"""
+    """按真实助理轮次补结算并返回已持久化回执与结果快照。"""
     host = request.app.state.host
     try:
-        return await host.assistant_service.get_run_results(ASSISTANT_SESSION_ID, run_id)
-    except AssistantRequestSourceError:
+        await host.assistant_entry_service.reconcile(run_id)
+        return await host.assistant_service.get_run_results("personal", run_id)
+    except (AssistantRequestSourceError, HistoryNotFound):
         return _error(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在或不属于助理会话")
     except (AssistantConfigurationError, PersonalTaskStorageError, OSError, ValueError) as error:
         logger.error("助理运行结果读取失败: %s", error)
@@ -125,7 +174,7 @@ async def get_assistant_proposal(
     """仅返回版本与哈希匹配的已保存提案快照。"""
     host = request.app.state.host
     try:
-        return await host.assistant_service.get_proposal(ASSISTANT_SESSION_ID, request_id, version, hash)
+        return await host.assistant_service.get_proposal("personal", request_id, version, hash)
     except AssistantRequestNotFound:
         return _error(404, WebErrorCode.INVALID_REQUEST, "助理请求不存在")
     except AssistantRequestConflict:

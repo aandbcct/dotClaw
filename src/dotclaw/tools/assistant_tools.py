@@ -37,8 +37,7 @@ from ..assistant.schemas import (
     FollowupStopToolInput,
 )
 from ..assistant.service import (
-    ASSISTANT_AGENT_ID,
-    ASSISTANT_SESSION_ID,
+    ASSISTANT_ID,
     ASSISTANT_TOOL_OPERATIONS,
     AssistantConfigurationError,
     AssistantRequestSourceError,
@@ -102,7 +101,7 @@ class AssistantToolHandler(ToolHandler, Generic[InputT]):
             metadata={
                 "assistant_operation": operation,
                 "assistant_database_path": self._database_path,
-                "assistant_session_id": ASSISTANT_SESSION_ID,
+                "assistant_id": ASSISTANT_ID,
             },
             policy_profile=self._policy.value,
             replay_policy=self._replay_policy,
@@ -119,14 +118,7 @@ class AssistantToolHandler(ToolHandler, Generic[InputT]):
         if context is None:
             return self._failure(
                 "configuration_error",
-                "助理工具必须由固定身份的 Runtime 上下文调用",
-                ToolErrorCode.CONFIGURATION_ERROR,
-                ToolErrorType.CONFIGURATION,
-            )
-        if context.agent_id != ASSISTANT_AGENT_ID or context.session_id != ASSISTANT_SESSION_ID:
-            return self._failure(
-                "configuration_error",
-                "助理工具只能在固定助理身份和会话中运行",
+                "助理工具必须由可信 Runtime 上下文调用",
                 ToolErrorCode.CONFIGURATION_ERROR,
                 ToolErrorType.CONFIGURATION,
             )
@@ -261,7 +253,7 @@ def register_assistant_tools(registry: ToolRegistry, service: AssistantService) 
     register("builtin.assistant.reminders.create", "为个人事务创建提醒。", ReminderCreateInput, write, service.create_reminder)
     register("builtin.assistant.reminders.update", "修改指定提醒规则。", ReminderUpdateInput, write, service.update_reminder)
     register("builtin.assistant.reminders.status", "暂停、恢复或取消指定提醒。", ReminderStatusInput, write, service.change_reminder_status)
-    register("builtin.assistant.requests.list", "分页读取当前助理会话的未结请求。", RequestListInput, read, service.list_requests, replay_policy=safe_retry, side_effect=no_effect)
+    register("builtin.assistant.requests.list", "分页读取个人助理的未结请求。", RequestListInput, read, service.list_requests, replay_policy=safe_retry, side_effect=no_effect)
     register("builtin.assistant.requests.get", "读取指定助理请求及来源。", RequestGetInput, read, service.get_request, replay_policy=safe_retry, side_effect=no_effect)
     register("builtin.assistant.requests.save", "保存或更新等待澄清的请求草案。kind=followup 用于保存跨轮跟进澄清，并在 intent_args 中保留任务关联。payload必须包含intent_args、missing_fields、candidate_task_ids、selected_task_ids和temporal_values；没有已解析时间时在payload.temporal_values传[]。source_refs可传[]，由服务自动关联当前用户输入，不要自行填写运行或消息ID。", RequestSaveInput, write, service.save_request)
     register("builtin.assistant.requests.abandon", "放弃等待处理的请求草案。", RequestAbandonInput, write, service.abandon_request)

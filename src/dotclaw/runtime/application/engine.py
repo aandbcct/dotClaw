@@ -206,35 +206,60 @@ class RuntimeEngine:
             raise ValueError("普通运行冻结输入必须为用户消息")
         run_id = request.run_id or uuid.uuid4().hex
         request = replace(request, run_id=run_id, root_run_id=request.root_run_id or request.parent_run_id)
+        prepared_request = request.to_dict()
+        prepared_request_hash = _hash_json_value(prepared_request)
         async with self._cancellation_service.gate(run_id):
             existing_run = await self._run_repository.find_run(run_id)
             if existing_run is not None:
                 await self._tool_recovery.recover_projection(existing_run.scope, run_id)
             async def prepare() -> str:
                 existing = await self._run_repository.find_run(run_id)
-                if existing is not None:
-                    checkpoint = await self._checkpoint_repository.load(existing.scope, run_id)
-                    if isinstance(existing.state.mode, Created) and checkpoint is not None and checkpoint.pending.get("prepared_request") == request.to_dict():
-                        return run_id
-                    raise ValueError("运行标识已经被使用，不能重复准备")
-                policy = await self._policy_port.resolve(request)
-                run = AgentRun(run_id, request.scope, request.agent_id, AgentRunState(Created()),
-                    utc_now_iso(), policy, request.user_message.message_id, parent_run_id=request.parent_run_id,
-                    root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
-                    latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin,
-                    projection_session_id=request.projection_session_id, profile=request.profile,
-                    execution_binding=request.execution_binding)
                 message_kind = RunMessageKind.SYSTEM_INPUT if request.user_message.role is MessageRole.SYSTEM else RunMessageKind.USER_INPUT
                 message = RunMessage(request.user_message.message_id, 1, message_kind,
                     request.user_message.role, request.user_message.content,
                     metadata={"created_at": request.user_message.created_at})
-                await self._run_repository.create_run(run)
-                await self._run_repository.save_messages(run.scope, run_id, (message,))
-                await self._checkpoint_repository.save(RunCheckpoint(f"checkpoint-{run_id}", run_id,
-                    run.scope, 1, 0, 1,
-                    pending={"prepared_request": request.to_dict()},
-                    budget=RunBudget(policy.max_iterations).to_dict(), action=AgentAction.INVOKE_LLM,
-                    profile=request.profile, execution_binding=request.execution_binding))
+                checkpoint = None
+                messages: tuple[RunMessage, ...] = ()
+                if existing is not None:
+                    if not isinstance(existing.state.mode, Created):
+                        raise ValueError("运行标识已经被使用，不能重复准备")
+                    checkpoint = await self._checkpoint_repository.load(existing.scope, run_id)
+                    if existing.prepared_request_hash is not None:
+                        if existing.prepared_request_hash != prepared_request_hash:
+                            raise ValueError("运行标识对应的冻结准备请求不一致")
+                    elif checkpoint is None:
+                        raise ValueError("旧 Created 运行缺少准备指纹及冻结检查点，不能补齐")
+                    if checkpoint is not None and checkpoint.pending.get("prepared_request") != prepared_request:
+                        raise ValueError("运行标识对应的冻结准备请求不一致")
+                    if (existing.scope, existing.agent_id, existing.input_message_id,
+                        existing.parent_run_id, existing.root_run_id, existing.delegation_task_id,
+                        existing.projection_session_id, existing.profile, existing.execution_binding,
+                        existing.origin) != (request.scope, request.agent_id, request.user_message.message_id,
+                        request.parent_run_id, request.root_run_id, request.delegation_task_id,
+                        request.projection_session_id, request.profile, request.execution_binding, request.origin):
+                        raise ValueError("冻结准备请求与既有运行归属不一致")
+                    messages = await self._run_repository.load_messages(existing.scope, run_id)
+                    if messages and messages != (message,):
+                        raise ValueError("既有准备输入消息与冻结请求不一致")
+                    run = existing
+                else:
+                    policy = await self._policy_port.resolve(request)
+                    run = AgentRun(run_id, request.scope, request.agent_id, AgentRunState(Created()),
+                        utc_now_iso(), policy, request.user_message.message_id, parent_run_id=request.parent_run_id,
+                        root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
+                        latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin,
+                        projection_session_id=request.projection_session_id, profile=request.profile,
+                        execution_binding=request.execution_binding, prepared_request_hash=prepared_request_hash)
+                    await self._run_repository.create_run(run)
+                # 摘要先落盘；同一冻结请求重试只补缺少的输入与检查点，不再解析策略。
+                if not messages:
+                    await self._run_repository.save_messages(run.scope, run_id, (message,))
+                if checkpoint is None:
+                    await self._checkpoint_repository.save(RunCheckpoint(f"checkpoint-{run_id}", run_id,
+                        run.scope, 1, 0, 1,
+                        pending={"prepared_request": prepared_request},
+                        budget=RunBudget(run.policy.max_iterations).to_dict(), action=AgentAction.INVOKE_LLM,
+                        profile=request.profile, execution_binding=request.execution_binding))
                 self._run_change_notifier.notify(run_id)
                 return run_id
             return await _await_control(prepare())
@@ -2753,6 +2778,7 @@ def _request_with_compressed_history(
         tuple(remaining),
         request.input_snapshot.version,
         compressed,
+        request.input_snapshot.assistant_context_text,
     )
     return replace(request, input_snapshot=snapshot)
 
@@ -2813,14 +2839,16 @@ def _is_same_context_version(
 
 def _input_snapshot_from_context_version(context_version: ContextVersion) -> InputSnapshot:
     """从 v4 的 Conversation 与摘要 Slot 重建审批恢复历史视图。"""
+    assistant_slot = next((slot for slot in context_version.slots if slot.slot_id == "assistant_context"), None)
+    assistant_context_text = assistant_slot.content.text if assistant_slot is not None and isinstance(assistant_slot.content, TextSlotContent) else None
     conversation_slot: ContextSlotSnapshot | None = next((slot for slot in context_version.slots if slot.contribution_kind is ContextContributionKind.CONVERSATION_MESSAGES), None)
     if conversation_slot is None or not isinstance(conversation_slot.content, ConversationMessagesSlotContent):
-        return InputSnapshot((), 0)
+        return InputSnapshot((), 0, assistant_context_text=assistant_context_text)
     history_slot: ContextSlotSnapshot | None = next((slot for slot in context_version.slots if slot.contribution_kind is ContextContributionKind.HISTORY_COMPRESSIONS), None)
     summary: str = history_slot.content.text if history_slot is not None and isinstance(history_slot.content, TextSlotContent) else ""
     messages: tuple[ConversationMessage, ...] = tuple(ConversationMessage(message.message_id, message.role, message.content, message.created_at) for message in conversation_slot.content.messages)
     compression: HistoryCompressionSnapshot | None = HistoryCompressionSnapshot(1, "", summary, _hash_text(summary)) if summary else None
-    return InputSnapshot(messages, 0, compression)
+    return InputSnapshot(messages, 0, compression, assistant_context_text)
 
 
 def _hash_text(content: str) -> str:

@@ -23,6 +23,7 @@ from ...bootstrap.session_interaction import (
     UnknownIdentityError,
 )
 from ...assistant.entry_service import AssistantSessionInvalidError, AssistantSessionMissingError
+from ...assistant.history.repository import HistoryNotFound
 from ...assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 from ...common.logging_setup import exception_diagnostic
 from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
@@ -584,8 +585,8 @@ def create_app(
             result = await host.session_interaction.resolve_approval(approval_id, payload.approved, adapter)
             if result.run_id:
                 run = await host.session_interaction.get_run_by_id(result.run_id)
-                if run is not None and run.projection_session_id == ASSISTANT_SESSION_ID:
-                    await host.assistant_service.reconcile_controls(ASSISTANT_SESSION_ID)
+                if run is not None and run.scope.kind is RunScopeKind.ASSISTANT:
+                    await _reconcile_assistant_run(host, result.run_id)
             return result
 
         return _run_stream(
@@ -844,6 +845,8 @@ def _run_stream(
         """独立执行运行控制；HTTP 订阅断开不取消任务。"""
         try:
             result = await operation(adapter)
+            if result.run_id and result.scope.kind is RunScopeKind.ASSISTANT:
+                await _reconcile_assistant_run(_host(request), result.run_id)
             result_session_id: str | None = session_id or None
             if result_session_id is None and result.run_id:
                 run = await _host(request).session_interaction.get_run_by_id(result.run_id)
@@ -865,21 +868,45 @@ def _run_stream(
 
     async def body() -> AsyncIterator[str]:
         """在响应生命周期内消费事件，断连时只关闭订阅。"""
-        task = asyncio.create_task(produce())
-        tasks = _submission_tasks(request.app)
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
         try:
             async for chunk in adapter.stream():
                 yield chunk
         finally:
             adapter.disconnect()
 
-    return StreamingResponse(
+    # 响应body尚未首次迭代就断开，也必须保留已接受工作的生产者。
+    task = asyncio.create_task(produce())
+    tasks = _submission_tasks(request.app)
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return _DisconnectingStreamingResponse(
         body(),
+        adapter=adapter,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+async def _reconcile_assistant_run(host: ApplicationHost, run_id: str) -> None:
+    """按是否存在对应原文轮次结算；普通工作台没有助理记录时保持原行为。"""
+    try:
+        await host.assistant_entry_service.reconcile(run_id)
+    except HistoryNotFound:
+        return
+
+
+class _DisconnectingStreamingResponse(StreamingResponse):
+    """覆盖整个ASGI生命周期，确保未启动body的取消也释放有界输出队列。"""
+
+    def __init__(self, *args, adapter: SSEOutputAdapter, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._adapter = adapter
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._adapter.disconnect()
 
 
 def _session_summary(session: Session) -> SessionSummaryResponse:

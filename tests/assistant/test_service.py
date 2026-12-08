@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,6 @@ from dotclaw.assistant.schemas import (
 )
 from dotclaw.assistant.service import (
     ASSISTANT_AGENT_ID,
-    ASSISTANT_SESSION_ID,
     AssistantService,
 )
 from dotclaw.assistant.sqlite_repository import AssistantStorageError, SqliteAssistantRepository
@@ -37,6 +37,9 @@ class RunRepository:
         self.messages = {}
         self.ledgers = {}
 
+    async def find_run(self, run_id):
+        return self.runs.get(run_id)
+
     async def load_run_snapshot(self, scope, run_id):
         return self.runs.get(run_id)
 
@@ -47,7 +50,7 @@ class RunRepository:
         return self.ledgers.get(run_id)
 
 
-def make_context(*, run_id="run-1", call_id="call-1", key="key-1", message_id="msg-1", session_id=ASSISTANT_SESSION_ID):
+def make_context(*, run_id="run-1", call_id="call-1", key="key-1", message_id="msg-1", session_id=None):
     return ToolExecutionContext(
         agentrun_id=run_id,
         tool_call_id=call_id,
@@ -59,10 +62,10 @@ def make_context(*, run_id="run-1", call_id="call-1", key="key-1", message_id="m
     )
 
 
-def add_user_run(repository, *, run_id="run-1", message_id="msg-1", session_id=ASSISTANT_SESSION_ID):
+def add_user_run(repository, *, run_id="run-1", message_id="msg-1", session_id=None):
     repository.runs[run_id] = SimpleNamespace(
         run_id=run_id,
-        scope=assistant_chat_scope(session_id),
+        scope=assistant_chat_scope(session_id or "legacy-fixture"),
         projection_session_id=session_id,
         agent_id=ASSISTANT_AGENT_ID,
         input_message_id=message_id,
@@ -291,7 +294,7 @@ async def test_idempotent_replay_conflict_and_failed_draft_has_no_task_side_effe
         "resolved_value": "2032-04-06", "timezone": "UTC",
     }]}
     bad_source = await service.save_request(
-        RequestSaveInput(kind="create_task", summary="跨会话来源", payload=bad_payload, source_refs=[{"run_id": "other-run", "message_id": "other-message"}]),
+        RequestSaveInput(kind="create_task", summary="跨会话来源", payload=bad_payload, source_refs=[{"run_id": "other-run", "message_id": "missing-message"}]),
         make_context(run_id="run-3", call_id="call-1", key="key-4", message_id="msg-3"),
     )
     assert bad_source.outcome == "failed"
@@ -337,3 +340,37 @@ def test_strict_inputs_reject_extra_fields_and_empty_patch():
         TaskQueryInput.model_validate({"unexpected": True})
     with pytest.raises(ValidationError):
         TaskUpdateInput(task_id="t", expected_version=1, patch={})
+
+
+@pytest.mark.asyncio
+async def test_request_sources_accept_saved_workbench_user_input_without_session_gate(tmp_path):
+    service, _, repository = await make_service(tmp_path / "assistant.sqlite3")
+    add_user_run(repository, run_id="workbench-run", message_id="workbench-input", session_id="workbench-session")
+    repository.runs["workbench-run"].agent_id = "another-bound-agent"
+    saved = await service.save_request(
+        RequestSaveInput(kind="create_task", summary="继续工作台事项", payload={
+            "intent_args": {"action": "create_task", "title": None},
+            "missing_fields": ["title"], "candidate_task_ids": [],
+            "selected_task_ids": [], "temporal_values": [],
+        }, source_refs=[{"run_id": "workbench-run", "message_id": "workbench-input"}]),
+        make_context(),
+    )
+    assert saved.outcome == "succeeded"
+    assert saved.data.request.assistant_id == "personal"
+    assert {source.run_id for source in saved.data.request.source_refs} == {"workbench-run", "run-1"}
+
+
+@pytest.mark.asyncio
+async def test_request_source_rejects_saved_system_message(tmp_path):
+    service, _, repository = await make_service(tmp_path / "assistant.sqlite3")
+    repository.messages["run-1"] = (replace(repository.messages["run-1"][0], role=MessageRole.SYSTEM),)
+    result = await service.save_request(
+        RequestSaveInput(kind="create_task", summary="非法来源", payload={
+            "intent_args": {"action": "create_task", "title": None},
+            "missing_fields": ["title"], "candidate_task_ids": [],
+            "selected_task_ids": [], "temporal_values": [],
+        }, source_refs=[]),
+        make_context(),
+    )
+    assert result.outcome == "failed"
+    assert result.error.code == "invalid_arguments"

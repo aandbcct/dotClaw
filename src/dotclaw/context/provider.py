@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
 from hashlib import sha256
 
 from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, RunRequest, ToolDefinition
@@ -54,19 +53,10 @@ class ContextProvider:
         ):
             raise ValueError("personal-assistant 缺少有效 assistant_context Slot")
         if any(binding.descriptor.slot_id == "assistant_context" for binding in plan.bindings):
-            reader = self._dependencies.assistant_context_reader
-            if reader is None:
-                raise RuntimeError("personal-assistant 已启用 assistant_context，但读取器未装配")
-            created_at = datetime.fromisoformat(request.user_message.created_at.replace("Z", "+00:00"))
-            if created_at.tzinfo is None or created_at.utcoffset() is None:
-                raise ValueError("助理上下文输入时间必须包含时区")
             run_snapshot = owner_data[ContextOwner.RUN]
             run_data = dict(run_snapshot.data)
-            if request.projection_session_id is None:
-                raise ValueError("assistant_context 需要真实聊天投影目标")
-            run_data["assistant_context_text"] = await reader.read(
-                request.projection_session_id, execution.run_id, request.user_message.message_id, created_at
-            )
+            # 资料由助理入口随请求冻结，恢复和工具往返不得重新读取业务状态。
+            run_data["assistant_context_text"] = request.input_snapshot.assistant_context_text
             run_snapshot = ContextOwnerSnapshot(run_snapshot.owner_key, run_data)
             owner_data[ContextOwner.RUN] = run_snapshot
             plan = ContextPlan(tuple(

@@ -348,7 +348,7 @@ class AssistantProposal(StrictModel):
 
 class AssistantRequest(StrictModel):
     id: str
-    session_id: str
+    assistant_id: str
     kind: Literal["create_task", "update_task", "change_status", "reminder", "batch", "followup"]
     summary: str = Field(max_length=200)
     status: Literal["awaiting_input", "awaiting_confirmation", "resolved", "abandoned"]
@@ -465,7 +465,7 @@ class AssistantOperationResult(StrictModel):
 
 class AssistantOperation(StrictModel):
     operation_key: str
-    session_id: str
+    assistant_id: str
     origin: Literal["tool", "web"] = "tool"
     run_id: str | None
     call_id: str | None
@@ -497,7 +497,7 @@ class AssistantResultItem(StrictModel):
 
 class AssistantResultSet(StrictModel):
     id: str
-    session_id: str
+    assistant_id: str
     run_id: str
     call_id: str
     items: list[AssistantResultItem] = Field(max_length=50)

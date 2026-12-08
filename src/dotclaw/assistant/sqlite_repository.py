@@ -165,7 +165,7 @@ class SqliteAssistantRepository:
     def _request(row: sqlite3.Row) -> AssistantRequest:
         try:
             data = {
-                "id": row["id"], "session_id": row["session_id"], "kind": row["kind"],
+                "id": row["id"], "assistant_id": row["assistant_id"], "kind": row["kind"],
                 "summary": row["summary"], "status": row["status"],
                 "payload": json.loads(row["payload_json"]), "source_refs": json.loads(row["source_refs_json"]),
                 "proposal": json.loads(row["proposal_json"]) if row["proposal_json"] is not None else None,
@@ -182,7 +182,7 @@ class SqliteAssistantRepository:
         try:
             result = json.loads(row["result_json"])
             data = {
-                "operation_key": row["operation_key"], "session_id": row["session_id"],
+                "operation_key": row["operation_key"], "assistant_id": row["assistant_id"],
                 "origin": row["origin"] if "origin" in row.keys() else "tool",
                 "run_id": row["run_id"], "call_id": row["call_id"], "tool_name": row["tool_name"],
                 "arguments_hash": row["arguments_hash"], "request_id": row["request_id"],
@@ -196,7 +196,7 @@ class SqliteAssistantRepository:
     def _result_set(row: sqlite3.Row) -> AssistantResultSet:
         try:
             data = {
-                "id": row["id"], "session_id": row["session_id"], "run_id": row["run_id"],
+                "id": row["id"], "assistant_id": row["assistant_id"], "run_id": row["run_id"],
                 "call_id": row["call_id"], "items": json.loads(row["items_json"]),
                 "created_at": row["created_at"],
             }
@@ -204,28 +204,28 @@ class SqliteAssistantRepository:
         except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as error:
             raise AssistantStorageError("助理结果快照 JSON 数据损坏或结构未知") from error
 
-    async def get_request(self, session_id: str, id: str, *, connection: sqlite3.Connection | None = None) -> AssistantRequest | None:
-        return await asyncio.to_thread(self._get_request_sync, session_id, id, connection)
+    async def get_request(self, assistant_id: str, id: str, *, connection: sqlite3.Connection | None = None) -> AssistantRequest | None:
+        return await asyncio.to_thread(self._get_request_sync, assistant_id, id, connection)
 
-    def _get_request_sync(self, session_id: str, id: str, connection: sqlite3.Connection | None) -> AssistantRequest | None:
+    def _get_request_sync(self, assistant_id: str, id: str, connection: sqlite3.Connection | None) -> AssistantRequest | None:
         owned = connection is None
         connection = connection or self._connect()
         try:
-            row = connection.execute("SELECT * FROM assistant_requests WHERE session_id=? AND id=?", (session_id, id)).fetchone()
+            row = connection.execute("SELECT * FROM assistant_requests WHERE assistant_id=? AND id=?", (assistant_id, id)).fetchone()
             return self._request(row) if row else None
         except sqlite3.Error as error:
             raise AssistantStorageError("读取助理请求失败") from error
         finally:
             if owned: connection.close()
 
-    async def list_requests(self, session_id: str, *, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None = None) -> tuple[list[AssistantRequest], int]:
-        return await asyncio.to_thread(self._list_requests_sync, session_id, keyword, offset, limit, statuses, connection)
+    async def list_requests(self, assistant_id: str, *, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None = None) -> tuple[list[AssistantRequest], int]:
+        return await asyncio.to_thread(self._list_requests_sync, assistant_id, keyword, offset, limit, statuses, connection)
 
-    def _list_requests_sync(self, session_id: str, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None) -> tuple[list[AssistantRequest], int]:
+    def _list_requests_sync(self, assistant_id: str, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None) -> tuple[list[AssistantRequest], int]:
         owned = connection is None
         connection = connection or self._connect()
         try:
-            clauses, values = ["session_id=?"], [session_id]
+            clauses, values = ["assistant_id=?"], [assistant_id]
             if keyword:
                 clauses.append("summary LIKE ?"); values.append(f"%{keyword}%")
             if statuses is not None:
@@ -254,7 +254,7 @@ class SqliteAssistantRepository:
                 if request.version != 1 or request.status not in ("awaiting_input", "awaiting_confirmation"):
                     raise AssistantRequestConflict(request.id)
                 connection.execute("INSERT INTO assistant_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                    request.id, request.session_id, request.kind, request.summary, request.status, payload_json, source_json,
+                    request.id, request.assistant_id, request.kind, request.summary, request.status, payload_json, source_json,
                     proposal_json, request.proposal_hash, request.proposal_run_id, result_refs_json, request.version,
                     _stamp(request.created_at), _stamp(request.updated_at)))
             else:
@@ -267,9 +267,9 @@ class SqliteAssistantRepository:
                 if request.version != expected_version + 1:
                     raise AssistantRequestConflict(request.id)
                 status_marks = ",".join("?" for _ in allowed_from)
-                cursor = connection.execute(f"""UPDATE assistant_requests SET kind=?,summary=?,status=?,payload_json=?,source_refs_json=?,proposal_json=?,proposal_hash=?,proposal_run_id=?,result_refs_json=?,version=?,updated_at=? WHERE session_id=? AND id=? AND version=? AND status IN ({status_marks})""", (
+                cursor = connection.execute(f"""UPDATE assistant_requests SET kind=?,summary=?,status=?,payload_json=?,source_refs_json=?,proposal_json=?,proposal_hash=?,proposal_run_id=?,result_refs_json=?,version=?,updated_at=? WHERE assistant_id=? AND id=? AND version=? AND status IN ({status_marks})""", (
                     request.kind, request.summary, request.status, payload_json, source_json, proposal_json, request.proposal_hash,
-                    request.proposal_run_id, result_refs_json, request.version, _stamp(request.updated_at), request.session_id,
+                    request.proposal_run_id, result_refs_json, request.version, _stamp(request.updated_at), request.assistant_id,
                     request.id, expected_version, *allowed_from))
                 if cursor.rowcount != 1:
                     raise AssistantRequestConflict(request.id)
@@ -298,9 +298,9 @@ class SqliteAssistantRepository:
     def _insert_operation_sync(self, operation: AssistantOperation, connection: sqlite3.Connection) -> None:
         try:
             connection.execute("""INSERT INTO assistant_operations
-                (operation_key,session_id,origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at)
+                (operation_key,assistant_id,origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""", (
-                operation.operation_key, operation.session_id, operation.origin, operation.run_id, operation.call_id,
+                operation.operation_key, operation.assistant_id, operation.origin, operation.run_id, operation.call_id,
                 operation.tool_name, operation.arguments_hash, operation.request_id,
                 operation.result.model_dump_json(), _stamp(operation.created_at)))
         except sqlite3.IntegrityError as error:
@@ -314,7 +314,7 @@ class SqliteAssistantRepository:
     def _save_result_set_sync(self, result_set: AssistantResultSet, connection: sqlite3.Connection) -> None:
         try:
             connection.execute("INSERT INTO assistant_result_sets VALUES(?,?,?,?,?,?)", (
-                result_set.id, result_set.session_id, result_set.run_id, result_set.call_id,
+                result_set.id, result_set.assistant_id, result_set.run_id, result_set.call_id,
                 json.dumps([item.model_dump(mode="json") for item in result_set.items], ensure_ascii=False, separators=(",", ":")),
                 _stamp(result_set.created_at)))
         except sqlite3.IntegrityError as error:
@@ -322,50 +322,50 @@ class SqliteAssistantRepository:
         except sqlite3.Error as error:
             raise AssistantStorageError("保存助理结果快照失败") from error
 
-    async def get_result_set(self, session_id: str, id: str, *, connection: sqlite3.Connection | None = None) -> AssistantResultSet | None:
-        return await asyncio.to_thread(self._get_result_set_sync, session_id, id, connection)
+    async def get_result_set(self, assistant_id: str, id: str, *, connection: sqlite3.Connection | None = None) -> AssistantResultSet | None:
+        return await asyncio.to_thread(self._get_result_set_sync, assistant_id, id, connection)
 
-    def _get_result_set_sync(self, session_id: str, id: str, connection: sqlite3.Connection | None) -> AssistantResultSet | None:
+    def _get_result_set_sync(self, assistant_id: str, id: str, connection: sqlite3.Connection | None) -> AssistantResultSet | None:
         owned = connection is None; connection = connection or self._connect()
         try:
-            row = connection.execute("SELECT * FROM assistant_result_sets WHERE session_id=? AND id=?", (session_id, id)).fetchone()
+            row = connection.execute("SELECT * FROM assistant_result_sets WHERE assistant_id=? AND id=?", (assistant_id, id)).fetchone()
             return self._result_set(row) if row else None
         except sqlite3.Error as error:
             raise AssistantStorageError("读取助理结果快照失败") from error
         finally:
             if owned: connection.close()
 
-    async def list_run_results(self, session_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
-        return await asyncio.to_thread(self._list_run_results_sync, session_id, run_id)
+    async def list_run_results(self, assistant_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
+        return await asyncio.to_thread(self._list_run_results_sync, assistant_id, run_id)
 
-    def _list_run_results_sync(self, session_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
+    def _list_run_results_sync(self, assistant_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
         connection = self._connect()
         try:
-            sets = connection.execute("SELECT * FROM assistant_result_sets WHERE session_id=? AND run_id=? ORDER BY created_at,id", (session_id, run_id)).fetchall()
-            operations = connection.execute("SELECT * FROM assistant_operations WHERE session_id=? AND run_id=? ORDER BY created_at,operation_key", (session_id, run_id)).fetchall()
+            sets = connection.execute("SELECT * FROM assistant_result_sets WHERE assistant_id=? AND run_id=? ORDER BY created_at,id", (assistant_id, run_id)).fetchall()
+            operations = connection.execute("SELECT * FROM assistant_operations WHERE assistant_id=? AND run_id=? ORDER BY created_at,operation_key", (assistant_id, run_id)).fetchall()
             return [self._result_set(row) for row in sets], [self._operation(row) for row in operations]
         except sqlite3.Error as error:
             raise AssistantStorageError("读取助理运行结果失败") from error
         finally:
             connection.close()
 
-    async def has_session_data(self, session_id: str) -> bool:
-        return await asyncio.to_thread(self._has_session_data_sync, session_id)
+    async def has_session_data(self, assistant_id: str) -> bool:
+        return await asyncio.to_thread(self._has_session_data_sync, assistant_id)
 
-    def _has_session_data_sync(self, session_id: str) -> bool:
+    def _has_session_data_sync(self, assistant_id: str) -> bool:
         connection = self._connect()
         try:
-            return any(connection.execute(f"SELECT 1 FROM {table} WHERE session_id=? LIMIT 1", (session_id,)).fetchone() for table in ("assistant_requests", "assistant_operations", "assistant_result_sets"))
+            return any(connection.execute(f"SELECT 1 FROM {table} WHERE assistant_id=? LIMIT 1", (assistant_id,)).fetchone() for table in ("assistant_requests", "assistant_operations", "assistant_result_sets"))
         finally:
             connection.close()
 
-    async def list_recent_result_sets(self, session_id: str, limit: int) -> list[AssistantResultSet]:
-        return await asyncio.to_thread(self._list_recent_result_sets_sync, session_id, limit)
+    async def list_recent_result_sets(self, assistant_id: str, limit: int) -> list[AssistantResultSet]:
+        return await asyncio.to_thread(self._list_recent_result_sets_sync, assistant_id, limit)
 
-    def _list_recent_result_sets_sync(self, session_id: str, limit: int) -> list[AssistantResultSet]:
+    def _list_recent_result_sets_sync(self, assistant_id: str, limit: int) -> list[AssistantResultSet]:
         connection = self._connect()
         try:
-            rows = connection.execute("SELECT * FROM assistant_result_sets WHERE session_id=? ORDER BY created_at DESC,id ASC LIMIT ?", (session_id, limit)).fetchall()
+            rows = connection.execute("SELECT * FROM assistant_result_sets WHERE assistant_id=? ORDER BY created_at DESC,id ASC LIMIT ?", (assistant_id, limit)).fetchall()
             return [self._result_set(row) for row in rows]
         except sqlite3.Error as error:
             raise AssistantStorageError("列出助理结果快照失败") from error

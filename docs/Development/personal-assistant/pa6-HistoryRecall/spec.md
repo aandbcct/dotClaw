@@ -233,6 +233,9 @@ sequenceDiagram
 
 ### 5.3 投影、失败与恢复
 
+准备持久化补充：运行事实增加可空prepared_request_hash，创建时保存完整冻结请求规范编码的哈希，None保持旧编码。Created状态再次prepare必须校验同一请求并补齐messages/checkpoint，不能只因运行摘要存在就宣布准备成功；已开始运行不能重做准备。旧Created无指纹时仅可凭完整checkpoint校验，二者皆缺明确报错。此字段覆盖scope、lease、model、profile、binding及完整输入，不由调用者自行提供。
+
+
 | 持久状态 | 处理方式 |
 |---|---|
 | SQLite 接受事务前失败 | 无新轮次/空段，返回明确错误 |

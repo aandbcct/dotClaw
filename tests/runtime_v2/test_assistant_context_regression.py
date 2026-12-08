@@ -41,10 +41,10 @@ class AssistantSummaryReader:
     summary: str = '{"version":1,"summary":"助理摘要"}'
     reads: list[tuple[str, str, str, datetime]] | None = None
 
-    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
+    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         if self.reads is None:
             self.reads = []
-        self.reads.append((session_id, run_id, message_id, created_at))
+        self.reads.append((assistant_id, run_id, message_id, created_at))
         return self.summary
 
 
@@ -64,7 +64,7 @@ def _execution() -> RunExecution:
         "lease-1",
         "personal-assistant",
         user,
-        InputSnapshot((history,), 1),
+        InputSnapshot((history,), 1, assistant_context_text='{"version":1,"summary":"助理摘要"}'),
         RunProfile(
             ("identity", "tools", "skills", "available_agents", "user_info", "history_compressions",
              "conversation", "memory", "knowledge", "run_messages", "assistant_context"),
@@ -72,7 +72,7 @@ def _execution() -> RunExecution:
             10,
             True,
         ),
-        "personal-assistant",
+        None,
         None,
         run_id="run-assistant-1",
     )
@@ -116,10 +116,7 @@ async def test_assistant_context_includes_current_input_history_summary_and_tool
     assert any("助理摘要" in content for content in contents)
     assert "查询结果" in contents
     assert bundle.tools[0].name == "lookup"
-    assert reader.reads == [(
-        "personal-assistant", "run-assistant-1", "input-1",
-        datetime.fromisoformat("2026-11-23T09:30:00+08:00"),
-    )]
+    assert reader.reads is None
 
 
 @pytest.mark.asyncio
@@ -140,6 +137,21 @@ async def test_assistant_context_fails_when_required_summary_slot_is_not_enabled
 
     with pytest.raises(ValueError, match="assistant_context"):
         await provider.build(execution.request, execution.view())
+
+
+@pytest.mark.asyncio
+async def test_assistant_context_rejects_missing_frozen_material_without_reading_live_state() -> None:
+    """未冻结资料时快速失败，不能靠运行期间读取业务资料补足。"""
+    reader = AssistantSummaryReader()
+    provider = build_context_provider(ContextDependencies(assistant_context_reader=reader))
+    execution = _execution()
+    execution.request = replace(
+        execution.request,
+        input_snapshot=replace(execution.request.input_snapshot, assistant_context_text=None),
+    )
+    with pytest.raises(ValueError, match="assistant_context"):
+        await provider.build(execution.request, execution.view())
+    assert reader.reads is None
 
 
 @pytest.mark.asyncio
@@ -210,4 +222,4 @@ async def test_assistant_frozen_context_replay_keeps_summary_and_current_tool_ev
     assert "现在查一下" in contents
     assert "查询结果" in contents
     assert replayed.tools[0].name == "lookup"
-    assert len(reader.reads or []) == 1
+    assert reader.reads is None

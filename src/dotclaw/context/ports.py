@@ -81,9 +81,9 @@ class ContextPlanConfigurationPort(Protocol):
 
 
 class AssistantContextReaderPort(Protocol):
-    """为固定助理会话提供有界业务摘要。"""
+    """为助理入口冻结本轮有界业务摘要。"""
 
-    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
+    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         """返回版本化摘要 JSON。"""
 
 

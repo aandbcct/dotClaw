@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -31,6 +32,13 @@ from ._host_components import (
 )
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
 from ..runtime.adapters import RunRepositoryAdapter
+from ..runtime.application.dto import ToolDefinition
+from ..runtime.domain.scope import RunProfile
+from ..runtime.domain.context import ContextOwner
+from ..context.plan_resolver import build_context_plan_from_registry
+from ..assistant.history.context import AssistantHistoryContext
+from ..assistant.history.repository import SqliteAssistantHistoryRepository
+from ..assistant.history.work_refs import AssistantHistoryWorkRefs
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
 from ..eval.playback import PlaybackRunner
@@ -39,6 +47,7 @@ from ..orchestration.registry import AgentRegistry
 from ..session.session import SessionManager
 from ..trace.service import TraceService
 from ..personal_tasks.service import PersonalTaskService
+from ..personal_tasks.repository import PersonalTaskStorageError
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from ..personal_tasks.reminder_service import ReminderService
 from ..personal_tasks.notification_service import NotificationService
@@ -109,6 +118,7 @@ class ApplicationHost:
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
+        self._assistant_tick_task: asyncio.Task[None] | None = None
 
     # ── 构建 ──
 
@@ -385,7 +395,7 @@ class ApplicationHost:
         await self._runtime_services.run_repository.recover_pending_success_commits()
         await self._runtime_services.run_repository.recover_pending_cancellation_commits()
         await self._runtime_services.coordinator.recover_cancellations()
-        await assistant_service.reconcile_controls(ASSISTANT_SESSION_ID)
+        await assistant_service.reconcile_controls("personal")
         self._context_port = self._runtime_services.context_port
 
         # ── 交互入口 ──
@@ -402,12 +412,43 @@ class ApplicationHost:
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
         )
+        history_repository = SqliteAssistantHistoryRepository(task_path)
+        def assistant_tools() -> tuple[ToolDefinition, ...]:
+            allowed = set(assistant_identity.allowed_tools)
+            return tuple(ToolDefinition(item.name, item.description, item.parameters)
+                         for item in self._tool_executor.snapshot_definitions() if item.name in allowed)
+
+        def assistant_model_settings(model_id: str) -> tuple[str, int]:
+            model = self.router_config.models[model_id]
+            return model.tokenizer_encoding, model.context_window
+
+        assistant_plan = build_context_plan_from_registry(self._agent_registry)
+        assistant_slots = tuple(dict.fromkeys(
+            slot for owner, key in ((ContextOwner.AGENT, assistant_identity.agent_id),
+                                   (ContextOwner.GLOBAL, "global"),
+                                   (ContextOwner.SCOPE, "pending-scope"),
+                                   (ContextOwner.RUN, "pending-run"))
+            for slot in assistant_plan.enabled_slot_ids(owner, key)
+        ))
+
         self._assistant_entry_service = AssistantEntryService(
-            session_interaction=self._session_interaction,
-            session_manager=self._session_manager,
+            history_repository=history_repository,
+            coordinator=self._runtime_services.coordinator,
+            run_repository=self._runtime_services.run_repository,
             assistant_service=assistant_service,
-            assistant_repository=assistant_repository,
+            history_context=AssistantHistoryContext(history_repository),
+            context_reader=assistant_context_reader,
+            work_refs=AssistantHistoryWorkRefs(assistant_repository, self._runtime_services.run_repository, background_repository),
+            notification_service=self._notification_service,
+            agent_id=assistant_identity.agent_id,
+            profile=RunProfile(assistant_slots,
+                               assistant_identity.resolve_system_prompt() or config.agent.system_prompt,
+                               assistant_identity.max_loop_steps, True),
+            model_ids=chat_models, preferred_model=preferred_model,
+            model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_tools,
         )
+        await self._assistant_entry_service.recover()
+        self._assistant_tick_task = asyncio.create_task(self._run_assistant_ticks())
         # ── 评测 Draft 服务（PR5：TraceToEvalCaseDraft 与目录 Dataset）──
         # 兼容测试以 SimpleNamespace 注入配置的场景：缺省回退到默认 Dataset 目录。
         eval_cfg = getattr(config, "eval", None)
@@ -615,6 +656,15 @@ class ApplicationHost:
 
     # ── 关闭 ──
 
+    async def _run_assistant_ticks(self) -> None:
+        """独立接入补偿任务；异常留日志，下一次只补未完成的持久事实。"""
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await self.assistant_entry_service.tick()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
+                logger.exception("助理接入补偿失败")
+
     async def shutdown(self) -> None:
         """按依赖逆序关闭资源（总体设计 §5.3，启动就绪语义）。
 
@@ -623,6 +673,15 @@ class ApplicationHost:
         Agent 不参与资源关闭。
         """
         shutdown_error: Exception | None = None
+        if self._assistant_entry_service is not None:
+            self._assistant_entry_service.stop_accepting()
+        if self._assistant_tick_task is not None:
+            self._assistant_tick_task.cancel()
+            try:
+                await self._assistant_tick_task
+            except asyncio.CancelledError:
+                pass
+            self._assistant_tick_task = None
         if self._reminder_scheduler is not None:
             try:
                 await self._reminder_scheduler.stop()

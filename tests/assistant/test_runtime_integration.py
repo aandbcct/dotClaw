@@ -228,7 +228,7 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
         "assistant-lease",
         "personal-assistant",
         message,
-        InputSnapshot((), 0),
+        InputSnapshot((), 0, assistant_context_text=await reader.read("personal", "frozen-input", message.message_id, datetime.fromisoformat(_INPUT_CREATED_AT))),
         RunProfile(("tools", "assistant_context", "conversation", "run_messages"), "", 8, True),
         "personal-assistant",
         None,
@@ -238,9 +238,10 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     assert result.approval_id is None
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert model.call_inputs == [(message.message_id, _INPUT_CREATED_AT)] * 3
+    # 业务资料只在接受时冻结，Runtime的工具循环不重新查询。
     assert [(run_id, message_id, created_at.isoformat()) for run_id, message_id, created_at in reader.references] == [
-        (result.run_id, message.message_id, _INPUT_CREATED_AT),
-    ] * 3
+        ("frozen-input", message.message_id, _INPUT_CREATED_AT),
+    ]
     stored_input = await engine._run_repository.load_messages(runtime_scope("personal-assistant"), result.run_id)
     assert stored_input[0].metadata["created_at"] == _INPUT_CREATED_AT
     saved_first, _ = await task_repository.get_detail(first.task.id)

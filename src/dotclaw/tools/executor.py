@@ -154,7 +154,7 @@ class ToolExecutor:
                 **(
                     {
                         "assistant_database_path": definition.metadata["assistant_database_path"],
-                        "assistant_session_id": definition.metadata["assistant_session_id"],
+                        "assistant_id": definition.metadata["assistant_id"],
                     }
                     if definition.name.startswith("builtin.assistant.")
                     else {}

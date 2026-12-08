@@ -52,7 +52,6 @@ from ..personal_tasks.service import (
 )
 from ..runtime.application.ports import RunRepository
 from ..runtime.domain.facts import AgentRun, MessageRole, RunMessageKind
-from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.tool_recovery import ToolCallLedger, ToolCallRecord, ToolCallState
 from ..tools.base import ToolExecutionContext
 from ..tools.function_handler import _await_io_completion
@@ -138,6 +137,7 @@ from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
 
 ASSISTANT_AGENT_ID = "personal-assistant"
+ASSISTANT_ID = "personal"
 ASSISTANT_SESSION_ID = "personal-assistant"
 ASSISTANT_TOOL_OPERATIONS: dict[str, str] = {
     "builtin.assistant.tasks.query": "tasks.query",
@@ -175,7 +175,7 @@ class AssistantConfigurationError(RuntimeError):
 
 
 class AssistantRequestSourceError(RuntimeError):
-    """草案引用的运行输入不存在或不属于当前助理会话。"""
+    """草案引用的运行输入不存在或不是用户输入。"""
 
 
 class AssistantRequestNotFound(RuntimeError):
@@ -242,10 +242,10 @@ class AssistantService:
         raise TypeError(f"无法规范化助理参数：{type(value).__name__}")
 
     @classmethod
-    def _arguments_hash(cls, tool_name: str, session_id: str, arguments: BaseModel) -> str:
+    def _arguments_hash(cls, tool_name: str, assistant_id: str, arguments: BaseModel) -> str:
         normalized = {
             "tool_name": tool_name,
-            "session_id": session_id,
+            "assistant_id": assistant_id,
             "arguments": arguments.model_dump(mode="python", exclude_unset=True),
         }
         encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=cls._json_default)
@@ -320,8 +320,8 @@ class AssistantService:
         return cls._error_result(tool_name, code, str(error), operation=operation)
 
     def _assert_context(self, context: ToolExecutionContext) -> None:
-        if context.agent_id != ASSISTANT_AGENT_ID or context.session_id != ASSISTANT_SESSION_ID:
-            raise AssistantConfigurationError("助理工具只能在固定助理身份和会话中运行")
+        if not context.agentrun_id or not context.tool_call_id:
+            raise AssistantConfigurationError("助理工具缺少可信运行和调用标识")
 
     def _operation_key(self, context: ToolExecutionContext) -> str:
         self._assert_context(context)
@@ -342,10 +342,9 @@ class AssistantService:
     ) -> FollowupSource:
         self._assert_context(context)
         current = self._current_input_ref(context)
-        scope = _assistant_chat_scope(context.session_id)
-        run: AgentRun | None = await self._run_repo().load_run_snapshot(scope, current.run_id)
-        if run is None or run.projection_session_id != context.session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != current.message_id:
-            raise AssistantRequestSourceError("跟进来源必须是当前助理会话中的用户输入")
+        run: AgentRun | None = await self._run_repo().find_run(current.run_id)
+        if run is None or run.input_message_id != current.message_id:
+            raise AssistantRequestSourceError("跟进来源必须是已保存的用户输入")
         messages = await self._run_repo().load_messages(run.scope, current.run_id)
         message = next((item for item in messages if item.message_id == current.message_id), None)
         if message is None or message.role is not MessageRole.USER or message.kind is not RunMessageKind.USER_INPUT:
@@ -386,20 +385,20 @@ class AssistantService:
     ) -> AssistantOperationResult:
         if context is not None:
             self._assert_context(context)
-            session_id = context.session_id
+            assistant_id = ASSISTANT_ID
             origin = "tool"
             run_id = context.agentrun_id
             call_id = context.tool_call_id
         else:
             if web_request_id is None:
                 raise AssistantConfigurationError("非 Runtime 回执缺少受信 Web 请求标识")
-            session_id = ASSISTANT_SESSION_ID
+            assistant_id = ASSISTANT_ID
             origin = "web"
             run_id = None
             call_id = None
         if not operation_key:
             raise AssistantConfigurationError("助理工具缺少运行时稳定幂等键")
-        arguments_hash = self._arguments_hash(tool_name, session_id, arguments)
+        arguments_hash = self._arguments_hash(tool_name, assistant_id, arguments)
 
         async def execute(connection, task_service, reminder_service, now):
             existing = await self._repository.get_operation(operation_key, connection=connection)
@@ -419,7 +418,7 @@ class AssistantService:
                 await asyncio.to_thread(connection.execute, "RELEASE effect")
             record = AssistantOperation(
                 operation_key=operation_key,
-                session_id=session_id,
+                assistant_id=assistant_id,
                 origin=origin,
                 run_id=run_id,
                 call_id=call_id,
@@ -554,7 +553,7 @@ class AssistantService:
     ) -> AssistantResultSet:
         result_set = AssistantResultSet(
             id=self._result_set_id(context.agentrun_id, context.tool_call_id),
-            session_id=context.session_id,
+            assistant_id=ASSISTANT_ID,
             run_id=context.agentrun_id,
             call_id=context.tool_call_id,
             items=[self._result_item(view, summary) for view, summary in zip(task_views, summaries)],
@@ -566,7 +565,7 @@ class AssistantService:
     async def _associated_request(
         self,
         connection: sqlite3.Connection,
-        session_id: str,
+        assistant_id: str,
         request_id: str | None,
         expected_version: int | None,
     ) -> AssistantRequest | None:
@@ -574,7 +573,7 @@ class AssistantService:
             return None
         if expected_version is None:
             raise AssistantRequestConflict(request_id)
-        request = await self._repository.get_request(session_id, request_id, connection=connection)
+        request = await self._repository.get_request(assistant_id, request_id, connection=connection)
         if request is None:
             raise AssistantRequestConflict(request_id)
         if request.payload.planning_stage is not None:
@@ -671,7 +670,7 @@ class AssistantService:
         tool_name = "builtin.assistant.tasks.create"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             if request is not None and request.kind != "create_task":
                 raise InvalidPersonalTaskInput("只能通过 create_task 类型的未结请求创建事务")
             view = await task_service.create(
@@ -713,7 +712,7 @@ class AssistantService:
         tool_name = "builtin.assistant.tasks.update"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             current = await task_service.get(input.task_id)
             patch_fields = input.patch.model_fields_set
             title = current.task.title if "title" not in patch_fields else input.patch.title
@@ -746,7 +745,7 @@ class AssistantService:
         tool_name = "builtin.assistant.tasks.status"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             view = await task_service.change_status(
                 input.task_id,
                 status=PersonalTaskStatus(input.status),
@@ -768,7 +767,7 @@ class AssistantService:
         tool_name = "builtin.assistant.reminders.create"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             reminder = await reminder_service.create(
                 input.task_id,
                 rule=self._rule_dict(input.rule),
@@ -789,7 +788,7 @@ class AssistantService:
         tool_name = "builtin.assistant.reminders.update"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             reminder = await reminder_service.update(
                 input.task_id,
                 input.reminder_id,
@@ -812,7 +811,7 @@ class AssistantService:
         tool_name = "builtin.assistant.reminders.status"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             reminder = await reminder_service.change_status(
                 input.task_id,
                 input.reminder_id,
@@ -834,7 +833,7 @@ class AssistantService:
     async def list_requests(self, input: RequestListInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
         requests, total = await self._repository.list_requests(
-            context.session_id,
+            ASSISTANT_ID,
             keyword=input.keyword,
             offset=input.offset,
             limit=input.limit,
@@ -847,14 +846,14 @@ class AssistantService:
 
     async def get_request(self, input: RequestGetInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
-        request = await self._repository.get_request(context.session_id, input.id)
+        request = await self._repository.get_request(ASSISTANT_ID, input.id)
         if request is None:
             return self._error_result("builtin.assistant.requests.get", "not_found", "助理请求不存在")
         return self._result("requests.get", data=RequestDetailData(kind="request_detail", request=request))
 
     async def get_result_set(self, input: ResultSetGetInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
-        result_set = await self._repository.get_result_set(context.session_id, input.result_set_id)
+        result_set = await self._repository.get_result_set(ASSISTANT_ID, input.result_set_id)
         if result_set is None:
             return self._error_result("builtin.assistant.results.get", "not_found", "结果快照不存在")
         return self._result("results.get", data=ResultSetData(kind="result_set", result_set=result_set), result_set_id=result_set.id)
@@ -878,7 +877,7 @@ class AssistantService:
         tool_name = f"builtin.assistant.followups.{operation}"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._associated_request(connection, context.session_id, value.request_id, value.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, value.request_id, value.expected_request_version)
             if request is not None and request.kind != "followup":
                 raise InvalidPersonalTaskInput("只能关联 followup 类型的未结请求")
             source = await self._followup_source(context, value.source_quote, now, value.request_id)
@@ -963,7 +962,7 @@ class AssistantService:
 
         async def action(connection, task_service, reminder_service, now):
             service = self._followup_service(connection, now)
-            source = FollowupSource(FollowupSourceKind.WEB_INPUT, now, session_id=ASSISTANT_SESSION_ID, request_id=request_id)
+            source = FollowupSource(FollowupSourceKind.WEB_INPUT, now, session_id=None, request_id=request_id)
             if operation in (FollowupWebOperation.SET, FollowupWebOperation.FEEDBACK, FollowupWebOperation.STOP):
                 if operation is FollowupWebOperation.SET:
                     plain = value
@@ -1002,7 +1001,6 @@ class AssistantService:
 
     async def _resolve_source_refs(
         self,
-        session_id: str,
         context: ToolExecutionContext,
         source_refs: tuple[AssistantSourceRef | RequestSourceInput, ...],
     ) -> list[AssistantInputRef]:
@@ -1016,9 +1014,9 @@ class AssistantService:
             key = (ref.run_id, ref.message_id)
             if key in unique:
                 continue
-            run: AgentRun | None = await repository.load_run_snapshot(_assistant_chat_scope(session_id), ref.run_id)
-            if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != ref.message_id:
-                raise AssistantRequestSourceError("来源必须是当前助理会话中的用户输入消息")
+            run: AgentRun | None = await repository.find_run(ref.run_id)
+            if run is None or run.input_message_id != ref.message_id:
+                raise AssistantRequestSourceError("来源必须是已保存的用户输入消息")
             messages = await repository.load_messages(run.scope, ref.run_id)
             message = next((item for item in messages if item.message_id == ref.message_id), None)
             if message is None or message.role is not MessageRole.USER or message.kind is not RunMessageKind.USER_INPUT:
@@ -1073,7 +1071,7 @@ class AssistantService:
             self._assert_context(context)
             existing = None
             if input.id is not None:
-                existing = await self._repository.get_request(context.session_id, input.id, connection=connection)
+                existing = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
                 if existing is None:
                     raise AssistantRequestConflict(input.id)
                 if existing.payload.planning_stage is not None:
@@ -1086,12 +1084,12 @@ class AssistantService:
             source_inputs = tuple(input.source_refs)
             if existing is not None:
                 source_inputs = tuple((*existing.source_refs, *source_inputs))
-            refs = await self._resolve_source_refs(context.session_id, context, source_inputs)
+            refs = await self._resolve_source_refs(context, source_inputs)
             self._validate_temporal_sources(input.payload, refs)
             if existing is None:
                 request = AssistantRequest(
                     id=str(uuid4()),
-                    session_id=context.session_id,
+                    assistant_id=ASSISTANT_ID,
                     kind=input.kind,
                     summary=input.summary,
                     status="awaiting_input",
@@ -1109,7 +1107,7 @@ class AssistantService:
             else:
                 request = AssistantRequest(
                     id=existing.id,
-                    session_id=context.session_id,
+                    assistant_id=ASSISTANT_ID,
                     kind=input.kind,
                     summary=input.summary,
                     status="awaiting_input",
@@ -1134,7 +1132,7 @@ class AssistantService:
         async def action(connection, task_service, reminder_service, now):
             existing = None
             if input.request_id is not None:
-                existing = await self._repository.get_request(context.session_id, input.request_id, connection=connection)
+                existing = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
                 if existing is None:
                     raise AssistantRequestConflict(input.request_id)
                 if existing.payload.planning_stage is None:
@@ -1151,7 +1149,7 @@ class AssistantService:
                         "再分别填入 request_id 与 expected_version。"
                     )
             sources = tuple(existing.source_refs) if existing is not None else ()
-            refs = await self._resolve_source_refs(context.session_id, context, sources)
+            refs = await self._resolve_source_refs(context, sources)
             for event_id in input.event_ids:
                 event = await task_service.get(event_id)
                 if event.task.planning.kind is not PersonalTaskKind.EVENT:
@@ -1170,7 +1168,7 @@ class AssistantService:
                 last_error=None,
             )
             request = AssistantRequest(
-                id=existing.id if existing else str(uuid4()), session_id=context.session_id,
+                id=existing.id if existing else str(uuid4()), assistant_id=ASSISTANT_ID,
                 kind="create_task", summary=input.summary, status="awaiting_input", payload=payload,
                 source_refs=refs, proposal=None, proposal_hash=None, proposal_run_id=None,
                 result_refs=existing.result_refs if existing else [],
@@ -1186,12 +1184,12 @@ class AssistantService:
         tool_name = "builtin.assistant.plans.apply"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._repository.get_request(context.session_id, input.request_id, connection=connection)
+            request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
             if request is None or request.status != "awaiting_input" or request.version != input.expected_version or request.kind != "create_task":
                 raise AssistantRequestConflict(input.request_id)
             if request.payload.planning_stage != "proposed" or request.payload.missing_fields:
                 raise AssistantRequestConflict("计划尚未形成可执行版本")
-            refs = await self._resolve_source_refs(context.session_id, context, tuple(request.source_refs))
+            refs = await self._resolve_source_refs(context, tuple(request.source_refs))
             for event_id in request.payload.selected_task_ids:
                 event = await task_service.get(event_id)
                 if event.task.planning.kind is not PersonalTaskKind.EVENT:
@@ -1235,14 +1233,14 @@ class AssistantService:
         tool_name = "builtin.assistant.requests.abandon"
 
         async def action(connection, task_service, reminder_service, now):
-            request = await self._repository.get_request(context.session_id, input.id, connection=connection)
+            request = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
             if request is None or request.version != input.expected_version or request.status not in ("awaiting_input", "awaiting_confirmation"):
                 raise AssistantRequestConflict(input.id)
             if request.status == "awaiting_confirmation" and await self._has_active_apply(request):
                 raise AssistantRequestConflict("先处理当前批量审批，再放弃请求")
             abandoned = AssistantRequest(
                 id=request.id,
-                session_id=request.session_id,
+                assistant_id=request.assistant_id,
                 kind=request.kind,
                 summary=request.summary,
                 status="abandoned",
@@ -1265,9 +1263,8 @@ class AssistantService:
         repository = self._run_repo()
         if request.proposal_run_id is None:
             return False
-        scope = _assistant_chat_scope(request.session_id)
-        run = await repository.load_run_snapshot(scope, request.proposal_run_id)
-        if run is None or run.projection_session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        run = await repository.find_run(request.proposal_run_id)
+        if run is None or request.assistant_id != ASSISTANT_ID:
             raise AssistantRequestSourceError("批量提案来源运行不存在或归属无效")
         ledger: ToolCallLedger | None = await repository.load_tool_ledger(run.scope, request.proposal_run_id)
         if ledger is None:
@@ -1391,7 +1388,7 @@ class AssistantService:
             task_ids = [item.task_id for item in input.items]
             if len(task_ids) != len(set(task_ids)):
                 raise InvalidPersonalTaskInput("同一事务在一个批量提案中只能出现一次")
-            request = await self._associated_request(connection, context.session_id, input.request_id, input.expected_request_version)
+            request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             prepared = [await self._prepare_item(item, task_service) for item in input.items]
             proposal = AssistantProposal(summary=input.summary, items=[item for item, _ in prepared])
             proposal_hash = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
@@ -1400,11 +1397,11 @@ class AssistantService:
                 RequestBatchIntent(action="batch", summary=input.summary, items=commands),
                 selected_task_ids=task_ids,
             )
-            source_refs = await self._resolve_source_refs(context.session_id, context, ())
+            source_refs = await self._resolve_source_refs(context, ())
             if request is None:
                 saved = AssistantRequest(
                     id=str(uuid4()),
-                    session_id=context.session_id,
+                    assistant_id=ASSISTANT_ID,
                     kind="batch",
                     summary=input.summary,
                     status="awaiting_confirmation",
@@ -1424,7 +1421,7 @@ class AssistantService:
                 refs.extend(ref for ref in source_refs if (ref.run_id, ref.message_id) not in {(old.run_id, old.message_id) for old in refs})
                 saved = AssistantRequest(
                     id=request.id,
-                    session_id=context.session_id,
+                    assistant_id=ASSISTANT_ID,
                     kind="batch",
                     summary=input.summary,
                     status="awaiting_confirmation",
@@ -1514,7 +1511,7 @@ class AssistantService:
     async def apply_batch(self, input: BatchApplyInput, context: ToolExecutionContext) -> AssistantOperationResult:
         tool_name = "builtin.assistant.batch.apply"
         operation_key = self._operation_key(context)
-        arguments_hash = self._arguments_hash(tool_name, context.session_id, input)
+        arguments_hash = self._arguments_hash(tool_name, ASSISTANT_ID, input)
 
         async def check_replay(connection, task_service, reminder_service, now):
             existing = await self._repository.get_operation(operation_key, connection=connection)
@@ -1522,7 +1519,7 @@ class AssistantService:
                 if existing.arguments_hash != arguments_hash:
                     return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数")
                 if (
-                    existing.session_id != context.session_id
+                    existing.assistant_id != ASSISTANT_ID
                     or existing.run_id != context.agentrun_id
                     or existing.call_id != context.tool_call_id
                     or existing.tool_name != tool_name
@@ -1539,7 +1536,7 @@ class AssistantService:
                 await self._repository.insert_operation(
                     AssistantOperation(
                         operation_key=operation_key,
-                        session_id=context.session_id,
+                        assistant_id=ASSISTANT_ID,
                         run_id=context.agentrun_id,
                         call_id=context.tool_call_id,
                         tool_name=tool_name,
@@ -1563,7 +1560,7 @@ class AssistantService:
                 if existing.arguments_hash != arguments_hash:
                     return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数")
                 if (
-                    existing.session_id != context.session_id
+                    existing.assistant_id != ASSISTANT_ID
                     or existing.run_id != context.agentrun_id
                     or existing.call_id != context.tool_call_id
                     or existing.tool_name != tool_name
@@ -1583,7 +1580,7 @@ class AssistantService:
                 await self._repository.insert_operation(
                     AssistantOperation(
                         operation_key=operation_key,
-                        session_id=context.session_id,
+                        assistant_id=ASSISTANT_ID,
                         run_id=context.agentrun_id,
                         call_id=context.tool_call_id,
                         tool_name=tool_name,
@@ -1595,14 +1592,14 @@ class AssistantService:
                     connection=connection,
                 )
                 return summary.result
-            request = await self._repository.get_request(context.session_id, input.request_id, connection=connection)
+            request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
             if request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version or request.proposal_hash != input.proposal_hash or request.proposal is None:
                 conflict = AssistantRequestConflict(input.request_id)
                 failure = self._domain_error_result(tool_name, conflict)
                 await self._repository.insert_operation(
                     AssistantOperation(
                         operation_key=operation_key,
-                        session_id=context.session_id,
+                        assistant_id=ASSISTANT_ID,
                         run_id=context.agentrun_id,
                         call_id=context.tool_call_id,
                         tool_name=tool_name,
@@ -1628,7 +1625,7 @@ class AssistantService:
             child_key = self._batch_child_key(request.id, input.proposal_hash, index)
             child_arguments = {"request_id": request.id, "proposal_hash": input.proposal_hash, "index": index, "command": command.model_dump(mode="python", exclude_unset=True)}
             child_hash_value = json.dumps(
-                {"tool_name": tool_name, "session_id": context.session_id, "arguments": child_arguments},
+                {"tool_name": tool_name, "assistant_id": ASSISTANT_ID, "arguments": child_arguments},
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,
@@ -1644,7 +1641,7 @@ class AssistantService:
                         raise AssistantRequestConflict(key)
                     item_result = previous.result
                 else:
-                    current_request = await self._repository.get_request(context.session_id, request.id, connection=connection)
+                    current_request = await self._repository.get_request(ASSISTANT_ID, request.id, connection=connection)
                     if current_request is None or current_request.status != "awaiting_confirmation" or current_request.version != input.expected_version or current_request.proposal_hash != input.proposal_hash:
                         raise AssistantRequestConflict(request.id)
                     await asyncio.to_thread(connection.execute, "SAVEPOINT effect")
@@ -1658,7 +1655,7 @@ class AssistantService:
                         await asyncio.to_thread(connection.execute, "RELEASE effect")
                     child_record = AssistantOperation(
                         operation_key=key,
-                        session_id=context.session_id,
+                        assistant_id=ASSISTANT_ID,
                         run_id=context.agentrun_id,
                         call_id=f"{context.tool_call_id}:{item_index}",
                         tool_name=self._batch_item_tool_name(item_command),
@@ -1684,7 +1681,7 @@ class AssistantService:
                 ))
                 updated = AssistantRequest(
                     id=request.id,
-                    session_id=request.session_id,
+                    assistant_id=request.assistant_id,
                     kind=request.kind,
                     summary=request.summary,
                     status="resolved" if all_succeeded else "awaiting_input",
@@ -1707,7 +1704,7 @@ class AssistantService:
                 )
                 summary_record = AssistantOperation(
                     operation_key=self._batch_summary_key(request.id, input.proposal_hash),
-                    session_id=context.session_id,
+                    assistant_id=ASSISTANT_ID,
                     run_id=context.agentrun_id,
                     call_id=context.tool_call_id,
                     tool_name=tool_name,
@@ -1720,7 +1717,7 @@ class AssistantService:
                 await self._repository.insert_operation(
                     AssistantOperation(
                         operation_key=operation_key,
-                        session_id=context.session_id,
+                        assistant_id=ASSISTANT_ID,
                         run_id=context.agentrun_id,
                         call_id=context.tool_call_id,
                         tool_name=tool_name,
@@ -1750,15 +1747,15 @@ class AssistantService:
             return "builtin.assistant.reminders.status"
         raise TypeError(f"未知助理批量命令：{type(command).__name__}")
 
-    async def reconcile_controls(self, session_id: str) -> None:
-        if session_id != ASSISTANT_SESSION_ID:
-            raise AssistantConfigurationError("请求状态同步只能针对固定助理会话")
+    async def reconcile_controls(self, assistant_id: str) -> None:
+        if assistant_id != ASSISTANT_ID:
+            raise AssistantConfigurationError("请求状态同步只能针对个人助理归属")
         repository = self._run_repo()
         offset = 0
         awaiting_confirmation: list[AssistantRequest] = []
         while True:
             requests, total = await self._repository.list_requests(
-                session_id,
+                assistant_id,
                 keyword="",
                 offset=offset,
                 limit=50,
@@ -1774,10 +1771,10 @@ class AssistantService:
     async def _reconcile_request(self, request: AssistantRequest, repository: RunRepository) -> None:
         if request.status != "awaiting_confirmation" or request.proposal_run_id is None or request.proposal_hash is None:
             return
-        run = await repository.load_run_snapshot(_assistant_chat_scope(request.session_id), request.proposal_run_id)
+        run = await repository.find_run(request.proposal_run_id)
         if run is None:
             raise AssistantStorageError("批量提案来源运行不存在")
-        if run.projection_session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        if request.assistant_id != ASSISTANT_ID:
             raise AssistantRequestSourceError("批量提案来源运行归属无效")
 
         async def reconcile(connection, task_service, reminder_service, now):
@@ -1835,7 +1832,7 @@ class AssistantService:
         payload = request.payload if resolved else request.payload.model_copy(update={"last_error": reason or "批量提案已结束，请重新确认操作"})
         updated = AssistantRequest(
             id=request.id,
-            session_id=request.session_id,
+            assistant_id=request.assistant_id,
             kind=request.kind,
             summary=request.summary,
             status=status,
@@ -1852,41 +1849,36 @@ class AssistantService:
         try:
             await self._repository.save_request(updated, expected_version=request.version, connection=connection)
         except AssistantRequestConflict:
-            latest = await self._repository.get_request(request.session_id, request.id, connection=connection)
+            latest = await self._repository.get_request(request.assistant_id, request.id, connection=connection)
             if latest is None or latest.version != request.version:
                 return
             raise
 
-    async def get_run_results(self, session_id: str, run_id: str) -> AssistantRunResults:
-        if session_id != ASSISTANT_SESSION_ID:
-            raise AssistantRequestSourceError("运行结果只允许从固定助理会话读取")
+    async def get_run_results(self, assistant_id: str, run_id: str) -> AssistantRunResults:
+        if assistant_id != ASSISTANT_ID:
+            raise AssistantRequestSourceError("运行结果只允许从个人助理归属读取")
         repository = self._run_repo()
-        run = await repository.load_run_snapshot(_assistant_chat_scope(session_id), run_id)
-        if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        run = await repository.find_run(run_id)
+        if run is None:
             raise AssistantRequestSourceError("助理运行不存在")
-        result_sets, operations = await self._repository.list_run_results(session_id, run_id)
+        result_sets, operations = await self._repository.list_run_results(assistant_id, run_id)
         return AssistantRunResults(run_id=run_id, result_sets=result_sets, operations=operations)
 
     async def get_proposal(
         self,
-        session_id: str,
+        assistant_id: str,
         request_id: str,
         version: int,
         proposal_hash: str,
     ) -> AssistantProposalPreview:
-        if session_id != ASSISTANT_SESSION_ID:
-            raise AssistantRequestSourceError("批量提案只允许从固定助理会话读取")
-        request = await self._repository.get_request(session_id, request_id)
+        if assistant_id != ASSISTANT_ID:
+            raise AssistantRequestSourceError("批量提案只允许从个人助理归属读取")
+        request = await self._repository.get_request(assistant_id, request_id)
         if request is None:
             raise AssistantRequestNotFound(request_id)
         if request.version != version or request.proposal_hash != proposal_hash or request.proposal is None or request.proposal_run_id is None:
             raise AssistantRequestConflict(request_id)
-        run = await self._run_repo().load_run_snapshot(_assistant_chat_scope(session_id), request.proposal_run_id)
-        if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        run = await self._run_repo().find_run(request.proposal_run_id)
+        if run is None:
             raise AssistantRequestSourceError("批量提案来源运行不存在")
         return AssistantProposalPreview(request_id=request.id, version=request.version, hash=proposal_hash, items=request.proposal.items)
-
-
-def _assistant_chat_scope(session_id: str) -> RunScope:
-    """将助理会话的旧业务关联转换为真实聊天 scope。"""
-    return RunScope(RunScopeKind.ASSISTANT, "personal", f"chat:{session_id}")
