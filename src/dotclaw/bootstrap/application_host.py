@@ -38,6 +38,8 @@ from ..runtime.domain.context import ContextOwner
 from ..context.plan_resolver import build_context_plan_from_registry
 from ..assistant.history.context import AssistantHistoryContext
 from ..assistant.history.repository import SqliteAssistantHistoryRepository
+from ..assistant.history.service import AssistantHistoryService
+from ..tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from ..assistant.history.work_refs import AssistantHistoryWorkRefs
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
@@ -118,6 +120,7 @@ class ApplicationHost:
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
+        self._assistant_history_service: AssistantHistoryService | None = None
         self._assistant_tick_task: asyncio.Task[None] | None = None
 
     # ── 构建 ──
@@ -236,6 +239,11 @@ class ApplicationHost:
             repository=assistant_repository,
         )
         self._assistant_service = assistant_service
+        history_repository = SqliteAssistantHistoryRepository(task_path)
+        history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
+            embedding_dimensions=config.memory.embedding_dimensions,
+            tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
+        self._assistant_history_service = history_service
         assistant_context_reader = AssistantContextReader(
             assistant_repository,
             timezone=task_timezone,
@@ -255,6 +263,7 @@ class ApplicationHost:
                 self._skill_registry,
                 http_client=self._http_client,
                 assistant_service=assistant_service,
+                assistant_history_service=history_service,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
             ),
@@ -269,7 +278,7 @@ class ApplicationHost:
             if name.startswith(("builtin.background.jobs.", "builtin.background.executions."))
         }
         if (
-            assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS)
+            assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
             or set(assistant_identity.allowed_tools) != assistant_tool_names | background_tool_names
         ):
             raise RuntimeError(
@@ -391,6 +400,7 @@ class ApplicationHost:
             enabled=config.background.enabled,
         )
         assistant_service.bind_run_repository(self._runtime_services.run_repository)
+        history_service.bind_run_repository(self._runtime_services.run_repository)
         # Host 启动时补偿未决成功提交（总体设计 §5.3）。
         await self._runtime_services.run_repository.recover_pending_success_commits()
         await self._runtime_services.run_repository.recover_pending_cancellation_commits()
@@ -412,7 +422,6 @@ class ApplicationHost:
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
         )
-        history_repository = SqliteAssistantHistoryRepository(task_path)
         def assistant_tools() -> tuple[ToolDefinition, ...]:
             allowed = set(assistant_identity.allowed_tools)
             return tuple(ToolDefinition(item.name, item.description, item.parameters)
@@ -602,6 +611,13 @@ class ApplicationHost:
         if self._assistant_entry_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._assistant_entry_service
+
+    @property
+    def assistant_history_service(self) -> AssistantHistoryService:
+        """提供统一历史查询服务，Web只读接口与工具共用同一实现。"""
+        if self._assistant_history_service is None:
+            raise RuntimeError("历史服务未初始化")
+        return self._assistant_history_service
 
     @property
     def reminder_service(self) -> ReminderService:

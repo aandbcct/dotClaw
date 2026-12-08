@@ -587,6 +587,11 @@ class SqliteAssistantHistoryRepository:
             raise HistoryConflict("同一历史操作键不能用于不同参数或来源")
         return old
 
+    async def get_operation(self, operation_key: str) -> HistoryOperation | None:
+        """供历史工具先重放回执，再核对新操作的当前前台约束。"""
+        rows = await self._run(self._read_rows, "SELECT * FROM assistant_history_operations WHERE operation_key=?", (operation_key,))
+        return self._operation(rows[0]) if rows else None
+
     def _save_operation(self, connection: sqlite3.Connection, operation: HistoryOperation) -> HistoryOperation:
         connection.execute("INSERT INTO assistant_history_operations VALUES(?,?,?,?,?,?,?,?)", (operation.operation_key, operation.assistant_id, operation.run_id, operation.call_id, operation.operation, operation.arguments_hash, operation.receipt.model_dump_json(), operation.created_at))
         return operation

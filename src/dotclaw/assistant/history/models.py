@@ -441,6 +441,11 @@ class CorrectionCommand(HistoryModel):
         return self
 
 
+class HistoryFocusInput(HistoryModel):
+    """显式选择或清空本段焦点，不改变永久来源归属。"""
+    topic_id: Text | None
+
+
 class FocusReceipt(HistoryModel):
     kind: Literal["focus"] = "focus"
     topic_id: Text | None
