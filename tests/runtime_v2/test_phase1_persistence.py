@@ -7,14 +7,17 @@
 - list_active_runs 仅按 state.is_ended() 判断；
 - checkpoint 携带 action 并经仓储往返；
 - 成功提交仅接受 Ended(COMPLETED)；
-- 仓储拒绝非 v4 旧格式。
+- 仓储拒绝非 v5 旧格式。
 """
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dataclasses import replace
 
 import pytest
+import json
 
 from dotclaw.runtime.adapters.checkpoint_repository import CheckpointRepositoryAdapter
 from dotclaw.runtime.adapters.in_memory_run_repository import InMemoryRunRepository
@@ -53,12 +56,13 @@ def _state(mode) -> AgentRunState:
 def _run(state: AgentRunState = _state(Running(RunStage.CALLING_LLM)), run_id: str = "run-1") -> AgentRun:
     return AgentRun(
         run_id=run_id,
-        session_id="session-1",
+        scope=runtime_scope("session-1"),
         agent_id="agent-1",
         state=state,
         started_at="2026-07-20T00:00:00+00:00",
         policy=_policy(),
         input_message_id="user-1",
+        projection_session_id="session-1",
     )
 
 
@@ -160,7 +164,7 @@ async def test_list_active_runs_uses_state_is_ended() -> None:
     for index, state in enumerate(active_states + ended_states):
         await repository.create_run(_run(state=state, run_id=f"run-{index}"))
 
-    active: tuple[AgentRun, ...] = await repository.list_active_runs("session-1")
+    active: tuple[AgentRun, ...] = await repository.list_active_runs(runtime_scope('session-1'))
     active_ids: frozenset[str] = frozenset(run.run_id for run in active)
     assert active_ids == {f"run-{i}" for i in range(len(active_states))}
 
@@ -170,7 +174,7 @@ async def test_file_repository_list_active_runs(tmp_path) -> None:
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
     await repository.create_run(_run(state=_state(Running(RunStage.CALLING_LLM)), run_id="active-1"))
     await repository.create_run(_run(state=_state(Ended(RunOutcome.COMPLETED)), run_id="ended-1"))
-    active: tuple[AgentRun, ...] = await repository.list_active_runs("session-1")
+    active: tuple[AgentRun, ...] = await repository.list_active_runs(runtime_scope('session-1'))
     assert {run.run_id for run in active} == {"active-1"}
 
 
@@ -196,7 +200,7 @@ async def test_agent_run_roundtrip_preserves_state(tmp_path, state: AgentRunStat
     run_id: str = f"run-{state.describe().replace(':', '_')}"
     await repository.create_run(_run(state=state, run_id=run_id))
 
-    loaded: AgentRun | None = await repository.load_run("session-1", run_id)
+    loaded: AgentRun | None = await repository.load_run(runtime_scope("session-1"), run_id)
     assert loaded is not None
     assert loaded.state == _run(state=state).state
     assert loaded.state.is_ended() == _run(state=state).state.is_ended()
@@ -210,19 +214,9 @@ async def test_agent_run_roundtrip_preserves_state(tmp_path, state: AgentRunStat
 async def test_checkpoint_action_roundtrip(tmp_path) -> None:
     """checkpoint 写入并读回 action；新格式字段出现在 payload。"""
     repository: CheckpointRepositoryAdapter = CheckpointRepositoryAdapter(tmp_path)
-    checkpoint: RunCheckpoint = RunCheckpoint(
-        checkpoint_id="checkpoint-1",
-        run_id="run-1",
-        session_id="session-1",
-        checkpoint_sequence=1,
-        event_sequence=2,
-        message_sequence=3,
-        action=AgentAction.SUSPEND,
-        pending={},
-        budget={"max_iterations": 8},
-    )
+    checkpoint: RunCheckpoint = RunCheckpoint(checkpoint_id='checkpoint-1', run_id='run-1', scope=runtime_scope('session-1'), checkpoint_sequence=1, event_sequence=2, message_sequence=3, action=AgentAction.SUSPEND, pending={}, budget={'max_iterations': 8})
     await repository.save(checkpoint)
-    loaded: RunCheckpoint | None = await repository.load(checkpoint.session_id, checkpoint.run_id)
+    loaded: RunCheckpoint | None = await repository.load(checkpoint.scope, checkpoint.run_id)
     assert loaded is not None
     assert loaded == checkpoint
     assert loaded.action.value == "suspend"
@@ -239,14 +233,14 @@ async def test_success_commit_requires_completed_state() -> None:
     completed: AgentRun = _run(state=_state(Ended(RunOutcome.COMPLETED)), run_id="ok-1")
     final_message: ConversationMessage = ConversationMessage("m1", MessageRole.ASSISTANT, "回答", "2026-07-20T00:00:00+00:00")
     completed_event: RunEvent = RunEvent(
-        run_id="ok-1", sequence=1, event_type=RunEventType.RUN_COMPLETED, occurred_at="2026-07-20T00:00:00+00:00",
+        run_id="ok-1", scope=completed.scope, sequence=1, event_type=RunEventType.RUN_COMPLETED, occurred_at="2026-07-20T00:00:00+00:00",
     )
     intent: SuccessCommitIntent = SuccessCommitIntent(
         conversation_id="conversation-ok-1",
         latest_candidate_id=None,
         target_outcome=RunOutcome.COMPLETED,
         run_id="ok-1",
-        session_id="session-1",
+        projection_session_id="session-1",
     )
     # 不应抛出异常。
     await repository.create_run(completed)
@@ -259,16 +253,16 @@ async def test_success_commit_requires_completed_state() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 仓储：拒绝非 v4 旧格式
+# 仓储：拒绝非 v5 旧格式
 # ---------------------------------------------------------------------------
 
 
-async def test_checkpoint_repository_rejects_non_v4(tmp_path) -> None:
-    """checkpoint 仓储拒绝非 v4 文件，避免隐式迁移产生第二套事实。"""
-    (tmp_path / "session-1" / "agent_runs" / "run-1").mkdir(parents=True)
-    (tmp_path / "session-1" / "agent_runs" / "run-1" / "checkpoint.json").write_text(
-        __import__("json").dumps({"version": 2, "checkpoint_id": "x"}), encoding="utf-8",
+async def test_checkpoint_repository_rejects_non_v5(tmp_path) -> None:
+    """checkpoint 仓储拒绝非 v5 文件，避免隐式迁移产生第二套事实。"""
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    (tmp_path / "runs" / "run-1" / "checkpoint.json").write_text(
+        json.dumps({"version": 2, "checkpoint_id": "x"}), encoding="utf-8",
     )
-    with pytest.raises(RunPersistenceError, match="仅支持 v4") as captured:
-        await CheckpointRepositoryAdapter(tmp_path).load("session-1", "run-1")
+    with pytest.raises(RunPersistenceError, match="仅支持 v5") as captured:
+        await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-1"), "run-1")
     assert isinstance(captured.value.__cause__, ValueError)

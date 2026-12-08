@@ -1,25 +1,29 @@
 """E4 LLM_STARTED 安全点、动态压缩与可恢复中断集成测试。"""
 
 from __future__ import annotations
+
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
 from dotclaw.common.tool_replay import ToolExecutionEvidence
 
 from pathlib import Path
+import pytest
 
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, InMemoryRunRepository
 from dotclaw.runtime.application.approval_service import ApprovalService
 from dotclaw.runtime.application.cancellation_service import CancellationService
 from dotclaw.runtime.application.context_budget import TokenCountErrorCode, TokenCountRequest, TokenCountResult
-from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, ConversationSnapshot, RunRequest, RunResult, ToolInvocation, ToolResult, ToolResultStatus
+from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot, RunRequest, RunResult, ToolDefinition, ToolInvocation, ToolResult, ToolResultStatus
 from dotclaw.runtime.application.engine import RuntimeEngine
 from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 from tests.runtime_v2.tool_recovery_testkit import ToolPortTestBase
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.application.history_compaction import HistoryCompactionRequest, HistoryCompactionResult, HistoryCompactorUnavailable
 from dotclaw.runtime.application.ports import ContextPort, HistoryCompactorPort, LLMPort, LLMOutputPort, LLMUnavailableError, RunPolicyPort, ToolPort
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.domain.control import AgentAction
 from dotclaw.runtime.domain.context import ContextOwner, ContextVersion
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, HistoryCompressionSnapshot, MessageRole, RunCheckpoint, RunError, RunErrorCode, RunMessage, RunMessageKind, ToolCall
@@ -32,7 +36,8 @@ class BudgetContext(ContextPort):
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """构造让 Engine 从 Request 读取历史的最小真实输入。"""
         message = RunMessage("system", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "系统规则")
-        return ContextBundle((message,), (), ContextMetadata(1))
+        tools = (ToolDefinition("危险工具", "测试审批工具", {"type": "object", "properties": {}}),)
+        return ContextBundle((message,), tools, ContextMetadata(1))
 
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """测试 Port 不保存 Slot 实例。"""
@@ -61,7 +66,15 @@ class BudgetPolicy(RunPolicyPort):
             "policy-v1",
             "model-v1",
             4,
-            policy_data={"context_window": self._context_window, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": self._context_window,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{
+                    "name": "危险工具",
+                    "description": "测试审批工具",
+                    "parameters": {"type": "object", "properties": {}},
+                }],
+            },
         )
 
 
@@ -229,7 +242,7 @@ def _request(history_count: int = 3) -> RunRequest:
         messages.append(ConversationMessage(f"conversation-{index}-user", MessageRole.USER, f"问题-{index}", ""))
         messages.append(ConversationMessage(f"conversation-{index}-assistant", MessageRole.ASSISTANT, f"回答-{index}", ""))
     user = ConversationMessage("input-1", MessageRole.USER, "当前问题", "")
-    return RunRequest("session-e4", "lease-e4", "agent-e4", user, ConversationSnapshot("session-e4", tuple(messages), history_count))
+    return RunRequest(runtime_scope("session-e4"), "lease-e4", "agent-e4", user, InputSnapshot(tuple(messages), history_count), RunProfile((), "系统规则", 8, True), "session-e4", None)
 
 
 def _engine(
@@ -271,7 +284,7 @@ async def test_over_budget_compresses_oldest_conversations_then_recounts_and_sta
 
     result = await engine.execute(_request())
     run = await repository.find_run(result.run_id)
-    versions = await repository.load_context_versions("session-e4", result.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert len(compactor.requests) == 1
@@ -307,8 +320,8 @@ async def test_llm_unavailable_keeps_checkpoint_and_resume_reuses_context_versio
     engine, repository = _engine(tmp_path, counter, compactor, llm)
 
     interrupted = await engine.execute(_request(1))
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", interrupted.run_id)
-    before_versions = await repository.load_context_versions("session-e4", interrupted.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), interrupted.run_id)
+    before_versions = await repository.load_context_versions(runtime_scope("session-e4"), interrupted.run_id)
     completed = await engine.resume_run(interrupted.run_id, None)
 
     assert isinstance(interrupted.state.mode, Running)
@@ -323,7 +336,7 @@ async def test_llm_unavailable_keeps_checkpoint_and_resume_reuses_context_versio
     assert len(before_versions) == 1
     assert completed.state.outcome() is RunOutcome.COMPLETED
     assert llm.calls == 2
-    after_versions: tuple[ContextVersion, ...] = await repository.load_context_versions("session-e4", interrupted.run_id)
+    after_versions: tuple[ContextVersion, ...] = await repository.load_context_versions(runtime_scope("session-e4"), interrupted.run_id)
     completed_run: AgentRun | None = await repository.find_run(interrupted.run_id)
     assert [version.version for version in after_versions] == [1]
     assert completed_run is not None
@@ -337,13 +350,13 @@ async def test_new_request_returns_session_busy_when_active_run_exists(tmp_path:
     compactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FlakyLLM(), run_change_notifier=notifier)
     active = await engine.execute(_request(1))
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     replacement = await coordinator.submit(_request(1))
     old_run = await repository.find_run(active.run_id)
 
     assert old_run is not None
     assert isinstance(old_run.state.mode, Running)
-    assert replacement.state.outcome() is RunOutcome.FAILED
+    assert isinstance(replacement.state.mode, Running)
     assert replacement.error is not None
     assert replacement.error.code is RunErrorCode.SESSION_BUSY
 
@@ -354,9 +367,9 @@ async def test_compactor_unavailable_keeps_non_ended_state_without_half_finished
     engine, repository = _engine(tmp_path, counter, UnavailableCompactor(), FinalLLM())
 
     result = await engine.execute(_request())
-    versions = await repository.load_context_versions("session-e4", result.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
     run = await repository.find_run(result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert isinstance(result.state.mode, Running)
     assert versions == ()
@@ -373,8 +386,8 @@ async def test_tokenizer_rejection_fails_without_checkpoint_or_context_version(t
     engine, repository = _engine(tmp_path, counter, compactor, FinalLLM())
 
     result = await engine.execute(_request(1))
-    versions = await repository.load_context_versions("session-e4", result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
     assert result.error is not None
@@ -391,8 +404,8 @@ async def test_context_still_over_budget_after_compression_fails_without_candida
 
     result = await engine.execute(_request())
     run = await repository.find_run(result.run_id)
-    versions = await repository.load_context_versions("session-e4", result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
     assert run is not None
@@ -417,23 +430,25 @@ async def test_repeated_compression_replaces_prior_summary_in_context_version(tm
         "old-hash",
     )
     request: RunRequest = RunRequest(
-        base_request.session_id,
+        base_request.scope,
         base_request.lease_id,
         base_request.agent_id,
         base_request.user_message,
-        ConversationSnapshot(
-            base_request.conversation.session_id,
-            (prior_summary, *base_request.conversation.messages),
-            base_request.conversation.version,
+        InputSnapshot(
+            (prior_summary, *base_request.input_snapshot.messages),
+            base_request.input_snapshot.version,
             prior_compression,
         ),
+        RunProfile((), "系统规则", 8, True),
+        "session-e4",
+        None,
     )
     counter: RepeatedCompressionCounter = RepeatedCompressionCounter(100)
     compactor: ScriptedCompactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FinalLLM())
 
     result: RunResult = await engine.execute(request)
-    versions = await repository.load_context_versions(request.session_id, result.run_id)
+    versions = await repository.load_context_versions(request.scope, result.run_id)
     history_slot = next(slot for slot in versions[0].slots if slot.contribution_kind.value == "history_compressions")
 
     assert result.state.outcome() is RunOutcome.COMPLETED
@@ -454,8 +469,8 @@ async def test_invalid_context_window_fails_deterministically_without_checkpoint
     )
 
     result = await engine.execute(_request(1))
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
-    versions = await repository.load_context_versions("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
     assert result.error is not None
@@ -471,12 +486,12 @@ async def test_recovery_preserves_orphan_running_run_and_new_request_returns_bus
     compactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FinalLLM(), run_change_notifier=notifier)
     policy = await BudgetPolicy().resolve(_request(1))
-    orphan = AgentRun("orphan-run", "session-e4", "agent-e4", AgentRunState(mode=Running(RunStage.CALLING_LLM)), "", policy, "input-orphan")
+    orphan = AgentRun("orphan-run", runtime_scope("session-e4"), "agent-e4", AgentRunState(mode=Running(RunStage.CALLING_LLM)), "", policy, "input-orphan")
     await repository.create_run(orphan)
     await CheckpointRepositoryAdapter(tmp_path).save(RunCheckpoint(
         checkpoint_id="checkpoint-orphan",
         run_id=orphan.run_id,
-        session_id=orphan.session_id,
+        scope=orphan.scope,
         checkpoint_sequence=1,
         event_sequence=0,
         message_sequence=0,
@@ -485,7 +500,7 @@ async def test_recovery_preserves_orphan_running_run_and_new_request_returns_bus
         budget={},
     ))
     recovered = await repository.find_run(orphan.run_id)
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
 
     new_request = await coordinator.submit(_request(1))
     after = await repository.find_run(orphan.run_id)
@@ -494,7 +509,7 @@ async def test_recovery_preserves_orphan_running_run_and_new_request_returns_bus
     assert isinstance(recovered.state.mode, Running)  # 持久化遗留运行保持原状态
     assert after is not None
     assert isinstance(after.state.mode, Running)  # 新请求不自动放弃旧 Run
-    assert new_request.state.outcome() is RunOutcome.FAILED
+    assert isinstance(new_request.state.mode, Running)
     assert new_request.error is not None
     assert new_request.error.code is RunErrorCode.SESSION_BUSY
 
@@ -514,16 +529,15 @@ async def test_waiting_approval_occupies_session_and_restores_prior_run_context(
         WaitingApprovalTool(),
         run_change_notifier=notifier,
     )
-    coordinator: SessionRunCoordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)
 
     waiting = await coordinator.submit(_request(1))
     busy = await coordinator.submit(_request(1))
     completed = await coordinator.resolve_approval(waiting.approval_id or "", True)
-    messages = await repository.load_messages("session-e4", waiting.run_id)
-    versions = await repository.load_context_versions("session-e4", waiting.run_id)
+    messages = await repository.load_messages(runtime_scope("session-e4"), waiting.run_id)
+    versions = await repository.load_context_versions(runtime_scope("session-e4"), waiting.run_id)
 
     assert waiting.state.is_waiting_approval()
-    assert busy.state.outcome() is RunOutcome.FAILED
     assert busy.error is not None
     assert busy.error.code is RunErrorCode.SESSION_BUSY
     assert completed.state.outcome() is RunOutcome.COMPLETED
@@ -538,10 +552,10 @@ async def test_abandon_run_deletes_checkpoint_and_ends_run(tmp_path: Path) -> No
     compactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FlakyLLM(), run_change_notifier=notifier)
     active = await engine.execute(_request(1))  # 未结束（LLM 不可用）
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     result = await coordinator.abandon_run(active.run_id)
     abandoned = await repository.find_run(active.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", active.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), active.run_id)
 
     assert result.state.outcome() is RunOutcome.ABANDONED
     assert abandoned is not None
@@ -553,27 +567,25 @@ async def test_abandon_run_deletes_checkpoint_and_ends_run(tmp_path: Path) -> No
 
 
 async def test_abandon_run_rejects_already_ended_run(tmp_path: Path) -> None:
-    """已结束 Run 不能再被放弃，返回 INVALID_STATE 失败。"""
+    """引擎拒绝对已结束 Run 执行放弃操作。"""
     counter = ScriptedCounter(10)
     compactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FinalLLM())
     completed = await engine.execute(_request(1))
-    result = await engine.abandon_run(completed.run_id)
-
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None
-    assert result.error.code is RunErrorCode.INVALID_STATE
+    with pytest.raises(LookupError, match="已结束"):
+        await engine.abandon_run(completed.run_id)
 
 
 def test_channel_display_maps_busy_active_and_abandoned_results() -> None:
     """入口展示将 E4 三类控制结果转换为用户可理解的文本。"""
     busy: RunResult = RunResult(
         "run-busy",
+        runtime_scope("session-e4"),
         AgentRunState(mode=Ended(RunOutcome.FAILED)),
         error=RunError(RunErrorCode.SESSION_BUSY, "Session 占用"),
     )
-    active: RunResult = RunResult("run-active", AgentRunState(mode=Running(RunStage.CALLING_LLM)))
-    abandoned: RunResult = RunResult("run-abandoned", AgentRunState(mode=Ended(RunOutcome.ABANDONED)))
+    active: RunResult = RunResult("run-active", runtime_scope("session-e4"), AgentRunState(mode=Running(RunStage.CALLING_LLM)))
+    abandoned: RunResult = RunResult("run-abandoned", runtime_scope("session-e4"), AgentRunState(mode=Ended(RunOutcome.ABANDONED)))
 
     assert "未完成运行" in format_run_result(busy)
     assert "执行未完成" in format_run_result(active)

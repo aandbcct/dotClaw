@@ -6,6 +6,8 @@
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
 
+> **PA5 当前实现补充（2026-12-08）**：下文基于早期扫描的协调器名称、Session 锁边界和 `agent_runs` 布局已过时；旧扫描章节中的接口细节只作为历史分析，不代表当前契约。当前由 `RunCoordinator`（按 `RunScope` 管理运行提交、恢复与取消的协调器）按运行归属串行化；Session 不是每个 Run 的必需容器。文件运行事实在 `runtime.directory/runs/{run_id}`，审批在 `runtime.directory/approvals/`；旧 Session 下的 `agent_runs` 只作为离线迁移来源。后台任务由独立服务登记和调度，并可关联可选个人事务；配置、迁移和能力边界见[后台任务指南](../background-tasks.md)。本文未动态验证应用或系统通知。
+
 > **实现更新（2026-11-16）**：本文原扫描基线仍是 2026-07 的 `master`。工具纠错与总轮数预算的当前实现补充以 `feat/toolCorrection@d5d7dfd` 为准；下方 §8.3 中关于轮数上限、审批拒绝和工具错误回灌的旧观察已由本文 §8.5 更新，不代表当前代码状态。本文未记录动态端到端验证结果。
 
 > **状态模型说明**：本文档状态机相关章节（第 4/5/6/8 节）已按「状态机分层重构」**之后**的口径编写。当前唯一持久化控制状态位于 `domain/state.py` 的 `AgentRunState`，状态迁移由纯函数 `transition()` 定义，是合法状态变化的唯一事实来源。详细设计与迁移计划见 `docs/Development/runtime/statemachine/状态机分层重构总体设计.md` 与 `状态机分层重构开发计划.md`。
@@ -26,7 +28,7 @@
 
 ```text
 Session / Identity
-→ SessionRunCoordinator
+→ RunCoordinator
 → RuntimeEngine + RunExecution
 → Context / LLM / Tool / Delegation Ports
 → RunMessage / RunEvent / Checkpoint
@@ -44,7 +46,7 @@ Session / Identity
 
 ## 1. 模块定位与边界
 
-Runtime 是 dotClaw 的**执行内核**。它接收已经确定 Session、Agent Identity、用户输入和历史快照的 `RunRequest`，为本次请求创建独立的 `AgentRun` 与 `RunExecution`，驱动 Context、LLM、Tool 和 Delegation，直到运行成功、失败、取消、外部挂起或放弃。
+Runtime 是 dotClaw 的**执行内核**。它接收冻结的 `RunRequest`（运行输入与策略快照），创建独立的 `AgentRun` 与 `RunExecution`，驱动 Context、LLM、Tool 和 Delegation，直到运行成功、失败、取消、外部挂起或放弃。Session 对话、固定助理聊天和后台任务由不同入口提供输入；只有需要真实对话投影时才绑定实际 Session。
 
 Runtime 解决的核心问题不是“如何调用一次大模型”，而是：
 
@@ -55,7 +57,7 @@ Runtime 解决的核心问题不是“如何调用一次大模型”，而是：
 Runtime 的稳定职责可归纳为七组：
 
 1. **运行隔离与协调**：每次请求创建独立 RunExecution，共享 Engine 不保存当前 Session 或当前 Agent。
-2. **Session 级顺序**：同一 Session 的普通执行串行，不同 Session 可以并行。
+2. **RunScope 级顺序**：同一运行归属串行，不同归属可以并行；普通聊天仍按所属 Session 保护顺序。
 3. **状态与外部能力驱动**：使用 `AgentRunState` 状态机约束流程，由 Engine 调用 Context、LLM、Tool 和 Delegation Ports。
 4. **运行事实管理**：保存 AgentRun、RunMessage、RunEvent、ContextVersion 和最小 Checkpoint。
 5. **暂停、恢复与取消**：处理审批恢复、delegation 恢复、按 Checkpoint operation node 恢复未结束 Run、放弃与尽力取消。
@@ -111,7 +113,7 @@ flowchart TB
     User["用户 / 外部事件"]
     Channel["Channel / CLI<br/>输入、审批决定与输出展示"]
     App["SessionInteractionService<br/>Session → Identity 路由"]
-    Coordinator["SessionRunCoordinator<br/>同 Session 串行"]
+    Coordinator["RunCoordinator<br/>按 RunScope 串行"]
     Engine["RuntimeEngine<br/>共享执行协调器"]
     Execution["RunExecution<br/>单 Run 内存事务"]
     State["AgentRunState<br/>纯领域状态机"]
@@ -186,7 +188,7 @@ flowchart TB
 **结论：**
 
 - 普通请求的应用入口是 `SessionInteractionService`，不是 `RuntimeEngine` 的直接 UI 调用。
-- `SessionRunCoordinator` 位于应用入口与 Engine 之间，负责 Session 级顺序。
+- `RunCoordinator` 位于应用入口与 Engine 之间，负责 Session 级顺序。
 - `RuntimeEngine` 是单次 Run 的执行协调中心，但不持有“当前 Session”或“当前 Agent”的共享状态。
 - 单次运行的可变控制数据归属 `RunExecution`，长期事实归属 Repository。
 - Runtime Application 只依赖 Port 和 Domain 类型；具体模块通过 Adapter 接入。
@@ -198,7 +200,7 @@ flowchart TB
 flowchart LR
     User["用户消息"] --> Channel["Channel"]
     Channel --> App["SessionInteractionService"]
-    App --> Coord["SessionRunCoordinator<br/>Session 锁内冻结请求"]
+    App --> Coord["RunCoordinator<br/>Session 锁内冻结请求"]
     Coord --> Engine["RuntimeEngine"]
     Engine --> Ports["Context / LLM / Tool / Delegation Ports"]
     Ports --> Facts["RunMessage / RunEvent / Checkpoint"]
@@ -210,7 +212,7 @@ flowchart LR
 **结论：**
 
 - 发起者是 Channel，应用入口是 `SessionInteractionService`，执行协调者是 `RuntimeEngine`。
-- `SessionRunCoordinator` 在获取 Session 锁后才冻结 `RunRequest`，避免并发请求基于同一历史版本运行。
+- `RunCoordinator` 在获取 Session 锁后才冻结 `RunRequest`，避免并发请求基于同一历史版本运行。
 - 普通用户消息总是创建新 Run；只有审批恢复、delegation 恢复、`resume_run()`、`abandon_run()` 和 `cancel()` 会定位已有 Run。
 - Tool、LLM、Context 和 Delegation 不能直接修改 AgentRun 或 Session Conversation。
 - response 成功后才能投影 Conversation；reasoning 只沿输出端口返回。
@@ -276,7 +278,7 @@ flowchart TB
     subgraph Entry["A. 入口与 Session 协调"]
         Interaction["SessionInteractionService"]
         RequestFactory["RunRequest Factory"]
-        Coordinator["SessionRunCoordinator"]
+        Coordinator["RunCoordinator"]
     end
 
     subgraph Core["B. 执行内核"]
@@ -357,7 +359,7 @@ flowchart TB
 |---|---|---|---|
 | 入口与协调 | Session 交互入口 | Session → Identity 路由和控制用例 | `SessionInteractionService` |
 | 入口与协调 | 请求冻结 | 从 Session 复制不可变历史视图 | `create_run_request` |
-| 入口与协调 | Session 租约 | 同 Session 串行、跨 Session 并行 | `SessionRunCoordinator` |
+| 入口与协调 | Session 租约 | 同 Session 串行、跨 Session 并行 | `RunCoordinator` |
 | 执行内核 | 运行协调器 | 创建、恢复并驱动一个 Run | `RuntimeEngine` |
 | 执行内核 | 执行期事务 | 保存一次 Run 的内存控制数据 | `RunExecution` |
 | 执行内核 | 状态规则 | 领域事件 → 新状态与下一动作 | `AgentRunState` / `transition()` |
@@ -386,7 +388,7 @@ flowchart TB
 
 #### 4.1.1 `SessionInteractionService`
 
-**职责与用途：**`SessionInteractionService` 是 Runtime 的应用级会话入口。它解决“外部只知道 Session，而 Runtime 必须得到明确 Agent Identity 和冻结 RunRequest”的问题，位于 Channel 与 `SessionRunCoordinator` 之间。
+**职责与用途：**`SessionInteractionService` 是 Runtime 的应用级会话入口。它解决“外部只知道 Session，而 Runtime 必须得到明确 Agent Identity 和冻结 RunRequest”的问题，位于 Channel 与 `RunCoordinator` 之间。
 
 它负责：
 
@@ -432,9 +434,9 @@ parent_run_id / root_run_id
 
 它不是 Session 持久化实体，也不允许 Engine 反向修改 Session。
 
-#### 4.1.3 `SessionRunCoordinator`
+#### 4.1.3 `RunCoordinator`
 
-**职责与用途：**`SessionRunCoordinator` 是 Session 级串行边界。它避免同一 Conversation 被两个 Run 并发读取和提交，同时保留不同 Session 的并行能力。
+**职责与用途：**`RunCoordinator` 是 Session 级串行边界。它避免同一 Conversation 被两个 Run 并发读取和提交，同时保留不同 Session 的并行能力。
 
 内部结构：
 
@@ -1109,7 +1111,7 @@ tokenizer_encoding
 
 #### 4.10.2 `RuntimeDelegationAdapter`
 
-**职责与用途：**`RuntimeDelegationAdapter` 将模型的 `delegate` Tool Call 转换为目标 Agent 的新 Session、Orchestration Task 和子 Run，并通过同一个 `SessionRunCoordinator` 提交。
+**职责与用途：**`RuntimeDelegationAdapter` 将模型的 `delegate` Tool Call 转换为目标 Agent 的新 Session、Orchestration Task 和子 Run，并通过同一个 `RunCoordinator` 提交。
 
 主要流程：
 
@@ -1172,7 +1174,7 @@ TiktokenTokenCounter
 LLMContextCompactor
 RuntimeDelegationAdapter
 RuntimeEngine
-SessionRunCoordinator
+RunCoordinator
 ```
 
 #### 4.11.3 `ApplicationHost`
@@ -1213,7 +1215,7 @@ sequenceDiagram
     participant Factory as build_runtime_services
     participant Repo as RunRepositoryAdapter
     participant Engine as RuntimeEngine
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant App as SessionInteractionService
 
     Host->>Infra: 创建关键与可降级基础设施
@@ -1241,7 +1243,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Policy as RunPolicyPort
     participant Engine as RuntimeEngine
     participant Context as ContextPort
@@ -1412,7 +1414,7 @@ sequenceDiagram
     participant Approval as ApprovalService
     participant Checkpoint as CheckpointRepository
     participant RunRepo as RunRepository
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Entry as SessionInteractionService / Channel
 
     Engine->>Tool: execute(ToolInvocation)
@@ -1542,7 +1544,7 @@ sequenceDiagram
     participant Adapter as RuntimeDelegationAdapter
     participant Dispatcher as AgentDispatcher
     participant Session as SessionManager
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Child as Child RuntimeEngine
 
     Parent->>Adapter: submit(DelegationRequest)
@@ -1575,7 +1577,7 @@ sequenceDiagram
 
 ```text
 RuntimeEngine
-SessionRunCoordinator
+RunCoordinator
 AgentRunState
 AgentAction
 StateTransition
@@ -1681,7 +1683,7 @@ data/sessions/
 | 修改目标 | 首要入口 | 可能涉及 | 必须保持的不变量 |
 |---|---|---|---|
 | 修改普通请求入口 | `bootstrap/session_interaction.py` | Request Factory、Coordinator | Session Identity 路由不可绕过 |
-| 修改 Session 并发规则 | `session_run_coordinator.py` | RunRepository、控制用例 | 取消不得与活动锁死锁 |
+| 修改 Session 并发规则 | `run_coordinator.py` | RunRepository、控制用例 | 取消不得与活动锁死锁 |
 | 修改主 ReAct 流程 | `application/engine.py::_drive` | State、Events、Checkpoint | 事实先后顺序明确 |
 | 新增状态或转换 | `domain/state.py`、`domain/events.py` | Engine 分支、Checkpoint | Domain 无副作用依赖 |
 | 修改 Run 输入 | `application/request_factory.py` | Session、ConversationSnapshot | 不把可变 Session 传入 Engine |
@@ -1902,7 +1904,7 @@ src/dotclaw/runtime/
 │   ├── execution.py
 │   ├── engine.py
 │   ├── request_factory.py
-│   ├── session_run_coordinator.py
+│   ├── run_coordinator.py
 │   ├── approval_service.py
 │   ├── cancellation_service.py
 │   ├── context_budget.py
@@ -1942,7 +1944,7 @@ src/dotclaw/runtime/
 | `application/dto.py` | 对外契约 | RunRequest/Result、Context、Tool、Delegation、Output DTO |
 | `application/ports.py` | 依赖边界 | Repository、Context、LLM、Tool、Delegation Protocol |
 | `application/request_factory.py` | 请求冻结 | Session → ConversationSnapshot → RunRequest |
-| `application/session_run_coordinator.py` | Session 协调 | 进程内锁、普通提交和控制串行化 |
+| `application/run_coordinator.py` | Session 协调 | 进程内锁、普通提交和控制串行化 |
 | `application/approval_service.py` | 审批 | approval_id 创建、定位和消费 |
 | `application/cancellation_service.py` | 取消 | 活动 Run token 和 child 映射 |
 | `application/context_budget.py` | 预算 | 确定性 Token 预算契约和 Planner |

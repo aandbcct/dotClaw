@@ -5,6 +5,8 @@
 """
 
 from __future__ import annotations
+
+from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.application.run_watch_service import RunObservation, RunWatchCursor
 from dotclaw.runtime.domain.cancellation import CancellationReceipt, CancellationDisposition
 
@@ -26,7 +28,7 @@ from dotclaw.agent.identity import AgentIdentity
 from dotclaw.session.session import Conversation, Session, SessionManager
 from dotclaw.orchestration.registry import AgentRegistry
 from dotclaw.runtime.application.dto import RunResult
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator, RuntimeControlPort
+from dotclaw.runtime.application.run_coordinator import RunCoordinator, RuntimeControlPort
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome, RunStage, Suspended, SuspendReason
@@ -66,6 +68,8 @@ class _FakeSessionInteraction:
         self.create_calls: list[tuple[str | None, str, str | None]] = []
         self.cancel_calls: list[tuple[str, str]] = []
         self.activity_run: AgentRun | None = None
+        self.runs_by_id: dict[str, AgentRun] = {}
+        self.run_lookup_calls: list[tuple[str, str]] = []
         self.activity_events: tuple[RunEvent, ...] = ()
         self.activity_messages: tuple[RunMessage, ...] = ()
         self.executing = False
@@ -113,14 +117,23 @@ class _FakeSessionInteraction:
 
     async def get_run(self, session_id: str, run_id: str | None = None) -> AgentRun | None:
         """返回预设运行，同时校验 Session 与可选运行标识。"""
+        if run_id is not None:
+            self.run_lookup_calls.append((session_id, run_id))
         run = self.activity_run
-        if run is None or run.session_id != session_id:
+        if run is None or run.projection_session_id != session_id:
             return None
         return run if run_id is None or run.run_id == run_id else None
 
     async def get_run_by_id(self, run_id: str) -> AgentRun | None:
         """按标识返回预设运行。"""
-        return self.activity_run if self.activity_run and self.activity_run.run_id == run_id else None
+        return self.runs_by_id.get(run_id) or (self.activity_run if self.activity_run and self.activity_run.run_id == run_id else None)
+
+    async def get_approval_run(self, approval_id: str) -> AgentRun:
+        """返回审批预检所需的已归属测试运行。"""
+        del approval_id
+        if self.activity_run is None:
+            raise LookupError("审批测试缺少运行")
+        return self.activity_run
 
     async def resolve_approval(
         self, approval_id: str, approved: bool, output_port=None,
@@ -128,19 +141,22 @@ class _FakeSessionInteraction:
         """记录网页审批并返回已取消的测试终态。"""
         del output_port
         self.approval_calls.append((approval_id, approved))
-        return RunResult("run-1", AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
+        scope = self.activity_run.scope if self.activity_run is not None else runtime_scope(next(iter(self._manager.sessions)))
+        return RunResult("run-1", scope, AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
 
     async def resume_delegation(self, child_run_id: str, output_port=None) -> RunResult:
         """记录网页端的父运行恢复请求。"""
         del output_port
         self.delegation_resume_calls.append(child_run_id)
-        return RunResult("run-1", AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
+        scope = self.activity_run.scope if self.activity_run is not None else runtime_scope(next(iter(self._manager.sessions)))
+        return RunResult("run-1", scope, AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
 
     async def resume_run(self, run_id: str, output_port=None) -> RunResult:
         """记录网页端的检查点恢复请求。"""
         del output_port
         self.run_resume_calls.append(run_id)
-        return RunResult("run-1", AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
+        scope = self.activity_run.scope if self.activity_run is not None else runtime_scope(next(iter(self._manager.sessions)))
+        return RunResult("run-1", scope, AgentRunState(mode=Ended(RunOutcome.CANCELLED)))
 
 
 class _FakeHost:
@@ -220,11 +236,11 @@ async def _ready_host(host: _FakeHost) -> _FakeHost:
     return host
 
 
-def _persistent_host(tmp_path: Path) -> tuple[_FakeHost, SessionRunCoordinator]:
+def _persistent_host(tmp_path: Path) -> tuple[_FakeHost, RunCoordinator]:
     """使用真实持久化与会话租约，仅替换未执行的模型引擎。"""
     notifier = RunChangeNotifier()
     manager = SessionManager(tmp_path)
-    coordinator = SessionRunCoordinator(Mock(spec=RuntimeControlPort), run_change_notifier=notifier)
+    coordinator = RunCoordinator(Mock(spec=RuntimeControlPort), run_change_notifier=notifier)
     registry = AgentRegistry()
     registry.register(AgentIdentity("default", "默认助手"))
     interaction = SessionInteractionService(manager, registry, coordinator, preferred_model="chat-model", chat_models=("chat-model", "fast-model"))
@@ -274,7 +290,7 @@ async def test_metadata_patch_missing_and_busy_session(tmp_path: Path) -> None:
     async with _client(host) as client:
         missing = await client.patch("/api/v1/sessions/missing", json={"title": "新标题"})
         assert missing.status_code == 404
-        async with coordinator.edit_session(session.id):
+        async with coordinator.edit_session(runtime_scope(session.id)):
             busy = await client.patch(f"/api/v1/sessions/{session.id}", json={"title": "新标题"})
         assert busy.status_code == 409
         persisted = await host.session_manager.load(session.id)
@@ -292,7 +308,7 @@ async def test_model_switch_validates_and_preserves_history_under_lease(tmp_path
     await host.session_interaction.switch_model(stale, "fast-model")
     assert (await host.session_manager.load(session.id)).conversations[0].final_answer == "完成的回答"
     async with _client(host) as client:
-        async with coordinator.edit_session(session.id):
+        async with coordinator.edit_session(runtime_scope(session.id)):
             busy = await client.patch(f"/api/v1/sessions/{session.id}/model", json={"model": "chat-model"})
             assert busy.status_code == 409
         for model in ("", "missing-model"):
@@ -315,16 +331,22 @@ async def test_completion_and_model_edit_share_the_same_execution_lease(tmp_path
     frozen_models: list[str] = []
     session = await host.session_manager.create(agent_id="default", model="chat-model")
 
-    async def execute(request, output_port=None):
+    async def prepare_run(request):
         frozen_models.append(request.model_id)
+        return "r1"
+
+    async def start_prepared(run_id, output_port=None):
+        assert run_id == "r1"
+        del output_port
         entered.set()
         await release.wait()
         latest = await host.session_manager.load(session.id)
         latest.add_conversation("问题", "并发完成回答", ["r1"])
         await host.session_manager.save(latest)
-        return RunResult("r1", AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
+        return RunResult("r1", runtime_scope(session.id), AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
 
-    engine.execute = execute
+    engine.prepare_run = prepare_run
+    engine.start_prepared = start_prepared
     running = asyncio.create_task(host.session_interaction.submit(session.id, "问题"))
     await asyncio.wait_for(entered.wait(), 2)
     async with _client(host) as client:
@@ -346,17 +368,15 @@ async def test_submit_waits_for_delete_and_does_not_recreate_deleted_session(tmp
     host, coordinator = _persistent_host(tmp_path)
     engine = coordinator._engine
     engine.active_run = AsyncMock(return_value=None)
-    engine.execute = AsyncMock()
-    repository = Mock()
     entered, release = asyncio.Event(), asyncio.Event()
+    original_delete = host.session_manager.delete
 
-    async def list_active_runs(session_id):
+    async def delayed_delete(session_id):
         entered.set()
         await release.wait()
-        return []
+        await original_delete(session_id)
 
-    repository.list_active_runs = list_active_runs
-    host.session_interaction._run_repository = repository
+    host.session_manager.delete = delayed_delete
     session = await host.session_manager.create(agent_id="default", model="chat-model")
     deleting = asyncio.create_task(host.session_interaction.delete_session(session.id))
     await asyncio.wait_for(entered.wait(), 2)
@@ -366,7 +386,7 @@ async def test_submit_waits_for_delete_and_does_not_recreate_deleted_session(tmp
     await asyncio.wait_for(deleting, 2)
     with pytest.raises(UnknownIdentityError):
         await asyncio.wait_for(submitting, 2)
-    engine.execute.assert_not_called()
+    engine.prepare_run.assert_not_called()
     assert await host.session_manager.load(session.id) is None
 
 
@@ -377,7 +397,7 @@ async def test_delete_uses_application_lease_and_is_idempotent(tmp_path: Path) -
     session = await host.session_manager.create(agent_id="default")
     other = await host.session_manager.create(agent_id="default")
     async with _client(host) as client:
-        async with coordinator.edit_session(session.id):
+        async with coordinator.edit_session(runtime_scope(session.id)):
             busy = await client.delete(f"/api/v1/sessions/{session.id}")
         assert busy.status_code == 409
         assert await host.session_manager.load(session.id) is not None
@@ -599,7 +619,7 @@ async def test_activity_exposes_tool_evidence_and_web_approval_stream() -> None:
     host, interaction = _host(_session("session-1"))
     interaction.activity_run = AgentRun(
         run_id="run-1",
-        session_id="session-1",
+        scope=runtime_scope("session-1"),
         agent_id="default",
         state=AgentRunState(
             mode=Suspended(SuspendReason.APPROVAL, "approval-1", RunStage.EXECUTING_TOOLS),
@@ -607,6 +627,7 @@ async def test_activity_exposes_tool_evidence_and_web_approval_stream() -> None:
         started_at="2026-09-01T09:00:00+08:00",
         policy=AgentPolicySnapshot("default", "v1", "chat-model", 10),
         input_message_id="input-1",
+        projection_session_id="session-1",
     )
     interaction.activity_messages = (
         RunMessage(
@@ -619,8 +640,8 @@ async def test_activity_exposes_tool_evidence_and_web_approval_stream() -> None:
         ),
     )
     interaction.activity_events = (
-        RunEvent("run-1", 1, RunEventType.TOOL_STARTED, "2026-09-01T09:00:01+08:00", ("assistant-1",), data={"call_id": "call-1", "tool_name": "read_file"}),
-        RunEvent("run-1", 2, RunEventType.TOOL_COMPLETED, "2026-09-01T09:00:02+08:00", ("tool-1",), data={"call_id": "call-1", "tool_name": "read_file", "status": "approval_required"}),
+        RunEvent("run-1", runtime_scope("session-1"), 1, RunEventType.TOOL_STARTED, "2026-09-01T09:00:01+08:00", ("assistant-1",), data={"call_id": "call-1", "tool_name": "read_file"}),
+        RunEvent("run-1", runtime_scope("session-1"), 2, RunEventType.TOOL_COMPLETED, "2026-09-01T09:00:02+08:00", ("tool-1",), data={"call_id": "call-1", "tool_name": "read_file", "status": "approval_required"}),
     )
 
     async with _client(host) as client:
@@ -655,9 +676,9 @@ async def test_history_runs_are_per_round_and_cannot_cross_session_boundaries() 
         Conversation("旧数据", conversation_id="c3", final_answer="旧回答"),
     ]))
     interaction.activity_run = AgentRun(
-        run_id="foreign", session_id="other", agent_id="default",
+        run_id="foreign", scope=runtime_scope("other"), agent_id="default",
         state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
-        started_at="t", policy=AgentPolicySnapshot("default", "v1", "chat-model", 10), input_message_id="input",
+        started_at="t", policy=AgentPolicySnapshot("default", "v1", "chat-model", 10), input_message_id="input", projection_session_id="other",
     )
     async with _client(host) as client:
         messages = (await client.get("/api/v1/sessions/session-1")).json()["messages"]
@@ -687,23 +708,17 @@ async def test_assistant_history_restores_reply_reference_from_exact_run_input()
     host, _ = _host(assistant_session, ordinary_session)
     run = AgentRun(
         run_id="root-run",
-        session_id=ASSISTANT_SESSION_ID,
+        scope=runtime_scope(ASSISTANT_SESSION_ID),
         agent_id="personal-assistant",
         state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
         started_at="2026-09-01T09:00:00+08:00",
         policy=AgentPolicySnapshot("personal-assistant", "v1", "chat-model", 10),
         input_message_id="actual-user-input-id",
+        projection_session_id=ASSISTANT_SESSION_ID,
     )
 
-    class _RunRepository:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, str]] = []
-
-        async def load_run(self, session_id: str, run_id: str) -> AgentRun | None:
-            self.calls.append((session_id, run_id))
-            return run if run_id == "root-run" else None
-
-    host.run_repository = _RunRepository()
+    interaction = host.session_interaction
+    interaction.activity_run = run
     host.notification_service = SimpleNamespace(
         list_reply_notifications=AsyncMock(return_value={
             "actual-user-input-id": (17, "跟进事务", "当前进度如何？"),
@@ -724,16 +739,16 @@ async def test_assistant_history_restores_reply_reference_from_exact_run_input()
     assert detail.json()["messages"][0]["reply_to_notification"] == expected_reference
     assert ensured.json()["messages"][0]["reply_to_notification"] == expected_reference
     assert detail.json()["messages"][1]["reply_to_notification"] is None
-    assert host.run_repository.calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
     assert host.notification_service.list_reply_notifications.await_args_list == [
         ((ASSISTANT_SESSION_ID,), {}),
         ((ASSISTANT_SESSION_ID,), {}),
         ((ASSISTANT_SESSION_ID,), {}),
     ]
     assert ordinary.status_code == 200
-    assert host.run_repository.calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
     assert unlinked.json()["messages"][0]["reply_to_notification"] is None
-    assert host.run_repository.calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
 
 
 @pytest.mark.asyncio
@@ -742,12 +757,25 @@ async def test_web_can_resume_delegation_and_interrupted_run() -> None:
     host, interaction = _host(_session("session-1"))
     interaction.activity_run = AgentRun(
         run_id="run-1",
-        session_id="session-1",
+        scope=runtime_scope("session-1"),
         agent_id="default",
         state=AgentRunState(mode=Suspended(SuspendReason.APPROVAL, "approval-1", RunStage.EXECUTING_TOOLS)),
         started_at="2026-09-01T09:00:00+08:00",
         policy=AgentPolicySnapshot("default", "v1", "chat-model", 10),
         input_message_id="input-1",
+        projection_session_id="session-1",
+    )
+    interaction.runs_by_id["run-1"] = interaction.activity_run
+    interaction.runs_by_id["child-1"] = AgentRun(
+        run_id="child-1",
+        scope=runtime_scope("session-1"),
+        agent_id="default",
+        state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
+        started_at="2026-09-01T09:00:01+08:00",
+        policy=AgentPolicySnapshot("default", "v1", "chat-model", 10),
+        input_message_id="child-input",
+        projection_session_id="session-1",
+        parent_run_id="run-1",
     )
 
     async with _client(host) as client:

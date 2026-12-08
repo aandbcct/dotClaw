@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.http_client import HttpClient
     from dotclaw.assistant.service import AssistantService
+    from dotclaw.background.artifacts import BackgroundArtifactService
 
 logger = logging.getLogger("dotclaw.bootstrap.components")
 
@@ -152,6 +153,8 @@ def _build_tools(
     skill_registry: "SkillRegistryPort | None",
     http_client: "HttpClient | None" = None,
     assistant_service: "AssistantService | None" = None,
+    background_service: "BackgroundService | None" = None,
+    background_artifact_service: "BackgroundArtifactService | None" = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -172,8 +175,10 @@ def _build_tools(
     from dotclaw.tools.capability import CapabilityBroker
     from dotclaw.tools.network import KNOWN_NETWORK_HOSTS
     from dotclaw.agent.identity import load_agent_config as _load_id
+    from dotclaw.tools.file_access_guard import FileAccessGuard
 
     registry = ToolRegistry()
+    file_access_guard = FileAccessGuard()
 
     # 阶段二：通过可信包 Discovery 自动发现并注册 builtin，不再手工 register_all。
     # Discovery 完成后才应用 disabled_tools（使用迁移后的新规范名）。
@@ -185,6 +190,15 @@ def _build_tools(
         from dotclaw.tools.assistant_tools import register_assistant_tools
 
         register_assistant_tools(registry, assistant_service)
+
+    if background_service is not None:
+        from dotclaw.tools.background_tools import register_background_tools
+        from dotclaw.tools.background_artifact_tool import register_background_artifact_tool
+
+        register_background_tools(registry, background_service)
+        if background_artifact_service is None:
+            raise ValueError("后台产物服务未装配")
+        register_background_artifact_tool(registry, file_access_guard, background_artifact_service)
 
     for tool_name in config.tools.disabled_tools:
         registry.unregister(tool_name)
@@ -247,6 +261,7 @@ def _build_tools(
         unattended_allow_profiles=set(config.tools.unattended_allow_profiles),
         agent_policy_resolver=_resolve_agent_policy_rules,
         http_client=http_client,
+        file_access_guard=file_access_guard,
     )
     return executor
 

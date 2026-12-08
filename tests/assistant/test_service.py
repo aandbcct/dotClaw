@@ -24,6 +24,7 @@ from dotclaw.assistant.service import (
 from dotclaw.assistant.sqlite_repository import AssistantStorageError, SqliteAssistantRepository
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
+from tests.runtime_v2.pa5_test_support import assistant_chat_scope
 from dotclaw.tools.base import ToolExecutionContext
 
 
@@ -36,13 +37,13 @@ class RunRepository:
         self.messages = {}
         self.ledgers = {}
 
-    async def load_run_snapshot(self, session_id, run_id):
+    async def load_run_snapshot(self, scope, run_id):
         return self.runs.get(run_id)
 
-    async def load_messages(self, session_id, run_id):
+    async def load_messages(self, scope, run_id):
         return self.messages.get(run_id, ())
 
-    async def load_tool_ledger(self, session_id, run_id):
+    async def load_tool_ledger(self, scope, run_id):
         return self.ledgers.get(run_id)
 
 
@@ -61,7 +62,8 @@ def make_context(*, run_id="run-1", call_id="call-1", key="key-1", message_id="m
 def add_user_run(repository, *, run_id="run-1", message_id="msg-1", session_id=ASSISTANT_SESSION_ID):
     repository.runs[run_id] = SimpleNamespace(
         run_id=run_id,
-        session_id=session_id,
+        scope=assistant_chat_scope(session_id),
+        projection_session_id=session_id,
         agent_id=ASSISTANT_AGENT_ID,
         input_message_id=message_id,
         state=SimpleNamespace(is_ended=lambda: False),

@@ -22,7 +22,7 @@ from .signals import ContextRefreshSignal
 class ContextCacheScope(StrEnum):
     """Slot 实例缓存的生命周期范围。"""
     AGENT = "agent"
-    SESSION = "session"
+    SCOPE = "scope"
     RUN = "run"
     NONE = "none"
 

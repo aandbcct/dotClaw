@@ -1,0 +1,137 @@
+"""把后台任务业务服务注册为工作台与助理工具。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, is_dataclass
+from datetime import datetime
+from enum import Enum
+from typing import Annotated, Any
+
+from pydantic import BaseModel, Field
+
+from ..background.models import BackgroundConflict, BackgroundInvalidTransition, BackgroundNotFound, JobLifecycle, SourceEntry, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, CancelExecutionReceipt, ExecutionPage, ExecutionDetail
+from ..background.schemas import CreateJobInput, UpdateJobInput, JobListInput, JobIdInput, VersionedJobInput, ExecutionIdInput, ExecutionListInput
+from ..background.service import BackgroundService
+from ..personal_tasks.repository import PersonalTaskStorageError
+from ..runtime.domain.scope import RunScopeKind
+from ..common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
+from .base import ToolDefinition, ToolErrorCode, ToolErrorType, ToolExecutionContext, ToolResult, ToolSource
+from .decorator import ToolPolicy
+from .handler import ToolHandler
+from .registry import ToolRegistry
+from .schema import ToolValidationError, to_json_schema, validate_args
+
+
+def _json_value(value: Any):
+    if is_dataclass(value):
+        return {key: _json_value(item) for key, item in asdict(value).items()}
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, (datetime,)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return value.value
+    return value
+
+
+class _BackgroundToolHandler(ToolHandler):
+    def __init__(self, service: BackgroundService, name: str, description: str, args_model: type[BaseModel], policy: ToolPolicy, operation: str, *, writes: bool):
+        self._service = service
+        self._name = name
+        self._description = description
+        self._args_model = args_model
+        self._policy = policy
+        self._operation = operation
+        self._writes = writes
+
+    @property
+    def args_model(self):
+        return self._args_model
+
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self._name, description=self._description,
+            parameters=to_json_schema(self._args_model), source=ToolSource.BUILTIN,
+            policy_profile=self._policy.value,
+            replay_policy=ToolReplayPolicy.KEYED_IDEMPOTENT if self._writes else ToolReplayPolicy.SAFE_RETRY,
+            replay_contract_version="background-v1",
+            side_effect=ToolSideEffect.PRESENT if self._writes else ToolSideEffect.NONE,
+            recovery_max_retries=1 if self._writes else 0,
+        )
+
+    async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext | None = None) -> ToolResult:
+        if context is None or context.scope is None or not context.agentrun_id or not context.tool_call_id:
+            return ToolResult.from_error(code=ToolErrorCode.CONFIGURATION_ERROR, message="后台任务工具需要完整运行来源上下文")
+        if context.scope.kind is RunScopeKind.BACKGROUND or context.agent_id == "background-default":
+            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="后台任务及子运行不能创建或管理后台任务")
+        try:
+            args = arguments if isinstance(arguments, self._args_model) else validate_args(self._args_model, arguments)
+            source = SourceRef(
+                SourceEntry.WORKBENCH if context.scope.kind is RunScopeKind.SESSION else SourceEntry.ASSISTANT,
+                context.session_id, context.agentrun_id, context.tool_call_id,
+            )
+            operation_key = f"{context.agentrun_id}:{context.tool_call_id}"
+            if self._operation == "create":
+                result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ExecutionPage | ExecutionDetail = await self._service.create_job(args, source, operation_key)
+            elif self._operation == "update":
+                command = UpdateJobInput.model_validate(args.model_dump(mode="python", exclude={"job_id", "expected_version"}, exclude_unset=True))
+                result = await self._service.update_job(args.job_id, command, args.expected_version, operation_key)
+            elif self._operation == "stop":
+                result = await self._service.stop_schedule(args.job_id, args.expected_version, operation_key)
+            elif self._operation == "archive":
+                result = await self._service.archive_job(args.job_id, args.expected_version, operation_key)
+            elif self._operation == "cancel":
+                result = await self._service.cancel_execution(args.execution_id, operation_key)
+            elif self._operation == "list":
+                lifecycle = JobLifecycle(args.lifecycle) if args.lifecycle else None
+                result = await self._service.list_jobs(JobQuery(lifecycle, args.task_id, args.before_id, args.limit))
+            elif self._operation == "get":
+                result = await self._service.get_job(args.job_id)
+            elif self._operation == "list_executions":
+                result = await self._service.list_executions(args.job_id, args.before_id, args.limit)
+            elif self._operation == "get_execution":
+                result = await self._service.get_execution(args.execution_id)
+            else:
+                raise ValueError(f"未知后台工具操作：{self._operation}")
+            output = json.dumps(_json_value(result), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            return ToolResult(output=output, execution_evidence=ToolExecutionEvidence.RETURNED)
+        except ToolValidationError as error:
+            return ToolResult.from_error(code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
+        except BackgroundConflict as error:
+            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=f"后台任务发生版本、状态或幂等冲突：{error}。请重新读取当前任务后再决定是否重试。")
+        except ValueError as error:
+            return ToolResult.from_error(code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
+        except BackgroundInvalidTransition as error:
+            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
+        except BackgroundNotFound as error:
+            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, error_type=ToolErrorType.NOT_FOUND, message=str(error))
+        except PersonalTaskStorageError as error:
+            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
+
+
+class UpdateJobArgs(UpdateJobInput):
+    job_id: str = Field(min_length=1, description="要修改的后台任务 ID。")
+    expected_version: Annotated[int, Field(ge=1, description="读取任务时返回的当前版本。")]
+
+
+def register_background_tools(registry: ToolRegistry, service: BackgroundService) -> tuple[str, ...]:
+    """注册共享业务工具；后台 scope 在执行边界被拒绝。"""
+    tools = (
+        ("builtin.background.jobs.create", "创建一次性或周期后台任务。continuity=independent 每轮从新上下文开始；continue 只把上轮输出交接到新上下文。valid_until 是任务硬截止，occurrence_ttl_seconds 是单轮最长时长。notification_mode=silent 关闭推送但仍保留站内通知。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
+        ("builtin.background.jobs.update", "按明确任务 ID 和当前版本局部修改定义；时间安排变更只影响未来轮次，不取消已领取执行。显式 null 可清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
+        ("builtin.background.jobs.stop_schedule", "停止未来安排并保留当前执行；这是停止后续安排，不会取消已经领取的执行。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "stop", True),
+        ("builtin.background.jobs.cancel_execution", "提交停止指定执行的持久化意图；回执表示请求已记录，不代表执行已停止。", ExecutionIdInput, ToolPolicy.ASSISTANT_WRITE, "cancel", True),
+        ("builtin.background.jobs.archive", "归档已停止或结束的任务；保留任务和执行历史。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "archive", True),
+        ("builtin.background.jobs.list", "按状态或关联事务分页查询后台任务。", JobListInput, ToolPolicy.ASSISTANT_READ, "list", False),
+        ("builtin.background.jobs.get", "读取指定后台任务的定义、状态和最近执行摘要。", JobIdInput, ToolPolicy.ASSISTANT_READ, "get", False),
+        ("builtin.background.executions.list", "查询指定任务的历史执行记录。", ExecutionListInput, ToolPolicy.ASSISTANT_READ, "list_executions", False),
+        ("builtin.background.executions.get", "读取指定后台执行的结果、状态或错误详情。", ExecutionIdInput, ToolPolicy.ASSISTANT_READ, "get_execution", False),
+    )
+    names = []
+    for name, description, args_model, policy, operation, writes in tools:
+        registry.register(_BackgroundToolHandler(service, name, description, args_model, policy, operation, writes=writes))
+        names.append(name)
+    return tuple(names)

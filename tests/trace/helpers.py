@@ -6,6 +6,8 @@ ISO 字符串以保证 record_hash 可复现。
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dotclaw.runtime.domain.context import new_context_version
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import (
@@ -42,7 +44,8 @@ def make_run(
     state = AgentRunState(mode=Ended(outcome) if ended else Running(RunStage.CALLING_LLM))
     return AgentRun(
         run_id=run_id,
-        session_id=session_id,
+        scope=runtime_scope(session_id),
+        projection_session_id=session_id,
         agent_id="agent-1",
         state=state,
         started_at=started_at,
@@ -86,7 +89,7 @@ def make_event(
     data: dict | None = None,
 ) -> RunEvent:
     return RunEvent(
-        run_id=run_id,
+        run_id=run_id, scope=runtime_scope("sess-1"),
         sequence=sequence,
         event_type=event_type,
         occurred_at=occurred_at,

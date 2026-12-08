@@ -40,6 +40,7 @@ class WebRunStatus(StrEnum):
 
 
 class WebErrorCode(StrEnum):
+    NOT_FOUND = "not_found"
     """HTTP/SSE 适配边界自身定义的错误码。"""
 
     INVALID_REQUEST = "invalid_request"
@@ -49,6 +50,7 @@ class WebErrorCode(StrEnum):
     NO_ACTIVE_RUN = "no_active_run"
     RUN_NOT_FOUND = "run_not_found"
     RUN_NOT_RECOVERABLE = "run_not_recoverable"
+    UNSUPPORTED_BACKGROUND_CONTROL = "unsupported_background_control"
     SESSION_BUSY = "session_busy"
     RESERVED_ASSISTANT_SESSION = "reserved_assistant_session"
     ASSISTANT_SESSION_MISSING = "assistant_session_missing"
@@ -364,6 +366,7 @@ class RunActivityResponse(BaseModel):
     approval_id: str | None = None
     approval_call_id: str | None = None
     child_run_id: str | None = None
+    child_run_ids: list[str] = Field(default_factory=list)
     tools: list[ToolExecutionResponse]
     error: RunError | None = None
     steps: list[RunStepResponse] = Field(default_factory=list)
@@ -386,5 +389,5 @@ class SSEEvent:
         """允许 HTTP 契约测试用字符串构造，同时立即收窄为枚举。"""
         if isinstance(self.event, str):
             object.__setattr__(self, "event", SSEEventType(self.event))
-        if self.id is not None and any(character in self.id for character in "\r\n\x00"):
+        if self.id is not None and any(character in self.id for character in "\n\x00"):
             raise ValueError("SSE标识不能包含换行或空字符")

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .context_reliability import ContextRunConfig, _compression_history
-from .context_runtime_fixture import BenchmarkCompactor, CapturingLLM, CompletingTool, FixedTokenizerCounter, ToolThenFinalLLM, build_engine, session_with_history
+from .context_runtime_fixture import BenchmarkCompactor, CapturingLLM, CompletingTool, FixedTokenizerCounter, ToolThenFinalLLM, build_engine, context_profile, session_with_history
 from dotclaw.runtime.application.dto import ContextBundle
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.application.history_compaction import HistoryCompactionRequest, HistoryCompactionResult
@@ -88,17 +88,17 @@ async def run_preference_aware_followup(root: Path, llm: LLMPort | None = None) 
     counter, compactor = FixedTokenizerCounter(), BenchmarkCompactor()
     runtime_llm = llm or _PreferenceWorkflowLLM()
     engine, _ = build_engine(root, manager, counter, compactor, llm=runtime_llm)
-    first_request = create_run_request(session, session.agent_id, "我的偏好：后续回答必须简洁，并保留验证步骤。")
+    first_request = create_run_request(session, session.agent_id, "我的偏好：后续回答必须简洁，并保留验证步骤。", context_profile())
     first = await engine.execute(first_request)
     persisted = await manager.load(session.id)
     if persisted is None:
         return WorkflowResult("preference_aware_followup", "1", False, None, False, False, False, False, "")
-    followup = create_run_request(persisted, session.agent_id, "请按已记录偏好给出后续方案")
+    followup = create_run_request(persisted, session.agent_id, "请按已记录偏好给出后续方案", context_profile())
     second = await engine.execute(followup)
     output = "" if second.final_message is None else second.final_message.content
     committed = len(persisted.conversations) == 1 and all(marker in persisted.conversations[0].user_query + persisted.conversations[0].final_answer for marker in _PREFERENCE_MARKERS)
     # 后续请求由 Runtime 实际执行；检查其冻结历史，避免把可观测替身作为真实 LLM 的前提。
-    context_reused = all(marker in "\n".join(message.content for message in followup.conversation.messages) for marker in _PREFERENCE_MARKERS)
+    context_reused = all(marker in "\n".join(message.content for message in followup.input_snapshot.messages) for marker in _PREFERENCE_MARKERS)
     applied = context_reused and all(marker in output for marker in _PREFERENCE_MARKERS)
     passed = first.state.outcome() is RunOutcome.COMPLETED and second.state.outcome() is RunOutcome.COMPLETED and committed and applied
     return WorkflowResult("preference_aware_followup", "1", passed, second.run_id, False, committed, applied, False, output)
@@ -111,19 +111,19 @@ async def run_compressed_history_continuation(root: Path, llm: LLMPort | None = 
     manager, session, request, _, _ = await _compression_history(root, config)
     counter, compactor = FixedTokenizerCounter(), _BusinessHistoryCompactor()
     runtime_llm = llm or ToolThenFinalLLM()
-    engine, _ = build_engine(root, manager, counter, compactor, llm=runtime_llm, context_window=70, tool=CompletingTool())
+    engine, _ = build_engine(root, manager, counter, compactor, llm=runtime_llm, context_window=57, tool=CompletingTool())
     first = await engine.execute(request)
     persisted = await manager.load(session.id)
     if persisted is None:
         return WorkflowResult("compressed_history_continuation", "1", False, None, False, False, False, False, "")
-    followup = create_run_request(persisted, session.agent_id, "继续遵守关键约束")
+    followup = create_run_request(persisted, session.agent_id, "继续遵守关键约束", context_profile())
     followup_llm = llm if llm is not None else _CompressionFollowupLLM()
     followup_engine, _ = build_engine(root, manager, FixedTokenizerCounter(), BenchmarkCompactor(), llm=followup_llm)
     second = await followup_engine.execute(followup)
     output = "" if second.final_message is None else second.final_message.content
-    used = followup.conversation.compressed_history is not None and _COMPRESSION_CONSTRAINT in followup.conversation.compressed_history.content
+    used = followup.input_snapshot.compressed_history is not None and _COMPRESSION_CONSTRAINT in followup.input_snapshot.compressed_history.content
     # 压缩摘要已冻结进实际后续请求，真实 LLM 与确定性替身均消费同一份输入。
-    context_reused = followup.conversation.compressed_history is not None and _COMPRESSION_CONSTRAINT in followup.conversation.compressed_history.content
+    context_reused = followup.input_snapshot.compressed_history is not None and _COMPRESSION_CONSTRAINT in followup.input_snapshot.compressed_history.content
     retained = used and context_reused and _COMPRESSION_CONSTRAINT in output
     passed = first.state.outcome() is RunOutcome.COMPLETED and second.state.outcome() is RunOutcome.COMPLETED and retained and bool(compactor.requests)
     return WorkflowResult("compressed_history_continuation", "1", passed, second.run_id, used, False, False, retained, output)

@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Mapping, TypeAlias
 
 from .control import AgentAction
+from .scope import ExecutionBinding, RunProfile, RunScope
 
 if TYPE_CHECKING:
     from .context import StagedHistoryCompression, SuccessCommitIntent
@@ -33,6 +34,8 @@ class RunOriginKind(StrEnum):
 
     USER = "user"
     ASSISTANT_FOLLOWUP = "assistant_followup"
+    SCHEDULED = "scheduled"
+    DELEGATION = "delegation"
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,10 @@ class RunOrigin:
             raise ValueError("user origin 不允许 reference_id")
         if self.kind is RunOriginKind.ASSISTANT_FOLLOWUP and (not self.reference_id or not self.reference_id.strip()):
             raise ValueError("assistant_followup origin 必须包含 reference_id")
+        if self.kind is RunOriginKind.SCHEDULED and (not self.reference_id or not self.reference_id.strip()):
+            raise ValueError("scheduled origin 必须包含 execution_id")
+        if self.kind is RunOriginKind.DELEGATION and (not self.reference_id or not self.reference_id.strip()):
+            raise ValueError("delegation origin 必须包含委派调用标识")
 
     def to_dict(self) -> JSONMap:
         return {"kind": self.kind.value, "reference_id": self.reference_id}
@@ -277,7 +284,7 @@ class AgentRun:
     """只保存索引和终态摘要的 AgentRun 持久化实体。"""
 
     run_id: str
-    session_id: str
+    scope: RunScope
     agent_id: str
     state: AgentRunState
     started_at: str
@@ -296,12 +303,16 @@ class AgentRun:
     error: RunError | None = None
     delegation_task_id: str | None = None
     origin: RunOrigin = field(default_factory=RunOrigin)
+    projection_session_id: str | None = None
+    profile: RunProfile | None = None
+    execution_binding: ExecutionBinding | None = None
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
         return {
             "run_id": self.run_id,
-            "session_id": self.session_id,
+            "scope": self.scope.to_dict(),
+            "projection_session_id": self.projection_session_id,
             "agent_id": self.agent_id,
             "parent_run_id": self.parent_run_id,
             "root_run_id": self.root_run_id,
@@ -319,6 +330,8 @@ class AgentRun:
             "success_commit_intent": (
                 None if self.success_commit_intent is None else self.success_commit_intent.to_dict()
             ),
+            "profile": None if self.profile is None else self.profile.to_dict(),
+            "execution_binding": None if self.execution_binding is None else self.execution_binding.to_dict(),
             "policy": self.policy.to_dict(),
             "statistics": self.statistics.to_dict(),
             "error": None if self.error is None else self.error.to_dict(),
@@ -331,7 +344,7 @@ class RunCheckpoint:
 
     checkpoint_id: str
     run_id: str
-    session_id: str
+    scope: RunScope
     checkpoint_sequence: int
     event_sequence: int
     message_sequence: int
@@ -342,13 +355,15 @@ class RunCheckpoint:
     staged_history_compression_ids: tuple[str, ...] = ()
     tool_ledger_revision: int | None = None
     replay_context: bool | None = None
+    profile: RunProfile | None = None
+    execution_binding: ExecutionBinding | None = None
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
         return {
             "checkpoint_id": self.checkpoint_id,
             "run_id": self.run_id,
-            "session_id": self.session_id,
+            "scope": self.scope.to_dict(),
             "checkpoint_sequence": self.checkpoint_sequence,
             "event_sequence": self.event_sequence,
             "message_sequence": self.message_sequence,
@@ -359,6 +374,8 @@ class RunCheckpoint:
             "staged_history_compression_ids": list(self.staged_history_compression_ids),
             "tool_ledger_revision": self.tool_ledger_revision,
             "replay_context": self.replay_context,
+            "profile": None if self.profile is None else self.profile.to_dict(),
+            "execution_binding": None if self.execution_binding is None else self.execution_binding.to_dict(),
         }
 
 
@@ -368,7 +385,7 @@ class ApprovalRecord:
 
     approval_id: str
     run_id: str
-    session_id: str
+    scope: RunScope
     status: ApprovalStatus
     created_at: str
     metadata: JSONMap = field(default_factory=dict)
@@ -377,6 +394,8 @@ class ApprovalRecord:
     resolved_at: str | None = None
 
     def __post_init__(self) -> None:
+        if not self.approval_id or not self.run_id or not isinstance(self.scope, RunScope):
+            raise ValueError("审批必须关联审批标识、运行标识和归属")
         if self.decision is not None:
             if not isinstance(self.decision, bool) or not self.call_id or not self.resolved_at:
                 raise ValueError("审批决议必须包含 call_id 和 resolved_at")
@@ -391,7 +410,7 @@ class ApprovalRecord:
         return {
             "approval_id": self.approval_id,
             "run_id": self.run_id,
-            "session_id": self.session_id,
+            "scope": self.scope.to_dict(),
             "status": self.status.value,
             "created_at": self.created_at,
             "metadata": self.metadata,

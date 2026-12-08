@@ -177,9 +177,9 @@ async def test_approval_fixture_auto_approves_isolated_run():
 
 
 async def test_approval_fixture_auto_rejects_isolated_run():
-    """声明 rejected 决议时，隔离 Run 应被自动拒绝并以取消终态收口。"""
+    """拒绝工具后将拒绝回执交还模型，不取消整个运行。"""
     expectations = (
-        Expectation("run_status", "outcome", "cancelled"),
+        Expectation("run_status", "outcome", "completed"),
         Expectation("approval", "apr-1", "rejected"),
     )
     result = await EvalRunner().run(approval_resolved_case(approved=False, expectations=expectations))
@@ -187,11 +187,12 @@ async def test_approval_fixture_auto_rejects_isolated_run():
     assert result.passed is True
     assert result.trace is not None
     assert result.trace.source.is_partial is False
-    assert result.trace.run.state.outcome() is RunOutcome.CANCELLED
+    assert result.trace.run.state.outcome() is RunOutcome.COMPLETED
 
     assert approval_spans(result.trace)[0].status is TraceSpanStatus.CANCELLED
-    # 被拒绝的工具不会执行：只留下等待审批的那一个 Span
-    assert [span.status for span in tool_spans(result.trace)] == [TraceSpanStatus.CANCELLED]
+    # 被拒绝的工具不执行，工具回执明确记录失败。
+    assert [span.status for span in tool_spans(result.trace)] == [TraceSpanStatus.FAILED]
+    assert tool_spans(result.trace)[0].started_at == ""
 
 
 async def test_approval_fixture_consumed_by_isolated_run():

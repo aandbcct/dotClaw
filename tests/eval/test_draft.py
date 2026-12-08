@@ -164,7 +164,7 @@ def test_context_and_policy_are_frozen() -> None:
     assert tool_names == ["t", "danger"]
     assert draft.case.policy_fixture == trace.run.policy
     assert draft.case.policy_fixture.max_iterations == 10
-    assert draft.case.conversation_fixture.session_id == trace.run.session_id
+    assert draft.case.conversation_fixture.session_id == trace.run.projection_session_id
 
 
 def test_token_and_call_count_baseline_is_extracted() -> None:

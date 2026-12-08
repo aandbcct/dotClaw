@@ -19,7 +19,7 @@ export interface Reminder { id: string; task_id: string; rule: ReminderRule; tim
 export interface ReminderList { items: Reminder[]; timezone: string; scheduler_enabled: boolean; last_scan_at: string | null; scan_lag_seconds: number | null; }
 export interface NotificationMember { task_id: string; title_snapshot: string; missed: boolean; overdue: boolean; current_status: string | null; current_is_overdue: boolean | null; }
 export interface NotificationDelivery { notification_id: number; channel: string; claim_id: string; status: "attempted" | "accepted" | "failed" | "skipped"; attempted_at: string; reported_at: string | null; error: string | null; attempt_count?: number; }
-export interface NotificationItem { id: number; kind: "reminder" | "recovery_summary" | "followup"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; }
+export interface NotificationItem { id: number; kind: "reminder" | "recovery_summary" | "followup" | "background"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; background_job_id?: string | null; background_execution_id?: string | null; deliver_after?: string | null; }
 export interface NotificationList { items: NotificationItem[]; next_before_id: number | null; unread_count: number; watermark: number; }
 export interface NotificationChanges { items: NotificationItem[]; next_after_id: number; has_more: boolean; unread_count: number; watermark: number; }
 export interface NotificationCapabilities { system_channel: "windows" | "browser"; native_enabled: boolean; native_error: string | null; }
@@ -112,6 +112,41 @@ export interface AssistantResultSet {
   created_at: string;
 }
 export interface AssistantOperationError { code: string; message: string; }
+export interface BackgroundJobReference { id: string; version: number; lifecycle: "active" | "stopped" | "finished" | "expired" | "archived"; next_fire_at: string | null; href: string; }
+export type BackgroundLifecycle = BackgroundJobReference["lifecycle"];
+export type BackgroundExecutionState = "queued" | "preparing" | "dispatched" | "settled";
+export type BackgroundOutcome = "completed" | "partial" | "failed" | "cancelled" | "expired" | "interrupted" | "superseded" | "needs_attention";
+export interface BackgroundExecutionSummary { id: string; state: BackgroundExecutionState; outcome: BackgroundOutcome | null; created_at: string; }
+export interface BackgroundJob extends Omit<BackgroundJobReference, "href"> {
+  created_at: string; updated_at: string; title: string; objective: string; instructions: string; expected_output: string; constraints: string[];
+  input_refs: Array<{ kind: "url" | "file" | "artifact"; value: string; label: string | null }>;
+  source: { entry: "workbench" | "assistant" | "web"; session_id: string | null; run_id: string | null; call_id: string | null };
+  task_id: string | null; schedule: BackgroundSchedule; valid_until: string | null; occurrence_ttl_seconds: number | null;
+  continuity: "independent" | "continue"; context_epoch: number; notification_mode: "each" | "silent"; next_fire_at: string | null; blocked_execution_id: string | null;
+}
+export interface BackgroundJobListItem extends BackgroundJob { latest_execution: BackgroundExecutionSummary | null; }
+export type BackgroundSchedule =
+  | { kind: "immediate" }
+  | { kind: "at"; at: string }
+  | { kind: "daily"; local_time: string; timezone: string }
+  | { kind: "weekly"; weekdays: number[]; local_time: string; timezone: string }
+  | { kind: "monthly"; day: number; local_time: string; timezone: string }
+  | { kind: "yearly"; month: number; day: number; local_time: string; timezone: string };
+export interface BackgroundJobDetail { job: BackgroundJob; latest_execution: BackgroundExecutionSummary | null; task_title: string | null; }
+export interface BackgroundJobPage { items: BackgroundJobListItem[]; next_before_id: string | null; }
+export interface BackgroundExecution {
+  id: string; job_id: string; job_version: number; context_epoch: number; created_at: string; updated_at: string;
+  trigger_kind: "immediate" | "scheduled" | "catchup" | "coalesced"; scheduled_first_at: string | null; scheduled_last_at: string | null;
+  state: BackgroundExecutionState; run_id: string | null; previous_execution_id: string | null; effective_deadline: string | null; timeout_at: string | null;
+  started_at: string | null; settled_at: string | null; outcome: BackgroundOutcome | null; stop_reason: "user" | "expired" | "timeout" | "host_shutdown" | null;
+  result: { schema_version: 1; completion: "completed" | "partial" | "blocked"; answer: string; completed_items: string[]; remaining_items: string[]; conclusions: string[]; artifact_ids: string[]; made_progress: boolean } | null;
+  raw_final_text: string | null; error_code: string | null; error_message: string | null; cancel_requested_at: string | null;
+  artifacts: Array<{ id: string; execution_id: string; relative_path: string; display_name: string; mime_type: string; size_bytes: number; sha256: string; created_at: string }>;
+  run_state?: unknown; control_status?: "cancelling" | "recoverable" | null; approval_id?: string; child_run_ids: string[];
+}
+export interface BackgroundExecutionPage { items: BackgroundExecution[]; next_before_id: string | null; }
+export type BackgroundJobReceipt = BackgroundJobReference;
+export interface BackgroundCancelReceipt { execution_id: string; run_id: string | null; status: "requested" | "already_terminal"; outcome?: BackgroundOutcome | null; }
 export interface AssistantBatchItemResult {
   index: number;
   outcome: "succeeded" | "failed";
@@ -138,6 +173,7 @@ export interface AssistantOperationResult {
   result_set_id: string | null;
   request_id: string | null;
   items: AssistantBatchItemResult[];
+  background_job_refs?: BackgroundJobReference[];
 }
 export interface AssistantOperation {
   operation_key: string;
@@ -254,6 +290,7 @@ export interface RunActivity {
   approval_id: string | null;
   approval_call_id?: string | null;
   child_run_id: string | null;
+  child_run_ids?: string[];
   tools: ToolExecution[];
   error?: ErrorEnvelope["error"] | null;
   steps?: RunStep[];

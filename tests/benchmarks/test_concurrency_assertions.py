@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from benchmarks.concurrency_assertions import (
     CancelResult,
     IsolationResult,
@@ -35,7 +37,7 @@ def _make_facts(
             RunMessage("tool-result", 2, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, f"工具执行结果: {identifier}", tool_call_id="call-1"),
             RunMessage("msg-1", 3, RunMessageKind.FINAL_RESPONSE, MessageRole.ASSISTANT, final_content),
         ),
-        events=events or (RunEvent(run_id, 1, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:00Z", message_ids=("tool-result",)),),
+        events=events or (RunEvent(run_id, runtime_scope(session_id), 1, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:00Z", message_ids=("tool-result",)),),
         final_message_content=final_content,
         identifier=identifier,
         context_versions=({"messages": [identifier]},),
@@ -75,8 +77,8 @@ class TestAssertFifoOrder:
 
     def test_order_with_events(self):
         """带事件的 FIFO 顺序。"""
-        events1 = (RunEvent("r1", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:01Z", summary="start"),)
-        events2 = (RunEvent("r2", 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:02Z", summary="start"),)
+        events1 = (RunEvent("r1", runtime_scope("s1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:01Z", summary="start"),)
+        events2 = (RunEvent("r2", runtime_scope("s1"), 1, RunEventType.RUN_STARTED, "2026-01-01T00:00:02Z", summary="start"),)
         facts = [
             _make_facts("r1", events=events1, final_content="回答来自: s0_r0_req"),
             _make_facts("r2", events=events2, final_content="回答来自: s0_r1_req"),
@@ -110,7 +112,7 @@ class TestCheckIsolation:
     def test_event_leak_with_foreign_run_id(self):
         """持久化事件属于其他 Run 时必须失败。"""
         facts_by_session = {
-            0: [_make_facts("r0", events=(RunEvent("foreign-run", 1, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:00Z", message_ids=("tool-result",)),))],
+            0: [_make_facts("r0", events=(RunEvent("foreign-run", runtime_scope("s1"), 1, RunEventType.TOOL_COMPLETED, "2026-01-01T00:00:00Z", message_ids=("tool-result",)),))],
             1: [_make_facts("r1", final_content="回答: s1_r0_req")],
             2: [_make_facts("r2", final_content="回答: s2_r0_req")],
         }

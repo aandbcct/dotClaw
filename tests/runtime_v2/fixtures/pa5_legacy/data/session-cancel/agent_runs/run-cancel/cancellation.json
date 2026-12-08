@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "request": {
+    "request_id": "fixture-cancel-request",
+    "run_id": "run-cancel",
+    "reason": "脱敏取消原因",
+    "origin": "user",
+    "requested_at": "2026-11-12T00:00:00+00:00",
+    "parent_request_id": null
+  },
+  "revision": 1,
+  "phase": "requested",
+  "pending_operation_ids": [],
+  "pending_child_run_ids": [],
+  "effect": "local_only",
+  "diagnostic_code": null,
+  "updated_at": "2026-11-12T00:00:00+00:00",
+  "settled_at": null
+}

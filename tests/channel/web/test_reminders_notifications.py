@@ -54,6 +54,10 @@ async def test_notification_http_roundtrip_with_real_sqlite(tmp_path):
     await repository.initialize()
 
     async with _client(repository, clock) as client:
+        background_pending = await client.get("/api/v1/notifications/background-pending")
+        assert background_pending.status_code == 200
+        assert background_pending.json() == {"items": []}
+        assert (await client.get("/api/v1/notifications/background-pending", params={"limit": 101})).status_code == 422
         created = await client.post("/api/v1/personal-tasks", json={"title": "提醒事务"})
         assert created.status_code == 201, created.text
         task = created.json()
@@ -73,6 +77,8 @@ async def test_notification_http_roundtrip_with_real_sqlite(tmp_path):
         assert listing.status_code == 200, listing.text
         notification = listing.json()["items"][0]
         assert notification["members"][0]["task_id"] == task["id"]
+        assert notification["background_job_id"] is None
+        assert notification["background_execution_id"] is None
         notification_id = notification["id"]
 
         detail = await client.get(f"/api/v1/notifications/{notification_id}")

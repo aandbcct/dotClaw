@@ -146,6 +146,8 @@ def _conversation_from_run_message(message: RunMessage, created_at: str) -> Conv
 def _extract_input(trace: RunTrace) -> ConversationMessage:
     """提取入口用户输入消息；缺失时退而求其次取首条用户角色输入消息。"""
     run = trace.run
+    if run.projection_session_id is None:
+        raise EvalCaseValidationError("无会话投影的运行不能转换为会话 Fixture")
     message: RunMessage | None = None
     if run.input_message_id:
         message = message_by_id(trace, run.input_message_id)
@@ -399,7 +401,7 @@ def trace_to_eval_case_draft(
         agent_id=run.agent_id,
         name=name or f"trace-{run.run_id}",
         input=_extract_input(trace),
-        conversation_fixture=ConversationFixture(session_id=run.session_id, messages=(), version=0),
+        conversation_fixture=ConversationFixture(session_id=run.projection_session_id, messages=(), version=0),
         policy_fixture=run.policy,
         context_fixtures=_build_context_fixtures(trace),
         llm_fixture=_build_llm_fixture(trace),

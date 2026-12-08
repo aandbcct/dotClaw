@@ -42,6 +42,8 @@ class NotificationResponse(BaseModel):
     body: str
     members: list[NotificationMemberResponse]
     deliveries: list[NotificationDeliveryResponse]
+    background_job_id: str | None
+    background_execution_id: str | None
 
 
 class NotificationListResponse(BaseModel):

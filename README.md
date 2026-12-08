@@ -42,7 +42,7 @@ flowchart TB
     User["用户 / 外部输入"] --> Channel["Channel / CLI"]
     Channel --> App["SessionInteractionService"]
     App --> Session["Session / Conversation"]
-    App --> Coordinator["SessionRunCoordinator"]
+    App --> Coordinator["RunCoordinator（运行协调器）<br/>按 RunScope 协调"]
     Coordinator --> Runtime["RuntimeEngine + RunExecution"]
 
     Config["Config + AgentIdentity"] -.启动与策略输入.-> App
@@ -84,12 +84,12 @@ flowchart TB
 
 1. `ApplicationHost` 是组合根，不参与正常请求的业务处理；
 2. `SessionInteractionService` 是普通请求的应用入口；
-3. `SessionRunCoordinator` 保证同一 Session 串行，不同 Session 可以并行；
+3. `RunCoordinator`（按运行归属协调提交、恢复与取消的运行协调器）按 `RunScope`（表示一次运行的隔离归属）管理并发；Session、固定助理和后台运行不需要伪造彼此的会话；
 4. `AgentRun.state` 是单个 Run 唯一的持久化控制状态；
 5. 所有状态变化来自 `transition()`，RuntimeEngine 只执行返回的 `AgentAction`；
 6. Runtime 只通过 Port 调用能力模块；
 7. MCP 是 Tool 来源，不在 Runtime 中建立独立调用分支；
-8. Scheduler 持久化扫描个人提醒；Journal 仍未接入 ApplicationHost 主链。
+8. Scheduler 持久化扫描个人提醒并驱动后台任务；Journal 仍未接入 ApplicationHost 主链。
 9. Trace / Eval 是后置控制面：它们只读取既有运行事实或执行隔离 Run，不参与普通请求的执行和恢复。
 
 ---
@@ -101,7 +101,7 @@ sequenceDiagram
     actor User as 用户
     participant Channel as CLI / Channel
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Runtime as RuntimeEngine
     participant State as AgentRunState / transition
     participant Context as ContextPort
@@ -195,13 +195,13 @@ dotClaw 不是把 `LLM → Tool → Answer` 串起来的单次调用 Demo。项�
 
 `RuntimeEngine` 是可复用执行协调器，不保存“当前 Agent”“当前 Session”或活动 Run 状态；`RunExecution` 只承载单次 Run 的易变运行数据。
 
-并发边界由 `SessionRunCoordinator` 统一维护：
+并发边界由 `RunCoordinator` 统一维护：
 
 ```text
-同一 Session
-→ 串行执行
+同一 RunScope
+→ 按该归属串行执行
 
-不同 Session
+不同 RunScope
 → 可以并行执行
 ```
 
@@ -403,9 +403,10 @@ resume_delegation(child_run_id)
 | 多 Agent 委派 | 已接入主链 | 异步 child Run、`Suspended(DELEGATION)` 与结果回灌；Task 和等待映射当前主要在内存 |
 | Trace 与 Eval | 按需入口已装配 | 动态 Trace、人工确认 Dataset、9 类确定性评分、Playback Gate、失败归因与显式 OTLP 导出 |
 | Journal | 未接入主链 | 代码和配置存在，不作为 Runtime 恢复事实源 |
-| Scheduler | 已接入 Web 宿主 | APScheduler 每秒扫描 SQLite 提醒；启动与长间隔恢复生成汇总 |
+| Scheduler | 已接入 Web 宿主 | APScheduler 每秒扫描 SQLite 提醒并驱动后台任务；启动与长间隔恢复生成汇总 |
 | 个人事务与提醒 | 已接入 Web 工作区 | 独立 SQLite 持久化；事务操作不依赖会话或模型 |
-| 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；开发验证通知的显示和点击已由用户确认 |
+| 后台任务 | 已接入助理、工作台和 Web 工作区 | 支持立即、指定时刻和周期安排；详见[后台任务使用指南](docs/background-tasks.md) |
+| 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；后台结果按联系时段投递。本分支只做静态核对，未动态验证浏览器或系统弹窗 |
 
 ---
 
@@ -709,20 +710,22 @@ mcp.<server>.<tool>
 
 ## 数据与运行事实
 
-默认运行与评测数据保存在本地 `data/` 下：
+默认运行与评测数据保存在本地 `data/` 下。Session 只保存真实会话元数据和成功投影；运行事实按 Run 独立存放，后台产物归属后台任务：
 
 ```text
 data/
 ├── personal-assistant.sqlite3
 ├── sessions/
-│   ├── approvals/
-│   └── {session_id}/
-│       ├── session.json
-│       └── agent_runs/{run_id}/
-│           ├── run.json
-│           ├── messages.json
-│           ├── events.jsonl
-│           └── checkpoint.json
+│   └── {session_id}/session.json
+├── runtime/
+│   ├── approvals/{approval_id}.json
+│   └── runs/{run_id}/
+│       ├── run.json
+│       ├── messages.json
+│       ├── events.jsonl
+│       └── checkpoint.json
+├── background-workspace/
+│   └── jobs/{job_id}/executions/{execution_id}/artifacts/
 └── datasets/<dataset-name>/
     ├── drafts/<draft-id>.draft.json
     └── cases/<case-id>.json
@@ -730,12 +733,14 @@ data/
 
 其中：
 
-- `session.json` 保存成功 Conversation 和已提交历史摘要；
-- `run.json` 保存 `AgentRunState`、活动引用、staged 压缩候选和 `SuccessCommitIntent`；
+- `session.json` 保存真实 Session 元数据、成功 Conversation 和已提交历史摘要；没有真实投影的后台、跟进及委派运行不会创建伪 Session；
+- `runtime/runs/{run_id}` 保存 `AgentRunState`、活动引用、staged 压缩候选和提交意图；
 - `messages.json` 保存 RunMessage 与 ContextVersion；
 - `events.jsonl` 保存追加式 RunEvent 审计事实；
 - `checkpoint.json` 保存当前 `AgentAction`、事件/消息游标、活动 ContextVersion，以及 Tool、审批或 Delegation 的 pending 恢复引用。
 - Dataset 中的 Draft 是待人工审核资产；只有确认后的 Case 会被 Playback / CI 加载。
+- 个人事务、提醒和后台任务共用 `personal-assistant.sqlite3`，当前 SQLite `user_version` 为 7；Runtime 文件容器版本为 5。
+- 后台任务的配置、权限、文件产物和旧数据迁移说明见[后台任务使用指南](docs/background-tasks.md)。
 
 状态与 Checkpoint 的关系是：
 

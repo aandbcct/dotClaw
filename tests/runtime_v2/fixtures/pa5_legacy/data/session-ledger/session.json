@@ -1,0 +1,13 @@
+{
+  "id": "session-ledger",
+  "title": "工具账本会话",
+  "agent_id": "fixture-agent",
+  "model": "fixture-model",
+  "created_at": "2026-12-07T19:32:04.563939",
+  "updated_at": "2026-12-07T19:32:04.563955",
+  "conversations": [],
+  "conversation_version": 0,
+  "active_compression_version": 0,
+  "history_compressions": [],
+  "archived": false
+}

@@ -5,6 +5,7 @@ import pytest
 from dotclaw.assistant.schemas import BatchPrepareInput, TaskCreateInput
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.tool_recovery import ToolCallKind, ToolCallLedger, ToolCallRecord, ToolCallState
+from tests.runtime_v2.pa5_test_support import runtime_scope
 
 from .test_service import add_user_run, make_context, make_service
 
@@ -41,7 +42,7 @@ async def test_reconcile_keeps_unsettled_uncertainty_then_closes_rejected_approv
         uncertainty_reason="调用结果尚未确定",
     )
     run_repository.ledgers["approval-run"] = ToolCallLedger(
-        session_id="personal-assistant", run_id="approval-run", revision=1, calls=(uncertain,)
+        scope=runtime_scope("personal-assistant"), run_id="approval-run", revision=1, calls=(uncertain,)
     )
     await service.reconcile_controls("personal-assistant")
     still_waiting = await service._repository.get_request("personal-assistant", request.id)
@@ -59,7 +60,7 @@ async def test_reconcile_keeps_unsettled_uncertainty_then_closes_rejected_approv
         approval_decision=False,
     )
     run_repository.ledgers["approval-run"] = ToolCallLedger(
-        session_id="personal-assistant", run_id="approval-run", revision=2, calls=(rejected,)
+        scope=runtime_scope("personal-assistant"), run_id="approval-run", revision=2, calls=(rejected,)
     )
     await service.reconcile_controls("personal-assistant")
     closed = await service._repository.get_request("personal-assistant", request.id)

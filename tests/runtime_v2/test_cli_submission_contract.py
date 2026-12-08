@@ -1,6 +1,8 @@
 """CLI 提交语义的静态契约测试。"""
 
 from __future__ import annotations
+
+from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
 
 import types
@@ -89,6 +91,7 @@ async def test_render_result_suppresses_final_when_response_streamed() -> None:
 
     result = RunResult(
         run_id="run-1",
+        scope=runtime_scope("cli-session"),
         state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
         final_message=ConversationMessage("m1", MessageRole.ASSISTANT, "已通过流式展示", "t"),
         has_streamed_response=True,
@@ -121,6 +124,7 @@ async def test_render_result_prints_final_when_response_not_streamed() -> None:
     # reasoning-only 场景下 LLMProxyAdapter 不标记 has_streamed_response。
     result = RunResult(
         run_id="run-2",
+        scope=runtime_scope("cli-session"),
         state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
         final_message=ConversationMessage("m1", MessageRole.ASSISTANT, "最终结论", "t"),
         has_streamed_response=False,

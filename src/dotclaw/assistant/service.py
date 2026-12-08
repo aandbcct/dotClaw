@@ -52,6 +52,7 @@ from ..personal_tasks.service import (
 )
 from ..runtime.application.ports import RunRepository
 from ..runtime.domain.facts import AgentRun, MessageRole, RunMessageKind
+from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.tool_recovery import ToolCallLedger, ToolCallRecord, ToolCallState
 from ..tools.base import ToolExecutionContext
 from ..tools.function_handler import _await_io_completion
@@ -341,10 +342,11 @@ class AssistantService:
     ) -> FollowupSource:
         self._assert_context(context)
         current = self._current_input_ref(context)
-        run: AgentRun | None = await self._run_repo().load_run_snapshot(context.session_id, current.run_id)
-        if run is None or run.session_id != context.session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != current.message_id:
+        scope = _assistant_chat_scope(context.session_id)
+        run: AgentRun | None = await self._run_repo().load_run_snapshot(scope, current.run_id)
+        if run is None or run.projection_session_id != context.session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != current.message_id:
             raise AssistantRequestSourceError("跟进来源必须是当前助理会话中的用户输入")
-        messages = await self._run_repo().load_messages(context.session_id, current.run_id)
+        messages = await self._run_repo().load_messages(run.scope, current.run_id)
         message = next((item for item in messages if item.message_id == current.message_id), None)
         if message is None or message.role is not MessageRole.USER or message.kind is not RunMessageKind.USER_INPUT:
             raise AssistantRequestSourceError("跟进来源不是已保存的用户输入")
@@ -1014,10 +1016,10 @@ class AssistantService:
             key = (ref.run_id, ref.message_id)
             if key in unique:
                 continue
-            run: AgentRun | None = await repository.load_run_snapshot(session_id, ref.run_id)
-            if run is None or run.session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != ref.message_id:
+            run: AgentRun | None = await repository.load_run_snapshot(_assistant_chat_scope(session_id), ref.run_id)
+            if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID or run.input_message_id != ref.message_id:
                 raise AssistantRequestSourceError("来源必须是当前助理会话中的用户输入消息")
-            messages = await repository.load_messages(session_id, ref.run_id)
+            messages = await repository.load_messages(run.scope, ref.run_id)
             message = next((item for item in messages if item.message_id == ref.message_id), None)
             if message is None or message.role is not MessageRole.USER or message.kind is not RunMessageKind.USER_INPUT:
                 raise AssistantRequestSourceError("来源消息不是已保存的用户输入")
@@ -1263,10 +1265,11 @@ class AssistantService:
         repository = self._run_repo()
         if request.proposal_run_id is None:
             return False
-        run = await repository.load_run_snapshot(request.session_id, request.proposal_run_id)
-        if run is None or run.session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        scope = _assistant_chat_scope(request.session_id)
+        run = await repository.load_run_snapshot(scope, request.proposal_run_id)
+        if run is None or run.projection_session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
             raise AssistantRequestSourceError("批量提案来源运行不存在或归属无效")
-        ledger: ToolCallLedger | None = await repository.load_tool_ledger(request.session_id, request.proposal_run_id)
+        ledger: ToolCallLedger | None = await repository.load_tool_ledger(run.scope, request.proposal_run_id)
         if ledger is None:
             return False
         apply_record = next((
@@ -1771,10 +1774,10 @@ class AssistantService:
     async def _reconcile_request(self, request: AssistantRequest, repository: RunRepository) -> None:
         if request.status != "awaiting_confirmation" or request.proposal_run_id is None or request.proposal_hash is None:
             return
-        run = await repository.load_run_snapshot(request.session_id, request.proposal_run_id)
+        run = await repository.load_run_snapshot(_assistant_chat_scope(request.session_id), request.proposal_run_id)
         if run is None:
             raise AssistantStorageError("批量提案来源运行不存在")
-        if run.session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        if run.projection_session_id != request.session_id or run.agent_id != ASSISTANT_AGENT_ID:
             raise AssistantRequestSourceError("批量提案来源运行归属无效")
 
         async def reconcile(connection, task_service, reminder_service, now):
@@ -1787,7 +1790,7 @@ class AssistantService:
 
             if not run.state.is_ended():
                 return
-            ledger: ToolCallLedger | None = await repository.load_tool_ledger(request.session_id, request.proposal_run_id)
+            ledger: ToolCallLedger | None = await repository.load_tool_ledger(run.scope, request.proposal_run_id)
             apply_record: ToolCallRecord | None = None
             if ledger is not None:
                 apply_record = next((
@@ -1858,8 +1861,8 @@ class AssistantService:
         if session_id != ASSISTANT_SESSION_ID:
             raise AssistantRequestSourceError("运行结果只允许从固定助理会话读取")
         repository = self._run_repo()
-        run = await repository.load_run_snapshot(session_id, run_id)
-        if run is None or run.session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        run = await repository.load_run_snapshot(_assistant_chat_scope(session_id), run_id)
+        if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
             raise AssistantRequestSourceError("助理运行不存在")
         result_sets, operations = await self._repository.list_run_results(session_id, run_id)
         return AssistantRunResults(run_id=run_id, result_sets=result_sets, operations=operations)
@@ -1878,7 +1881,12 @@ class AssistantService:
             raise AssistantRequestNotFound(request_id)
         if request.version != version or request.proposal_hash != proposal_hash or request.proposal is None or request.proposal_run_id is None:
             raise AssistantRequestConflict(request_id)
-        run = await self._run_repo().load_run_snapshot(session_id, request.proposal_run_id)
-        if run is None or run.session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
+        run = await self._run_repo().load_run_snapshot(_assistant_chat_scope(session_id), request.proposal_run_id)
+        if run is None or run.projection_session_id != session_id or run.agent_id != ASSISTANT_AGENT_ID:
             raise AssistantRequestSourceError("批量提案来源运行不存在")
         return AssistantProposalPreview(request_id=request.id, version=request.version, hash=proposal_hash, items=request.proposal.items)
+
+
+def _assistant_chat_scope(session_id: str) -> RunScope:
+    """将助理会话的旧业务关联转换为真实聊天 scope。"""
+    return RunScope(RunScopeKind.ASSISTANT, "personal", f"chat:{session_id}")

@@ -44,7 +44,7 @@ def fixed_context_fixtures() -> tuple[ContextFixture, ...]:
     return (
         ContextFixture("global_directory", ContextOwner.GLOBAL, "GLOBAL:directory", 10),
         ContextFixture("agent_identity", ContextOwner.AGENT, "AGENT:alpha", 20),
-        ContextFixture("session_profile", ContextOwner.SESSION, "SESSION:one", 30),
+        ContextFixture("session_profile", ContextOwner.SCOPE, "SESSION:one", 30),
         ContextFixture("run_retrieval", ContextOwner.RUN, "RUN:one", 40),
     )
 

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,12 +28,14 @@ from dotclaw.context import (
     ContextSlotRegistry,
     build_context_provider,
 )
-from dotclaw.runtime.application.dto import ContextBundle, ConversationMessage, ConversationSnapshot, RunRequest
+from dotclaw.runtime.application.dto import ContextBundle, ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.application.execution import RunBudget, RunExecution
 from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextSlotStatus, TextSlotContent, ToolDefinitionsSlotContent
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
+from dotclaw.context.provider import _available_agents_text
+from dotclaw.agent.identity import AgentIdentity
 
 
 @dataclass
@@ -119,11 +125,11 @@ def _descriptor(slot_id: str, owner: ContextOwner, kind: ContextContributionKind
     return ContextSlotDescriptor(slot_id, owner, kind, mode, scope, ContextRefreshPolicy.SIGNAL, order)
 
 
-def _request() -> RunRequest:
+def _request(slots: tuple[str, ...]) -> RunRequest:
     """构造含一条历史消息的冻结请求。"""
     history = ConversationMessage("history-1", MessageRole.ASSISTANT, "历史回答", "")
     user = ConversationMessage("user-1", MessageRole.USER, "当前问题", "")
-    return RunRequest("session-1", "lease-1", "agent-1", user, ConversationSnapshot("session-1", (history,), 1))
+    return RunRequest(runtime_scope("session-1"), "lease-1", "agent-1", user, InputSnapshot((history,), 1), RunProfile(slots, "", 8, True), "session-1", None)
 
 
 def _provider(
@@ -167,7 +173,7 @@ async def test_bound_slots_are_snapshotted_and_unenabled_slot_is_absent() -> Non
     included = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.INCLUDED, TextSlotContent("自定义内容")))
     empty = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.EMPTY))
     registry.register(_descriptor("custom", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 10), lambda: included)
-    registry.register(_descriptor("empty", ContextOwner.SESSION, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SESSION, 20), lambda: empty)
+    registry.register(_descriptor("empty", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SCOPE, 20), lambda: empty)
     registry.register(_descriptor("failed", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.RUN, 30), FailingSlot)
     registry.register(_descriptor("unenabled", ContextOwner.GLOBAL, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 40), lambda: empty)
     provider = _provider(
@@ -175,7 +181,7 @@ async def test_bound_slots_are_snapshotted_and_unenabled_slot_is_absent() -> Non
         ContextSlotManager(registry, ContextSignalBus()),
         ("custom", "empty", "failed"),
     )
-    request = _request()
+    request = _request(('custom', 'empty', 'failed'))
 
     bundle: ContextBundle = await provider.build(request, _execution(request).view())
 
@@ -187,7 +193,7 @@ async def test_bound_slots_are_snapshotted_and_unenabled_slot_is_absent() -> Non
 
 async def test_run_messages_slot_only_snapshots_identifiers_and_tools_stay_structured() -> None:
     """RunMessagesSlot 不复制正文，实际工具 Schema 仅进入 ContextBundle.tools。"""
-    request = _request()
+    request = _request(('identity', 'tools', 'conversation', 'run_messages'))
     source = RunMessage("assistant-1", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(ToolCall("call-1", "lookup", {}),))
     run_message = RunMessage("tool-result-1", 2, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, "私有工具输出", tool_call_id="call-1")
     bundle = await build_context_provider(ContextDependencies()).build(request, _execution(request, (source, run_message)).view())
@@ -211,7 +217,7 @@ async def test_signal_and_direct_refresh_take_effect_at_next_build() -> None:
     signals = ContextSignalBus()
     manager = ContextSlotManager(registry, signals)
     provider = _provider(registry, manager, ("refreshable",))
-    request = _request()
+    request = _request(('refreshable',))
 
     await provider.build(request, _execution(request).view())
     provider.request_refresh("refreshable", ContextOwner.AGENT, "agent-1")
@@ -244,18 +250,18 @@ async def test_release_scope_releases_cached_owner_instances() -> None:
     session_slot = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.EMPTY))
     run_slot = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.EMPTY))
     registry.register(_descriptor("agent", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 10), lambda: agent_slot)
-    registry.register(_descriptor("session", ContextOwner.SESSION, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SESSION, 20), lambda: session_slot)
+    registry.register(_descriptor("session", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SCOPE, 20), lambda: session_slot)
     registry.register(_descriptor("run", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.RUN, 30), lambda: run_slot)
     provider = _provider(
         registry,
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent", "session", "run"),
     )
-    request = _request()
+    request = _request(('agent', 'session', 'run'))
 
     await provider.build(request, _execution(request).view())
     await provider.release_scope(ContextOwner.RUN, "run-1")
-    await provider.release_scope(ContextOwner.SESSION, "session-1")
+    await provider.release_scope(ContextOwner.SCOPE, runtime_scope("session-1").key)
     await provider.release_scope(ContextOwner.AGENT, "agent-1")
 
     assert (agent_slot.releases, session_slot.releases, run_slot.releases) == (1, 1, 1)
@@ -268,14 +274,14 @@ async def test_release_all_releases_every_cached_instance() -> None:
     session_slot = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.EMPTY))
     run_slot = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.EMPTY))
     registry.register(_descriptor("agent", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 10), lambda: agent_slot)
-    registry.register(_descriptor("session", ContextOwner.SESSION, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SESSION, 20), lambda: session_slot)
+    registry.register(_descriptor("session", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SCOPE, 20), lambda: session_slot)
     registry.register(_descriptor("run", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.RUN, 30), lambda: run_slot)
     provider = _provider(
         registry,
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent", "session", "run"),
     )
-    request = _request()
+    request = _request(('agent', 'session', 'run'))
 
     await provider.build(request, _execution(request).view())
     await provider.release_all()
@@ -301,7 +307,7 @@ async def test_cache_instance_isolated_by_exact_owner_key() -> None:
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent_cache",),
     )
-    first_request = _request()
+    first_request = _request(('agent_cache',))
     second_request = replace(first_request, agent_id="agent-2")
 
     await provider.build(first_request, _execution(first_request).view())
@@ -319,7 +325,7 @@ async def test_owner_plan_configuration_composes_all_owner_scopes_without_global
     run_slot: RecordingSlot = RecordingSlot(ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.INCLUDED, TextSlotContent("Run")))
     registry.register(_descriptor("global_extra", ContextOwner.GLOBAL, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.NONE, 10), lambda: global_slot)
     registry.register(_descriptor("agent_extra", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 20), lambda: agent_slot)
-    registry.register(_descriptor("session_extra", ContextOwner.SESSION, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SESSION, 30), lambda: session_slot)
+    registry.register(_descriptor("session_extra", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.SCOPE, 30), lambda: session_slot)
     registry.register(_descriptor("run_extra", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.RUN, 40), lambda: run_slot)
     configuration: InMemoryContextPlanConfiguration = InMemoryContextPlanConfiguration(
         default_configurations=(
@@ -327,7 +333,7 @@ async def test_owner_plan_configuration_composes_all_owner_scopes_without_global
             ContextOwnerPlanConfiguration(ContextOwner.AGENT, ("agent_extra",)),
         ),
         owner_configurations={
-            ContextOwner.SESSION: {"session-1": ("session_extra",)},
+            ContextOwner.SCOPE: {runtime_scope("session-1").key: ("session_extra",)},
             ContextOwner.RUN: {"run-1": ("run_extra",)},
         },
     )
@@ -336,7 +342,7 @@ async def test_owner_plan_configuration_composes_all_owner_scopes_without_global
         ContextSlotManager(registry, ContextSignalBus()),
         ContextDependencies(),
     )
-    request: RunRequest = _request()
+    request: RunRequest = _request(('global_extra', 'agent_extra', 'session_extra', 'run_extra'))
 
     bundle: ContextBundle = await provider.build(request, _execution(request).view())
 
@@ -358,7 +364,7 @@ async def test_signal_payload_filtering_and_owner_key_isolation() -> None:
     registry.register(_descriptor("filtered", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 10), create_slot)
     signals: ContextSignalBus = ContextSignalBus()
     provider: ContextProvider = _provider(registry, ContextSlotManager(registry, signals), ("filtered",))
-    first_request: RunRequest = _request()
+    first_request: RunRequest = _request(('filtered',))
     second_request: RunRequest = replace(first_request, agent_id="agent-2")
 
     await provider.build(first_request, _execution(first_request).view())
@@ -386,6 +392,33 @@ async def test_signal_payload_filtering_and_owner_key_isolation() -> None:
     assert [slot.refreshes for slot in instances] == [0, 1]
 
 
+def test_available_agents_filters_by_parent_tool_intersection() -> None:
+    """后台运行只展示与父运行实际工具有交集的委派目标。"""
+    execution = SimpleNamespace(
+        execution_binding=SimpleNamespace(allowed_tool_names=("builtin.files.read_text", "delegate")),
+        policy=SimpleNamespace(
+            agent_id="background-default",
+            policy_data={"tools": [{"name": "builtin.files.read_text"}, {"name": "delegate"}]},
+        ),
+    )
+    registry = SimpleNamespace(list_all=lambda: [
+        AgentIdentity(agent_id="background-default", agent_name="后台"),
+        AgentIdentity(agent_id="reader", agent_name="读取者", allowed_tools=["builtin.files.read_text"]),
+        AgentIdentity(agent_id="writer", agent_name="写入者", allowed_tools=["builtin.files.write_text"]),
+    ])
+    text = _available_agents_text(ContextDependencies(agent_registry=registry), execution)
+    assert "reader" in text
+    assert "writer" not in text
+    assert "background-default" not in text
+    ordinary_execution = SimpleNamespace(
+        execution_binding=None,
+        policy=SimpleNamespace(agent_id="personal-assistant", policy_data={"tools": []}),
+    )
+    ordinary_text = _available_agents_text(ContextDependencies(agent_registry=registry), ordinary_execution)
+    assert "writer" in ordinary_text
+    assert "background-default" in ordinary_text
+
+
 def test_legacy_approval_filter_removes_only_exact_fake_result_and_keeps_empty_result() -> None:
     from dotclaw.context.provider import _filter_legacy_approval_results, _validate_tool_message_pairs
     from dotclaw.runtime.domain.facts import ToolCall
@@ -397,7 +430,7 @@ def test_legacy_approval_filter_removes_only_exact_fake_result_and_keeps_empty_r
     fake = RunMessage("fake", 2, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, "approval required", "call-1")
     actual_empty = RunMessage("actual", 3, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, "", "call-1")
     approval = RunEvent(
-        "run-1", 1, RunEventType.TOOL_COMPLETED, "t1", ("fake",),
+        "run-1", runtime_scope("session-1"), 1, RunEventType.TOOL_COMPLETED, "t1", ("fake",),
         data={"call_id": "call-1", "status": "approval_required", "result_message_id": "fake"},
     )
 

@@ -6,7 +6,8 @@ Run/Session 范围 Context 缓存释放。使用真实仓储与最小替身，�
 
 from __future__ import annotations
 
-import json
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 from pathlib import Path
@@ -36,7 +37,7 @@ from dotclaw.runtime.domain.state import (
     Running,
 )
 from dotclaw.session.session import SessionManager
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator, RuntimeControlPort
+from dotclaw.runtime.application.run_coordinator import RunCoordinator, RuntimeControlPort
 
 
 def _registry() -> AgentRegistry:
@@ -56,10 +57,12 @@ def _service(
         tmp_path, SessionConversationProjector(session_manager)
     )
     approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(tmp_path)
+    control_port = Mock(spec=RuntimeControlPort)
+    control_port.active_run.return_value = None
     service = SessionInteractionService(
         session_manager=session_manager,
         agent_registry=_registry(),
-        coordinator=SessionRunCoordinator(Mock(spec=RuntimeControlPort), run_change_notifier=notifier),
+        coordinator=RunCoordinator(control_port, run_change_notifier=notifier),
         run_repository=run_repository,
         approval_repository=approval_repository,
         context_port=context_port,  # type: ignore[arg-type]
@@ -82,15 +85,19 @@ def _state_from_status(status: str) -> AgentRunState:
     return AgentRunState(mode=Created())
 
 
-def _write_run(tmp_path: Path, session_id: str, run_id: str, status: str) -> None:
-    """写入一个最小可解析的 run.json（state 控制是否终态）。"""
-    run_dir: Path = tmp_path / session_id / "agent_runs" / run_id
-    run_dir.mkdir(parents=True)
-    (run_dir / "run.json").write_text(
-        '{"run_id": "%s", "session_id": "%s", "agent_id": "agent-1", "state": %s}'
-        % (run_id, session_id, json.dumps(_state_from_status(status).to_dict(), ensure_ascii=False)),
-        encoding="utf-8",
-    )
+async def _write_run(tmp_path: Path, session_id: str, run_id: str, status: str) -> None:
+    """通过仓储写入带真实投影归属的测试运行。"""
+    from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun
+    await RunRepositoryAdapter(tmp_path).create_run(AgentRun(
+        run_id=run_id,
+        scope=runtime_scope(session_id),
+        agent_id="agent-1",
+        state=_state_from_status(status),
+        started_at="2026-07-22T00:00:00Z",
+        policy=AgentPolicySnapshot("agent-1", "test-v1", "test-model", 4),
+        input_message_id=f"input-{run_id}",
+        projection_session_id=session_id,
+    ))
 
 
 class FakeContextPort:
@@ -111,7 +118,7 @@ async def test_active_run_rejection(tmp_path: Path) -> None:
     """存在非终态 Run 时删除被明确拒绝，且目录保持完整（不产生部分删除）。"""
     session_manager, service, _, _ = _service(tmp_path)
     session = await session_manager.create(agent_id="agent-1")
-    _write_run(tmp_path, session.id, "run-1", "running")
+    await _write_run(tmp_path, session.id, "run-1", "running")
 
     with pytest.raises(SessionDeletionRejected):
         await service.delete_session(session.id)
@@ -122,19 +129,12 @@ async def test_terminal_session_full_cleanup(tmp_path: Path) -> None:
     """终态 Session 删除后，完整目录与待审批记录均不可查询。"""
     session_manager, service, _, approval_repo = _service(tmp_path)
     session = await session_manager.create(agent_id="agent-1")
-    _write_run(tmp_path, session.id, "run-1", "completed")  # 终态
-    await approval_repo.create(ApprovalRecord(
-        approval_id="apr-1",
-        run_id="run-1",
-        session_id=session.id,
-        status=ApprovalStatus.PENDING,
-        created_at="2026-07-22T00:00:00Z",
-        metadata={},
-    ))
+    await _write_run(tmp_path, session.id, "run-1", "completed")  # 终态
+    await approval_repo.create(ApprovalRecord(approval_id='apr-1', run_id='run-1', scope=runtime_scope(session.id), status=ApprovalStatus.PENDING, created_at='2026-07-22T00:00:00Z', metadata={}))
 
     await service.delete_session(session.id)
 
-    assert not (tmp_path / session.id).exists()
+    assert not (tmp_path / "runs" / "run-1").exists()
     assert await approval_repo.load("apr-1") is None
 
 
@@ -158,8 +158,12 @@ async def test_external_session_id_cannot_escape_storage_root(
 
     with pytest.raises(ValueError, match="session_id 必须是单个非空路径片段"):
         await session_manager.load(invalid_session_id)
-    with pytest.raises(ValueError, match="session_id 必须是单个非空路径片段"):
-        await service.delete_session(invalid_session_id)
+    if not invalid_session_id:
+        with pytest.raises(ValueError, match="scope.owner_id 和 context_id 必须非空"):
+            await service.delete_session(invalid_session_id)
+    else:
+        with pytest.raises(ValueError, match="session_id 必须是单个非空路径片段"):
+            await service.delete_session(invalid_session_id)
 
 
 async def test_approval_cleanup_scoped_to_session(tmp_path: Path) -> None:
@@ -167,14 +171,8 @@ async def test_approval_cleanup_scoped_to_session(tmp_path: Path) -> None:
     session_manager, service, _, approval_repo = _service(tmp_path)
     s1 = await session_manager.create(agent_id="agent-1")
     s2 = await session_manager.create(agent_id="agent-1")
-    await approval_repo.create(ApprovalRecord(
-        approval_id="apr-s1", run_id="r1", session_id=s1.id,
-        status=ApprovalStatus.PENDING, created_at="t", metadata={},
-    ))
-    await approval_repo.create(ApprovalRecord(
-        approval_id="apr-s2", run_id="r2", session_id=s2.id,
-        status=ApprovalStatus.PENDING, created_at="t", metadata={},
-    ))
+    await approval_repo.create(ApprovalRecord(approval_id='apr-s1', run_id='r1', scope=runtime_scope(s1.id), status=ApprovalStatus.PENDING, created_at='t', metadata={}))
+    await approval_repo.create(ApprovalRecord(approval_id='apr-s2', run_id='r2', scope=runtime_scope(s2.id), status=ApprovalStatus.PENDING, created_at='t', metadata={}))
 
     await service.delete_session(s1.id)
 
@@ -187,11 +185,11 @@ async def test_run_and_session_context_cache_released(tmp_path: Path) -> None:
     context_port = FakeContextPort()
     session_manager, service, _, _ = _service(tmp_path, context_port=context_port)
     session = await session_manager.create(agent_id="agent-1")
-    _write_run(tmp_path, session.id, "run-1", "completed")
+    await _write_run(tmp_path, session.id, "run-1", "completed")
 
     await service.delete_session(session.id)
 
-    assert (ContextOwner.SESSION, session.id) in context_port.calls
+    assert (ContextOwner.SCOPE, runtime_scope(session.id).key) in context_port.calls
     assert (ContextOwner.RUN, "run-1") in context_port.calls
 
 
@@ -207,14 +205,14 @@ async def test_delete_session_keeps_shared_agent_cache_for_other_sessions(tmp_pa
     session_manager, service, _, _ = _service(tmp_path, context_port=context_port)
     s1 = await session_manager.create(agent_id="agent-1")
     s2 = await session_manager.create(agent_id="agent-1")  # 同 Identity 的另一 Session
-    _write_run(tmp_path, s1.id, "run-1", "completed")  # 仅被删 Session 拥有 Run
+    await _write_run(tmp_path, s1.id, "run-1", "completed")  # 仅被删 Session 拥有 Run
 
     await service.delete_session(s1.id)
 
     # 目标 Session 与其 Run 的缓存被释放
-    assert (ContextOwner.SESSION, s1.id) in context_port.calls
+    assert (ContextOwner.SCOPE, runtime_scope(s1.id).key) in context_port.calls
     assert (ContextOwner.RUN, "run-1") in context_port.calls
     # AGENT 范围缓存（按 agent_id 共享）不得随单 Session 删除释放
     assert (ContextOwner.AGENT, "agent-1") not in context_port.calls
     # 同一 Identity 下另一 Session 的缓存不得被误伤
-    assert (ContextOwner.SESSION, s2.id) not in context_port.calls
+    assert (ContextOwner.SCOPE, runtime_scope(s2.id).key) not in context_port.calls

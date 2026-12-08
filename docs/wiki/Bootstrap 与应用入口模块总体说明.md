@@ -6,6 +6,8 @@
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
 
+> **PA5 当前实现补充（2026-12-08）**：本文早期扫描中的 Session 专属协调和 `agent_runs` 扫描描述已过时。当前 `RunCoordinator`（按 RunScope 协调运行的应用服务）覆盖普通会话、固定助理、后台及委派运行；`ApplicationHost` 装配后台任务协调器，并由启用时的提醒 Scheduler tick 驱动。Session 删除只处理真实投影归属，运行事实由独立 Runtime 仓储管理。旧目录仅供离线迁移，详见[后台任务指南](../background-tasks.md)。
+
 **快速导航**
 
 > **2026-10-23 `feat/gui` 补充：** 下文保留上述 master 扫描基准。当前分支的 `SessionInteractionService`（会话交互服务）在切模型和完整删除时使用会话编辑租约，重读后执行业务操作；普通提交在运行租约内准备会话，避免与删除竞态。Web 层负责参数/响应转换，未直接操作会话文件；设置读取、工具/技能开关和 MCP 重连复用现有模块。详见[前端实施与验收记录](../Development/gui/前端与ChatGPT差距及补齐建议.md#9-实施结果与验收记录2026-10-23)，不要把历史 master 文档当作当前 GUI 路由清单。
@@ -849,7 +851,7 @@ RuntimeServices
 → 构建 Dispatcher + MessageBroker
 → 构建 RuntimeDelegationAdapter
 → 构建 RuntimeEngine 与全部 Ports
-→ 构建 SessionRunCoordinator
+→ 构建 RunCoordinator
 → 将 Coordinator 反向绑定 DelegationAdapter
 → 返回 RuntimeServices
 ```
@@ -961,7 +963,7 @@ runtime_factory:
 ```text
 创建 DelegationAdapter（尚无 Coordinator）
 → 创建 RuntimeEngine
-→ 创建 SessionRunCoordinator
+→ 创建 RunCoordinator
 → delegation_port.bind_coordinator(coordinator)
 ```
 
@@ -980,7 +982,7 @@ runtime_factory:
 ```text
 SessionManager
 AgentRegistry
-SessionRunCoordinator
+RunCoordinator
 default_agent_id?
 RunRepositoryAdapter?
 ApprovalRepositoryAdapter?
@@ -1041,7 +1043,7 @@ chat_models
 
 #### 4.6.7 `submit`
 
-**职责与用途：**普通提交将 Session 与用户输入转换为延迟 `RunRequest` Factory，再交给 `SessionRunCoordinator.submit_prepared()`。
+**职责与用途：**普通提交将 Session 与用户输入转换为延迟 `RunRequest` Factory，再交给 `RunCoordinator.submit_prepared()`。
 
 关键顺序：
 
@@ -1462,7 +1464,7 @@ sequenceDiagram
     participant Main as _run_cli
     participant Output as ChannelLLMOutputAdapter
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
     participant Runtime as RuntimeEngine
 
     User->>Channel: 输入文本
@@ -1503,7 +1505,7 @@ sequenceDiagram
     participant Main as _resolve_pending_approvals
     participant Channel as CLIChannel
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator
 
     Runtime-->>Main: RunResult(Suspended(APPROVAL), approval_id)
     loop 仍等待审批
@@ -1570,7 +1572,7 @@ flowchart TD
     Delegation --> Engine
     Adapters --> Engine
 
-    Engine --> Coord["SessionRunCoordinator"]
+    Engine --> Coord["RunCoordinator"]
     Coord --> Bind["DelegationAdapter.bind_coordinator"]
     Bind --> Services["RuntimeServices"]
 ```

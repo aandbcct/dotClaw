@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from dotclaw.runtime.adapters import ToolExecutorAdapter
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, RunRepositoryAdapter
 from dotclaw.runtime.application.approval_service import ApprovalService
@@ -11,8 +14,8 @@ from tests.runtime_v2.tool_recovery_testkit import file_tool_recovery
 from dotclaw.runtime.application.ports import ContextPort, LLMPort, LLMOutputPort, RunPolicyPort
 from dotclaw.runtime.application.execution import RunBudget, RunExecutionView
 from dotclaw.runtime.application.dto import (
-    ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, ConversationSnapshot,
-    RunRequest, ToolInvocation, ToolResultStatus,
+    ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot,
+    RunRequest, ToolDefinition, ToolInvocation, ToolResultStatus,
 )
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall,
@@ -29,7 +32,15 @@ from tests.runtime_v2.context_budget_fakes import AlwaysWithinBudgetCounter, Une
 
 def _execution() -> RunExecutionView:
     """构造最小只读运行视图。"""
-    return RunExecutionView("run-1", AgentPolicySnapshot("agent", "v1", "model", 3), AgentRunState(mode=Running(RunStage.CALLING_LLM)), RunBudget(3), 0, None)
+    return RunExecutionView(
+        "run-1",
+        runtime_scope("session-1"),
+        AgentPolicySnapshot("agent", "v1", "model", 3),
+        AgentRunState(mode=Running(RunStage.CALLING_LLM)),
+        RunBudget(3),
+        0,
+        None,
+    )
 
 
 async def test_tool_executor_adapter_requires_approval_and_has_no_process_local_replay_guard() -> None:
@@ -72,7 +83,11 @@ class FixedPolicy(RunPolicyPort):
             "v1",
             "model",
             4,
-            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": 128,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{"name": "dangerous", "description": "危险操作", "parameters": {"type": "object"}}],
+            },
         )
 
 
@@ -83,7 +98,7 @@ class EmptyContext(ContextPort):
         """构造一条 system 消息。"""
         return ContextBundle(
             (RunMessage("context", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "system"),),
-            (),
+            (ToolDefinition("dangerous", "危险操作", {"type": "object"}),),
             ContextMetadata(1),
         )
 
@@ -119,7 +134,7 @@ class ToolThenFinalLLM(LLMPort):
 def _request() -> RunRequest:
     """创建桥接集成测试的普通请求。"""
     user = ConversationMessage("input", MessageRole.USER, "执行工具", "")
-    return RunRequest("session", "lease", "agent", user, ConversationSnapshot("session", (), 0))
+    return RunRequest(runtime_scope("session"), "lease", "agent", user, InputSnapshot((), 0), RunProfile((), "", 8, True), "session", None)
 
 
 async def test_tool_executor_adapter_drives_engine_approval_resume_with_same_run_id(tmp_path) -> None:
@@ -151,7 +166,7 @@ async def test_tool_executor_adapter_drives_engine_approval_resume_with_same_run
 
     waiting = await engine.execute(_request())
     completed = await engine.resolve_approval(waiting.approval_id or "", True)
-    run = await repository.load_run("session", waiting.run_id)
+    run = await repository.load_run(runtime_scope("session"), waiting.run_id)
 
     assert waiting.state.is_waiting_approval()
     assert completed.state.outcome().value == "completed"

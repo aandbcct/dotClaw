@@ -23,7 +23,7 @@ from dotclaw.bootstrap.session_interaction import (
 )
 from dotclaw.orchestration.registry import AgentRegistry
 from dotclaw.session.session import SessionManager
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator, RuntimeControlPort
+from dotclaw.runtime.application.run_coordinator import RunCoordinator, RuntimeControlPort
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def _build_service(
     return SessionInteractionService(
         session_manager=session_manager,
         agent_registry=registry,
-        coordinator=coordinator or SessionRunCoordinator(Mock(spec=RuntimeControlPort), run_change_notifier=notifier),
+        coordinator=coordinator or RunCoordinator(Mock(spec=RuntimeControlPort), run_change_notifier=notifier),
         preferred_model="test-model",
         chat_models=("test-model", "other-model"),
     )
@@ -164,7 +164,7 @@ async def test_submit_routes_by_session_identity(
         has_streamed_response = False
 
     class _FakeCoordinator:
-        async def submit_prepared(self, session_id: str, create_request, output_port=None) -> _FakeResult:
+        async def submit_prepared(self, scope, create_request, output_port=None) -> _FakeResult:
             req = await create_request()
             captured["agent_id"] = req.agent_id
             captured["model_id"] = req.model_id

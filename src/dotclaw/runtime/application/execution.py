@@ -9,7 +9,8 @@ from ..domain.cancellation import CancellationRequest
 from ..domain.control import AgentAction
 from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
-from ..domain.facts import AgentPolicySnapshot, JSONMap, RunMessage, ToolCall
+from ..domain.facts import AgentPolicySnapshot, HistoryCompressionSnapshot, JSONMap, RunMessage, ToolCall
+from ..domain.scope import ExecutionBinding, RunScope
 from dotclaw.runtime.domain.state import AgentRunState
 from .context_budget import ContextBudgetDecision
 from .dto import DelegationRequest, RunRequest
@@ -93,6 +94,8 @@ class RunExecution:
     policy: AgentPolicySnapshot
     state: AgentRunState
     budget: RunBudget
+    history_compression_version: int = field(init=False)
+    """本次运行最终提交的摘要版本；多轮压缩只替换同一候选版本。"""
     action: AgentAction = AgentAction.INVOKE_LLM
     """状态机经 ``transition()`` 计算出的下一项原子动作；``_drive`` 据此分支选执行器。"""
     message_cursor: int = 0
@@ -117,6 +120,11 @@ class RunExecution:
     run_events: tuple[RunEvent, ...] = ()
     """Context Provider 用于精确排除旧审批假结果的只读运行事件。"""
 
+    def __post_init__(self) -> None:
+        """按进入运行时的已提交摘要固定本次候选版本。"""
+        previous: HistoryCompressionSnapshot | None = self.request.input_snapshot.compressed_history
+        self.history_compression_version = 1 if previous is None else previous.compression_version + 1
+
     def view(self) -> RunExecutionView:
         """生成提供给 Port 的只读执行视图。"""
         return RunExecutionView(
@@ -132,7 +140,10 @@ class RunExecution:
             active_context_version=self.active_context_version,
             staged_history_compressions=self.staged_history_compressions,
             replay_active_context=self.replay_active_context,
-            session_id=self.request.session_id,
+            scope=self.request.scope,
+            projection_session_id=self.request.projection_session_id,
+            execution_binding=self.request.execution_binding,
+            root_run_id=self.request.root_run_id,
             input_message_id=self.request.user_message.message_id,
             input_created_at=self.request.user_message.created_at,
         )
@@ -187,6 +198,7 @@ class RunExecutionView:
     """暴露给 Port 的执行期只读信息。"""
 
     run_id: str
+    scope: RunScope
     policy: AgentPolicySnapshot
     """本次运行冻结的 Agent 身份与上下文策略。"""
     state: AgentRunState
@@ -205,8 +217,12 @@ class RunExecutionView:
     """尚未提交到 Session 的候选控制信息。"""
     replay_active_context: bool = False
     """是否要求 ContextPort 直接重放活动版本。"""
-    session_id: str = ""
-    """本次运行所属 Session 标识，供 LLMOutputEvent 填充（由 RunRequest.session_id 派生）。"""
+    projection_session_id: str | None = None
+    """真实聊天投影目标；非会话运行保持为空。"""
+    execution_binding: ExecutionBinding | None = None
+    """受信适配器冻结的工具权限与文件根目录约束。"""
+    root_run_id: str | None = None
+    """委派树根运行标识。"""
     input_message_id: str = ""
     """本次 Run 的用户输入消息标识。"""
     input_created_at: str = ""

@@ -14,9 +14,34 @@ import type {
   NotificationCapabilities, FollowupDetailResponse, FollowupContactPreferences, FollowupMessage, FollowupMessagesPage,
   FollowupSetRequest, FollowupFeedbackRequest, FollowupStopRequest, FollowupRetryRequest, FollowupPreferencesRequest,
   AssistantOperationResult,
+  BackgroundCancelReceipt, BackgroundExecution, BackgroundExecutionPage, BackgroundJobDetail, BackgroundJobPage, BackgroundJobReceipt, BackgroundLifecycle,
 } from "./types";
 
 const API_ROOT = "/api/v1";
+
+export function listBackgroundJobs(options: { lifecycle?: BackgroundLifecycle; task_id?: string; before_id?: string; limit?: number } = {}, signal?: AbortSignal): Promise<BackgroundJobPage> {
+  const params = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]));
+  return requestJson(`${API_ROOT}/background/jobs${params.size ? `?${params}` : ""}`, { signal });
+}
+export function getBackgroundJob(id: string, signal?: AbortSignal): Promise<BackgroundJobDetail> { return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(id)}`, { signal }); }
+export function listBackgroundExecutions(jobId: string, options: { before_id?: string; limit?: number } = {}, signal?: AbortSignal): Promise<BackgroundExecutionPage> {
+  const params = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]));
+  return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(jobId)}/executions${params.size ? `?${params}` : ""}`, { signal });
+}
+export function getBackgroundExecution(id: string, signal?: AbortSignal): Promise<BackgroundExecution> { return requestJson(`${API_ROOT}/background/executions/${encodeURIComponent(id)}`, { signal }); }
+export function updateBackgroundJob(id: string, expectedVersion: number, requestId: string, changes: { notification_mode: "each" | "silent" }): Promise<BackgroundJobReceipt> {
+  return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...changes, expected_version: expectedVersion, request_id: requestId }) });
+}
+export function stopBackgroundJob(id: string, expectedVersion: number, requestId: string): Promise<BackgroundJobReceipt> {
+  return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(id)}/stop`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_version: expectedVersion, request_id: requestId }) });
+}
+export function archiveBackgroundJob(id: string, expectedVersion: number, requestId: string): Promise<BackgroundJobReceipt> {
+  return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_version: expectedVersion, request_id: requestId }) });
+}
+export function cancelBackgroundExecution(id: string, requestId: string): Promise<BackgroundCancelReceipt> {
+  return requestJson(`${API_ROOT}/background/executions/${encodeURIComponent(id)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ request_id: requestId }) });
+}
+export function backgroundArtifactDownloadUrl(id: string): string { return `${API_ROOT}/background/artifacts/${encodeURIComponent(id)}/download`; }
 
 export function listPersonalTasks(query: PersonalTaskQuery, signal?: AbortSignal): Promise<PersonalTaskList> {
   const params = Object.fromEntries(Object.entries(query).filter(([, value]) => value !== null).map(([key, value]) => [key, String(value)]));
@@ -35,6 +60,7 @@ export function changeTaskReminderStatus(taskId: string, id: string, action: "pa
 export function listNotifications(options: { unread_only?: boolean; before_id?: number; limit?: number } = {}, signal?: AbortSignal): Promise<NotificationList> { return requestJson(`${API_ROOT}/notifications?${new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]))}`, { signal }); }
 export function getNotificationChanges(afterId: number, signal?: AbortSignal): Promise<NotificationChanges> { return requestJson(`${API_ROOT}/notifications/changes?${new URLSearchParams({ after_id: String(afterId) })}`, { signal }); }
 export function getNotification(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}`); }
+export function listPendingBackgroundNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: NotificationItem[] }> { return requestJson(`${API_ROOT}/notifications/background-pending?${new URLSearchParams({ limit: String(limit) })}`, { signal }); }
 export function getNotificationCapabilities(): Promise<NotificationCapabilities> { return requestJson(`${API_ROOT}/notifications/capabilities`); }
 export function retryNativeNotification(id: number): Promise<NotificationDelivery> { return requestJson(`${API_ROOT}/notifications/${id}/retry-native`, { method: "POST" }); }
 export function markNotificationRead(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}/read`, { method: "POST" }); }
@@ -230,9 +256,12 @@ export async function cancelSession(sessionId: string, runId: string): Promise<C
   );
 }
 
-export async function watchRunActivity(sessionId: string, runId: string,
+export async function watchRunActivity(sessionId: string | null, runId: string,
   onActivity: (activity: RunActivity) => void, signal: AbortSignal, cursor?: string): Promise<void> {
-  await streamRequest(`${API_ROOT}/sessions/${sessionId}/runs/${encodeURIComponent(runId)}/events`, {
+  const path = sessionId === null
+    ? `${API_ROOT}/runs/${encodeURIComponent(runId)}/events`
+    : `${API_ROOT}/sessions/${sessionId}/runs/${encodeURIComponent(runId)}/events`;
+  await streamRequest(path, {
     headers: cursor ? { "Last-Event-ID": cursor } : {},
   }, (event) => {
     if (event.event !== "run.snapshot") return;

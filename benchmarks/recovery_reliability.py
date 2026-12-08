@@ -19,7 +19,7 @@ from dotclaw.runtime.domain.context import SuccessCommitFaultPoint
 from dotclaw.runtime.domain.events import RunEventType
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.runtime.domain.tool_recovery import ToolCallKind, ToolCallState
-from dotclaw.runtime.domain.facts import RunErrorCode
+from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 
 from .eval_baseline_models import BenchmarkSample, CapabilityStatus, ExternalEffectStatus, RecoveryFaultScenario, SUITE_RECOVERY
 from .eval_baseline_stats import build_snapshot
@@ -33,6 +33,11 @@ _FORMAL_MODES: tuple[str, ...] = (
     "llm_before_send_failure", "llm_response_unknown", "tool_before_effect", "tool_after_effect",
     "approval_cold_rebuild",
 )
+
+
+def _scope(session_id: str) -> RunScope:
+    """将真实 Session ID 映射为运行仓储的 scope。"""
+    return RunScope(RunScopeKind.SESSION, session_id, session_id)
 
 
 def _git_commit() -> str:
@@ -49,14 +54,14 @@ async def run_recovery_sample(root: Path, mode: str, attempt: int, is_warmup: bo
         fault = await start_waiting_approval(root, session_id)
         session_id = fault.session_id
         before_action, _ = await checkpoint_summary(root, session_id, fault.run_id)
-        before_context_count = len(await RunRepositoryAdapter(root).load_context_versions(session_id, fault.run_id))
+        before_context_count = len(await RunRepositoryAdapter(root).load_context_versions(_scope(session_id), fault.run_id))
         restart_started = time.perf_counter()
         result = await make_engine(root, mode, resume=True).resolve_approval("recovery-approval", True)
     else:
         fault = await interrupt_initial_run(root, mode, session_id)
         session_id = fault.session_id
         before_action, _ = await checkpoint_summary(root, session_id, fault.run_id)
-        before_context_count = len(await RunRepositoryAdapter(root).load_context_versions(session_id, fault.run_id))
+        before_context_count = len(await RunRepositoryAdapter(root).load_context_versions(_scope(session_id), fault.run_id))
         restart_started = time.perf_counter()
         result = await make_engine(root, mode, resume=True).resume_run(fault.run_id)
     finished = time.perf_counter()
@@ -68,28 +73,28 @@ async def run_recovery_sample(root: Path, mode: str, attempt: int, is_warmup: bo
     llm_count, tool_count = effects.count("llm_request"), effects.count("tool_effect")
     status = _external_status(mode, llm_count, tool_count)
     duplicate_count = max(0, tool_count - 1) if mode.startswith("tool_") else max(0, llm_count - 1)
-    expected_tool_results = 1 if mode == "approval_cold_rebuild" else (1 if mode == "tool_before_effect" else 0)
+    expected_tool_results = 1 if mode in ("approval_cold_rebuild", "tool_before_effect", "tool_after_effect") else 0
     internal_pass = facts.internal_facts_pass and facts.tool_result_count == expected_tool_results
     if mode == "tool_after_effect":
         repository = RunRepositoryAdapter(root)
         run = await repository.find_run(fault.run_id)
-        ledger = await repository.load_tool_ledger(session_id, fault.run_id)
-        events = await repository.load_events(session_id, fault.run_id)
+        ledger = await repository.load_tool_ledger(_scope(session_id), fault.run_id)
+        events = await repository.load_events(_scope(session_id), fault.run_id)
         blocked_calls = tuple(
             call for call in ledger.calls
             if call.kind is ToolCallKind.ORDINARY and call.state is ToolCallState.UNCERTAIN
             and call.uncertainty_reason == "started_outcome_unknown"
         ) if ledger is not None else ()
         control_pass = (
-            run is not None and run.run_id == fault.run_id and run.state.outcome() is RunOutcome.FAILED
-            and run.error is not None and run.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
+            run is not None and run.run_id == fault.run_id and run.state.outcome() is RunOutcome.COMPLETED
+            and run.error is None
             and before_action == expected_before_action and facts.same_context_version
-            and result.error is not None and result.error.code is RunErrorCode.TOOL_OUTCOME_UNCERTAIN
+            and result.error is None
         )
         internal_pass = (
-            len(blocked_calls) == 1 and facts.tool_result_count == 0
+            len(blocked_calls) == 1 and facts.tool_result_count == 1
             and sum(event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED for event in events) == 1
-            and sum(event.event_type is RunEventType.TOOL_COMPLETED for event in events) == 0
+            and sum(event.event_type is RunEventType.TOOL_COMPLETED for event in events) == 1
             and tool_count == 1
         )
     scenario = RecoveryFaultScenario(mode)

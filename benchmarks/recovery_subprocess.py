@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import Mapping
 from .recovery_assertions import checkpoint_summary, collect_recovery_facts
 from .recovery_faults import EffectLog, interrupt_initial_run, make_engine
 from dotclaw.runtime.adapters import RunRepositoryAdapter
+from dotclaw.runtime.domain.scope import RunScope
 
 _EXPECTED_EXIT_CODE = 97
 
@@ -50,16 +52,19 @@ async def run_subprocess_recovery(root: Path) -> SubprocessRecoveryResult:
     if process.returncode != _EXPECTED_EXIT_CODE:
         raise RuntimeError(f"子进程退出码错误：预期 {_EXPECTED_EXIT_CODE}，实际 {process.returncode}")
     repository = RunRepositoryAdapter(root)
-    active = await repository.list_active_runs(next(path.name for path in root.iterdir() if path.is_dir() and path.name != "evidence"))
+    run_path = next((root / "runs").glob("*/run.json"))
+    stored_run = json.loads(run_path.read_text(encoding="utf-8"))
+    scope = RunScope.from_dict(stored_run["scope"])
+    active = await repository.list_active_runs(scope)
     if len(active) != 1:
         raise RuntimeError("子进程退出后未找到唯一活动 Run")
     run = active[0]
-    before_action, _ = await checkpoint_summary(root, run.session_id, run.run_id)
-    before_context_count = len(await repository.load_context_versions(run.session_id, run.run_id))
+    before_action, _ = await checkpoint_summary(root, scope.owner_id, run.run_id)
+    before_context_count = len(await repository.load_context_versions(run.scope, run.run_id))
     started = time.perf_counter()
     result = await make_engine(root, "tool_before_effect", resume=True).resume_run(run.run_id)
     recovery_ms = (time.perf_counter() - started) * 1000.0
-    facts = await collect_recovery_facts(root, run.session_id, run.run_id, before_action=before_action, before_context_count=before_context_count)
+    facts = await collect_recovery_facts(root, scope.owner_id, run.run_id, before_action=before_action, before_context_count=before_context_count)
     persisted_files = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
     evidence = {
         "subprocess_command": command,

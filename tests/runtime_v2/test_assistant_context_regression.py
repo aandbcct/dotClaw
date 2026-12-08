@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
+
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 import pytest
 
-from dotclaw.assistant.models import AssistantInputRef
 from dotclaw.context import (
     ContextCacheScope,
     ContextContribution,
@@ -24,7 +27,7 @@ from dotclaw.context import (
     default_context_plan_configuration,
 )
 from dotclaw.context.slots import AssistantContextSlot
-from dotclaw.runtime.application.dto import ConversationMessage, ConversationSnapshot, RunRequest
+from dotclaw.runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.application.execution import RunBudget, RunExecution
 from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextVersion
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
@@ -36,12 +39,12 @@ class AssistantSummaryReader:
     """返回本轮助理业务摘要并记录读取参数。"""
 
     summary: str = '{"version":1,"summary":"助理摘要"}'
-    reads: list[tuple[str, str, str]] | None = None
+    reads: list[tuple[str, str, str, datetime]] | None = None
 
-    async def read(self, session_id: str, input_ref: AssistantInputRef) -> str:
+    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         if self.reads is None:
             self.reads = []
-        self.reads.append((session_id, input_ref.run_id, input_ref.message_id))
+        self.reads.append((session_id, run_id, message_id, created_at))
         return self.summary
 
 
@@ -57,11 +60,20 @@ def _execution() -> RunExecution:
     user = ConversationMessage("input-1", MessageRole.USER, "现在查一下", "2026-11-23T09:30:00+08:00")
     history = ConversationMessage("history-1", MessageRole.ASSISTANT, "之前的回答", "2026-11-23T09:00:00+08:00")
     request = RunRequest(
-        "personal-assistant",
+        runtime_scope("personal-assistant"),
         "lease-1",
         "personal-assistant",
         user,
-        ConversationSnapshot("personal-assistant", (history,), 1),
+        InputSnapshot((history,), 1),
+        RunProfile(
+            ("identity", "tools", "skills", "available_agents", "user_info", "history_compressions",
+             "conversation", "memory", "knowledge", "run_messages", "assistant_context"),
+            "个人助理系统提示",
+            10,
+            True,
+        ),
+        "personal-assistant",
+        None,
         run_id="run-assistant-1",
     )
     messages = (
@@ -104,7 +116,10 @@ async def test_assistant_context_includes_current_input_history_summary_and_tool
     assert any("助理摘要" in content for content in contents)
     assert "查询结果" in contents
     assert bundle.tools[0].name == "lookup"
-    assert reader.reads == [("personal-assistant", "run-assistant-1", "input-1")]
+    assert reader.reads == [(
+        "personal-assistant", "run-assistant-1", "input-1",
+        datetime.fromisoformat("2026-11-23T09:30:00+08:00"),
+    )]
 
 
 @pytest.mark.asyncio

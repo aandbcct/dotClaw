@@ -31,6 +31,7 @@ from .facts import (
     utc_now_iso,
 )
 from .state import AgentRunState, RunOutcome
+from .scope import ExecutionBinding, RunProfile, RunScope
 
 
 class ToolCallState(StrEnum):
@@ -387,16 +388,16 @@ class ToolProjectionIntent:
     def __post_init__(self) -> None:
         if not self.commit_id or not isinstance(self.ledger_revision, int) or isinstance(self.ledger_revision, bool) or self.ledger_revision <= 0:
             raise ValueError("投影意图必须有提交标识和正账本版本")
-        if (self.run.run_id, self.run.session_id) != (self.base_run.run_id, self.base_run.session_id):
+        if (self.run.run_id, self.run.scope) != (self.base_run.run_id, self.base_run.scope):
             raise ValueError("投影前后 AgentRun 身份不一致")
         for checkpoint in (self.checkpoint, self.base_checkpoint):
-            if checkpoint is not None and (checkpoint.run_id, checkpoint.session_id) != (self.run.run_id, self.run.session_id):
+            if checkpoint is not None and (checkpoint.run_id, checkpoint.scope) != (self.run.run_id, self.run.scope):
                 raise ValueError("投影检查点与 AgentRun 身份不一致")
         if any(message.message_id == "" for message in self.messages):
             raise ValueError("投影消息 ID 不能为空")
-        if any(event.run_id != self.run.run_id for event in self.events):
+        if any((event.run_id, event.scope) != (self.run.run_id, self.run.scope) for event in self.events):
             raise ValueError("投影事件必须属于目标 AgentRun")
-        if self.approval is not None and (self.approval.run_id, self.approval.session_id) != (self.run.run_id, self.run.session_id):
+        if self.approval is not None and (self.approval.run_id, self.approval.scope) != (self.run.run_id, self.run.scope):
             raise ValueError("投影审批归属与 AgentRun 不一致")
 
     def to_dict(self) -> JSONMap:
@@ -406,8 +407,8 @@ class ToolProjectionIntent:
             "messages": [message.to_dict() for message in self.messages],
             "events": [event.to_dict() for event in self.events],
             "checkpoint": None if self.checkpoint is None else self.checkpoint.to_dict(),
-            "run": self.run.to_dict(),
-            "base_run": self.base_run.to_dict(),
+            "run": {"version": 5, **self.run.to_dict()},
+            "base_run": {"version": 5, **self.base_run.to_dict()},
             "base_checkpoint": None if self.base_checkpoint is None else self.base_checkpoint.to_dict(),
             "approval": None if self.approval is None else self.approval.to_dict(),
         }
@@ -434,7 +435,7 @@ class ToolProjectionIntent:
 class ToolCallLedger:
     """单个运行所有工具调用的有序权威账本。"""
 
-    session_id: str
+    scope: RunScope
     run_id: str
     revision: int
     calls: tuple[ToolCallRecord, ...]
@@ -444,8 +445,8 @@ class ToolCallLedger:
     def __post_init__(self) -> None:
         if not isinstance(self.schema_version, int) or isinstance(self.schema_version, bool) or self.schema_version not in {1, 2}:
             raise ValueError(f"不支持的工具账本版本：{self.schema_version!r}")
-        if not self.session_id or not self.run_id:
-            raise ValueError("工具账本 session_id 和 run_id 必须非空")
+        if not self.run_id:
+            raise ValueError("工具账本 run_id 必须非空")
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision <= 0:
             raise ValueError("工具账本 revision 必须是正整数")
         call_ids: set[str] = set()
@@ -464,13 +465,13 @@ class ToolCallLedger:
             intent = self.pending_projection
             if intent.ledger_revision != self.revision:
                 raise ValueError("投影意图版本必须等于工具账本 revision")
-            if (intent.run.run_id, intent.run.session_id) != (self.run_id, self.session_id):
+            if (intent.run.run_id, intent.run.scope) != (self.run_id, self.scope):
                 raise ValueError("投影意图身份与账本不一致")
 
     def to_dict(self) -> JSONMap:
         return {
             "schema_version": self.schema_version,
-            "session_id": self.session_id,
+            "scope": self.scope.to_dict(),
             "run_id": self.run_id,
             "revision": self.revision,
             "calls": [call.to_dict(schema_version=self.schema_version) for call in self.calls],
@@ -479,7 +480,7 @@ class ToolCallLedger:
 
     @classmethod
     def from_dict(cls, data: JSONMap) -> ToolCallLedger:
-        _reject_unknown(data, {"schema_version", "session_id", "run_id", "revision", "calls", "pending_projection"}, "ToolCallLedger")
+        _reject_unknown(data, {"schema_version", "scope", "run_id", "revision", "calls", "pending_projection"}, "ToolCallLedger")
         version = _required_integer(data, "schema_version", minimum=1)
         if version not in {1, 2}:
             raise ValueError(f"不支持的工具账本版本：{version}")
@@ -487,7 +488,7 @@ class ToolCallLedger:
         raw_intent = data.get("pending_projection")
         return cls(
             schema_version=version,
-            session_id=_required_string(data, "session_id"),
+            scope=RunScope.from_dict(_required_map(data.get("scope"), "scope")),
             run_id=_required_string(data, "run_id"),
             revision=_required_integer(data, "revision", minimum=1),
             calls=tuple(ToolCallRecord.from_dict(require_json_map(item)) for item in raw_calls),
@@ -619,6 +620,8 @@ def _run_message_from_dict(data: JSONMap) -> RunMessage:
 
 
 def _run_event_from_dict(data: JSONMap) -> RunEvent:
+    if data.get("storage_version") != 5:
+        raise ValueError("RunEvent 仅支持 storage_version=5")
     raw_sequence = data.get("sequence")
     if not isinstance(raw_sequence, int) or isinstance(raw_sequence, bool) or raw_sequence <= 0:
         raise ValueError("RunEvent.sequence 必须是正整数")
@@ -633,9 +636,14 @@ def _run_event_from_dict(data: JSONMap) -> RunEvent:
         _required_string(event_data, "reason")
         _required_integer(event_data, "attempt")
     return RunEvent(
-        _required_string(data, "run_id"), raw_sequence, event_type,
-        _required_string(data, "occurred_at"), tuple(raw_message_ids),
-        _required_string(data, "summary", allow_empty=True), event_data,
+        run_id=_required_string(data, "run_id"),
+        scope=RunScope.from_dict(require_json_map(data.get("scope"))),
+        sequence=raw_sequence,
+        event_type=event_type,
+        occurred_at=_required_string(data, "occurred_at"),
+        message_ids=tuple(raw_message_ids),
+        summary=_required_string(data, "summary", allow_empty=True),
+        data=event_data,
     )
 
 
@@ -648,7 +656,7 @@ def _optional_checkpoint(value: object) -> RunCheckpoint | None:
     if not isinstance(raw_staged_ids, list) or not all(isinstance(item, str) for item in raw_staged_ids):
         raise ValueError("staged_history_compression_ids 必须是字符串数组")
     return RunCheckpoint(
-        _required_string(data, "checkpoint_id"), _required_string(data, "run_id"), _required_string(data, "session_id"),
+        _required_string(data, "checkpoint_id"), _required_string(data, "run_id"), RunScope.from_dict(_required_map(data.get("scope"), "scope")),
         _required_integer(data, "checkpoint_sequence", 1), _required_integer(data, "event_sequence"),
         _required_integer(data, "message_sequence"), _required_map(data.get("pending"), "pending"),
         _required_map(data.get("budget"), "budget"), action,
@@ -656,6 +664,8 @@ def _optional_checkpoint(value: object) -> RunCheckpoint | None:
         tuple(raw_staged_ids),
         None if data.get("tool_ledger_revision") is None else _required_integer(data, "tool_ledger_revision", 1),
         _optional_bool(data.get("replay_context"), "replay_context"),
+        None if data.get("profile") is None else RunProfile.from_dict(_required_map(data.get("profile"), "profile")),
+        None if data.get("execution_binding") is None else ExecutionBinding.from_dict(_required_map(data.get("execution_binding"), "execution_binding")),
     )
 
 
@@ -665,7 +675,7 @@ def _optional_approval(value: object) -> ApprovalRecord | None:
     data = require_json_map(value)
     metadata = _required_map(data.get("metadata", {}), "metadata")
     return ApprovalRecord(
-        _required_string(data, "approval_id"), _required_string(data, "run_id"), _required_string(data, "session_id"),
+        _required_string(data, "approval_id"), _required_string(data, "run_id"), RunScope.from_dict(_required_map(data.get("scope"), "scope")),
         ApprovalStatus(_required_string(data, "status")), _required_string(data, "created_at"), metadata,
         _optional_string(data.get("call_id"), "call_id"), _optional_bool(data.get("decision"), "decision"),
         _optional_string(data.get("resolved_at"), "resolved_at"),
@@ -695,10 +705,10 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         success = SuccessCommitIntent(
             _required_string(success_data, "conversation_id"), _optional_string(success_data.get("latest_candidate_id"), "latest_candidate_id"),
             RunOutcome(_required_string(success_data, "target_outcome")), _required_string(success_data, "run_id"),
-            _required_string(success_data, "session_id"),
+            _optional_string(success_data.get("projection_session_id"), "projection_session_id"),
         )
     return AgentRun(
-        _required_string(data, "run_id"), _required_string(data, "session_id"), _required_string(data, "agent_id"),
+        _required_string(data, "run_id"), RunScope.from_dict(_required_map(data.get("scope"), "scope")), _required_string(data, "agent_id"),
         AgentRunState.from_dict(require_json_map(data.get("state"))), _required_string(data, "started_at"),
         AgentPolicySnapshot(
             _required_string(raw_policy, "agent_id"), _required_string(raw_policy, "identity_version"),
@@ -714,4 +724,7 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         RunStatistics(*(_optional_integer(raw_statistics.get(name), name, 0) for name in ("duration_ms", "llm_call_count", "tool_call_count", "tokens_in", "tokens_out"))),
         _optional_error(raw_error), _optional_string(data.get("delegation_task_id"), "delegation_task_id"),
         RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"]),
+        _optional_string(data.get("projection_session_id"), "projection_session_id"),
+        None if data.get("profile") is None else RunProfile.from_dict(_required_map(data.get("profile"), "profile")),
+        None if data.get("execution_binding") is None else ExecutionBinding.from_dict(_required_map(data.get("execution_binding"), "execution_binding")),
     )

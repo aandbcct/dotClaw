@@ -11,6 +11,7 @@ from dotclaw.context import build_context_plan_from_registry
 from dotclaw.context import ContextPlanConfigurationPort
 from dotclaw.orchestration.registry import AgentRegistry
 from dotclaw.runtime.domain.context import ContextOwner
+from tests.runtime_v2.pa5_test_support import runtime_scope
 
 
 def _registry_with(*identities: AgentIdentity) -> AgentRegistry:
@@ -31,7 +32,7 @@ def test_agent_identity_overrides_only_its_own_context_slots() -> None:
     )
 
     assert configuration.enabled_slot_ids(ContextOwner.AGENT, identity.agent_id) == ("identity", "skills")
-    assert configuration.enabled_slot_ids(ContextOwner.SESSION, "session-1") == ("user_info", "history_compressions")
+    assert configuration.enabled_slot_ids(ContextOwner.SCOPE, runtime_scope("session-1").key) == ("user_info", "history_compressions")
     assert configuration.enabled_slot_ids(ContextOwner.RUN, "run-1") == ("conversation", "memory", "knowledge", "run_messages", "assistant_context")
     assert configuration.enabled_slot_ids(ContextOwner.GLOBAL, "global") == ("available_agents",)
 

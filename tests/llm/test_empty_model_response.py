@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """空模型输出必须确定失败，不重发、不降级或成功投影。"""
 
 from collections.abc import AsyncIterator
@@ -81,7 +83,7 @@ async def test_nonstream_tool_only_preserves_calls_and_finish_reason() -> None:
 async def test_adapter_preserves_invalid_response_cause() -> None:
     proxy, _, _ = _proxy([])
     with pytest.raises(InvalidLLMResponseError) as caught:
-        await LLMProxyAdapter(proxy).complete(_make_context(), _make_execution("empty-run"))
+        await LLMProxyAdapter(proxy).complete(_make_context(), _make_execution("empty-run", runtime_scope("empty-session")))
     assert isinstance(caught.value.__cause__, EmptyModelResponseError)
 
 
@@ -100,8 +102,8 @@ async def test_empty_engine_result_is_failed_without_success_projection(tmp_path
     assert result.error.retryable is False
     repository = RunRepositoryAdapter(tmp_path)
     assert await repository.load_conversation("session-empty") == ()
-    assert (await repository.load_run("session-empty", result.run_id)).error == result.error
-    events = await repository.load_events("session-empty", result.run_id)
+    assert (await repository.load_run(runtime_scope("session-empty"), result.run_id)).error == result.error
+    events = await repository.load_events(runtime_scope("session-empty"), result.run_id)
     assert RunEventType.RUN_FAILED in [event.event_type for event in events]
     assert RunEventType.RUN_COMPLETED not in [event.event_type for event in events]
 
@@ -118,6 +120,8 @@ async def test_cancel_wins_over_empty_response(tmp_path, raises) -> None:
         return RunMessage("empty", 0, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "")
     engine._llm_port.complete = complete
     result = await engine.execute(_request("session-cancel"))
+    assert result.control_status == "cancelling"
+    result = await engine.complete_cancellation(result.run_id)
     assert result.state.outcome().value == "cancelled"
 
 
@@ -130,7 +134,7 @@ async def test_cleanup_failure_is_not_retried_or_mapped_to_unavailable() -> None
         yield
     client.chat = Mock(side_effect=broken)
     with pytest.raises(ResourceCleanupError):
-        await LLMProxyAdapter(proxy).complete(_make_context(), _make_execution("cleanup-run"))
+        await LLMProxyAdapter(proxy).complete(_make_context(), _make_execution("cleanup-run", runtime_scope("cleanup-session")))
     client.chat.assert_called_once()
     router.get_client.assert_called_once_with("primary")
     router.report_failure.assert_not_called()

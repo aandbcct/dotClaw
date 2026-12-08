@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,11 @@ async def test_session_mapping_survives_application_host_restart(
     monkeypatch.setenv("HARNESSBENCH_LLM_PROXY_URL", "http://127.0.0.1:43210")
     monkeypatch.setenv("HARNESSBENCH_LLM_PROXY_ROUTES", str(routes_file))
     profile_root, config = _write_isolated_profile(sandbox, workspace, "qwen3.7-plus")
+    config.background.workspace_root = str(workspace / "background")
+    identity_dir = profile_root / ".dotclaw" / "agentConfig"
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    source_identity = Path(__file__).resolve().parents[2] / ".dotclaw" / "agentConfig" / "personal-assistant.yaml"
+    shutil.copyfile(source_identity, identity_dir / "personal-assistant.yaml")
 
     first_host = ApplicationHost(config, profile_root)
     await first_host.initialize()

@@ -112,7 +112,12 @@ class NativeNotificationDispatcher:
         if reason is not None:
             await self._service._report_native_delivery(notification_id, claim_id=claim_id, status="skipped", error=reason)
             return
-        url = f"{self._web_origin}/?workspace=assistant&notification={notification_id}"
+        if notification.kind == "background" and await self._service.defer_native_delivery(notification_id, claim_id=claim_id):
+            return
+        if notification.kind == "background":
+            url = f"{self._web_origin}/?workspace=background&job={notification.background_job_id}&execution={notification.background_execution_id}"
+        else:
+            url = f"{self._web_origin}/?workspace=assistant&notification={notification_id}"
         try:
             await asyncio.to_thread(self._delivery.deliver, notification.id, notification.title, notification.body, url)
         except Exception as error:

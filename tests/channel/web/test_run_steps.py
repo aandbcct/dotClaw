@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """消息内执行步骤只投影已有审计事实，不调用外部模型。"""
 
 from dataclasses import replace
@@ -11,14 +13,14 @@ from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome, Suspe
 
 
 def _run(outcome=RunOutcome.COMPLETED):
-    return AgentRun("r", "s", "default", AgentRunState(mode=Ended(outcome)), "t", AgentPolicySnapshot("default", "v1", "fake", 10), "input")
+    return AgentRun('r', runtime_scope('s'), 'default', AgentRunState(mode=Ended(outcome)), 't', AgentPolicySnapshot('default', 'v1', 'fake', 10), 'input')
 
 
 def _event(sequence, kind, call_id=None, status=None):
     data = {"call_id": call_id} if call_id else {}
     if status:
         data["status"] = status
-    return RunEvent("r", sequence, RunEventType(kind), f"t{sequence}", data=data)
+    return RunEvent("r", runtime_scope("s"), sequence, RunEventType(kind), f"t{sequence}", data=data)
 
 
 def test_multiround_parallel_steps_stay_ordered_and_deduplicated():
@@ -54,7 +56,7 @@ def test_missing_start_and_approval_keep_available_facts():
 @pytest.mark.parametrize("approval,call_id", [("B", "call-b"), ("missing", None)])
 def test_approval_projection_only_uses_current_approval_event(approval, call_id):
     run = replace(_run(), state=AgentRunState(mode=Suspended(SuspendReason.APPROVAL, approval, RunStage.EXECUTING_TOOLS)))
-    events = tuple(RunEvent("r", sequence, RunEventType.WAITING_APPROVAL, "t", data={"approval_id": key, "call_id": call}) for sequence, key, call in [(1, "A", "call-a"), (2, "B", "call-b"), (3, "A", "wrong-latest")])
+    events = tuple(RunEvent("r", runtime_scope("s"), sequence, RunEventType.WAITING_APPROVAL, "t", data={"approval_id": key, "call_id": call}) for sequence, key, call in [(1, "A", "call-a"), (2, "B", "call-b"), (3, "A", "wrong-latest")])
     result = _run_activity(run, events, (), False)
     assert result.approval_call_id == call_id
     assert _run_activity(_run(), events, (), False).approval_call_id is None
@@ -62,11 +64,11 @@ def test_approval_projection_only_uses_current_approval_event(approval, call_id)
 
 def test_approval_resume_updates_one_tool_step_until_real_completion():
     events = (
-        RunEvent("r", 3, RunEventType.TOOL_STARTED, "t3", data={"call_id": "call-a", "tool_name": "danger"}),
-        RunEvent("r", 4, RunEventType.WAITING_APPROVAL, "t4", data={"call_id": "call-a", "approval_id": "approval-a"}),
-        RunEvent("r", 5, RunEventType.APPROVAL_RESOLVED, "t5", data={"approval_id": "approval-a", "approved": True}),
-        RunEvent("r", 6, RunEventType.TOOL_STARTED, "t6", data={"call_id": "call-a", "tool_name": "danger"}),
-        RunEvent("r", 7, RunEventType.TOOL_COMPLETED, "t7", data={"call_id": "call-a", "status": "completed", "result_message_id": "result-a"}),
+        RunEvent("r", runtime_scope("s"), 3, RunEventType.TOOL_STARTED, "t3", data={"call_id": "call-a", "tool_name": "danger"}),
+        RunEvent("r", runtime_scope("s"), 4, RunEventType.WAITING_APPROVAL, "t4", data={"call_id": "call-a", "approval_id": "approval-a"}),
+        RunEvent("r", runtime_scope("s"), 5, RunEventType.APPROVAL_RESOLVED, "t5", data={"approval_id": "approval-a", "approved": True}),
+        RunEvent("r", runtime_scope("s"), 6, RunEventType.TOOL_STARTED, "t6", data={"call_id": "call-a", "tool_name": "danger"}),
+        RunEvent("r", runtime_scope("s"), 7, RunEventType.TOOL_COMPLETED, "t7", data={"call_id": "call-a", "status": "completed", "result_message_id": "result-a"}),
     )
 
     steps = _run_steps(_run(), events)
@@ -83,7 +85,7 @@ def test_preflight_approval_without_start_uses_source_tool_call():
         "source", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "",
         tool_calls=(ToolCall("call-a", "danger", {"path": "demo.txt"}),),
     )
-    waiting = RunEvent("r", 1, RunEventType.WAITING_APPROVAL, "t1", message_ids=("source",), data={"call_id": "call-a", "approval_id": "approval-a"})
+    waiting = RunEvent("r", runtime_scope("s"), 1, RunEventType.WAITING_APPROVAL, "t1", message_ids=("source",), data={"call_id": "call-a", "approval_id": "approval-a"})
 
     activity = _run_activity(_run(), (waiting,), (source,), False)
 
@@ -95,7 +97,7 @@ def test_preflight_approval_without_start_uses_source_tool_call():
 
 def test_recovery_blocked_is_displayed_as_uncertain_with_external_effect_warning():
     event = RunEvent(
-        "r", 1, RunEventType.TOOL_RECOVERY_BLOCKED, "t1", data={
+        "r", runtime_scope("s"), 1, RunEventType.TOOL_RECOVERY_BLOCKED, "t1", data={
             "call_id": "call-a", "tool_name": "write", "reason": "legacy_execution_unproven", "attempt": 1,
         },
     )

@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """PR4 测试共享工具：组装真实隔离 Run 的 Trace，并构造合成 Trace 覆盖特定 Span 状态。
 
 - ``tool_case`` / ``approval_required_case``：复用 PR3 隔离环境跑出真实 Trace；
@@ -16,6 +18,7 @@ from .helpers import (
     make_llm_fixture,
     make_policy,
     tool_call,
+    tool_definition,
     tool_fixture,
 )
 from dotclaw.eval.environment import EvalEnvironment
@@ -55,8 +58,8 @@ def tool_case(**kwargs) -> object:
     base = dict(
         case_id="tool-case",
         context_fixtures=(
-            context_fixture("ctx-1", messages=(sys_message(),)),
-            context_fixture("ctx-2"),
+            context_fixture("ctx-1", messages=(sys_message(),), tools=(tool_definition("search"),)),
+            context_fixture("ctx-2", tools=(tool_definition("search"),)),
         ),
         llm_fixture=make_llm_fixture(
             "llm-1",
@@ -100,22 +103,17 @@ def approval_required_case() -> object:
 def approval_resolved_case(approved: bool, **kwargs) -> object:
     """构造工具需审批、且由审批 Fixture 给出决议的 Case；隔离 Run 会自动批准/拒绝。
 
-    两个分支的 Fixture 数量不同，且都必须被完整消费：
-
-    * 批准：审批通过后引擎以 ``approved=True`` 重放同一工具调用并继续下一轮 LLM，
-      因此需要两次上下文构建与两条模型响应；
-    * 拒绝：决议当场以取消收口，工具不再执行，只需一次上下文与一条模型响应。
+    批准后执行工具；拒绝后将拒绝回执交还模型。两个分支均继续下一轮模型，
+    拒绝不等同于取消整个运行。
     """
     first = llm_response(
         "llm-resp-1",
         content="",
         tool_calls=(tool_call("call-1", "search", {"q": "weather"}),),
     )
-    followups = (llm_response("llm-resp-2", content="The weather is sunny today"),) if approved else ()
+    followups = (llm_response("llm-resp-2", content="The weather is sunny today" if approved else "工具授权已拒绝，未执行搜索"),)
     contexts = (
-        (context_fixture("ctx-1", messages=(sys_message(),)), context_fixture("ctx-2"))
-        if approved
-        else (context_fixture("ctx-1", messages=(sys_message(),)),)
+        (context_fixture("ctx-1", messages=(sys_message(),), tools=(tool_definition("search"),)), context_fixture("ctx-2", tools=(tool_definition("search"),)))
     )
     base = dict(
         case_id=f"approval-{'approved' if approved else 'rejected'}-case",
@@ -153,7 +151,7 @@ async def run_case_to_trace(case) -> object:
 def _ev(seq: int, etype: RunEventType, data=None, message_ids=()) -> RunEvent:
     """构造一条运行事件。"""
     return RunEvent(
-        run_id="r1",
+        run_id="r1", scope=runtime_scope('r1'),
         sequence=seq,
         event_type=etype,
         occurred_at="2026-01-01T00:00:00Z",
@@ -178,7 +176,7 @@ def _agent_run(state, statistics=None, final_message_id=None) -> AgentRun:
     """构造最小但合法的 AgentRun。"""
     return AgentRun(
         run_id="r1",
-        session_id="s1",
+        scope=runtime_scope("s1"),
         agent_id=AGENT_ID,
         state=state,
         started_at="2026-01-01T00:00:00Z",

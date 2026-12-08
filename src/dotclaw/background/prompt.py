@@ -1,0 +1,54 @@
+"""后台任务执行提示词。"""
+
+import json
+
+from .models import BackgroundJob, ExecutionDetail, ResultEnvelope
+
+
+def build_background_prompt(
+    job: BackgroundJob,
+    task_title: str | None,
+    latest_failure: ExecutionDetail | None,
+    previous_progress: ResultEnvelope | None = None,
+    artifact_locations: tuple[tuple[str, str, str], ...] = (),
+) -> str:
+    """将冻结的委托目标转为本轮用户指令。"""
+    sections = [
+        "你正在执行一项后台委托。请按目标完成工作，并且最终只输出一个符合要求的 JSON 对象。",
+        f"任务：{job.title}",
+    ]
+    if task_title:
+        sections.append(f"关联事务：{task_title}")
+    sections.extend((f"目标：{job.objective}", f"操作说明：{job.instructions}"))
+    if job.expected_output:
+        sections.append(f"期望输出：{job.expected_output}")
+    if job.constraints:
+        sections.append("约束：\n" + "\n".join(f"- {item}" for item in job.constraints))
+    if job.input_refs:
+        sections.append("授权资料引用：\n" + "\n".join(f"- {item.kind.value}: {item.value}" for item in job.input_refs))
+    if artifact_locations:
+        sections.append("可读取的后台产物（使用现有文件读取工具，并遵守文件权限）：\n" + "\n".join(
+            f"- artifact_id={artifact_id}，来源执行={execution_id}，文件位置={path}"
+            for artifact_id, execution_id, path in artifact_locations
+        ))
+    if latest_failure is not None:
+        sections.append(
+            f"上一轮失败记录：id={latest_failure.id}，outcome={latest_failure.outcome.value}，error_code={latest_failure.error_code}"
+        )
+    if previous_progress is not None:
+        progress = {
+            "schema_version": previous_progress.schema_version,
+            "completion": previous_progress.completion.value,
+            "answer": previous_progress.answer,
+            "completed_items": list(previous_progress.completed_items),
+            "remaining_items": list(previous_progress.remaining_items),
+            "conclusions": list(previous_progress.conclusions),
+            "artifact_ids": list(previous_progress.artifact_ids),
+            "made_progress": previous_progress.made_progress,
+        }
+        sections.append("上一轮已确认的进展（仅作为新上下文输入）：\n" + json.dumps(progress, ensure_ascii=False, sort_keys=True))
+    sections.append(
+        '最终 JSON schema: {"schema_version":1,"completion":"completed|partial|blocked",'
+        '"answer":"...","completed_items":[],"remaining_items":[],"conclusions":[],"artifact_ids":[],"made_progress":false}'
+    )
+    return "\n\n".join(sections)

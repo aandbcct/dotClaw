@@ -1,0 +1,29 @@
+{
+  "run_id": "run-success",
+  "version": 4,
+  "context_versions": [],
+  "messages": [
+    {
+      "id": "input-run-success",
+      "sequence": 1,
+      "kind": "user_input",
+      "role": "user",
+      "content": "虚构输入",
+      "tool_call_id": null,
+      "name": null,
+      "tool_calls": [],
+      "metadata": {}
+    },
+    {
+      "id": "final-run-success",
+      "sequence": 2,
+      "kind": "final_response",
+      "role": "assistant",
+      "content": "脱敏结果",
+      "tool_call_id": null,
+      "name": null,
+      "tool_calls": [],
+      "metadata": {}
+    }
+  ]
+}

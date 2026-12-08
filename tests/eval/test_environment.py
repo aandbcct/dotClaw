@@ -1,3 +1,5 @@
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 """EvalEnvironment 的隔离执行、默认拒绝真实依赖与环境间隔离。"""
 
 import os
@@ -23,6 +25,7 @@ from helpers import (
     llm_response,
     tool_call,
     tool_fixture,
+    tool_definition,
 )
 
 
@@ -35,7 +38,7 @@ async def test_environment_resumes_fixture_delegation_to_terminal() -> None:
         {"target_agent_id": "agent-review", "title": "审阅", "objective": "检查冻结材料"},
     )
     case = build_case(
-        context_fixtures=(context_fixture("ctx-delegate-1"), context_fixture("ctx-delegate-2")),
+        context_fixtures=(context_fixture("ctx-delegate-1", tools=(tool_definition("delegate"),)), context_fixture("ctx-delegate-2", tools=(tool_definition("delegate"),))),
         llm_fixture=make_llm_fixture(
             "llm-delegate",
             (llm_response("delegate-request", tool_calls=(delegate,)), llm_response("delegate-final", "已整合子任务结果")),
@@ -61,7 +64,7 @@ async def test_environment_materializes_unfinished_fixture_child_before_parent_r
         {"target_agent_id": "agent-review", "title": "审阅", "objective": "检查冻结材料"},
     )
     case = build_case(
-        context_fixtures=(context_fixture("ctx-pending-1"),),
+        context_fixtures=(context_fixture("ctx-pending-1", tools=(tool_definition("delegate"),)),),
         llm_fixture=make_llm_fixture(
             "llm-pending",
             (llm_response("pending-request", tool_calls=(delegate,)),),
@@ -79,7 +82,7 @@ async def test_environment_materializes_unfinished_fixture_child_before_parent_r
     child = await outcome.environment.run_repository.find_run("child-pending")
     assert child is not None
     assert isinstance(child.state.mode, Created)
-    child_messages = await outcome.environment.run_repository.load_messages(child.session_id, child.run_id)
+    child_messages = await outcome.environment.run_repository.load_messages(child.scope, child.run_id)
     assert len(child_messages) == 1
     assert child_messages[0].content == "任务：审阅\n\n目标：检查冻结材料"
 
@@ -218,7 +221,7 @@ async def test_multi_round_llm_driven_by_fixtures() -> None:
     """冻结策略与上下文应驱动“工具轮 + 终态”多轮执行。"""
     case = build_case(
         case_id="multi-round",
-        context_fixtures=(context_fixture("ctx-1"), context_fixture("ctx-2")),
+        context_fixtures=(context_fixture("ctx-1", tools=(tool_definition("search"),)), context_fixture("ctx-2", tools=(tool_definition("search"),))),
         llm_fixture=make_llm_fixture("llm-1", (
             llm_response("llm-resp-1", content="", tool_calls=(tool_call("c1", "search", {"q": "x"}),)),
             llm_response("llm-resp-2", content="最终答案"),
@@ -292,6 +295,7 @@ async def test_playback_missing_fixture_fails_do_not_silent_succeed() -> None:
     case = build_case(
         case_id="playback-missing-tool",
         execution_mode=ExecutionMode.PLAYBACK,
+        context_fixtures=(context_fixture("ctx-missing-tool", tools=(tool_definition("search"),)),),
         llm_fixture=make_llm_fixture("llm-1", (
             llm_response("llm-resp-1", content="", tool_calls=(tool_call("c1", "search", {"q": "x"}),)),
         )),
@@ -361,9 +365,9 @@ async def test_two_environments_isolated() -> None:
     assert env1.scripted_llm.consumed == 1
     assert env2.scripted_llm.consumed == 1
     # 互不包含对方运行
-    run1 = await env1.run_repository.load_run(case.conversation_fixture.session_id, out1.run_id)
+    run1 = await env1.run_repository.load_run(runtime_scope(case.conversation_fixture.session_id), out1.run_id)
     assert run1 is not None
-    assert await env2.run_repository.load_run(case.conversation_fixture.session_id, out1.run_id) is None
+    assert await env2.run_repository.load_run(runtime_scope(case.conversation_fixture.session_id), out1.run_id) is None
     assert out1.run_id != out2.run_id
 
 

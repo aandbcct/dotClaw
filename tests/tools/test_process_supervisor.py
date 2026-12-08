@@ -1,5 +1,7 @@
 """真实父子孙进程、继承管道和调用隔离的跨平台资源验收。"""
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 import asyncio
@@ -218,7 +220,7 @@ async def test_real_runtime_approved_command_cancellation_reclaims_entire_tree(t
     from dotclaw.tools.discovery import ToolDiscovery
     from dotclaw.tools.executor import ToolExecutor
     from dotclaw.runtime.adapters.tool_executor_adapter import ToolExecutorAdapter
-    from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+    from dotclaw.runtime.application.run_coordinator import RunCoordinator
     from dotclaw.runtime.domain.facts import ToolCall, RunMessage, RunMessageKind, MessageRole
     from dotclaw.runtime.domain.state import RunOutcome
     from dotclaw.runtime.domain.cancellation import CancellationEffect
@@ -231,13 +233,25 @@ async def test_real_runtime_approved_command_cancellation_reclaims_entire_tree(t
         registry.register(handler)
     engine = _engine(tmp_path, run_change_notifier=notifier)
     engine._tool_port = ToolExecutorAdapter(ToolExecutor(registry))
+    from dataclasses import replace
+    from dotclaw.runtime.application.dto import ToolDefinition
+    context_build = engine._context_port.build
+    process_definition = registry.get("builtin.process.execute").definition()
+
+    async def process_context(request, execution):
+        context = await context_build(request, execution)
+        return replace(context, tools=(ToolDefinition(
+            process_definition.name, process_definition.description, process_definition.parameters,
+        ),))
+
+    engine._context_port.build = process_context
     model_calls = []
     async def model(*args):
         model_calls.append(True)
         return RunMessage("tools", 0, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "",
             tool_calls=(ToolCall("command", "builtin.process.execute", {"command": _command(script, 2, directory)}),))
     engine._llm_port = SimpleNamespace(complete=model)
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     waiting = await coordinator.submit(_request("runtime-process"))
     assert waiting.state.is_waiting_approval()
     driver = asyncio.create_task(coordinator.resolve_approval(waiting.approval_id, True))
@@ -250,7 +264,7 @@ async def test_real_runtime_approved_command_cancellation_reclaims_entire_tree(t
             cancelled = await engine._run_repository.find_run(waiting.run_id)
         assert cancelled.state.outcome() is RunOutcome.CANCELLED
         await asyncio.gather(*tuple(coordinator._cancellation_jobs.values()))
-        record = await engine._run_repository.load_cancellation("runtime-process", waiting.run_id)
+        record = await engine._run_repository.load_cancellation(runtime_scope('runtime-process'), waiting.run_id)
         assert record.effect is CancellationEffect.LOCAL_ONLY
         assert len(model_calls) == 1
         await _assert_stopped(pids, directory)

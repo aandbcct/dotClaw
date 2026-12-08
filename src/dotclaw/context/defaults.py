@@ -46,7 +46,7 @@ def default_context_plan_configuration() -> InMemoryContextPlanConfiguration:
     return InMemoryContextPlanConfiguration((
         ContextOwnerPlanConfiguration(ContextOwner.AGENT, ("identity", "tools", "skills")),
         ContextOwnerPlanConfiguration(ContextOwner.GLOBAL, ("available_agents",)),
-        ContextOwnerPlanConfiguration(ContextOwner.SESSION, ("user_info", "history_compressions")),
+        ContextOwnerPlanConfiguration(ContextOwner.SCOPE, ("user_info", "history_compressions")),
         ContextOwnerPlanConfiguration(ContextOwner.RUN, ("conversation", "memory", "knowledge", "run_messages", "assistant_context")),
     ))
 
@@ -57,8 +57,8 @@ def _register_defaults(registry: ContextSlotRegistry) -> None:
     registry.register(_descriptor("tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 20), ToolsSlot)
     registry.register(_descriptor("skills", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 30), SkillsSlot)
     registry.register(_descriptor("available_agents", ContextOwner.GLOBAL, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.NONE, 40), AvailableAgentsSlot)
-    registry.register(_descriptor("user_info", ContextOwner.SESSION, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SESSION, 50), UserInfoSlot)
-    registry.register(_descriptor("history_compressions", ContextOwner.SESSION, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SESSION, 60), HistoryCompressionsSlot)
+    registry.register(_descriptor("user_info", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SCOPE, 50), UserInfoSlot)
+    registry.register(_descriptor("history_compressions", ContextOwner.SCOPE, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SCOPE, 60), HistoryCompressionsSlot)
     registry.register(_descriptor("conversation", ContextOwner.RUN, ContextContributionKind.CONVERSATION_MESSAGES, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 70), ConversationSlot)
     registry.register(_descriptor("memory", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 80), MemorySlot)
     registry.register(_descriptor("knowledge", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 90), KnowledgeSlot)

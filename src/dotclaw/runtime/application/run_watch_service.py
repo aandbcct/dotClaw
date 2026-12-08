@@ -73,16 +73,23 @@ class RunWatchService:
         self._generation: str = generation
 
     async def snapshot(self, session_id: str, run_id: str) -> RunObservation:
-        """纯读快照：不使用带隐式成功补偿的load_run。"""
+        """读取旧 Session 观察入口，仅允许访问真实投影到该会话的运行。"""
+        run = await self._repository.find_run(run_id)
+        if run is None or run.projection_session_id != session_id:
+            raise FileNotFoundError("运行不存在")
+        return await self.snapshot_run(run_id)
+
+    async def snapshot_run(self, run_id: str) -> RunObservation:
+        """按持久化 scope 读取运行快照，支持无会话子运行。"""
         async with self._cancellation.gate(run_id):
-            run = await self._repository.load_run_snapshot(session_id, run_id)
+            run = await self._repository.find_run(run_id)
             if run is None:
                 raise FileNotFoundError("运行不存在")
-            committing = (await self._repository.has_pending_success_commit(session_id, run_id)
-                          or await self._repository.has_pending_cancellation_commit(session_id, run_id))
-            events = await self._repository.load_events(session_id, run_id)
-            messages = await self._repository.load_messages(session_id, run_id)
-            cancellation = await self._repository.load_cancellation(session_id, run_id)
+            committing = (await self._repository.has_pending_success_commit(run.scope, run_id)
+                          or await self._repository.has_pending_cancellation_commit(run.scope, run_id))
+            events = await self._repository.load_events(run.scope, run_id)
+            messages = await self._repository.load_messages(run.scope, run_id)
+            cancellation = await self._repository.load_cancellation(run.scope, run_id)
             sequence = max((event.sequence for event in events
                             if not committing or event.event_type not in _TERMINAL_EVENTS), default=0)
             return RunObservation(run, events, messages, cancellation,
@@ -95,6 +102,21 @@ class RunWatchService:
         while True:
             version = self._notifier.version(run_id)
             observation = await self.snapshot(session_id, run_id)
+            if first and cursor is not None and (cursor.event_sequence > observation.cursor.event_sequence
+                    or cursor.control_revision > observation.cursor.control_revision):
+                raise ValueError("运行观察游标超出当前事实，请重新读取完整快照")
+            first = False
+            yield observation
+            if observation.terminal:
+                return
+            await self._notifier.wait(run_id, version, 15)
+
+    async def watch_run(self, run_id: str, cursor: RunWatchCursor | None = None) -> AsyncIterator[RunObservation]:
+        """按运行 ID 观察 scope 不限于会话投影的运行。"""
+        first = True
+        while True:
+            version = self._notifier.version(run_id)
+            observation = await self.snapshot_run(run_id)
             if first and cursor is not None and (cursor.event_sequence > observation.cursor.event_sequence
                     or cursor.control_revision > observation.cursor.control_revision):
                 raise ValueError("运行观察游标超出当前事实，请重新读取完整快照")

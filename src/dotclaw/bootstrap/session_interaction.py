@@ -2,7 +2,7 @@
 
 SessionInteractionService 是必要的最小 Session 入口，不是泛化的 ChatService。
 它读取 ``session.agent_id``，在 ``AgentRegistry`` 中验证 Identity 后，以冻结的
-``RunRequest`` 直接提交共享 ``SessionRunCoordinator``；不构造任何运行时 Agent 门面。
+``RunRequest`` 直接提交共享 ``RunCoordinator``；不构造任何运行时 Agent 门面。
 未知或空 Identity 必须返回明确错误，不能回退到默认 Identity
 （开发计划阶段 1 + 总体设计 §4.2 + agent_remove_fix）。
 """
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from ..runtime.domain.cancellation import CancellationReceipt, CancellationDisposition, CancellationOrigin
 
-from pathlib import Path
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from ..agent.identity import AgentIdentity
@@ -19,12 +18,14 @@ from ..orchestration.registry import AgentRegistry
 from ..runtime.adapters.approval_repository import ApprovalRepositoryAdapter
 from ..runtime.adapters.run_repository import RunRepositoryAdapter
 from ..runtime.application.dto import RunRequest, RunResult
-from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SESSION_MISMATCH_REASON
+from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ..runtime.application.request_factory import create_run_request
-from ..runtime.application.session_run_coordinator import SessionRunCoordinator
+from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
 from ..runtime.domain.context import ContextOwner
 from ..runtime.domain.facts import AgentRun, RunErrorCode
+from ..runtime.domain.scope import RunProfile, RunScope, RunScopeKind
+from ..context.plan_resolver import build_context_plan_from_registry
 from ..session.session import Session, SessionManager
 from ..assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 
@@ -52,7 +53,7 @@ class SessionInteractionService:
         self,
         session_manager: SessionManager,
         agent_registry: AgentRegistry,
-        coordinator: SessionRunCoordinator,
+        coordinator: RunCoordinator,
         default_agent_id: str | None = None,
         run_repository: RunRepositoryAdapter | None = None,
         approval_repository: ApprovalRepositoryAdapter | None = None,
@@ -60,6 +61,7 @@ class SessionInteractionService:
         preferred_model: str = "",
         chat_models: tuple[str, ...] = (),
         run_watch_service: RunWatchService | None = None,
+        system_prompt: str = "",
     ) -> None:
         """绑定路由所需的会话管理与身份目录。
 
@@ -69,7 +71,7 @@ class SessionInteractionService:
         """
         self._session_manager: SessionManager = session_manager
         self._agent_registry: AgentRegistry = agent_registry
-        self._coordinator: SessionRunCoordinator = coordinator
+        self._coordinator: RunCoordinator = coordinator
         self._run_watch_service = run_watch_service
         self._default_agent_id: str | None = default_agent_id
         self._run_repository: RunRepositoryAdapter | None = run_repository
@@ -79,6 +81,7 @@ class SessionInteractionService:
         self._chat_models: tuple[str, ...] = chat_models or (
             (preferred_model,) if preferred_model else ()
         )
+        self._system_prompt = system_prompt
 
     # ── 创建 ──
 
@@ -142,7 +145,7 @@ class SessionInteractionService:
             raise ReservedAssistantSessionError("固定助理会话不能重命名或归档")
         if title is not None and not title.strip():
             raise ValueError("标题不能为空")
-        async with self._coordinator.edit_session(session_id):
+        async with self._coordinator.edit_session(_scope_for_session(session_id)):
             session: Session | None = await self._session_manager.load(session_id)
             if session is None:
                 raise LookupError("会话不存在")
@@ -182,7 +185,7 @@ class SessionInteractionService:
         if model not in self._chat_models:
             raise ValueError(f"模型不存在或未启用: {model}")
         session_id = session if isinstance(session, str) else session.id
-        async with self._coordinator.edit_session(session_id):
+        async with self._coordinator.edit_session(_scope_for_session(session_id)):
             loaded = await self._session_manager.load(session_id)
             if loaded is None:
                 raise LookupError(f"Session 不存在: {session_id}")
@@ -226,18 +229,50 @@ class SessionInteractionService:
                     raise ValueError("Session 缺少模型绑定，且未配置 chat 用途的首选模型")
                 latest_session.model = self._preferred_model
                 await self._session_manager.save(latest_session)
-            request = create_run_request(latest_session, identity.agent_id, user_message)
+            scope = _scope_for_session(latest_session.id)
+            plan = build_context_plan_from_registry(self._agent_registry)
+            slots = tuple(dict.fromkeys(
+                slot_id
+                for owner, owner_key in (
+                    (ContextOwner.AGENT, identity.agent_id),
+                    (ContextOwner.GLOBAL, "global"),
+                    (ContextOwner.SCOPE, scope.key),
+                    (ContextOwner.RUN, "pending-run"),
+                )
+                for slot_id in plan.enabled_slot_ids(owner, owner_key)
+                if slot_id != "assistant_context" or latest_session.id == ASSISTANT_SESSION_ID
+            ))
+            profile = RunProfile(
+                slots,
+                identity.resolve_system_prompt() or self._system_prompt,
+                identity.max_loop_steps,
+                True,
+            )
+            request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
             if reply_to_notification_id is not None:
                 if input_link_binder is None:
                     raise ValueError("通知引用缺少受信输入绑定器")
                 await input_link_binder(request.user_message.message_id, reply_to_notification_id)
             return request
 
-        return await self._coordinator.submit_prepared(session_id, _make_request, output_port)
+        scope = _scope_for_session(session_id)
+        return await self._coordinator.submit_prepared(scope, _make_request, output_port)
 
     async def resolve_approval(self, approval_id: str, approved: bool, output_port: LLMOutputPort | None = None) -> RunResult:
         """提交审批决定并返回恢复后的结构化结果；透传运行级输出端口。"""
         return await self._coordinator.resolve_approval(approval_id, approved, output_port)
+
+    async def get_approval_run(self, approval_id: str) -> AgentRun:
+        """预查审批及其运行归属，区分未知审批和持久化损坏。"""
+        if self._approval_repository is None or self._run_repository is None:
+            raise RuntimeError("审批查询仓储未装配")
+        approval = await self._approval_repository.load(approval_id)
+        if approval is None:
+            raise LookupError("审批记录不存在")
+        run = await self._run_repository.find_run(approval.run_id)
+        if run is None or run.scope != approval.scope:
+            raise RunPersistenceError("审批关联运行不存在或 scope 不匹配")
+        return run
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """提交 delegation 子运行结果回灌并恢复父运行，返回结构化结果；透传运行级输出端口。"""
@@ -255,7 +290,7 @@ class SessionInteractionService:
         """只请求明确目标，旧页面绝不能取消同Session新运行。"""
         if self._run_repository is None:
             raise RuntimeError("按Session取消需要运行仓储")
-        run = await self._run_repository.load_run_snapshot(session_id, expected_run_id)
+        run = await self._run_repository.load_run_snapshot(_scope_for_session(session_id), expected_run_id)
         if run is None:
             return CancellationReceipt(expected_run_id, CancellationDisposition.NOT_FOUND, None, 0, None, None)
         return await self.cancel(expected_run_id, reason)
@@ -272,6 +307,18 @@ class SessionInteractionService:
             raise RuntimeError("运行观察服务未装配")
         return self._run_watch_service.watch(session_id, run_id, cursor)
 
+    async def snapshot_run_by_id(self, run_id: str) -> RunObservation:
+        """按持久化运行归属观察无会话投影的运行。"""
+        if self._run_watch_service is None:
+            raise RuntimeError("运行观察服务未装配")
+        return await self._run_watch_service.snapshot_run(run_id)
+
+    def watch_run_by_id(self, run_id: str, cursor: RunWatchCursor | None = None) -> AsyncIterator[RunObservation]:
+        """按运行标识订阅 scope 通用事件。"""
+        if self._run_watch_service is None:
+            raise RuntimeError("运行观察服务未装配")
+        return self._run_watch_service.watch_run(run_id, cursor)
+
     async def resume_run(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """恢复未结束 Run，并返回结构化结果；透传运行级输出端口。"""
         return await self._coordinator.resume_run(run_id, output_port)
@@ -285,17 +332,17 @@ class SessionInteractionService:
         if self._run_repository is None:
             return None
         if run_id is None:
-            active_runs = await self._run_repository.list_active_runs(session_id)
+            active_runs = await self._run_repository.list_active_runs(_scope_for_session(session_id))
             if len(active_runs) > 1:
                 raise RuntimeError(f"Session {session_id} 存在多个活动 Run")
             return active_runs[0] if active_runs else None
         try:
-            run = await self._run_repository.load_run_snapshot(session_id, run_id)
+            run = await self._run_repository.load_run_snapshot(_scope_for_session(session_id), run_id)
         except PermissionError as error:
-            if error.args == (RUN_SESSION_MISMATCH_REASON,):
+            if error.args == (RUN_SCOPE_MISMATCH_REASON,):
                 return None
             raise
-        return run if run is not None and run.session_id == session_id else None
+        return run if run is not None and run.projection_session_id == session_id else None
 
     async def get_run_by_id(self, run_id: str) -> AgentRun | None:
         """跨 Session 定位运行，供控制结果恢复所属会话。"""
@@ -309,7 +356,7 @@ class SessionInteractionService:
         """与提交共用租约，租约内确认活动状态后完成清理。"""
         if session_id == ASSISTANT_SESSION_ID:
             raise ReservedAssistantSessionError("固定助理会话不能删除")
-        async with self._coordinator.edit_session(session_id):
+        async with self._coordinator.edit_session(_scope_for_session(session_id)):
             await self._delete_session_locked(session_id)
 
     async def _delete_session_locked(self, session_id: str) -> None:
@@ -327,44 +374,46 @@ class SessionInteractionService:
         清空，否则会误伤其他绑定同一 Identity 的 Session（设计 §5.2 的“释放 Agent
         缓存”指身份级生命周期，而非单 Session 删除的副作用）。
         """
-        session_dir: Path = self._session_manager.session_directory(session_id)
-        if not session_dir.is_dir():
-            return  # 幂等：目录已不存在则不操作、不抛错
-
-        # 1) 拒绝活动 Run
+        # 1) 收集该会话真实投影拥有的运行并确认所有清理边界。
+        runs = tuple(
+            run for run in await self._run_repository.list_runs()
+            if run.projection_session_id == session_id
+        ) if self._run_repository is not None else ()
         if self._run_repository is not None:
-            active_runs = await self._run_repository.list_active_runs(session_id)
-            if active_runs:
-                run_ids: str = ", ".join(run.run_id for run in active_runs)
+            removable_runs = []
+            for run in runs:
+                pending_success = await self._run_repository.has_pending_success_commit(run.scope, run.run_id)
+                pending_cancellation = await self._run_repository.has_pending_cancellation_commit(run.scope, run.run_id)
+                if not run.state.is_ended() or pending_success or pending_cancellation:
+                    removable_runs.append(run)
+            if removable_runs:
+                run_ids: str = ", ".join(run.run_id for run in removable_runs)
                 raise SessionDeletionRejected(
-                    f"Session {session_id} 仍有非终态 Run（{run_ids}），"
-                    f"请先取消、重试或放弃这些运行后再删除"
+                    f"Session {session_id} 仍有未完成或待提交 Run（{run_ids}），"
+                    f"请先完成运行收尾后再删除"
                 )
 
-        # 收集本 Session 曾经拥有的 Run id，用于 Run 范围缓存释放（删目录前读取）。
-        run_ids = self._run_ids_in(session_dir)
-
-        # 2) 清理该 Session 的待审批记录
+        # 2) 清理审批，再删除有明确会话投影的终态运行。
         if self._approval_repository is not None:
             await self._approval_repository.delete_by_session(session_id)
+        if self._run_repository is not None:
+            for run in runs:
+                await self._run_repository.delete_projected_run(session_id, run.run_id)
 
-        # 3) 删除完整 Session 目录（session_manager 同时触发删除处理器释放 SESSION 缓存）
+        # 3) 删除 Session 目录；重复删除保持幂等。
         await self._session_manager.delete(session_id)
 
-        # 4) 释放 Context 缓存：SESSION（删除处理器已释放一次，此处显式兜底）
-        #    + RUN 范围（按本 Session 拥有的 Run id，run 级缓存为会话私有）。
+        # 4) 释放该会话及其投影运行的 Context 缓存。
         if self._context_port is not None:
-            for run_id in run_ids:
-                await self._context_port.release_scope(ContextOwner.RUN, run_id)
-            await self._context_port.release_scope(ContextOwner.SESSION, session_id)
+            for run in runs:
+                await self._context_port.release_scope(ContextOwner.RUN, run.run_id)
+            await self._context_port.release_scope(ContextOwner.SCOPE, _scope_for_session(session_id).key)
 
-    @staticmethod
-    def _run_ids_in(session_dir: Path) -> tuple[str, ...]:
-        """读取 Session 目录下 agent_runs 的各 Run 子目录名（即 run_id）。"""
-        agent_runs: Path = session_dir / "agent_runs"
-        if not agent_runs.is_dir():
-            return ()
-        return tuple(child.name for child in agent_runs.iterdir() if child.is_dir())
+def _scope_for_session(session_id: str) -> RunScope:
+    """将旧会话 API 的真实标识映射到工作台或固定助理聊天 scope。"""
+    if session_id == ASSISTANT_SESSION_ID:
+        return RunScope(RunScopeKind.ASSISTANT, "personal", f"chat:{session_id}")
+    return RunScope(RunScopeKind.SESSION, session_id, session_id)
 
 
 def format_run_result(result: RunResult) -> str:

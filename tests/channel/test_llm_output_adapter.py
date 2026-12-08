@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.runtime_v2.pa5_test_support import runtime_scope
 
 from dotclaw.channel.base import Channel
 from dotclaw.channel.runtime_llm_output import ChannelLLMOutputAdapter
@@ -50,8 +51,8 @@ class CollectingChannel(Channel):
 
 
 def _event(run_id: str, kind: LLMOutputKind, content: str) -> LLMOutputEvent:
-    """构造最小增量事件；session_id 对适配器逻辑无影响，填占位值。"""
-    return LLMOutputEvent(session_id="s", run_id=run_id, kind=kind, content=content)
+    """按实际测试会话归属构造增量事件。"""
+    return LLMOutputEvent(scope=runtime_scope("s"), run_id=run_id, kind=kind, content=content)
 
 
 @pytest.mark.asyncio
@@ -59,7 +60,7 @@ async def test_response_only_prints_single_answer_header() -> None:
     """response-only：首个 response 前打印一次「回答：」，连续同类不重复。"""
     ch = CollectingChannel()
     adapter = ChannelLLMOutputAdapter(ch)
-    await adapter.on_run_accepted(RunAcceptedEvent("s", "r1"))
+    await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "r1"))
     assert ch.chunks == []
     await adapter.emit(_event("r1", LLMOutputKind.RESPONSE_DELTA, "你好"))
     await adapter.emit(_event("r1", LLMOutputKind.RESPONSE_DELTA, "世界"))

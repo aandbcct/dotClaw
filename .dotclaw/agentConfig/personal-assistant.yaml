@@ -27,6 +27,15 @@ allowed_tools:
   - builtin.assistant.followups.stop
   - builtin.assistant.followups.preferences.get
   - builtin.assistant.followups.preferences.update
+  - builtin.background.jobs.create
+  - builtin.background.jobs.update
+  - builtin.background.jobs.stop_schedule
+  - builtin.background.jobs.cancel_execution
+  - builtin.background.jobs.archive
+  - builtin.background.jobs.list
+  - builtin.background.jobs.get
+  - builtin.background.executions.list
+  - builtin.background.executions.get
 context_slot_ids:
   - identity
   - tools

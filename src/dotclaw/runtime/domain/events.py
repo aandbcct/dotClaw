@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from .facts import JSONMap, RunError, utc_now_iso
+from .scope import RunScope
 
 
 class RunEventType(StrEnum):
@@ -54,6 +55,7 @@ class RunEvent:
     """按运行序号追加的审计事实。"""
 
     run_id: str
+    scope: RunScope
     sequence: int
     event_type: RunEventType
     occurred_at: str
@@ -64,7 +66,9 @@ class RunEvent:
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
         return {
+            "storage_version": 5,
             "run_id": self.run_id,
+            "scope": self.scope.to_dict(),
             "sequence": self.sequence,
             "event_type": self.event_type.value,
             "occurred_at": self.occurred_at,

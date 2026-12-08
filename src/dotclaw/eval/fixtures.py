@@ -176,7 +176,7 @@ class FixtureToolPort:
             if fixture is None:
                 raise FixtureConfigurationError(f"工具 {invocation.call.name} 没有可用 fixture")
         self._served.add(fixture.fixture_id)
-        if fixture.status is ToolResultStatus.APPROVAL_REQUIRED:
+        if fixture.status is ToolResultStatus.APPROVAL_REQUIRED and not invocation.approved:
             return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED,
                 approval_id=fixture.approval_id, execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         return ToolResult(invocation.call.call_id, ToolResultStatus.COMPLETED,
@@ -291,7 +291,7 @@ class FixtureApprovalRepository:
         if current == record:
             return
         if (
-            (current.approval_id, current.run_id, current.session_id) != (record.approval_id, record.run_id, record.session_id)
+            (current.approval_id, current.run_id, current.scope) != (record.approval_id, record.run_id, record.scope)
             or current.call_id not in {None, record.call_id}
             or (current.created_at, current.metadata) != (record.created_at, record.metadata)
         ):
@@ -397,7 +397,6 @@ class FixtureDelegationPort:
         return DelegationSubmission(
             child_run_id=fixture.child_run_id,
             task_id=fixture.task_id or f"task-{fixture.child_run_id}",
-            target_session_id=fixture.target_session_id or f"session-{fixture.target_agent_id}",
         )
 
     def _match_strict(self, request: DelegationRequest) -> DelegationFixture:

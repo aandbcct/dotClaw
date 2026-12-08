@@ -1,6 +1,9 @@
 """RuntimeEngine 的正常执行、审批恢复与取消验收测试。"""
 
 from __future__ import annotations
+
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 from dotclaw.runtime.domain.control import AgentAction
@@ -10,6 +13,7 @@ from dotclaw.runtime.domain.events import RunEvent, RunEventType, ToolAuditStatu
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -21,11 +25,12 @@ from dotclaw.runtime.application.engine import RuntimeEngine, _scan_legacy_tool_
 from tests.runtime_v2.tool_recovery_testkit import file_tool_recovery, ToolPortTestBase
 from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.runtime.application.ports import ContextPort, LLMPort, LLMOutputPort, RunPolicyPort, ToolPort
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.application.dto import (
-    ContextBundle, ContextMetadata, ConversationMessage, ConversationSnapshot,
+    ContextBundle, ContextMetadata, ConversationMessage, InputSnapshot,
     ContextRefreshSignal, LLMOutputEvent, LLMOutputKind, RunAcceptedEvent, RunRequest, RunResult, ToolInvocation, ToolResult, ToolResultStatus,
+    ToolDefinition,
 )
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot, AgentRun, JSONMap, JSONValue, MessageRole, RunCheckpoint, RunError, RunErrorCode, RunMessage, RunMessageKind, ToolCall,
@@ -48,6 +53,7 @@ from dotclaw.context import (
     HistoryCompressionsSlot,
     InMemoryContextPlanConfiguration,
     RunMessagesSlot,
+    ToolsSlot,
     build_context_provider,
 )
 from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextSlotStatus, ContextVersion, TextSlotContent
@@ -58,10 +64,10 @@ from tests.runtime_v2.context_budget_fakes import AlwaysWithinBudgetCounter, Une
 
 def test_legacy_approval_completion_is_waiting_not_terminal() -> None:
     """旧审批假终态继续表示等待，只有明确执行终态才关闭调用。"""
-    approval = RunEvent("run", 1, RunEventType.TOOL_COMPLETED, "now", data={
+    approval = RunEvent("run", runtime_scope("legacy-event-session"), 1, RunEventType.TOOL_COMPLETED, "now", data={
         "call_id": "call", "status": ToolAuditStatus.APPROVAL_REQUIRED.value,
     })
-    completion = RunEvent("run", 2, RunEventType.TOOL_COMPLETED, "now", data={
+    completion = RunEvent("run", runtime_scope("legacy-event-session"), 2, RunEventType.TOOL_COMPLETED, "now", data={
         "call_id": "call", "status": ToolAuditStatus.COMPLETED.value,
     })
 
@@ -88,6 +94,9 @@ def test_tool_batch_failure_from_tool_stage_delegation_suspension_is_terminal() 
 class PolicyPort(RunPolicyPort):
     """返回固定冻结策略的测试 Port。"""
 
+    def __init__(self, tool_names: tuple[str, ...] = ()) -> None:
+        self.tool_names = tool_names
+
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         """构造最小策略快照。"""
         return AgentPolicySnapshot(
@@ -95,20 +104,29 @@ class PolicyPort(RunPolicyPort):
             "identity-v1",
             "model-v1",
             8,
-            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": 128,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [
+                    {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}
+                    for name in self.tool_names
+                ],
+            },
         )
 
 
 class ContextFake(ContextPort):
     """返回一条固定 system 消息的上下文替身。"""
 
-    def __init__(self) -> None:
+    def __init__(self, tool_names: tuple[str, ...] = ()) -> None:
         self.released_scopes: list[tuple[ContextOwner, str]] = []
+        self.tool_names = tool_names
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """构造完整模型请求的最小上下文。"""
         message = RunMessage("context", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "系统提示")
-        return ContextBundle((message,), (), ContextMetadata(estimated_tokens=1))
+        tools = tuple(ToolDefinition(name, name, {"type": "object"}) for name in self.tool_names)
+        return ContextBundle((message,), tools, ContextMetadata(estimated_tokens=1))
 
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """测试替身不缓存 Slot 实例。"""
@@ -156,7 +174,7 @@ class BlockedLLM(FinalLLM):
         try:
             await self.release.wait()
             if output_port is not None:
-                await output_port.emit(LLMOutputEvent(execution.session_id, execution.run_id, LLMOutputKind.RESPONSE_DELTA, "请补充信息"))
+                await output_port.emit(LLMOutputEvent(execution.scope, execution.run_id, LLMOutputKind.RESPONSE_DELTA, "请补充信息"))
             return await super().complete(context, execution, output_port)
         except asyncio.CancelledError:
             self.cancel_observed.set()
@@ -185,17 +203,17 @@ class AcceptedOutput:
 def _request(session_id: str) -> RunRequest:
     """构造一条普通用户请求。"""
     user = ConversationMessage("user-1", MessageRole.USER, "我需要帮助", "2026-07-17T00:00:00+00:00")
-    return RunRequest(session_id, f"lease-{session_id}", "agent-1", user, ConversationSnapshot(session_id, (), 0))
+    return RunRequest(runtime_scope(session_id), f"lease-{session_id}", "agent-1", user, InputSnapshot((), 0), RunProfile((), "", 8, True), session_id, None)
 
 
-def _engine(root: Path, *, run_change_notifier: RunChangeNotifier | None = None) -> RuntimeEngine:
+def _engine(root: Path, *, context_tool_names: tuple[str, ...] = (), run_change_notifier: RunChangeNotifier | None = None) -> RuntimeEngine:
     """使用真实文件仓储和 fake 外部端口构造 Engine。"""
     run_repository: RunRepositoryAdapter = RunRepositoryAdapter(root, approval_repository=ApprovalRepositoryAdapter(root))
     approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(root)
     return RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(root),
-        ContextFake(),
+        ContextFake(context_tool_names),
         FinalLLM(),
         ToolFake(),
         PolicyPort(),
@@ -242,14 +260,16 @@ async def test_legacy_unmatched_ordinary_and_delegation_outcomes_fail_uncertain_
     tmp_path: Path, tool_name: str,
 ) -> None:
     """旧批次结果证据不完整时记录 uncertain；普通工具封禁后可继续模型决策。"""
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=(tool_name,))
     run = AgentRun(
-        run_id=f"legacy-{tool_name}", session_id="legacy-session", agent_id="agent-1",
+        run_id=f"legacy-{tool_name}", scope=runtime_scope("legacy-session"), agent_id="agent-1",
         state=AgentRunState(Running(RunStage.EXECUTING_TOOLS)), started_at="2026-11-12T00:00:00+00:00",
         policy=AgentPolicySnapshot(
             "agent-1", "identity-v1", "model-v1", 8,
             policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
         ), input_message_id="input",
+        projection_session_id="legacy-session",
+        profile=RunProfile(("identity", "tools", "conversation", "run_messages"), "系统规则", 8, True),
     )
     call = ToolCall(
         "legacy-call", tool_name,
@@ -259,36 +279,38 @@ async def test_legacy_unmatched_ordinary_and_delegation_outcomes_fail_uncertain_
     source = RunMessage("assistant", 2, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(call,))
     repository = engine._run_repository
     await repository.create_run(run)
-    await repository.save_messages(run.session_id, run.run_id, (input_message, source))
-    await repository.append_context_version(run.session_id, run.run_id, ContextVersion(
+    await repository.save_messages(run.scope, run.run_id, (input_message, source))
+    await repository.append_context_version(run.scope, run.run_id, ContextVersion(
         1, "2026-11-12T00:00:00+00:00", (), "content-hash", "schema-hash",
     ))
-    await repository.set_active_context_version(run.session_id, run.run_id, 1)
-    started = RunEvent(run.run_id, 1, RunEventType.TOOL_STARTED, "2026-11-12T00:00:01+00:00", (source.message_id,), data={
+    await repository.set_active_context_version(run.scope, run.run_id, 1)
+    started = RunEvent(run.run_id, run.scope, 1, RunEventType.TOOL_STARTED, "2026-11-12T00:00:01+00:00", (source.message_id,), data={
         "call_id": call.call_id, "tool_name": call.name, "source_response_message_id": source.message_id,
     })
     if tool_name == "delegate":
-        legacy_event = RunEvent(run.run_id, 2, RunEventType.DELEGATION_REQUESTED, "2026-11-12T00:00:02+00:00", (source.message_id,), data={
+        legacy_event = RunEvent(run.run_id, run.scope, 2, RunEventType.DELEGATION_REQUESTED, "2026-11-12T00:00:02+00:00", (source.message_id,), data={
             "tool_call_id": call.call_id, "target_agent_id": "agent-child",
         })
     else:
-        legacy_event = RunEvent(run.run_id, 2, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", data={
+        legacy_event = RunEvent(run.run_id, run.scope, 2, RunEventType.TOOL_COMPLETED, "2026-11-12T00:00:02+00:00", data={
             "call_id": call.call_id, "tool_name": call.name, "status": "completed", "result_message_id": "missing-result",
         })
-    await repository.append_event(run.session_id, started)
-    await repository.append_event(run.session_id, legacy_event)
+    await repository.append_event(run.scope, started)
+    await repository.append_event(run.scope, legacy_event)
     old_checkpoint = RunCheckpoint(
-        f"checkpoint-{run.run_id}", run.run_id, run.session_id, 1, 2, 2,
+        f"checkpoint-{run.run_id}", run.run_id, run.scope, 1, 2, 2,
         {"tool_calls": [call.to_dict()]}, {}, AgentAction.EXECUTE_TOOLS,
         active_context_version=1,
+        profile=run.profile,
+        execution_binding=run.execution_binding,
     )
     await engine._checkpoint_repository.save(old_checkpoint)
 
     result = await engine.resume_run(run.run_id)
 
-    ledger = await repository.load_tool_ledger(run.session_id, run.run_id)
+    ledger = await repository.load_tool_ledger(run.scope, run.run_id)
     assert ledger is not None and ledger.calls[0].state is ToolCallState.UNCERTAIN
-    assert await engine._checkpoint_repository.load(run.session_id, run.run_id) is None
+    assert await engine._checkpoint_repository.load(run.scope, run.run_id) is None
     if tool_name == "lookup":
         assert result.state.outcome() is RunOutcome.COMPLETED
         assert result.error is None
@@ -299,7 +321,7 @@ async def test_legacy_unmatched_ordinary_and_delegation_outcomes_fail_uncertain_
         assert ledger.calls[0].result.status is ToolOutcomeStatus.UNCERTAIN
         assert ledger.calls[0].result.message_kind is RunMessageKind.DELEGATION_RESULT
         assert ledger.calls[0].result.child_outcome is None
-        events = await repository.load_events(run.session_id, run.run_id)
+        events = await repository.load_events(run.scope, run.run_id)
         assert any(event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED for event in events)
         assert any(event.event_type is RunEventType.RUN_FAILED for event in events)
         assert not any(event.event_type is RunEventType.DELEGATION_COMPLETED for event in events)
@@ -315,7 +337,7 @@ async def test_acceptance_is_persisted_before_blocked_model_output(tmp_path: Pat
         await asyncio.wait_for(model.started.wait(), 2)
         assert not task.done() and not model.release.is_set() and output.deltas == []
         accepted = output.accepted[0]
-        run = await RunRepositoryAdapter(tmp_path, approval_repository=ApprovalRepositoryAdapter(tmp_path)).load_run(accepted.session_id, accepted.run_id)
+        run = await RunRepositoryAdapter(tmp_path, approval_repository=ApprovalRepositoryAdapter(tmp_path)).load_run(accepted.scope, accepted.run_id)
         assert run is not None and run.run_id == accepted.run_id
         model.release.set()
         result = await asyncio.wait_for(task, 2)
@@ -347,13 +369,13 @@ async def test_acceptance_callback_cancellation_propagates_and_unregisters_token
     request = _request("notify-cancel")
     with pytest.raises(asyncio.CancelledError):
         await engine.execute(request, output)
-    run = (await engine._run_repository.list_active_runs("notify-cancel"))[0]
+    run = (await engine._run_repository.list_active_runs(runtime_scope('notify-cancel')))[0]
     assert run.run_id not in engine._cancellation_service._drivers
     assert run.run_id not in engine._cancellation_service._tokens
 
 
 async def test_approval_resume_keeps_id_without_second_acceptance(tmp_path: Path) -> None:
-    engine, output = _engine(tmp_path), AcceptedOutput()
+    engine, output = _engine(tmp_path, context_tool_names=("dangerous",)), AcceptedOutput()
     engine._llm_port, engine._tool_port = ApprovalLLM(), ApprovalTool()
     waiting = await engine.execute(_request("approval-confirm"), output)
     resumed = await engine.resolve_approval("approval-1", True, output)
@@ -362,7 +384,7 @@ async def test_approval_resume_keeps_id_without_second_acceptance(tmp_path: Path
 
 
 async def test_approval_same_decision_reentry_returns_terminal_and_opposite_conflicts(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port, engine._tool_port = ApprovalLLM(), ApprovalTool()
     waiting = await engine.execute(_request("approval-repeat"))
     completed = await engine.resolve_approval("approval-1", True)
@@ -371,22 +393,23 @@ async def test_approval_same_decision_reentry_returns_terminal_and_opposite_conf
 
     assert repeated.run_id == waiting.run_id
     assert repeated.state == completed.state
-    assert await engine.get_approval_session_id("approval-1") == "approval-repeat"
+    assert await engine.get_approval_scope("approval-1") == runtime_scope("approval-repeat")
     with pytest.raises(ValueError, match="相反|不可翻转"):
         await engine.resolve_approval("approval-1", False)
 
 
 async def test_pending_success_result_still_checks_opposite_approval_decision(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port, engine._tool_port = ApprovalLLM(), ApprovalTool()
     waiting = await engine.execute(_request("approval-pending-success-conflict"))
-    run = await engine._run_repository.load_run("approval-pending-success-conflict", waiting.run_id)
-    checkpoint = await engine._checkpoint_repository.load("approval-pending-success-conflict", waiting.run_id)
+    run = await engine._run_repository.load_run(runtime_scope("approval-pending-success-conflict"), waiting.run_id)
+    checkpoint = await engine._checkpoint_repository.load(runtime_scope("approval-pending-success-conflict"), waiting.run_id)
     assert run is not None and checkpoint is not None
     async with engine._cancellation_service.gate(run.run_id):
         await engine._tool_recovery.decide_approval(run, "approval-1", True, checkpoint)
     engine._pending_success_result_locked = AsyncMock(return_value=RunResult(
         waiting.run_id,
+        waiting.scope,
         AgentRunState(mode=Ended(RunOutcome.FAILED)),
         error=RunError(RunErrorCode.PERSISTENCE_FAILURE, "结果仍待提交"),
     ))
@@ -396,27 +419,27 @@ async def test_pending_success_result_still_checks_opposite_approval_decision(tm
 
 
 async def test_resume_completes_refusal_decision_left_before_cancel_request(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port, tool = ApprovalLLM(), ApprovalTool()
     engine._tool_port = tool
     waiting = await engine.execute(_request("approval-reject-recover"))
-    run = await engine._run_repository.load_run("approval-reject-recover", waiting.run_id)
-    checkpoint = await engine._checkpoint_repository.load("approval-reject-recover", waiting.run_id)
+    run = await engine._run_repository.load_run(runtime_scope("approval-reject-recover"), waiting.run_id)
+    checkpoint = await engine._checkpoint_repository.load(runtime_scope("approval-reject-recover"), waiting.run_id)
     assert run is not None and checkpoint is not None
     async with engine._cancellation_service.gate(run.run_id):
         await engine._tool_recovery.decide_approval(run, "approval-1", False, checkpoint)
 
-    assert await engine._run_repository.load_cancellation(run.session_id, run.run_id) is None
+    assert await engine._run_repository.load_cancellation(run.scope, run.run_id) is None
     result = await engine.resume_run(run.run_id)
 
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert result.error is None
     assert tool._call_count == 0
-    assert await engine._run_repository.load_cancellation(run.session_id, run.run_id) is None
+    assert await engine._run_repository.load_cancellation(run.scope, run.run_id) is None
 
 
 async def test_accepted_cancellation_prevents_approved_tool_start(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port, tool = ApprovalLLM(), ApprovalTool()
     engine._tool_port = tool
     waiting = await engine.execute(_request("approval-cancel-priority"))
@@ -459,8 +482,8 @@ async def test_engine_runs_different_sessions_concurrently(tmp_path: Path) -> No
     )
 
     assert first.run_id != second.run_id
-    assert (tmp_path / "session-a" / "agent_runs" / first.run_id / "messages.json").is_file()
-    assert (tmp_path / "session-b" / "agent_runs" / second.run_id / "events.jsonl").is_file()
+    assert (tmp_path / "runs" / first.run_id / "messages.json").is_file()
+    assert (tmp_path / "runs" / second.run_id / "events.jsonl").is_file()
 
 
 class ApprovalLLM(LLMPort):
@@ -538,11 +561,20 @@ def _changing_context_port(slot: ChangingSystemSlot) -> ContextProvider:
     )
     registry.register(descriptor, lambda: slot)
     registry.register(ContextSlotDescriptor(
+        "tools",
+        ContextOwner.AGENT,
+        ContextContributionKind.TOOL_DEFINITIONS,
+        ContextPersistenceMode.SNAPSHOT,
+        ContextCacheScope.AGENT,
+        ContextRefreshPolicy.SIGNAL,
+        15,
+    ), ToolsSlot)
+    registry.register(ContextSlotDescriptor(
         "history_compressions",
-        ContextOwner.SESSION,
+        ContextOwner.SCOPE,
         ContextContributionKind.HISTORY_COMPRESSIONS,
         ContextPersistenceMode.SNAPSHOT,
-        ContextCacheScope.SESSION,
+        ContextCacheScope.SCOPE,
         ContextRefreshPolicy.SIGNAL,
         20,
     ), HistoryCompressionsSlot)
@@ -556,8 +588,8 @@ def _changing_context_port(slot: ChangingSystemSlot) -> ContextProvider:
         30,
     ), RunMessagesSlot)
     configuration: InMemoryContextPlanConfiguration = InMemoryContextPlanConfiguration((
-        ContextOwnerPlanConfiguration(ContextOwner.AGENT, ("changing",)),
-        ContextOwnerPlanConfiguration(ContextOwner.SESSION, ("history_compressions",)),
+        ContextOwnerPlanConfiguration(ContextOwner.AGENT, ("changing", "tools")),
+        ContextOwnerPlanConfiguration(ContextOwner.SCOPE, ("history_compressions",)),
         ContextOwnerPlanConfiguration(ContextOwner.RUN, ("run_messages",)),
     ))
     return ContextProvider(
@@ -573,7 +605,7 @@ async def test_approval_resume_reuses_run_id_and_keeps_event_sequence(tmp_path: 
     engine = RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(tmp_path),
-        ContextFake(),
+        ContextFake(("dangerous",)),
         ApprovalLLM(),
         ApprovalTool(),
         PolicyPort(),
@@ -589,7 +621,7 @@ async def test_approval_resume_reuses_run_id_and_keeps_event_sequence(tmp_path: 
     assert waiting.state.is_waiting_approval()
     assert completed.state.outcome().value == "completed"
     assert completed.run_id == waiting.run_id
-    events_path: Path = tmp_path / "session-approval" / "agent_runs" / waiting.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / waiting.run_id / "events.jsonl"
     event_types: list[str] = [
         json.loads(line)["event_type"]
         for line in events_path.read_text(encoding="utf-8").splitlines()
@@ -604,7 +636,7 @@ async def test_approval_events_carry_structured_fields(tmp_path: Path) -> None:
     engine = RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(tmp_path),
-        ContextFake(),
+        ContextFake(("dangerous",)),
         ApprovalLLM(),
         ApprovalTool(),
         PolicyPort(),
@@ -619,7 +651,7 @@ async def test_approval_events_carry_structured_fields(tmp_path: Path) -> None:
 
     assert waiting.state.is_waiting_approval()
     assert completed.state.outcome().value == "completed"
-    events = await run_repository.load_events("session-fields", waiting.run_id)
+    events = await run_repository.load_events(runtime_scope("session-fields"), waiting.run_id)
     waiting_event = next(event for event in events if event.event_type is RunEventType.WAITING_APPROVAL)
     resolved_event = next(event for event in events if event.event_type is RunEventType.APPROVAL_RESOLVED)
     assert waiting_event.data.get("approval_id") == "approval-1"
@@ -627,7 +659,7 @@ async def test_approval_events_carry_structured_fields(tmp_path: Path) -> None:
     assert waiting_event.data.get("tool_event_semantics") == 2
     source_message_id = waiting_event.data["source_response_message_id"]
     assert waiting_event.message_ids == (source_message_id,)
-    messages = await run_repository.load_messages("session-fields", waiting.run_id)
+    messages = await run_repository.load_messages(runtime_scope("session-fields"), waiting.run_id)
     assert any(message.message_id == source_message_id for message in messages)
     assert [message.content for message in messages if message.kind is RunMessageKind.TOOL_RESULT] == ["已执行"]
     assert resolved_event.data.get("approval_id") == "approval-1"
@@ -641,7 +673,7 @@ async def test_rejected_approval_event_marks_approved_false(tmp_path: Path) -> N
     engine = RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(tmp_path),
-        ContextFake(),
+        ContextFake(("dangerous",)),
         ApprovalLLM(),
         ApprovalTool(),
         PolicyPort(),
@@ -655,7 +687,7 @@ async def test_rejected_approval_event_marks_approved_false(tmp_path: Path) -> N
     result = await engine.resolve_approval("approval-1", approved=False)
 
     assert result.state.outcome() is RunOutcome.COMPLETED
-    events = await run_repository.load_events("session-reject", result.run_id)
+    events = await run_repository.load_events(runtime_scope("session-reject"), result.run_id)
     resolved_event = next(event for event in events if event.event_type is RunEventType.APPROVAL_RESOLVED)
     assert resolved_event.data.get("approval_id") == "approval-1"
     assert resolved_event.data.get("approved") is False
@@ -733,7 +765,7 @@ class NotStartedExecutionFailureTool(ToolPortTestBase):
 
 @pytest.mark.parametrize("error_code", ["INVALID_ARGUMENTS", "POLICY_DENIED"])
 async def test_preflight_not_started_failure_is_committed_without_handler(error_code: str, tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port = ApprovalLLM()
     tool = PreflightFailedTool(error_code)
     engine._tool_port = tool
@@ -743,7 +775,7 @@ async def test_preflight_not_started_failure_is_committed_without_handler(error_
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert result.error is None
     run = await engine._run_repository.find_run(result.run_id)
-    ledger = await engine._run_repository.load_tool_ledger("preflight-" + error_code, result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("preflight-" + error_code), result.run_id)
     assert run is not None and run.error is None
     assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
     assert ledger.calls[0].result is not None and ledger.calls[0].result.tool_error_code == error_code
@@ -751,7 +783,7 @@ async def test_preflight_not_started_failure_is_committed_without_handler(error_
 
 
 async def test_execute_failed_not_started_is_committed_as_reliable_failure(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port = ApprovalLLM()
     engine._tool_port = NotStartedExecutionFailureTool()
 
@@ -759,7 +791,7 @@ async def test_execute_failed_not_started_is_committed_as_reliable_failure(tmp_p
 
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert result.error is None
-    ledger = await engine._run_repository.load_tool_ledger("execute-not-started-failure", result.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope("execute-not-started-failure"), result.run_id)
     assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
     assert ledger.calls[0].result is not None
     assert ledger.calls[0].result.effect_certainty.value == "known"
@@ -781,11 +813,14 @@ def _request_with_history(session_id: str) -> RunRequest:
         "2026-07-17T00:00:00+00:00",
     )
     return RunRequest(
-        session_id,
+        runtime_scope(session_id),
         f"lease-{session_id}",
         "agent-1",
         user,
-        ConversationSnapshot(session_id, (history,), 1),
+        InputSnapshot((history,), 1),
+        RunProfile(("identity", "tools", "conversation", "run_messages"), "系统提示", 8, True),
+        session_id,
+        None,
     )
 
 
@@ -799,7 +834,7 @@ async def test_react_context_contains_all_tool_calls_and_results_in_next_llm_rou
         build_context_provider(ContextDependencies()),
         llm,
         tool_port,
-        PolicyPort(),
+        PolicyPort(("lookup",)),
         ApprovalService(ApprovalRepositoryAdapter(tmp_path)),
         CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(),
@@ -835,7 +870,7 @@ async def test_engine_appends_context_versions_and_audits_llm_calls_without_requ
         build_context_provider(ContextDependencies()),
         llm,
         CompletedTool(),
-        PolicyPort(),
+        PolicyPort(("lookup",)),
         ApprovalService(ApprovalRepositoryAdapter(tmp_path)),
         CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(),
@@ -845,8 +880,8 @@ async def test_engine_appends_context_versions_and_audits_llm_calls_without_requ
 
     result: RunResult = await engine.execute(_request_with_history("session-context-version"))
 
-    messages_path: Path = tmp_path / "session-context-version" / "agent_runs" / result.run_id / "messages.json"
-    events_path: Path = tmp_path / "session-context-version" / "agent_runs" / result.run_id / "events.jsonl"
+    messages_path: Path = tmp_path / "runs" / result.run_id / "messages.json"
+    events_path: Path = tmp_path / "runs" / result.run_id / "events.jsonl"
     payload: JSONMap = require_json_map(json.loads(messages_path.read_text(encoding="utf-8")))
     raw_versions: JSONValue | None = payload.get("context_versions")
     assert isinstance(raw_versions, list)
@@ -912,7 +947,7 @@ async def test_approval_resume_rebuilds_conversation_and_react_context(tmp_path:
         build_context_provider(ContextDependencies()),
         llm,
         approval_tool,
-        PolicyPort(),
+        PolicyPort(("lookup",)),
         ApprovalService(ApprovalRepositoryAdapter(tmp_path)),
         CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(),
@@ -948,7 +983,7 @@ async def test_approval_resume_replays_frozen_system_slots(tmp_path: Path) -> No
         _changing_context_port(changing_slot),
         llm,
         ApprovalTool(),
-        PolicyPort(),
+        PolicyPort(("lookup",)),
         ApprovalService(ApprovalRepositoryAdapter(tmp_path)),
         CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(),
@@ -956,7 +991,9 @@ async def test_approval_resume_replays_frozen_system_slots(tmp_path: Path) -> No
         history_compactor=UnexpectedHistoryCompactor(),
     )
 
-    waiting: RunResult = await engine.execute(_request_with_history("session-frozen-slots"))
+    request = _request_with_history("session-frozen-slots")
+    request = replace(request, profile=RunProfile(("changing", "tools", "conversation", "run_messages"), "系统提示", 8, True))
+    waiting: RunResult = await engine.execute(request)
     completed: RunResult = await engine.resolve_approval(waiting.approval_id or "", approved=True)
 
     assert completed.state.outcome() is RunOutcome.COMPLETED
@@ -971,7 +1008,7 @@ async def test_rejected_approval_records_decision_and_returns_to_model(tmp_path:
     engine = RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(tmp_path),
-        ContextFake(),
+        ContextFake(("dangerous",)),
         ApprovalLLM(),
         ApprovalTool(),
         PolicyPort(),
@@ -984,7 +1021,7 @@ async def test_rejected_approval_records_decision_and_returns_to_model(tmp_path:
 
     waiting: RunResult = await engine.execute(_request("session-rejected"))
     rejected: RunResult = await engine.resolve_approval("approval-1", approved=False)
-    events_path: Path = tmp_path / "session-rejected" / "agent_runs" / waiting.run_id / "events.jsonl"
+    events_path: Path = tmp_path / "runs" / waiting.run_id / "events.jsonl"
     event_types: list[str] = [
         json.loads(line)["event_type"]
         for line in events_path.read_text(encoding="utf-8").splitlines()
@@ -995,7 +1032,7 @@ async def test_rejected_approval_records_decision_and_returns_to_model(tmp_path:
     assert "approval_resolved" in event_types
     assert "run_cancelled" not in event_types
     assert any(message.content == "审批后完成" for message in await run_repository.load_conversation("session-rejected"))
-    ledger = await run_repository.load_tool_ledger("session-rejected", waiting.run_id)
+    ledger = await run_repository.load_tool_ledger(runtime_scope("session-rejected"), waiting.run_id)
     assert ledger is not None and ledger.calls[0].state is ToolCallState.FAILED
     assert ledger.calls[0].result is not None and ledger.calls[0].result.tool_error_code == "APPROVAL_DENIED"
 
@@ -1006,7 +1043,7 @@ async def test_cancel_waiting_run_does_not_write_conversation(tmp_path: Path) ->
     engine = RuntimeEngine(
         run_repository,
         CheckpointRepositoryAdapter(tmp_path),
-        ContextFake(),
+        ContextFake(("dangerous",)),
         ApprovalLLM(),
         ApprovalTool(),
         PolicyPort(),
@@ -1020,34 +1057,34 @@ async def test_cancel_waiting_run_does_not_write_conversation(tmp_path: Path) ->
     await engine.request_cancel(waiting.run_id, "用户取消")
     await engine.complete_cancellation(waiting.run_id)
 
-    cancelled = await run_repository.load_run("session-cancel", waiting.run_id)
+    cancelled = await run_repository.load_run(runtime_scope("session-cancel"), waiting.run_id)
     assert cancelled is not None
     assert cancelled.state.outcome().value == "cancelled"
-    ledger = await run_repository.load_tool_ledger("session-cancel", waiting.run_id)
+    ledger = await run_repository.load_tool_ledger(runtime_scope("session-cancel"), waiting.run_id)
     assert ledger is not None
     call = next(item for item in ledger.calls if item.call.call_id == "call-1")
     assert call.state is ToolCallState.CANCELLED
     assert call.result is not None and call.result.effect_certainty is ToolEffectCertainty.KNOWN
     assert await run_repository.load_conversation("session-cancel") == ()
-    assert await CheckpointRepositoryAdapter(tmp_path).load("session-cancel", waiting.run_id) is None
+    assert await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-cancel"), waiting.run_id) is None
 
 
 async def test_cancel_started_ledger_call_keeps_unknown_effect_evidence(tmp_path: Path) -> None:
     run_repository = RunRepositoryAdapter(tmp_path, approval_repository=ApprovalRepositoryAdapter(tmp_path))
     engine = RuntimeEngine(
-        run_repository, CheckpointRepositoryAdapter(tmp_path), ContextFake(), ApprovalLLM(), ApprovalTool(),
+        run_repository, CheckpointRepositoryAdapter(tmp_path), ContextFake(("dangerous",)), ApprovalLLM(), ApprovalTool(),
         PolicyPort(), ApprovalService(ApprovalRepositoryAdapter(tmp_path)), CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(), tool_recovery=file_tool_recovery(tmp_path),
         history_compactor=UnexpectedHistoryCompactor(),
     )
     waiting = await engine.execute(_request("session-cancel-started"))
-    run = await run_repository.load_run("session-cancel-started", waiting.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-cancel-started", waiting.run_id)
+    run = await run_repository.load_run(runtime_scope("session-cancel-started"), waiting.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-cancel-started"), waiting.run_id)
     assert run is not None and checkpoint is not None
     async with engine._cancellation_service.gate(run.run_id):
         await engine._tool_recovery.decide_approval(run, "approval-1", True, checkpoint)
-    run = await run_repository.load_run("session-cancel-started", waiting.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-cancel-started", waiting.run_id)
+    run = await run_repository.load_run(runtime_scope("session-cancel-started"), waiting.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-cancel-started"), waiting.run_id)
     assert run is not None and checkpoint is not None
     async with engine._cancellation_service.gate(run.run_id):
         await engine._tool_recovery.begin_attempt(run, "call-1", checkpoint)
@@ -1055,7 +1092,7 @@ async def test_cancel_started_ledger_call_keeps_unknown_effect_evidence(tmp_path
     await engine.request_cancel(waiting.run_id, "开始后取消")
     result = await engine.complete_cancellation(waiting.run_id)
 
-    ledger = await run_repository.load_tool_ledger("session-cancel-started", waiting.run_id)
+    ledger = await run_repository.load_tool_ledger(runtime_scope("session-cancel-started"), waiting.run_id)
     assert ledger is not None
     call = next(item for item in ledger.calls if item.call.call_id == "call-1")
     assert result.state.outcome() is RunOutcome.CANCELLED
@@ -1064,7 +1101,7 @@ async def test_cancel_started_ledger_call_keeps_unknown_effect_evidence(tmp_path
 
 
 async def test_cancel_waits_for_observed_tool_result_projection(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("lookup",))
     engine._llm_port = ReActLLM()
     engine._tool_port = CompletedTool()
     projection_started, allow_projection = asyncio.Event(), asyncio.Event()
@@ -1079,7 +1116,7 @@ async def test_cancel_waits_for_observed_tool_result_projection(tmp_path: Path) 
     task = asyncio.create_task(engine.execute(_request("session-observed-result-cancel")))
     try:
         await asyncio.wait_for(projection_started.wait(), 2)
-        active = await engine.active_run("session-observed-result-cancel")
+        active = await engine.active_run(runtime_scope("session-observed-result-cancel"))
         assert active is not None
         cancel_task = asyncio.create_task(engine.request_cancel(active.run_id, "结果返回后取消"))
         await asyncio.sleep(0)
@@ -1094,7 +1131,7 @@ async def test_cancel_waits_for_observed_tool_result_projection(tmp_path: Path) 
         if not task.done():
             await task
 
-    ledger = await engine._run_repository.load_tool_ledger(active.session_id, active.run_id)
+    ledger = await engine._run_repository.load_tool_ledger(active.scope, active.run_id)
     assert cancelled.state.outcome() is RunOutcome.CANCELLED
     assert ledger is not None
     calls = {item.call.call_id: item for item in ledger.calls}
@@ -1105,7 +1142,7 @@ async def test_cancel_waits_for_observed_tool_result_projection(tmp_path: Path) 
 
 async def test_driver_cancellation_while_waiting_for_result_gate_keeps_observed_result(tmp_path: Path) -> None:
     """驱动在等待结果提交短锁时取消，也必须等账本投影完整提交。"""
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("lookup",))
     engine._llm_port = ReActLLM()
     tool = CompletedTool()
     engine._tool_port = tool
@@ -1131,7 +1168,7 @@ async def test_driver_cancellation_while_waiting_for_result_gate_keeps_observed_
     run_id = None
     try:
         await tool_started.wait()
-        active = await engine.active_run("session-result-gate-driver-cancel")
+        active = await engine.active_run(runtime_scope("session-result-gate-driver-cancel"))
         assert active is not None
         run_id = active.run_id
         allow_tool_return.set()
@@ -1148,7 +1185,7 @@ async def test_driver_cancellation_while_waiting_for_result_gate_keeps_observed_
         if not task.done():
             await task
 
-    ledger = await engine._run_repository.load_tool_ledger(active.session_id, run_id)
+    ledger = await engine._run_repository.load_tool_ledger(active.scope, run_id)
     assert ledger is not None
     assert next(item for item in ledger.calls if item.call.call_id == "call-1").state is ToolCallState.SUCCEEDED
 
@@ -1159,35 +1196,43 @@ class OrderedEngine:
     def __init__(self) -> None:
         self.started: list[str] = []
         self.release: asyncio.Event = asyncio.Event()
+        self.requests: dict[str, RunRequest] = {}
+
+    async def prepare_run(self, request: RunRequest) -> str:
+        self.requests[request.run_id] = request
+        return request.run_id
+
+    async def start_prepared(self, run_id: str, output_port=None) -> RunResult:
+        return await self.execute(self.requests[run_id], output_port)
 
     async def execute(self, request: RunRequest, output_port=None) -> RunResult:
         """记录请求顺序；首条请求等待以制造竞争窗口。"""
         self.started.append(request.lease_id)
         if request.lease_id == "lease-fifo-1":
             await self.release.wait()
-        return RunResult(request.lease_id, AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
+        return RunResult(request.lease_id, request.scope, AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
 
-    async def active_run(self, session_id: str) -> AgentRun | None:
+    async def active_run(self, scope) -> AgentRun | None:
         """测试替身不占用 Session。"""
         return None
 
     async def resume_run(self, run_id: str, output_port=None) -> RunResult:
         """测试替身不支持运行恢复。"""
-        return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)))
+        return RunResult(run_id, runtime_scope("session-fifo"), AgentRunState(mode=Ended(RunOutcome.FAILED)))
 
     async def abandon_run(self, run_id: str) -> RunResult:
         """测试替身不支持运行放弃。"""
-        return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)))
+        return RunResult(run_id, runtime_scope("session-fifo"), AgentRunState(mode=Ended(RunOutcome.FAILED)))
 
 
 async def test_session_coordinator_serializes_same_session_fifo() -> None:
     """同 Session 请求严格串行，后请求不得在前请求完成前启动。"""
     notifier = RunChangeNotifier()
     engine = OrderedEngine()
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     first_request = _request("session-fifo")
-    second_request = RunRequest("session-fifo", "lease-fifo-2", first_request.agent_id, first_request.user_message, first_request.conversation)
-    first_request = RunRequest("session-fifo", "lease-fifo-1", first_request.agent_id, first_request.user_message, first_request.conversation)
+    second_request = replace(first_request, lease_id="lease-fifo-2")
+    first_request = replace(first_request, lease_id="lease-fifo-1")
     first_task = asyncio.create_task(coordinator.submit(first_request))
     await asyncio.sleep(0)
     second_task = asyncio.create_task(coordinator.submit(second_request))
@@ -1205,48 +1250,56 @@ class ControlOrderedEngine:
         self.started: list[str] = []
         self.approval_entered: asyncio.Event = asyncio.Event()
         self.release_approval: asyncio.Event = asyncio.Event()
+        self.requests: dict[str, RunRequest] = {}
+
+    async def prepare_run(self, request: RunRequest) -> str:
+        self.requests[request.run_id] = request
+        return request.run_id
+
+    async def start_prepared(self, run_id: str, output_port=None) -> RunResult:
+        return await self.execute(self.requests[run_id], output_port)
 
     async def execute(self, request: RunRequest, output_port=None) -> RunResult:
         """记录普通请求何时真正获得执行机会。"""
         self.started.append(f"submit:{request.lease_id}")
-        return RunResult(request.lease_id, AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
+        return RunResult(request.lease_id, request.scope, AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
 
-    async def get_approval_session_id(self, approval_id: str) -> str | None:
-        """将测试审批固定映射到同一 Session。"""
-        return "session-control" if approval_id == "approval-control" else None
+    async def get_approval_scope(self, approval_id: str):
+        """将测试审批固定映射到同一归属。"""
+        return runtime_scope("session-control") if approval_id == "approval-control" else None
 
     async def resolve_approval(self, approval_id: str, approved: bool, output_port=None) -> RunResult:
         """阻塞审批恢复，制造与普通消息竞争同一租约的窗口。"""
         self.started.append(f"approval:{approval_id}")
         self.approval_entered.set()
         await self.release_approval.wait()
-        return RunResult("run-control", AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
+        return RunResult("run-control", runtime_scope("session-control"), AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
 
-    async def get_run_session_id(self, run_id: str) -> str | None:
+    async def get_run_scope(self, run_id: str):
         """测试不触发取消路径。"""
         return None
 
     async def cancel(self, run_id: str, reason: str) -> None:
         """测试替身不需要取消行为。"""
 
-    async def active_run(self, session_id: str) -> AgentRun | None:
+    async def active_run(self, scope) -> AgentRun | None:
         """测试替身不占用 Session。"""
         return None
 
     async def resume_run(self, run_id: str, output_port=None) -> RunResult:
         """测试替身不支持运行恢复。"""
-        return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)))
+        return RunResult(run_id, runtime_scope("session-control"), AgentRunState(mode=Ended(RunOutcome.FAILED)))
 
     async def abandon_run(self, run_id: str) -> RunResult:
         """测试替身不支持运行放弃。"""
-        return RunResult(run_id, AgentRunState(mode=Ended(RunOutcome.FAILED)))
+        return RunResult(run_id, runtime_scope("session-control"), AgentRunState(mode=Ended(RunOutcome.FAILED)))
 
 
 async def test_session_coordinator_serializes_approval_resume_with_new_message() -> None:
     """审批恢复与新消息必须竞争同一 Session 租约，避免并发执行。"""
     notifier = RunChangeNotifier()
     engine = ControlOrderedEngine()
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     approval_task: asyncio.Task[RunResult] = asyncio.create_task(
         coordinator.resolve_approval("approval-control", True),
     )

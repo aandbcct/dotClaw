@@ -34,7 +34,7 @@ from ..runtime.application.tool_recovery import ToolRecoveryService
 from ..runtime.application.tool_correction import ConsecutiveFailurePolicy
 from ..runtime.application.run_change_notifier import RunChangeNotifier
 from ..runtime.application.run_watch_service import RunWatchService
-from ..runtime.application.session_run_coordinator import SessionRunCoordinator
+from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.ports import ContextPort
 from ..session.session import SessionManager
 from ..llm.proxy import LLMProxy
@@ -56,7 +56,7 @@ class RuntimeServices:
 
     engine: RuntimeEngine
     context_port: ContextPort
-    coordinator: SessionRunCoordinator
+    coordinator: RunCoordinator
     run_repository: RunRepositoryAdapter
     """启动阶段用于补偿未决成功提交的本地运行仓储。"""
     approval_repository: ApprovalRepositoryAdapter
@@ -64,6 +64,8 @@ class RuntimeServices:
     agent_registry: AgentRegistry
     """所有可用 Identity 的目录，供 SessionInteractionService 路由与校验。"""
     run_watch_service: RunWatchService | None = None
+    cancellation_service: CancellationService | None = None
+    tool_recovery: ToolRecoveryService | None = None
 
 
 def build_runtime_services(
@@ -80,10 +82,10 @@ def build_runtime_services(
     preferred_model: str,
     assistant_context_reader: AssistantContextReaderPort | None = None,
 ) -> RuntimeServices:
-    """按 Port 边界装配 RuntimeEngine 与 SessionRunCoordinator。"""
+    """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
         raise RuntimeError("Runtime v2 普通入口需要 ToolExecutor")
-    storage_root: Path = _storage_root(project_root, config.session.directory)
+    storage_root: Path = _storage_root(project_root, config.runtime.directory)
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
         memory_manager=memory_manager,
@@ -99,7 +101,6 @@ def build_runtime_services(
     )
     dispatcher: AgentDispatcher = AgentDispatcher(TaskMessageBroker())
     delegation_port: RuntimeDelegationAdapter = RuntimeDelegationAdapter(
-        session_manager,
         agent_registry,
         dispatcher,
         preferred_model,
@@ -134,7 +135,7 @@ def build_runtime_services(
         tool_recovery=tool_recovery,
         repeat_policy=ConsecutiveFailurePolicy(),
     )
-    coordinator: SessionRunCoordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)
     delegation_port.bind_coordinator(coordinator)
     return RuntimeServices(
         engine=engine,
@@ -144,6 +145,8 @@ def build_runtime_services(
         approval_repository=approval_repository,
         agent_registry=agent_registry,
         run_watch_service=watch_service,
+        cancellation_service=cancellation_service,
+        tool_recovery=tool_recovery,
     )
 
 

@@ -19,6 +19,27 @@ function argument(tool: ToolExecution, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function backgroundReceiptLinks(text: string): string[] {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (!value || typeof value !== "object") return [];
+    const record = value as Record<string, unknown>;
+    const refs = Array.isArray(record.background_job_refs) ? record.background_job_refs : [];
+    const candidates = [record, ...(record.data && typeof record.data === "object" ? [record.data as Record<string, unknown>] : []), ...refs];
+    return [...new Set(candidates.flatMap((candidate) => {
+      if (!candidate || typeof candidate !== "object" || typeof (candidate as Record<string, unknown>).href !== "string") return [];
+      const href = (candidate as Record<string, string>).href;
+      const url = new URL(href, window.location.origin);
+      if (url.origin !== window.location.origin) return [];
+      if (url.searchParams.get("workspace") === "background" && url.searchParams.has("job")) return [`${url.pathname}${url.search}`];
+      const match = /^\/background\/jobs\/([^/]+)$/.exec(url.pathname);
+      if (!match) return [];
+      const jobId = decodeURIComponent(match[1]);
+      return [`/?${new URLSearchParams({ workspace: "background", job: jobId })}`];
+    }))];
+  } catch { return []; }
+}
+
 /** 只展示当前审批精确关联的参数，不猜测其他工具的操作。 */
 export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
   if (!tool) return <p>审批操作详情暂不可用，请刷新</p>;
@@ -40,5 +61,6 @@ export function ToolResultView({ tool }: { tool: ToolExecution }) {
     if (sources.length) return <div className="tool-output search-sources"><SearchSourceList sources={sources} /><details><summary>原始结果</summary><TextPreview text={tool.result} label="原始结果" /></details></div>;
   }
   const label = tool.name === "builtin.process.execute" ? "命令输出" : tool.name === "builtin.files.read_text" ? `文件内容${path !== null ? ` · ${path}` : ""}` : tool.name === "builtin.files.list_directory" ? `目录内容${path !== null ? ` · ${path}` : ""}` : tool.name === "builtin.files.write_text" ? "写入调用结果" : "工具结果";
-  return <TextPreview text={tool.result} label={label} />;
+  const backgroundLinks = backgroundReceiptLinks(tool.result);
+  return <>{backgroundLinks.map((href) => <p key={href}><a className="background-receipt-link" href={href}>打开后台任务</a></p>)}<TextPreview text={tool.result} label={label} /></>;
 }

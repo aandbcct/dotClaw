@@ -32,7 +32,7 @@ def encode_sse_event(event: SSEEvent) -> str:
 class SSEOutputAdapter(LLMOutputPort):
     """将单次 Run 的模型增量交给一个 SSE 订阅者。"""
 
-    def __init__(self, queue_capacity: int = 64) -> None:
+    def __init__(self, queue_capacity: int = 64, *, projection_session_id: str | None = None) -> None:
         """创建有界队列，避免慢订阅者导致无界内存增长。"""
         if queue_capacity <= 0:
             raise ValueError("SSE 队列容量必须大于 0")
@@ -42,20 +42,24 @@ class SSEOutputAdapter(LLMOutputPort):
         self._disconnected: bool = False
         self._finished: bool = False
         self._accepted_run_id: str | None = None
+        self._projection_session_id = projection_session_id
 
     async def on_run_accepted(self, event: RunAcceptedEvent) -> None:
         """在原有有界队列内发送一次接收确认，断连只丢弃通知。"""
-        if not event.session_id.strip() or not event.run_id.strip():
-            raise ValueError("运行接收确认的会话 ID 和运行 ID 不能为空")
+        if not event.run_id.strip():
+            raise ValueError("运行接收确认的运行 ID 不能为空")
         if self._disconnected or self._finished:
             return
         if self._accepted_run_id is not None:
             if self._accepted_run_id != event.run_id:
                 raise RuntimeError("同一 SSE 订阅不能确认不同运行")
             return
+        data = {"run_id": event.run_id}
+        if self._projection_session_id is not None:
+            data["session_id"] = self._projection_session_id
         await self._queue.put(SSEEvent(
             event=SSEEventType.RUN_ACCEPTED,
-            data={"session_id": event.session_id, "run_id": event.run_id},
+            data=data,
         ))
         self._accepted_run_id = event.run_id
 
@@ -63,17 +67,10 @@ class SSEOutputAdapter(LLMOutputPort):
         """按 Runtime 交付顺序发送非空模型增量。"""
         if not event.content or self._disconnected or self._finished:
             return
-        await self._queue.put(
-            SSEEvent(
-                event=SSEEventType.MESSAGE_DELTA,
-                data={
-                    "session_id": event.session_id,
-                    "run_id": event.run_id,
-                    "kind": event.kind.value,
-                    "content": event.content,
-                },
-            )
-        )
+        data = {"run_id": event.run_id, "kind": event.kind.value, "content": event.content}
+        if self._projection_session_id is not None:
+            data["session_id"] = self._projection_session_id
+        await self._queue.put(SSEEvent(event=SSEEventType.MESSAGE_DELTA, data=data))
 
     async def finish(self, event: SSEEvent) -> None:
         """发送唯一终态事件并关闭当前流。"""

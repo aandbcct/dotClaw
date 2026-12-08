@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 
 if TYPE_CHECKING:
+    from ..runtime.domain.scope import ExecutionBinding, RunScope
+    from .file_access_guard import FileAccessGuard
     # HttpClient 协议由阶段二新增的 http_client.py 定义；此处仅用于类型标注，
     # 不在运行时导入，避免 base 模块过早依赖 httpx。
     from .http_client import HttpClient
@@ -183,8 +185,17 @@ class ToolExecutionContext:
     agentrun_id: str = ""
     """当前 Run 标识，用于工具审计与审批关联。"""
 
-    session_id: str = ""
-    """会话标识，用于审计归类。"""
+    scope: RunScope | None = None
+    """当前运行的完整归属。"""
+
+    session_id: str | None = None
+    """真实聊天投影标识；后台与委派运行保持为空。"""
+
+    execution_binding: ExecutionBinding | None = None
+    """Runtime 冻结的执行范围，工具参数不能覆盖。"""
+
+    root_run_id: str | None = None
+    """委派树根运行标识。"""
 
     agent_id: str = ""
     """Agent 标识，用于策略收窄与审计。"""
@@ -210,6 +221,12 @@ class ToolExecutionContext:
 
     input_created_at: str = ""
     """本次 Run 对应的服务端用户输入消息时间。"""
+
+    file_access_guard: "FileAccessGuard | None" = None
+    """共享文件路径锁与运行内版本观察器。"""
+
+    available_tool_names: tuple[str, ...] = ()
+    """当前 Run 身份快照实际可调用的工具名。"""
 
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。

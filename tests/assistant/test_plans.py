@@ -3,7 +3,6 @@ import json
 import pytest
 
 from dotclaw.assistant.schemas import PlanApplyInput, PlanSaveInput, ReminderCreateInput, RequestSaveInput, TaskCreateInput, TaskUpdateInput
-from dotclaw.assistant.models import AssistantInputRef
 from dotclaw.assistant.context import AssistantContextReader
 from dotclaw.tools.assistant_tools import register_assistant_tools
 from dotclaw.tools.registry import ToolRegistry
@@ -47,7 +46,7 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
     request = revised.data.request
 
     context_summary = json.loads(await AssistantContextReader(service._repository, service._timezone, False).read(
-        "personal-assistant", AssistantInputRef(run_id="plan-run", message_id="plan-message", created_at=service._clock())
+        "personal-assistant", "plan-run", "plan-message", service._clock(),
     ))
     progress = next(item for item in context_summary["requests"]["items"] if item["id"] == request.id)
     assert progress["planning_stage"] == "proposed"

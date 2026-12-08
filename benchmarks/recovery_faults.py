@@ -14,7 +14,7 @@ from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, 
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, RunRepositoryAdapter, SessionConversationProjector
 from dotclaw.runtime.application.approval_service import ApprovalService
 from dotclaw.runtime.application.cancellation_service import CancellationService
-from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ConversationMessage, ConversationSnapshot, DelegationRequest, DelegationResult, DelegationSubmission, RunMessage, RunRequest, ToolInvocation, ToolResult, ToolResultStatus, ToolRecoveryContract
+from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ConversationMessage, InputSnapshot, DelegationRequest, DelegationResult, DelegationSubmission, RunMessage, RunRequest, ToolDefinition, ToolResult, ToolResultStatus, ToolRecoveryContract
 from dotclaw.runtime.application.engine import RuntimeEngine
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.application.context_budget import TokenCountRequest, TokenCountResult
@@ -26,6 +26,7 @@ from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, MessageRole, RunCheckpoint, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.control import AgentAction
 from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome, RunStage, Running
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 from dotclaw.session.session import SessionManager
 from dataclasses import replace
 
@@ -54,7 +55,8 @@ class RecoveryContext(ContextPort):
     """提供固定上下文，确保冷重建不会重新生成初始 ContextVersion（上下文版本）。"""
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
-        return ContextBundle((RunMessage("recovery-system", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "recovery"),), (), ContextMetadata(estimated_tokens=1))
+        tools = (ToolDefinition("record", "record recovery effect", {"type": "object"}), ToolDefinition("delegate", "delegate", {"type": "object"}))
+        return ContextBundle((RunMessage("recovery-system", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "recovery"),), tools, ContextMetadata(estimated_tokens=1))
 
     async def release_scope(self, owner, owner_key) -> None:
         """替身不维护 Scope（作用域）缓存。"""
@@ -73,7 +75,7 @@ class RecoveryPolicy:
     """返回固定冻结策略的 PolicyPort（策略端口）替身。"""
 
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
-        return AgentPolicySnapshot(request.agent_id, "recovery-policy", "recovery-model", 8, policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"})
+        return AgentPolicySnapshot(request.agent_id, "recovery-policy", "recovery-model", 8, policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base", "tools": [{"name": "record", "parameters": {"type": "object"}}, {"name": "delegate", "parameters": {"type": "object"}}]})
 
 
 @dataclass
@@ -189,7 +191,7 @@ class BoundaryDelegation(DelegationPort):
             raise ValueError("委派父运行不存在")
         child = AgentRun(
             run_id="boundary-child",
-            session_id="boundary-child-session",
+            scope=RunScope(request.scope.kind, request.scope.owner_id, "delegation:boundary-child"),
             agent_id=request.target_agent_id,
             state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
             started_at="benchmark-fixture",
@@ -202,11 +204,11 @@ class BoundaryDelegation(DelegationPort):
             delegation_task_id="boundary-task",
         )
         await self._runs.create_run(child)
-        await self._runs.save_messages(child.session_id, child.run_id, (
+        await self._runs.save_messages(child.scope, child.run_id, (
             RunMessage(child.input_message_id, 1, RunMessageKind.USER_INPUT, request.input_message.role, request.input_message.content),
             RunMessage(child.final_message_id, 2, RunMessageKind.FINAL_RESPONSE, MessageRole.ASSISTANT, "child"),
         ))
-        return DelegationSubmission(child.run_id, child.delegation_task_id, child.session_id)
+        return DelegationSubmission(child.run_id, child.delegation_task_id)
 
     async def start(self, child_run_id: str) -> None:
         """负向边界故意缺少子事实，不启动真实业务。"""
@@ -249,7 +251,7 @@ async def audit_delegation_cold_rebuild(root: Path) -> dict[str, object]:
     )
     waiting = await initial.execute(make_request(session.id))
     checkpoint, _ = await checkpoint_summary(root, session.id, waiting.run_id)
-    events = await RunRepositoryAdapter(root).load_events(session.id, waiting.run_id)
+    events = await RunRepositoryAdapter(root).load_events(make_request(session.id).scope, waiting.run_id)
     # 冷重建时不携带旧 DelegationPort（委派端口）的进程内映射；公开入口必须明确拒绝回灌。
     cold = make_engine(root, "delegation", resume=True)
     result = await cold.resume_delegation(waiting.child_run_id or "")
@@ -267,7 +269,8 @@ async def audit_delegation_cold_rebuild(root: Path) -> dict[str, object]:
 def make_request(session_id: str) -> RunRequest:
     """构造所有恢复场景共用的固定脚本请求。"""
     user = ConversationMessage("recovery-user", MessageRole.USER, "恢复测试", "2026-08-07T00:00:00+00:00")
-    return RunRequest(session_id, "recovery-lease", "recovery-agent", user, ConversationSnapshot(session_id, (), 0))
+    return RunRequest(RunScope(RunScopeKind.SESSION, session_id, session_id), "recovery-lease", "recovery-agent", user,
+                      InputSnapshot((), 0), RunProfile(("identity", "tools", "conversation", "run_messages", "available_agents"), "", 8, True), session_id, None)
 
 
 @dataclass(frozen=True)
@@ -291,7 +294,7 @@ async def interrupt_initial_run(root: Path, mode: str, session_id: str) -> Fault
         result = await engine.execute(make_request(session_id))
     except RecoveryInterrupted:
         repository = RunRepositoryAdapter(root)
-        active = await repository.list_active_runs(session_id)
+        active = await repository.list_active_runs(make_request(session_id).scope)
         if len(active) != 1:
             raise AssertionError("故障后必须留下唯一可恢复 Run")
         return FaultRun(active[0].run_id, session_id, mode)
@@ -332,14 +335,15 @@ async def prepare_success_commit_fault(root: Path, point: SuccessCommitFaultPoin
     injector = SuccessCommitFaultInjector(point)
     repository = RunRepositoryAdapter(root, SessionConversationProjector(SessionManager(root)), injector)
     checkpoint_repository = CheckpointRepositoryAdapter(root)
-    running = AgentRun("success-run", session.id, "recovery-agent", AgentRunState(mode=Running(RunStage.CALLING_LLM)), "", AgentPolicySnapshot("recovery-agent", "recovery-policy", "recovery-model", 4), "success-input")
+    scope = RunScope(RunScopeKind.SESSION, session.id, session.id)
+    running = AgentRun("success-run", scope, "recovery-agent", AgentRunState(mode=Running(RunStage.CALLING_LLM)), "", AgentPolicySnapshot("recovery-agent", "recovery-policy", "recovery-model", 4), "success-input", projection_session_id=session.id)
     final = RunMessage("success-final", 2, RunMessageKind.FINAL_RESPONSE, MessageRole.ASSISTANT, "done")
     completed = replace(running, state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)), final_message_id=final.message_id)
-    event = RunEvent(completed.run_id, 1, RunEventType.RUN_COMPLETED, "2026-08-07T00:00:00+00:00", (final.message_id,))
-    intent = SuccessCommitIntent("success-conversation", None, RunOutcome.COMPLETED, completed.run_id, completed.session_id)
-    checkpoint = RunCheckpoint("success-checkpoint", completed.run_id, completed.session_id, 1, 0, 2, {"phase": "finalizing"}, {}, action=AgentAction.INVOKE_LLM)
+    event = RunEvent(completed.run_id, scope, 1, RunEventType.RUN_COMPLETED, "2026-08-07T00:00:00+00:00", (final.message_id,))
+    intent = SuccessCommitIntent("success-conversation", None, RunOutcome.COMPLETED, completed.run_id, session.id)
+    checkpoint = RunCheckpoint("success-checkpoint", completed.run_id, scope, 1, 0, 2, {"phase": "finalizing"}, {}, action=AgentAction.INVOKE_LLM)
     await repository.create_run(running)
-    await repository.save_messages(session.id, running.run_id, (RunMessage("success-input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "input"), final))
+    await repository.save_messages(scope, running.run_id, (RunMessage("success-input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, "input"), final))
     await checkpoint_repository.save(checkpoint)
     try:
         await repository.commit_success(completed, final, event, intent)

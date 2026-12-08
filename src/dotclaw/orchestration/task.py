@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from ..runtime.domain.scope import RunScope
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TypeAlias
@@ -82,7 +83,8 @@ class TaskMessage:
     sequence: int
     sender: TaskEndpoint
     recipient: TaskEndpoint
-    sender_session_id: str
+    sender_scope: RunScope
+    sender_session_id: str | None
     sender_run_id: str
     message_type: TaskMessageType
     payload: str
@@ -91,11 +93,12 @@ class TaskMessage:
 
 @dataclass(frozen=True)
 class TaskEndpointBinding:
-    """一个端点可操作 Task 的 Identity 与 Session 绑定。"""
+    """一个端点可操作 Task 的归属和可选真实会话投影。"""
 
     endpoint: TaskEndpoint
     identity_id: str
-    session_id: str
+    scope: RunScope
+    projection_session_id: str | None = None
 
 
 @dataclass
@@ -117,7 +120,7 @@ class Task:
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def binding_for(self, endpoint: TaskEndpoint) -> TaskEndpointBinding:
-        """返回指定端点的身份与 Session 绑定。"""
+        """返回指定端点的身份与 scope 绑定。"""
         return self.source if endpoint is TaskEndpoint.SOURCE else self.target
 
     def touch(self) -> None:

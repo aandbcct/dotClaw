@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
+from tests.runtime_v2.pa5_test_support import followup_scope, runtime_scope
 
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, TokenUsage, ToolCall as LegacyToolCall
 from dotclaw.llm.proxy import LLMProxy
@@ -72,16 +73,17 @@ class CollectingLLMOutputPort:
         self.events.append(event)
 
 
-def _make_execution(run_id: str, session_id: str = "") -> RunExecutionView:
-    """构造测试用执行视图；session_id 缺省为空字符串（与 RunExecution.view 一致）。"""
+def _make_execution(run_id: str, scope) -> RunExecutionView:
+    """用调用方给定的真实归属构造执行视图。"""
     return RunExecutionView(
         run_id,
+        scope,
         AgentPolicySnapshot("agent", "v1", "model-x", 3),
         AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         RunBudget(3),
         0,
         None,
-        session_id=session_id,
+        projection_session_id=None,
     )
 
 
@@ -97,7 +99,7 @@ def _make_context() -> ContextBundle:
 async def test_frozen_background_policy_disables_model_fallback() -> None:
     """受限检查把冻结选路要求传给代理，普通调用保持原默认行为。"""
     proxy = StreamingProxy()
-    execution = _make_execution("background")
+    execution = _make_execution("background", followup_scope("proxy-background"))
     execution = replace(execution, policy=replace(execution.policy, policy_data={"allow_model_fallback": False}))
     await LLMProxyAdapter(proxy).complete(_make_context(), execution)
     assert proxy.allow_fallback is False
@@ -109,7 +111,7 @@ async def test_llm_proxy_adapter_converts_context_and_aggregates_chunks() -> Non
     collector: CollectingLLMOutputPort = CollectingLLMOutputPort()
     port: LLMProxyAdapter = LLMProxyAdapter(proxy)
     context = _make_context()
-    execution = _make_execution("run-1")
+    execution = _make_execution("run-1", runtime_scope("proxy-session"))
 
     message = await port.complete(context, execution, collector)
 
@@ -124,7 +126,7 @@ async def test_llm_proxy_adapter_converts_context_and_aggregates_chunks() -> Non
         ("response_delta", "你好，"),
         ("response_delta", "请稍候"),
     ]
-    assert all(event.session_id == "" for event in collector.events)
+    assert all(event.scope == execution.scope for event in collector.events)
     assert all(event.run_id == "run-1" for event in collector.events)
 
 
@@ -133,7 +135,7 @@ async def test_llm_proxy_adapter_emits_reasoning_but_excludes_from_message() -> 
     collector: CollectingLLMOutputPort = CollectingLLMOutputPort()
     port: LLMProxyAdapter = LLMProxyAdapter(MixedProxy())
     context = _make_context()
-    execution = _make_execution("run-2")
+    execution = _make_execution("run-2", runtime_scope("proxy-session"))
 
     message = await port.complete(context, execution, collector)
 
@@ -155,7 +157,7 @@ async def test_llm_proxy_adapter_reasoning_only_keeps_message_empty() -> None:
     collector: CollectingLLMOutputPort = CollectingLLMOutputPort()
     port: LLMProxyAdapter = LLMProxyAdapter(ReasoningOnlyProxy())
     context = _make_context()
-    execution = _make_execution("run-3")
+    execution = _make_execution("run-3", runtime_scope("proxy-session"))
 
     message = await port.complete(context, execution, collector)
 
@@ -184,8 +186,8 @@ async def test_llm_proxy_adapter_cancel_only_stops_target_run() -> None:
     """取消一个 Run 必须中断其在途流，不影响另一个 Run，并在退出后清理登记。"""
     proxy = BlockingProxy()
     adapter = LLMProxyAdapter(proxy)
-    first_execution = _make_execution("run-cancel-1")
-    second_execution = _make_execution("run-cancel-2")
+    first_execution = _make_execution("run-cancel-1", runtime_scope("proxy-session"))
+    second_execution = _make_execution("run-cancel-2", runtime_scope("proxy-session"))
     first_task = asyncio.create_task(adapter.complete(_make_context(), first_execution))
     second_task = asyncio.create_task(adapter.complete(_make_context(), second_execution))
 
@@ -260,7 +262,7 @@ async def test_llm_proxy_adapter_passes_call_conditions_to_client() -> None:
 
     await adapter.complete(
         _make_context(),
-        _make_execution("run-conditions"),
+        _make_execution("run-conditions", runtime_scope("proxy-session")),
         timeout_seconds=0.25,
         retry_count=2,
     )
@@ -277,7 +279,7 @@ async def test_cancellation_effect_uses_resource_scope_and_survives_settlement(t
     from dotclaw.runtime.domain.facts import ToolCall
     from dotclaw.runtime.application.dto import ToolRecoveryContract, ToolResult, ToolResultStatus
     from dotclaw.common.tool_replay import ToolExecutionEvidence
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=(kind,))
     entered = asyncio.Event()
     async def blocked(*args):
         entered.set()
@@ -299,13 +301,13 @@ async def test_cancellation_effect_uses_resource_scope_and_survives_settlement(t
         engine._tool_port = SimpleNamespace(execute=blocked, preflight=preflight, describe_recovery=describe_recovery)
     driver = asyncio.create_task(engine.execute(_request("scope")))
     await asyncio.wait_for(entered.wait(), 2)
-    run = await engine.active_run("scope")
+    run = await engine.active_run(runtime_scope("scope"))
     await engine.request_cancel(run.run_id, "停止当前请求")
     pending = await driver
     assert pending.control_status == "cancelling" and not pending.state.is_ended()
     assert (await engine.complete_cancellation(run.run_id)).state.outcome() is RunOutcome.CANCELLED
-    record = await engine._run_repository.load_cancellation("scope", run.run_id)
+    record = await engine._run_repository.load_cancellation(runtime_scope('scope'), run.run_id)
     expected = CancellationEffect.LOCAL_ONLY if kind == "builtin.process.execute" else CancellationEffect.REMOTE_UNKNOWN
     assert record.effect is expected
     await engine.request_cancel(run.run_id, "再次停止")
-    assert (await engine._run_repository.load_cancellation("scope", run.run_id)).effect is expected
+    assert (await engine._run_repository.load_cancellation(runtime_scope('scope'), run.run_id)).effect is expected

@@ -9,6 +9,7 @@ from enum import StrEnum
 from .events import RunEvent, RunEventType
 from .facts import AgentRun, JSONMap
 from .state import Ended, RunOutcome
+from .scope import RunScope
 
 
 class CancellationOrigin(StrEnum):
@@ -18,6 +19,7 @@ class CancellationOrigin(StrEnum):
     PARENT = "parent"
     HOST_SHUTDOWN = "host_shutdown"
     RUNTIME_TIMEOUT = "runtime_timeout"
+    EXPIRATION = "expiration"
 
 
 class CancellationPhase(StrEnum):
@@ -52,6 +54,7 @@ class CancellationRequest:
 
     request_id: str
     run_id: str
+    scope: RunScope
     reason: str
     origin: CancellationOrigin
     requested_at: str
@@ -68,7 +71,7 @@ class CancellationRequest:
 
     def to_dict(self) -> JSONMap:
         """转换为独立 JSON 载荷。"""
-        return {"request_id": self.request_id, "run_id": self.run_id, "reason": self.reason,
+        return {"request_id": self.request_id, "run_id": self.run_id, "scope": self.scope.to_dict(), "reason": self.reason,
                 "origin": self.origin.value, "requested_at": self.requested_at,
                 "parent_request_id": self.parent_request_id}
 
@@ -139,7 +142,8 @@ class CancellationCommitIntent:
     def __post_init__(self) -> None:
         if self.version != 1 or not isinstance(self.run.state.mode, Ended) or self.run.state.mode.outcome is not RunOutcome.CANCELLED:
             raise ValueError("取消提交必须是版本 1 的已取消运行")
-        if self.settled_record.request.run_id != self.run.run_id or self.request_id != self.settled_record.request.request_id:
+        if (self.settled_record.request.run_id != self.run.run_id or self.settled_record.request.scope != self.run.scope
+                or self.request_id != self.settled_record.request.request_id):
             raise ValueError("取消提交的请求和运行归属不一致")
         if self.settled_record.phase is not CancellationPhase.SETTLED:
             raise ValueError("取消提交必须携带 settled 记录")
@@ -153,13 +157,13 @@ class CancellationCommitIntent:
         if any(event.event_type in terminal_types for event in self.events[:-1]):
             raise ValueError("取消提交只能在末尾包含唯一终态事件")
         for index, event in enumerate(self.events):
-            if event.run_id != self.run.run_id or event.sequence < 1:
+            if (event.run_id, event.scope) != (self.run.run_id, self.run.scope) or event.sequence < 1:
                 raise ValueError("取消事件归属或序号错误")
             if index and event.sequence != self.events[index - 1].sequence + 1:
                 raise ValueError("取消提交事件序号必须连续")
 
     def to_dict(self) -> JSONMap:
         """转换为可恢复的取消提交文件。"""
-        return {"version": self.version, "request_id": self.request_id, "run": self.run.to_dict(),
+        return {"version": self.version, "request_id": self.request_id, "run": {"version": 5, **self.run.to_dict()},
                 "events": [event.to_dict() for event in self.events], "approval_ids": list(self.approval_ids),
                 "settled_record": self.settled_record.to_dict()}

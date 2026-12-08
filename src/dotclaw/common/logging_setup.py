@@ -26,7 +26,7 @@ class LogContextFilter(logging.Filter):
 
 
 @contextmanager
-def bind_log_context(session_id: str, run_id: str) -> Iterator[None]:
+def bind_log_context(session_id: str | None, run_id: str) -> Iterator[None]:
     """绑定一次调用的关联标识，退出或取消均恢复旧上下文。"""
     session_token = _session_id.set(session_id or "-")
     run_token = _run_id.set(run_id or "-")

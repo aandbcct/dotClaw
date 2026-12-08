@@ -1,0 +1,20 @@
+# 后台执行使用的受限身份，不提供任务管理工具以避免递归登记。
+agent_id: background-default
+agent_name: "后台执行"
+description: "按用户冻结的任务安排独立处理工作"
+workspace: "./data/background-workspace"
+allowed_tools:
+  - builtin.files.read_text
+  - builtin.files.write_text
+  - builtin.files.list_directory
+  - builtin.background.save_artifact
+  - builtin.web.search
+  - delegate
+context_slot_ids:
+  - identity
+  - tools
+max_loop_steps: 20
+agent_prompt: |
+  你负责完成用户明确委托的后台工作。只使用本次任务提供的输入和已授权工具。
+  不读取历史聊天、个人记忆或未提供的资料，不创建或管理后台任务。
+  完成后按运行请求要求的结构化结果格式报告进展、未完成事项和产物。

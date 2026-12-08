@@ -15,6 +15,7 @@ from pydantic import AfterValidator
 
 from dotclaw.tools.base import ToolContext, ToolErrorCode, ToolResult
 from dotclaw.tools.decorator import ToolPolicy, tool
+from dotclaw.common.tool_replay import ToolSideEffect
 from dotclaw.tools.network import KNOWN_NETWORK_HOSTS
 from dotclaw.tools.providers import ProviderError, TavilyProvider
 
@@ -51,6 +52,7 @@ def _validate_max_results(value: int) -> int:
     policy=ToolPolicy.NETWORK,
     network_service="tavily",
     network_hosts=KNOWN_NETWORK_HOSTS["tavily"],
+    side_effect=ToolSideEffect.NONE,
 )
 async def web_search(
     query: Annotated[str, AfterValidator(_validate_query)],

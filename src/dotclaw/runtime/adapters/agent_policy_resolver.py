@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 
 from ...agent.identity import AgentIdentity
-from ...assistant.followup_prompt import followup_system_prompt
 from ...config.settings import Config
 from ...config.settings import RouterConfig
 from ...orchestration.registry import AgentRegistry
@@ -15,7 +13,7 @@ from ...tools.base import ToolDefinition as LegacyToolDefinition
 from ...tools.executor import ToolExecutor
 from ..application.dto import RunRequest, ToolDefinition
 from ..application.ports import RunPolicyPort
-from ..domain.facts import AgentPolicySnapshot, RunOriginKind
+from ..domain.facts import AgentPolicySnapshot
 
 
 class AgentPolicyResolver(RunPolicyPort):
@@ -41,10 +39,15 @@ class AgentPolicyResolver(RunPolicyPort):
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         """冻结身份、模型、工具定义、提示词和上下文预算。"""
         identity: AgentIdentity = self._resolve_identity(request.agent_id)
-        tools: tuple[ToolDefinition, ...] = () if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else tuple(
+        tools: tuple[ToolDefinition, ...] = tuple(
             ToolDefinition(definition.name, definition.description, definition.parameters)
             for definition in self._allowed_definitions(identity)
         )
+        if request.execution_binding is None or request.execution_binding.artifact_root is None:
+            tools = tuple(tool for tool in tools if tool.name != "builtin.background.save_artifact")
+        if request.execution_binding is not None:
+            allowed = set(request.execution_binding.allowed_tool_names)
+            tools = tuple(tool for tool in tools if tool.name in allowed)
         identity_version: str = _identity_version(identity)
         model_name: str = request.model_id
         if not model_name:
@@ -53,17 +56,12 @@ class AgentPolicyResolver(RunPolicyPort):
         compaction_model, compaction_tokenizer = resolve_compaction_settings(
             model_name, self._router_config
         )
-        system_prompt = identity.resolve_system_prompt() or self._config.agent.system_prompt
-        if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP:
-            snapshot = json.loads(request.user_message.content)
-            system_prompt = followup_system_prompt(snapshot.get("schema_version", 1))
-        else:
-            system_prompt = f"{system_prompt}\n\n{_TOOL_CORRECTION_RULES}"
+        system_prompt = request.profile.system_instructions
         return AgentPolicySnapshot(
             agent_id=identity.agent_id,
             identity_version=identity_version,
             model_id=model_name,
-            max_iterations=1 if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP else identity.max_loop_steps,
+            max_iterations=request.profile.max_iterations,
             policy_data={
                 "system_prompt": system_prompt,
                 "tool_correction": {"version": 1, "repeat_failure_limit": identity.tool_repeat_failure_limit},
@@ -74,11 +72,7 @@ class AgentPolicyResolver(RunPolicyPort):
                 "tokenizer_encoding": tokenizer_encoding,
                 "context_compaction_model": compaction_model,
                 "context_compaction_tokenizer_encoding": compaction_tokenizer,
-                **(
-                    {"allow_model_fallback": False}
-                    if request.origin.kind is RunOriginKind.ASSISTANT_FOLLOWUP
-                    else {}
-                ),
+                "allow_model_fallback": request.profile.allow_model_fallback,
             },
         )
 
@@ -127,9 +121,6 @@ def _identity_version(identity: AgentIdentity) -> str:
     """根据身份约束生成稳定版本，供 scoped cache 隔离。"""
     source = repr(identity).encode("utf-8")
     return hashlib.sha256(source).hexdigest()[:16]
-
-
-_TOOL_CORRECTION_RULES = "工具失败不等于任务失败。请读取错误码、执行证据和限制后调整方案；不得重复申请或绕过审批拒绝；UNKNOWN 不代表未生效；是否能执行由系统决定。"
 
 
 def resolve_compaction_settings(

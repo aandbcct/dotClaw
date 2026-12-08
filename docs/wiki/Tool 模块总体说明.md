@@ -6,6 +6,8 @@
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》。  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
 
+> **PA5 当前实现补充（2026-12-08）**：`builtin.background.save_artifact` 仅供冻结了产物工作区的后台运行使用，写入仍走 `workspace.write` 策略。仅保存 UTF-8 文本，不支持原生 DOCX/PDF；成功写入后通过后台执行详情下载。哈希与短时路径锁只协调本应用内操作；落盘后、账本/索引写入前的未知窗口不会自动重写。配置与迁移见[后台任务指南](../background-tasks.md)。
+
 > **实现更新（2026-11-16）**：本文其余内容的扫描基线仍是 2026-07 的 `master`。工具纠错、失败反馈、审批资源键和未知结果的当前行为，以 `feat/toolCorrection@d5d7dfd` 及本文 §9.10 为准；§8.3 的相关旧观察已在该补充中标明状态。本文不代表动态端到端验证已通过。
 
 ## 1. 模块定位与边界
@@ -103,7 +105,7 @@ sequenceDiagram
     actor User as 用户
     participant Channel as Channel
     participant App as SessionInteractionService
-    participant Coord as SessionRunCoordinator
+    participant Coord as RunCoordinator（运行协调器）
     participant Engine as RuntimeEngine
     participant LLM as LLMPort
     participant Adapter as ToolExecutorAdapter

@@ -38,7 +38,12 @@ def test_context_suite_emits_all_required_scenarios(tmp_path) -> None:
         assert sample.tool_pair_break_count == 0
         assert sample.session_pollution_count == 0
     assert by_case["compression_success"].session_projection_count == 1
-    for owner in ("global", "agent", "session", "run"):
+    compression_evidence = by_case["compression_success"].evidence_summary
+    assert compression_evidence["session_compression_version"] == 1
+    assert compression_evidence["committed_candidate_count"] == 1
+    assert compression_evidence["run_snapshot_matches"] is True
+    assert compression_evidence["run_snapshot_summary_matches"] is True
+    for owner in ("global", "agent", "scope", "run"):
         assert by_case[f"owner_isolation_{owner}"].passed is True
     output = tmp_path / "out"
     write_artifacts(samples, config, output, None)

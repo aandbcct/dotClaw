@@ -25,10 +25,11 @@ from ...bootstrap.session_interaction import (
 from ...assistant.entry_service import AssistantSessionInvalidError, AssistantSessionMissingError
 from ...assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 from ...common.logging_setup import exception_diagnostic
-from ...runtime.application.session_run_coordinator import RunNotRecoverableError, SessionBusyError
+from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
 from ...runtime.application.dto import RunResult
+from ...runtime.domain.scope import RunScopeKind
 from ...runtime.application.run_watch_service import RunObservation, RunWatchCursor
-from ...runtime.application.ports import RUN_SESSION_MISMATCH_REASON, RunPersistenceError
+from ...runtime.application.ports import RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ...runtime.domain.cancellation import CancellationDisposition, CancellationPhase
 from ...runtime.domain.events import RunEvent, RunEventType
 from ...runtime.domain.facts import AgentRun, JSONMap, MessageRole, RunError, RunErrorCode, RunMessage, RunMessageKind
@@ -74,6 +75,7 @@ from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
 from .assistant_routes import assistant_session_detail, router as assistant_router
 from .followup_routes import router as followup_router
+from .background_routes import router as background_router
 
 logger = logging.getLogger("dotclaw.channel.web")
 
@@ -110,6 +112,7 @@ def create_app(
     app = FastAPI(title="dotClaw GUI", version="0.1.0", lifespan=lifespan)
     app.include_router(assistant_router)
     app.include_router(followup_router)
+    app.include_router(background_router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
@@ -117,6 +120,11 @@ def create_app(
         error: RequestValidationError,
     ) -> JSONResponse:
         """把框架校验详情收敛为不泄露内部结构的稳定错误。"""
+        if request.url.path.startswith("/api/v1/background/"):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={"error": {"code": "invalid_arguments", "message": "请求参数无效"}},
+            )
         del request, error
         return _error_response(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -394,7 +402,7 @@ def create_app(
         session_id: str,
         payload: SubmitMessageRequest,
         request: Request,
-    ) -> StreamingResponse | JSONResponse:
+    ) -> StreamingResponse:
         """提交一条消息，并以 SSE 返回模型增量与唯一终态。"""
         host = _host(request)
         logger.info("web.message.received content_length=%d", len(payload.content), extra={"session_id": session_id})
@@ -492,14 +500,49 @@ def create_app(
         return StreamingResponse(body(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.get("/api/v1/runs/{run_id}/events")
+    async def watch_run_by_id(run_id: str, request: Request) -> Response:
+        """通过持久运行关系观察父子或后台运行，不接受客户端 scope。"""
+        service = _host(request).session_interaction
+        try:
+            raw_cursor = request.headers.get("Last-Event-ID")
+            cursor = RunWatchCursor.parse(raw_cursor) if raw_cursor is not None else None
+            initial = await service.snapshot_run_by_id(run_id)
+        except FileNotFoundError:
+            return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在")
+        except ValueError as error:
+            return _error_response(422, WebErrorCode.INVALID_CURSOR, str(error))
+        except (OSError, RunPersistenceError) as error:
+            return _run_storage_error(error)
+        if cursor is not None and (cursor.event_sequence > initial.cursor.event_sequence
+                or cursor.control_revision > initial.cursor.control_revision):
+            return _error_response(422, WebErrorCode.INVALID_CURSOR, "运行观察游标超出当前事实")
+
+        async def body() -> AsyncIterator[str]:
+            try:
+                async for observation in service.watch_run_by_id(run_id, cursor):
+                    if await request.is_disconnected():
+                        return
+                    yield encode_sse_event(SSEEvent(SSEEventType.RUN_SNAPSHOT,
+                        _observation_activity(observation).model_dump(mode="json"), str(observation.cursor)))
+            except (OSError, ValueError, RunPersistenceError) as error:
+                logger.error("web.run.watch_failed diagnostic=%s", exception_diagnostic(error))
+                yield encode_sse_event(_stream_error_event(""))
+
+        return StreamingResponse(body(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     @app.post("/api/v1/sessions/{session_id}/runs/{run_id}/abandon", response_model=RunActivityResponse)
     async def abandon_run(session_id: str, run_id: str, request: Request) -> RunActivityResponse | JSONResponse:
         """严格放弃可恢复运行；归属预检后，协调器在同一租约内重新校验并执行。"""
         host = _host(request)
         if await host.session_manager.load(session_id) is None:
             return _session_not_found()
-        if await host.session_interaction.get_run(session_id, run_id) is None:
+        owned_run = await host.session_interaction.get_run(session_id, run_id)
+        if owned_run is None:
             return _error_response(status.HTTP_404_NOT_FOUND, WebErrorCode.RUN_NOT_FOUND, "运行不存在或不属于此会话")
+        if owned_run.scope.kind is RunScopeKind.BACKGROUND:
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
         try:
             result = await host.session_interaction.abandon_run(run_id, only_recoverable=True)
         except SessionBusyError:
@@ -524,21 +567,30 @@ def create_app(
         approval_id: str,
         payload: ResolveApprovalRequest,
         request: Request,
-    ) -> StreamingResponse:
+    ) -> StreamingResponse | JSONResponse:
         """提交网页审批决定，并继续以 SSE 返回恢复后的运行。"""
         host = _host(request)
+        try:
+            approval_run = await host.session_interaction.get_approval_run(approval_id)
+        except LookupError:
+            return _error_response(404, WebErrorCode.NOT_FOUND, "审批记录不存在")
+        except RunPersistenceError as error:
+            return _run_storage_error(error)
+
+        if approval_run.scope.kind is RunScopeKind.BACKGROUND:
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
 
         async def resolve_and_reconcile(adapter: SSEOutputAdapter) -> RunResult:
             result = await host.session_interaction.resolve_approval(approval_id, payload.approved, adapter)
             if result.run_id:
                 run = await host.session_interaction.get_run_by_id(result.run_id)
-                if run is not None and run.session_id == ASSISTANT_SESSION_ID:
+                if run is not None and run.projection_session_id == ASSISTANT_SESSION_ID:
                     await host.assistant_service.reconcile_controls(ASSISTANT_SESSION_ID)
             return result
 
         return _run_stream(
             request,
-            "",
+            approval_run.projection_session_id or "",
             resolve_and_reconcile,
         )
 
@@ -546,24 +598,35 @@ def create_app(
     async def resume_delegation(
         child_run_id: str,
         request: Request,
-    ) -> StreamingResponse:
+    ) -> StreamingResponse | JSONResponse:
         """将已完成的子运行结果回灌并恢复父运行。"""
         host = _host(request)
+        child_run = await host.session_interaction.get_run_by_id(child_run_id)
+        if child_run is None:
+            return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "委派子运行不存在")
+        if child_run.scope.kind is RunScopeKind.BACKGROUND:
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
+        parent_run = await host.session_interaction.get_run_by_id(child_run.parent_run_id) if child_run.parent_run_id else None
         return _run_stream(
             request,
-            "",
+            parent_run.projection_session_id if parent_run is not None and parent_run.projection_session_id is not None else "",
             lambda adapter: host.session_interaction.resume_delegation(
                 child_run_id, adapter,
             ),
         )
 
     @app.post("/api/v1/runs/{run_id}/resume", response_model=None)
-    async def resume_run(run_id: str, request: Request) -> StreamingResponse:
+    async def resume_run(run_id: str, request: Request) -> StreamingResponse | JSONResponse:
         """恢复进程重启后留下的未结束运行。"""
         host = _host(request)
+        run = await host.session_interaction.get_run_by_id(run_id)
+        if run is None:
+            return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在")
+        if run.scope.kind is RunScopeKind.BACKGROUND:
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
         return _run_stream(
             request,
-            "",
+            run.projection_session_id or "",
             lambda adapter: host.session_interaction.resume_run(run_id, adapter),
         )
 
@@ -775,17 +838,17 @@ def _run_stream(
     operation: Callable[[SSEOutputAdapter], Awaitable[RunResult]],
 ) -> StreamingResponse:
     """把提交、审批和恢复统一包装为断连不取消的 SSE 运行。"""
-    adapter = SSEOutputAdapter()
+    adapter = SSEOutputAdapter(projection_session_id=session_id or None)
 
     async def produce() -> None:
         """独立执行运行控制；HTTP 订阅断开不取消任务。"""
         try:
             result = await operation(adapter)
-            result_session_id = session_id
-            if not result_session_id and result.run_id:
+            result_session_id: str | None = session_id or None
+            if result_session_id is None and result.run_id:
                 run = await _host(request).session_interaction.get_run_by_id(result.run_id)
-                result_session_id = "" if run is None else run.session_id
-            if result.run_id and result_session_id:
+                result_session_id = None if run is None else run.projection_session_id
+            if result.run_id and result_session_id is not None:
                 observation = await _host(request).session_interaction.snapshot_run(result_session_id, result.run_id)
                 if observation.committing:
                     await adapter.finish(_stream_error_event(result_session_id))
@@ -798,7 +861,7 @@ def _run_stream(
                 session_id,
                 exception_diagnostic(error),
             )
-            await adapter.finish(_stream_error_event(session_id))
+            await adapter.finish(_stream_error_event(session_id or ""))
 
     async def body() -> AsyncIterator[str]:
         """在响应生命周期内消费事件，断连时只关闭订阅。"""
@@ -964,6 +1027,11 @@ def _run_activity(
         approval_id=approval_id,
         approval_call_id=approval_call_id,
         child_run_id=child_run_id,
+        child_run_ids=list(dict.fromkeys(
+            value for event in events
+            if event.event_type is RunEventType.DELEGATION_SUBMITTED
+            and isinstance(value := event.data.get("child_run_id"), str) and value
+        )),
         tools=list(steps.values()),
         error=None if committing else run.error,
         steps=_run_steps(run, events, terminal_committed=not committing),
@@ -987,7 +1055,7 @@ def _observation_activity(observation: RunObservation) -> RunActivityResponse:
 
 def _run_storage_error(error: OSError | ValueError | RunPersistenceError) -> JSONResponse:
     """归属拒绝只匹配稳定标识；磁盘和格式错误保留服务端失败并脱敏记录。"""
-    if isinstance(error, PermissionError) and error.args == (RUN_SESSION_MISMATCH_REASON,):
+    if isinstance(error, PermissionError) and error.args == (RUN_SCOPE_MISMATCH_REASON,):
         return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不属于此会话")
     logger.error("web.run.storage_failed diagnostic=%s", exception_diagnostic(error))
     return _error_response(500, WebErrorCode.INTERNAL_ERROR, "运行记录暂时无法读取，请稍后重试")
@@ -1052,12 +1120,11 @@ def _run_steps(run: AgentRun, events: tuple[RunEvent, ...], *, terminal_committe
     return steps
 
 
-def _result_event(session_id: str, result: RunResult) -> SSEEvent:
+def _result_event(session_id: str | None, result: RunResult) -> SSEEvent:
     """把 Runtime 结果映射为完成、失败、取消或非终态挂起事件。"""
-    common: JSONMap = {
-        "session_id": session_id,
-        "run_id": result.run_id,
-    }
+    common: JSONMap = {"run_id": result.run_id}
+    if session_id is not None:
+        common["session_id"] = session_id
     if not result.state.is_ended() and result.control_status in {"cancelling", "recoverable"}:
         common["status"] = result.control_status
         if result.error is not None:

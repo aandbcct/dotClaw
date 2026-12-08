@@ -144,7 +144,7 @@ class RunTraceSource:
     """
 
     run_id: str
-    session_id: str
+    session_id: str | None
     schema_version: str
     is_partial: bool
     record_hash: str

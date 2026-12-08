@@ -49,32 +49,37 @@ async def _prepare_started(root: Path, barrier: Path) -> None:
     from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
     from dotclaw.runtime.domain.control import AgentAction
     from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, MessageRole, RunCheckpoint, RunMessage, RunMessageKind, ToolCall, utc_now_iso
+    from dotclaw.runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
     from dotclaw.runtime.domain.state import AgentRunState, RunStage, Running
     from dotclaw.runtime.domain.tool_recovery import ToolCallKind, ToolCallLedger, ToolCallRecord, ToolCallState
     import dotclaw.runtime.application.tool_recovery as recovery_module
 
     session_id, run_id, call_id = "pilot-session", "pilot-run", "pilot-call"
+    scope = RunScope(RunScopeKind.ASSISTANT, "pilot-agent", session_id)
+    profile = RunProfile(("tools", "run_messages"), "", 4, True)
+    binding = ExecutionBinding(None, None, ("external-effect",), (), False)
     approvals = ApprovalRepositoryAdapter(root)
     runs = RunRepositoryAdapter(root, approval_repository=approvals)
     checkpoints = CheckpointRepositoryAdapter(root)
     recovery = ToolRecoveryService(runs, checkpoints, ApprovalService(approvals))
-    run = AgentRun(run_id, session_id, "pilot-agent", AgentRunState(Running(RunStage.EXECUTING_TOOLS)),
-        utc_now_iso(), AgentPolicySnapshot("pilot-agent", "pilot-v1", "pilot-model", 3), "pilot-input")
+    run = AgentRun(run_id, scope, "pilot-agent", AgentRunState(Running(RunStage.EXECUTING_TOOLS)),
+        utc_now_iso(), AgentPolicySnapshot("pilot-agent", "pilot-v1", "pilot-model", 3), "pilot-input",
+        profile=profile, execution_binding=binding)
     source = RunMessage("pilot-source", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "",
         tool_calls=(ToolCall(call_id, "external-effect", {"sample": "pilot"}),))
-    checkpoint = RunCheckpoint(f"checkpoint-{run_id}", run_id, session_id, 1, 0, 1,
+    checkpoint = RunCheckpoint(f"checkpoint-{run_id}", run_id, scope, 1, 0, 1,
         {"tool_batch_id": "pilot-source", "pending_call_ids": [call_id]}, {}, AgentAction.EXECUTE_TOOLS,
-        tool_ledger_revision=1)
+        tool_ledger_revision=1, profile=profile, execution_binding=binding)
     record = ToolCallRecord(run_id, ToolCall(call_id, "external-effect", {"sample": "pilot"}),
         "pilot-source", 0, ToolCallKind.ORDINARY, ToolCallState.PENDING,
         replay_policy=ToolReplayPolicy.NO_AUTO_RETRY, side_effect=ToolSideEffect.UNKNOWN)
     await runs.create_run(run)
-    await runs.save_messages(session_id, run_id, (source,))
+    await runs.save_messages(scope, run_id, (source,))
     await checkpoints.save(checkpoint)
-    await runs.save_tool_ledger(ToolCallLedger(session_id, run_id, 1, (record,)), expected_revision=0)
+    await runs.save_tool_ledger(ToolCallLedger(scope, run_id, 1, (record,)), expected_revision=0)
     await recovery.begin_attempt(run, call_id, checkpoint, ToolRecoveryContract())
-    persisted = await runs.load_tool_ledger(session_id, run_id)
-    events = await runs.load_events(session_id, run_id)
+    persisted = await runs.load_tool_ledger(scope, run_id)
+    events = await runs.load_events(scope, run_id)
     if persisted is None or persisted.calls[0].state is not ToolCallState.STARTED or not events:
         raise AssertionError("STARTED 屏障的账本与事件未同时持久化")
     _write_durable(barrier, {"run_id": run_id, "call_id": call_id, "ledger_state": persisted.calls[0].state.value,
@@ -89,18 +94,20 @@ async def _recover(root: Path, output: Path) -> None:
     from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, RunRepositoryAdapter
     from dotclaw.runtime.application.approval_service import ApprovalService
     from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
+    from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
     import dotclaw.runtime.application.tool_recovery as recovery_module
 
     approvals = ApprovalRepositoryAdapter(root)
     runs = RunRepositoryAdapter(root, approval_repository=approvals)
     checkpoints = CheckpointRepositoryAdapter(root)
     recovery = ToolRecoveryService(runs, checkpoints, ApprovalService(approvals))
+    scope = RunScope(RunScopeKind.ASSISTANT, "pilot-agent", "pilot-session")
     begin = time.perf_counter()
-    await recovery.recover_projection("pilot-session", "pilot-run")
+    await recovery.recover_projection(scope, "pilot-run")
     duration_ms = (time.perf_counter() - begin) * 1000
-    ledger = await runs.load_tool_ledger("pilot-session", "pilot-run")
-    events = await runs.load_events("pilot-session", "pilot-run")
-    checkpoint = await checkpoints.load("pilot-session", "pilot-run")
+    ledger = await runs.load_tool_ledger(scope, "pilot-run")
+    events = await runs.load_events(scope, "pilot-run")
+    checkpoint = await checkpoints.load(scope, "pilot-run")
     if ledger is None:
         raise AssertionError("重启后账本缺失")
     _write_durable(output, {"pid": os.getpid(), "call_state": ledger.calls[0].state.value,
@@ -418,7 +425,7 @@ def _retry_block_result(validation_case: str | None, recovery: dict, effects_bef
 
 def _result_snapshot(store: Path, session_id: str, run_id: str) -> str | None:
     """摘要已落盘的工具结果及对应消息，供恢复前后独立对照。"""
-    run_dir = store / session_id / "agent_runs" / run_id
+    run_dir = store / "runs" / run_id
     ledger_path = run_dir / "tool_calls.json"
     messages_path = run_dir / "messages.json"
     if not messages_path.is_file():
@@ -455,7 +462,7 @@ def _final_persistent_consistency(store: Path, session_id: str, run_id: str,
     """独立复读持久文件，核对恢复终态与结果引用，缺少恢复事实一律失败。"""
     if recovery is None:
         return False
-    run_dir = store / session_id / "agent_runs" / run_id
+    run_dir = store / "runs" / run_id
     required = [run_dir / "events.jsonl", run_dir / "messages.json", run_dir / "run.json"]
     if not all(path.is_file() for path in required):
         return False
@@ -603,7 +610,7 @@ def _performance_worker(sample_root: Path) -> None:
 
 def _engine_persisted_evidence(store: Path, session_id: str, run_id: str, stage: str, approval_id: str) -> dict:
     """从样本文件独立确认工具启动屏障已达到。"""
-    run_dir = store / session_id / "agent_runs" / run_id
+    run_dir = store / "runs" / run_id
     events_path = run_dir / "events.jsonl"
     checkpoint_path = run_dir / "checkpoint.json"
     ledger_path = run_dir / "tool_calls.json"
@@ -644,7 +651,7 @@ def _engine_persisted_evidence(store: Path, session_id: str, run_id: str, stage:
     elif stage == "cancel_commit":
         target_fact = cancellation_path.is_file()
     elif stage == "delegation_backfill":
-        child_run_dir = (store / child_association["child_session_id"] / "agent_runs" / child_association["child_run_id"]
+        child_run_dir = (store / "runs" / child_association["child_run_id"]
             if child_association else None)
         child_run = json.loads((child_run_dir / "run.json").read_text(encoding="utf-8")) if child_run_dir and (child_run_dir / "run.json").is_file() else None
         child_terminal = bool(child_run and child_run.get("state", {}).get("mode", {}).get("type") == "ended")
@@ -785,7 +792,7 @@ class _PersistenceBarrier:
             checkpoint = args[-1] if method == "ensure_tool_checkpoint" else args[0]
             if checkpoint is None or getattr(checkpoint.action, "value", checkpoint.action) != "invoke_llm":
                 return False
-            messages_path = self._sample / "store" / checkpoint.session_id / "agent_runs" / checkpoint.run_id / "messages.json"
+            messages_path = self._sample / "store" / "runs" / checkpoint.run_id / "messages.json"
             return messages_path.is_file() and '"tool_result"' in messages_path.read_text(encoding="utf-8").lower()
         if self._stage == "run" and method == "ensure_tool_run":
             return self._result_fact_seen
@@ -1114,14 +1121,15 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
     from dotclaw.runtime.application.cancellation_service import CancellationService
     from dotclaw.runtime.application.context_budget import TokenCountResult
     from dotclaw.runtime.application.dto import (ContextBundle, ContextMetadata, ConversationMessage,
-        ConversationSnapshot, DelegationRequest, DelegationResult, DelegationSubmission, RunRequest,
-        ToolInvocation, ToolResult, ToolResultStatus)
+        InputSnapshot, DelegationRequest, DelegationResult, DelegationSubmission, RunRequest,
+        ToolDefinition, ToolInvocation, ToolResult, ToolResultStatus)
     import dotclaw.runtime.application.dto as dto_module
     from dotclaw.runtime.application.engine import RuntimeEngine
     from dotclaw.runtime.application.execution import RunExecutionView
     from dotclaw.runtime.application.history_compaction import HistoryCompactionResult
     from dotclaw.runtime.application.ports import ContextPort, DelegationPort, LLMPort, ToolPort
-    from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
+    from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, RunOrigin, RunOriginKind, ToolCall
+    from dotclaw.runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
     import dotclaw.runtime.application.engine as engine_module
     import dotclaw.runtime.adapters.run_repository as run_repository_module
     import dotclaw.runtime.adapters.checkpoint_repository as checkpoint_repository_module
@@ -1140,6 +1148,9 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
     validation_case = os.environ.get("HARNESS_VALIDATION_CASE", "")
     run_id = os.environ["HARNESS_RUN_ID"]
     session_id = os.environ["HARNESS_SESSION_ID"]
+    scope = RunScope(RunScopeKind.ASSISTANT, "pilot-agent", session_id)
+    profile = RunProfile(("identity", "tools", "run_messages"), "", 4, True)
+    binding = ExecutionBinding(None, None, ("delegate", "counted-effect"), (), False)
     call_id = os.environ["HARNESS_CALL_ID"]
     approval_id = os.environ.get("HARNESS_APPROVAL_ID", f"approval-{call_id}")
     provider = os.environ["HARNESS_PROVIDER"]
@@ -1148,7 +1159,9 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
 
     class Context(ContextPort):
         async def build(self, request, execution):
-            return ContextBundle((), (), ContextMetadata(estimated_tokens=1))
+            names = ("counted-effect",) if request.agent_id == "child-agent" else ("delegate", "counted-effect")
+            tools = tuple(ToolDefinition(name, "pilot fixture tool", {"type": "object"}) for name in names)
+            return ContextBundle((), tools, ContextMetadata(estimated_tokens=1))
 
         async def release_scope(self, owner, owner_key):
             return None
@@ -1261,18 +1274,19 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
     class Delegation(DelegationPort):
         async def prepare(self, request: DelegationRequest):
             child_run_id = f"child-{uuid.uuid4().hex}"
-            child_session_id = f"child-session-{uuid.uuid4().hex}"
+            child_scope = RunScope(RunScopeKind.ASSISTANT, request.target_agent_id, f"delegation:{child_run_id}")
             task_id = f"task-{child_run_id}"
-            child_request = RunRequest(child_session_id, f"lease-{child_run_id}", request.target_agent_id,
-                request.input_message, ConversationSnapshot(child_session_id, (), 0),
+            child_binding = ExecutionBinding(None, None, ("counted-effect",), (), False)
+            child_request = RunRequest(child_scope, f"lease-{child_run_id}", request.target_agent_id,
+                request.input_message, InputSnapshot((), 0), profile, None, child_binding,
                 parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, run_id=child_run_id,
-                delegation_task_id=task_id)
+                delegation_task_id=task_id, origin=RunOrigin(RunOriginKind.DELEGATION, request.source_tool_call_id))
             await build_child_engine().prepare_run(child_request)
             _write_durable(sample / "child-association.json", {"child_run_id": child_run_id,
-                "child_session_id": child_session_id, "parent_run_id": request.parent_run_id,
+                "child_scope": child_scope.to_dict(), "parent_run_id": request.parent_run_id,
                 "root_run_id": request.root_run_id, "task_id": task_id,
                 "target_agent_id": request.target_agent_id, "input_message": request.input_message.content})
-            return DelegationSubmission(child_run_id, task_id, child_session_id)
+            return DelegationSubmission(child_run_id, task_id)
 
         async def start(self, child_run_id: str) -> None:
             await build_child_engine().start_prepared(child_run_id)
@@ -1285,7 +1299,7 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
             run = await runs.find_run(child_run_id)
             if run is None or not run.state.is_ended():
                 return None
-            messages = await runs.load_messages(child["child_session_id"], child_run_id)
+            messages = await runs.load_messages(RunScope.from_dict(child["child_scope"]), child_run_id)
             final = next((message for message in messages if message.message_id == run.final_message_id), None)
             return DelegationResult(child_run_id, run.state.outcome(), final.content if final else "")
 
@@ -1329,8 +1343,8 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
     operation_start = time.perf_counter()
     if mode in {"start", "perf_run"}:
         user = ConversationMessage("pilot-user", MessageRole.USER, "执行隔离效果样本", "2026-11-14T00:00:00+00:00")
-        request = RunRequest(session_id, "pilot-lease", "pilot-agent", user,
-            ConversationSnapshot(session_id, (), 0), run_id=run_id)
+        request = RunRequest(scope, "pilot-lease", "pilot-agent", user,
+            InputSnapshot((), 0), profile, None, binding, run_id=run_id)
         result = await engine.execute(request)
     elif mode == "approve":
         result = await engine.resolve_approval(approval_id, os.environ["HARNESS_APPROVED"] == "true")
@@ -1347,11 +1361,11 @@ async def _run_engine_child(mode: str, sample: Path) -> None:
         result = await engine.resume_run(run_id)
     engine_duration_ms = (time.perf_counter() - operation_start) * 1000
     run = await runs.find_run(run_id)
-    checkpoint = await checkpoints.load(session_id, run_id)
+    checkpoint = await checkpoints.load(scope, run_id)
     ledger_loader = getattr(runs, "load_tool_ledger", None)
-    ledger = await ledger_loader(session_id, run_id) if ledger_loader else None
-    events = await runs.load_events(session_id, run_id)
-    messages = await runs.load_messages(session_id, run_id)
+    ledger = await ledger_loader(scope, run_id) if ledger_loader else None
+    events = await runs.load_events(scope, run_id)
+    messages = await runs.load_messages(scope, run_id)
     source_modules = {"engine": str(Path(engine_module.__file__).resolve()),
         "run_repository": str(Path(run_repository_module.__file__).resolve()),
         "checkpoint_repository": str(Path(checkpoint_repository_module.__file__).resolve())}

@@ -3,9 +3,11 @@
 > 适用代码：`aandbcct/dotClaw` 的 `master` 分支  
 > 扫描基准：2026-07-28，包含 Task Domain、TaskMessageBroker、AgentDispatcher、RuntimeDelegationAdapter、Runtime DelegationPort、`delegate` ToolCall 特殊路径、父子 Run 关系、异步提交、恢复、结果回填和取消传播
 > 扫描提交：`31f30ae75d22f2b384e04a643894eaf9c0607323`
-> 文档定位：自顶向下解释 dotClaw 当前同进程多 Agent 委托如何建立 Task 投影、创建目标 Session 和异步子 Run、挂起父 Run 并通过 `resume_delegation()` 回填结果，以及 Task 状态与 Runtime 状态之间的真实边界。
+> 文档定位：自顶向下解释 dotClaw 早期同进程多 Agent 委托如何建立 Task 投影、创建目标 Session 和异步子 Run、挂起父 Run 并回填结果；当前运行归属与投影边界见下方 PA5 补充。
 > 编写基准：《dotClaw Wiki 编写规范与验收准则 v1.1》  
 > 上级导航：[dotClaw 开发者 Wiki](./README.md)
+
+> **PA5 当前实现补充（2026-12-08）**：本文较早章节中的“为委派目标创建 Session”及按 Target Session 串行的描述已过时。当前委派以父子 `RunScope` 和真实 `run_id` 关联；子运行可没有 Session 投影，只有真实用户会话或个人助理聊天投影才保存会话 ID。运行事实位于独立 Runtime 根目录。以下旧扫描流程仅供理解历史实现，不应作为当前存储或授权依据。
 
 **快速导航**
 
@@ -61,7 +63,7 @@ Orchestration / Delegation 模块是 dotClaw 的**同进程多 Agent 委托协�
 |---|---|
 | `RuntimeEngine` | 特殊识别 `delegate` ToolCall，调用 DelegationPort |
 | `RuntimeDelegationAdapter` | 创建目标 Session、Task、子 Run，并缓存执行结果 |
-| `SessionRunCoordinator` | 串行执行目标 Session 的子 Run，处理取消 |
+| `RunCoordinator` | 串行执行目标 Session 的子 Run，处理取消 |
 | `AgentDispatcher` | 维护 Task 创建、恢复和真实终态投影 |
 | `TaskMessageBroker` | 保存 Task、消息、游标、状态与等待条件 |
 | `ContextProvider` | 将 AgentRegistry 摘要放入模型上下文，帮助模型选择目标 |
@@ -129,7 +131,7 @@ flowchart TB
     subgraph SessionSide["Session"]
         SessionManager["SessionManager"]
         TargetSession["Target Session"]
-        Coordinator["SessionRunCoordinator"]
+        Coordinator["RunCoordinator"]
     end
 
     Registry --> Available
@@ -252,7 +254,7 @@ flowchart LR
     Adapter["runtime_delegation_adapter"]
 
     RuntimeDTO["runtime.application.dto/ports"]
-    RuntimeCoordinator["SessionRunCoordinator"]
+    RuntimeCoordinator["RunCoordinator"]
     Session["SessionManager"]
     Agent["AgentRegistry"]
 
@@ -284,7 +286,7 @@ flowchart LR
 sequenceDiagram
     participant Parent as Parent RuntimeEngine
     participant Adapter as RuntimeDelegationAdapter
-    participant Coordinator as SessionRunCoordinator
+    participant Coordinator as RunCoordinator
     participant Child as Child RuntimeEngine
     participant Broker as TaskMessageBroker
 
@@ -352,7 +354,7 @@ flowchart TB
     subgraph External["F. 外部依赖"]
         Registry["AgentRegistry"]
         Session["SessionManager"]
-        Coordinator["SessionRunCoordinator"]
+        Coordinator["RunCoordinator"]
         Cancellation["CancellationService"]
     end
 
@@ -391,7 +393,7 @@ flowchart TB
 | Runtime | `RuntimeEngine` | Runtime | 识别 delegate、等待结果、持久化父 Run |
 | Directory | `AgentRegistry` | Agent | 按 target_agent_id 返回 Identity |
 | Session | `SessionManager` | Session | 创建目标 Session |
-| Coordination | `SessionRunCoordinator` | Runtime | 执行和取消目标 Run |
+| Coordination | `RunCoordinator` | Runtime | 执行和取消目标 Run |
 | Context | Available Agents | Context | 向模型描述目标 Agent |
 | Cancellation | `CancellationService` | Runtime | 父 Run→当前 child_run_id 映射 |
 
@@ -399,7 +401,7 @@ flowchart TB
 
 ## 4. 各组件的类与职责
 
-本节完整说明 Orchestration Domain、Broker、Dispatcher 和 RuntimeDelegationAdapter；RuntimeEngine、AgentRegistry 和 SessionRunCoordinator 只展开与委托直接相关的消费边界。
+本节完整说明 Orchestration Domain、Broker、Dispatcher 和 RuntimeDelegationAdapter；RuntimeEngine、AgentRegistry 和 RunCoordinator 只展开与委托直接相关的消费边界。
 
 ### 4.1 Task 状态与端点
 
@@ -842,7 +844,7 @@ submit(RunRequest)
 cancel(run_id, reason)
 ```
 
-生产实现是 SessionRunCoordinator。
+生产实现是 RunCoordinator。
 
 ---
 
@@ -1131,7 +1133,7 @@ TaskMessageBroker
 → AgentDispatcher
 → RuntimeDelegationAdapter
 → RuntimeEngine(delegation_port)
-→ SessionRunCoordinator
+→ RunCoordinator
 → adapter.bind_coordinator(coordinator)
 ```
 
@@ -1153,7 +1155,7 @@ sequenceDiagram
     participant Dispatcher as AgentDispatcher
     participant Adapter as RuntimeDelegationAdapter
     participant Engine as RuntimeEngine
-    participant Coordinator as SessionRunCoordinator
+    participant Coordinator as RunCoordinator
 
     Factory->>Broker: new
     Factory->>Dispatcher: new(broker)
@@ -1223,7 +1225,7 @@ sequenceDiagram
     participant Registry as AgentRegistry
     participant Session as SessionManager
     participant Dispatcher as AgentDispatcher
-    participant Coordinator as SessionRunCoordinator
+    participant Coordinator as RunCoordinator
 
     Engine->>Adapter: submit(request)
     Adapter->>Adapter: 校验 source agent/session 非空
@@ -1351,7 +1353,7 @@ sequenceDiagram
     participant Cancel as CancellationService
     participant Adapter as RuntimeDelegationAdapter
     participant Dispatcher as AgentDispatcher
-    participant Coordinator as SessionRunCoordinator
+    participant Coordinator as RunCoordinator
     participant Child as Child Run
 
     User->>Parent: cancel(parent_run_id)
@@ -1708,7 +1710,7 @@ Task CANCELLED
 14. Task 消息和 AgentRun 事实属于不同状态模型。
 15. 项目无旧 Task 工具注册者，外部同名自定义工具按正常白名单处理。
 16. Broker REQUEST 不会在目标 Endpoint 第一次等待时重复投递。
-17. 不同 Target Session 通过 SessionRunCoordinator 分别串行。
+17. 不同 Target Session 通过 RunCoordinator 分别串行。
 18. 父取消不会直接修改 Child Run文件，而是走 Coordinator/Engine 取消协议。
 
 ### 6.17 必须保持但当前尚未落实的设计约束
@@ -2094,7 +2096,7 @@ src/dotclaw/runtime/
 │   ├── ports.py
 │   ├── engine.py
 │   ├── cancellation_service.py
-│   └── session_run_coordinator.py
+│   └── run_coordinator.py
 └── domain/
     ├── events.py
     ├── state.py
@@ -2107,7 +2109,7 @@ src/dotclaw/runtime/
 | `runtime/application/ports.py` | DelegationPort |
 | `runtime/application/engine.py` | delegate ToolCall 特殊路径、父等待、结果消息和事件 |
 | `runtime/application/cancellation_service.py` | Parent→当前 Child 取消映射 |
-| `runtime/application/session_run_coordinator.py` | Target Session 子 Run 提交和取消 |
+| `runtime/application/run_coordinator.py` | Target Session 子 Run 提交和取消 |
 | `runtime/domain/events.py` | DelegationSubmitted/Completed 和审计事件类型 |
 | `runtime/domain/state.py` | AgentRunState 的 DelegationRequested/DelegationSubmitted/DelegationCompleted 转换 |
 | `runtime/domain/facts.py` | AgentRun parent_run_id/root_run_id、RunMessageKind |

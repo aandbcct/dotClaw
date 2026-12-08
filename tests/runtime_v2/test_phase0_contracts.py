@@ -10,19 +10,19 @@
   4. 两个 Identity 的不同 `context_slot_ids` 都应生效；
   5. 删除活动 Session 被拒绝；终态 Session 删除后其运行目录与审批记录均不可查询。
 
-阶段 0 不修改生产代码：这些契约在旧实现上**明确失败（xfail）或标注待迁移**，
-既有 Runtime 核心测试维持通过。后续阶段实现对应能力后，应移除相关 xfail 使其转为通过。
+上述迁移已完成，这些用例作为当前运行入口的长期回归契约执行。
 """
 
 from __future__ import annotations
 
 import asyncio
+from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator, RuntimeControlPort
+from dotclaw.runtime.application.run_coordinator import RunCoordinator, RuntimeControlPort
 
 import pytest
 
@@ -42,6 +42,7 @@ from dotclaw.runtime.application.execution import RunBudget, RunExecutionView
 from dotclaw.runtime.domain.context import ContextOwner
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot,
+    AgentRun,
     ApprovalRecord,
     ApprovalStatus,
     ToolCall,
@@ -118,6 +119,7 @@ def _make_execution_view(run_id: str, agent_id: str) -> RunExecutionView:
     )
     return RunExecutionView(
         run_id=run_id,
+        scope=runtime_scope(run_id),
         policy=policy,
         state=AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         budget=RunBudget(max_iterations=10),
@@ -173,7 +175,7 @@ async def test_unknown_identity_submission_is_rejected(tmp_path: Path) -> None:
         session_manager=session_manager,
         agent_registry=registry,
         preferred_model="qwen3.7-max",
-        coordinator=SessionRunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
+        coordinator=RunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
     )
 
     # 创建绑定未知 Identity 的 Session。
@@ -196,7 +198,7 @@ async def test_concurrent_submissions_do_not_cross_stream(tmp_path: Path) -> Non
     Channel 安全共享；LLMProxyAdapter 不再在构造期绑定单一 Channel，文本流只在
     ``complete(context, execution, output_port)`` 调用时按提交隔离。
 
-    本测试用真实 RuntimeEngine + SessionRunCoordinator + LLMProxyAdapter（旧 LLM
+    本测试用真实 RuntimeEngine + RunCoordinator + LLMProxyAdapter（旧 LLM
     替身）装配 Runtime，对两个不同 Session 并发提交、各自携带本次输出收集器，
     断言二者的文本流互不串扰。
     """
@@ -367,20 +369,17 @@ async def test_active_session_deletion_is_rejected(tmp_path: Path) -> None:
     service = SessionInteractionService(
         session_manager=session_manager,
         agent_registry=registry,
-        coordinator=SessionRunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
+        coordinator=RunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
         run_repository=run_repository,
     )
 
     session = await session_manager.create(agent_id="agent-1")
-    # 模拟一个非终态（运行中）Run 遗留的 run.json（新 v4 状态格式）。
-    run_dir: Path = tmp_path / session.id / "agent_runs" / "run-active"
-    run_dir.mkdir(parents=True)
-    (run_dir / "run.json").write_text(
-        '{"run_id": "run-active", "session_id": "%s", "agent_id": "agent-1", '
-        '"state": {"mode": {"type": "running", "stage": "calling_llm"}}}'
-        % session.id,
-        encoding="utf-8",
-    )
+    await run_repository.create_run(AgentRun(
+        "run-active", runtime_scope(session.id), "agent-1",
+        AgentRunState(mode=Running(RunStage.CALLING_LLM)), "2026-07-22T00:00:00Z",
+        AgentPolicySnapshot("agent-1", "test-v1", "model", 4), "input-active",
+        projection_session_id=session.id,
+    ))
 
     # 活动 Run 存在时删除必须被明确拒绝，且目录保持完整（不产生部分删除）。
     with pytest.raises(SessionDeletionRejected):
@@ -409,31 +408,27 @@ async def test_terminal_session_deletion_removes_session_directory_and_approvals
 
     # 模拟该 Session 的待审批记录（审批仓库与 Host 同源根目录）。
     approval_repo: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(tmp_path)
+    run_repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path, SessionConversationProjector(session_manager))
     approval_id = "apr-run-1"
 
     service = SessionInteractionService(
         session_manager=session_manager,
         agent_registry=registry,
-        coordinator=SessionRunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
+        coordinator=RunCoordinator(Mock(spec=RuntimeControlPort, active_run=AsyncMock(return_value=None)), run_change_notifier=notifier),
+        run_repository=run_repository,
         approval_repository=approval_repo,
     )
 
     session = await session_manager.create(agent_id="agent-1")
 
-    # 模拟终态 Run 遗留的运行目录与消息/事件文件。
-    run_dir: Path = tmp_path / session.id / "agent_runs" / "run-1"
-    run_dir.mkdir(parents=True)
-    (run_dir / "run.json").write_text("{}", encoding="utf-8")
-    (run_dir / "messages.json").write_text("{}", encoding="utf-8")
-
-    await approval_repo.create(ApprovalRecord(
-        approval_id=approval_id,
-        run_id="run-1",
-        session_id=session.id,
-        status=ApprovalStatus.PENDING,
-        created_at="2026-07-22T00:00:00Z",
-        metadata={},
+    await run_repository.create_run(AgentRun(
+        "run-1", runtime_scope(session.id), "agent-1",
+        AgentRunState(mode=Ended(RunOutcome.COMPLETED)), "2026-07-22T00:00:00Z",
+        AgentPolicySnapshot("agent-1", "test-v1", "model", 4), "input-1",
+        projection_session_id=session.id,
     ))
+
+    await approval_repo.create(ApprovalRecord(approval_id=approval_id, run_id='run-1', scope=runtime_scope(session.id), status=ApprovalStatus.PENDING, created_at='2026-07-22T00:00:00Z', metadata={}))
     assert await approval_repo.load(approval_id) is not None  # 清理前可查询
 
     # 应用级删除：清理运行目录与审批记录，不留孤儿数据。
@@ -441,4 +436,5 @@ async def test_terminal_session_deletion_removes_session_directory_and_approvals
 
     # 目标：Session 目录整体消失，且其审批记录不可再查询。
     assert not (tmp_path / session.id).exists()
+    assert not (tmp_path / "runs" / "run-1").exists()
     assert await approval_repo.load(approval_id) is None

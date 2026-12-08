@@ -8,7 +8,7 @@ from dotclaw.runtime.application.dto import (
     ContextBundle,
     ContextMetadata,
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     RunRequest,
     ToolInvocation,
     ToolResult,
@@ -19,6 +19,8 @@ from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.context import ContextOwner
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
+from tests.runtime_v2.pa5_test_support import runtime_scope
+from dotclaw.runtime.domain.scope import RunProfile
 
 
 class FakeContextPort:
@@ -86,11 +88,14 @@ def _build_execution() -> RunExecution:
         created_at="2026-07-16T00:00:00+00:00",
     )
     request: RunRequest = RunRequest(
-        session_id="session-1",
+        scope=runtime_scope("session-1"),
         lease_id="lease-1",
         agent_id="agent-1",
         user_message=user_message,
-        conversation=ConversationSnapshot("session-1", (user_message,), 1),
+        input_snapshot=InputSnapshot((user_message,), 1),
+        profile=RunProfile((), "", 8, True),
+        projection_session_id="session-1",
+        execution_binding=None,
     )
     policy: AgentPolicySnapshot = AgentPolicySnapshot("agent-1", "identity-v1", "model-v1", 8)
     return RunExecution("run-1", request, policy, AgentRunState(mode=Running(RunStage.CALLING_LLM)), RunBudget(8))

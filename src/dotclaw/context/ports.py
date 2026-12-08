@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol, Sequence
 
 from ..runtime.application.ports import ContextPort
 from ..runtime.application.dto import ContextMetadata
 from ..runtime.domain.context import ContextOwner
-from ..assistant.models import AssistantInputRef
 
 __all__ = [
     "AgentDescriptor",
@@ -63,6 +63,7 @@ class AgentDescriptor(Protocol):
     agent_name: str
     description: str
     capabilities: list[str]
+    allowed_tools: list[str]
 
 
 class AgentDirectoryPort(Protocol):
@@ -82,7 +83,7 @@ class ContextPlanConfigurationPort(Protocol):
 class AssistantContextReaderPort(Protocol):
     """为固定助理会话提供有界业务摘要。"""
 
-    async def read(self, session_id: str, input_ref: AssistantInputRef) -> str:
+    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         """返回版本化摘要 JSON。"""
 
 

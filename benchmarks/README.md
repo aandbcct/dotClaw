@@ -140,7 +140,7 @@ python -m benchmarks.historical_baseline compare \
 ```text
 固定并发场景 + 固定延迟 Fake LLM / Fake Tool
     → SessionInteractionService
-    → SessionRunCoordinator → RuntimeEngine
+    → RunCoordinator → RuntimeEngine
     → 持久化事实读取 → BenchmarkSample（JSONL）
     → ConcurrencySnapshot（JSON + Markdown 报告）
 ```
@@ -206,11 +206,11 @@ python -m benchmarks.concurrency_reliability \
 
 ### 口径与边界
 
-- FIFO 结论只针对同进程、单 `SessionRunCoordinator` 实例内的同 Session 提交；
+- FIFO 结论只针对同进程、单 `RunCoordinator` 实例内的同 Session 提交；
 - 隔离判据以持久化运行事实中的标识回显为准，Fake LLM/Tool 只消除外部不确定性；
 - 全局锁对照仅证明调度结构容量影响，不等同于真实 API 端到端加速；
 - 取消结论仅证明 Runtime 内取消信号、终态收口与租约释放；不涉及外部副作用停止；
-- 不修改 `SessionRunCoordinator`、`RuntimeEngine`、`SessionInteractionService`
+- 不修改 `RunCoordinator`、`RuntimeEngine`、`SessionInteractionService`
   的锁、排队或取消生产语义。
 
 ### 当前基线（20260806T065437Z_cd5a1cc，commit `cd5a1cc`）
