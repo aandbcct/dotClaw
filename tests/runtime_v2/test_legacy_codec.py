@@ -18,6 +18,7 @@ from dotclaw.runtime.adapters.run_repository import (
     _cancellation_intent_from_dict,
     _run_event_from_dict,
     _success_commit_intent_from_dict,
+    _agent_run_from_dict,
 )
 from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
@@ -43,6 +44,17 @@ def test_legacy_run_requires_explicit_binding_and_maps_scope() -> None:
     assert mapped["version"] == 5
     assert mapped["scope"] == {"kind": "session", "owner_id": session_id, "context_id": session_id}
     assert "session_id" not in mapped
+
+
+def test_legacy_run_without_origin_keeps_original_user_semantics() -> None:
+    """早期普通运行没有来源字段，迁移仍应可读且不改原始载荷。"""
+    session_id = "session-ordinary"
+    payload = _read(_FIXTURES / session_id / "agent_runs" / "run-ordinary" / "run.json")
+    payload.pop("origin")
+    run = _agent_run_from_dict(decode_legacy_run(payload, _binding(session_id)))
+    assert run.origin.kind.value == "user"
+    assert run.origin.reference_id is None
+    assert "origin" not in payload
 
 
 def test_legacy_control_ledgers_receive_storage_version_without_changing_tool_schema() -> None:

@@ -31,3 +31,5 @@ scheduler:
 debug:
   level: INFO
   log_file: /app/data/dotclaw.log
+background:
+  workspace_root: /workspace

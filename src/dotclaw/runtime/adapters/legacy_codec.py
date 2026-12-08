@@ -58,6 +58,7 @@ def decode_legacy_run(data: JSONMap, binding: LegacyBinding) -> JSONMap:
         raise ValueError("旧 run.json 与 legacy_binding 不匹配")
     mapped: JSONMap = dict(data)
     mapped.pop("session_id")
+    mapped.setdefault("origin", {"kind": "user", "reference_id": None})
     mapped["version"] = 5
     mapped["scope"] = binding.scope.to_dict()
     mapped["projection_session_id"] = binding.projection_session_id

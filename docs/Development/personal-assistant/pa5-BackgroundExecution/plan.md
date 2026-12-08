@@ -222,3 +222,9 @@ T29/T30 是本阶段选定的中性验收工作，不绑定 GitHub 或用户个�
 - 真实模型：`gpt-6.1-terra` 经当前配置的模型服务完成 `builtin.files.read_text` → `builtin.background.save_artifact` → 结构化结果 → completed → HTTP 下载。报告准确包含合成资料的 3 + 2 = 5 项及待办，读工具回执含源文件哈希，产物索引含报告哈希。证据：`real-terra-retry.log`、`real-terra-retry-data/result.json` 与 `report.md`。此前 `gpt-5.6-terra`、`gpt-6-luna` 均返回 403，不能算通过；测试临时切换模型，未修改项目默认配置。
 
 原生系统通知点击、真实用户旧数据迁移未在本轮执行；隔离迁移与通知数据/API 回归不等同于这些外部场景通过。没有推送、建 PR 或修改 GitHub issue。
+
+### 后续容器恢复（2026-12-08）
+
+按用户要求重建开发镜像并恢复 5173 服务。实际旧数据暴露早期 run.json 缺 origin 的兼容遗漏：legacy codec 按旧语义补 user/null，原文件不变，定向回归 6 passed。Docker 配置示例和本地配置显式设置 background.workspace_root=/workspace，与工具工作区一致。
+
+停服后执行容器内迁移 check/apply：18 条旧运行完成迁移，自动备份路径为 data/runtime.backup-b1f468695cf448bb8bbd6de00a5ab8c9。原目标目录没有迁移清单，先完整保留到带时间后缀的 runtime.pre-migration 目录，再迁移并将其中 30 条无 ID 冲突的新格式运行复制回统一运行目录；原目录及备份未删除。容器 healthy；通过 5173 检查首页、sessions、notifications、background/jobs 均 HTTP 200。此记录补充了上述审查轮次未执行的实际数据迁移，不代表已验证原生通知点击。
