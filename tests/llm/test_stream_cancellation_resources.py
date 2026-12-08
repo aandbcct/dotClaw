@@ -12,6 +12,7 @@ from dotclaw.llm.drivers.openai_chat_completions import OpenAIChatCompletionsCli
 from dotclaw.runtime.adapters.llm_proxy_adapter import LLMProxyAdapter
 from tests.llm.test_empty_model_response import _proxy
 from tests.runtime_v2.test_llm_proxy_adapter import _make_context, _make_execution
+from tests.runtime_v2.pa5_test_support import runtime_scope
 
 
 async def test_cancelling_while_emitting_closes_real_http_stream_without_closing_shared_client() -> None:
@@ -52,7 +53,7 @@ async def test_cancelling_while_emitting_closes_real_http_stream_without_closing
     async def emit(event):
         emitted.set()
         await asyncio.Event().wait()
-    first = asyncio.create_task(adapter.complete(_make_context(), _make_execution("first"), SimpleNamespace(emit=emit)))
+    first = asyncio.create_task(adapter.complete(_make_context(), _make_execution("first", runtime_scope("first-session")), SimpleNamespace(emit=emit)))
     try:
         await asyncio.wait_for(emitted.wait(), 3)
         first.cancel()
@@ -60,7 +61,7 @@ async def test_cancelling_while_emitting_closes_real_http_stream_without_closing
             await first
         await asyncio.wait_for(disconnected.wait(), 3)
         assert not sdk.is_closed()
-        second = await adapter.complete(_make_context(), _make_execution("second"))
+        second = await adapter.complete(_make_context(), _make_execution("second", runtime_scope("second-session")))
         assert second.content == "done"
         assert len(connections) == 2
         router.report_failure.assert_not_called()

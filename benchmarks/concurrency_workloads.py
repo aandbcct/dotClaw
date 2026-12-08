@@ -27,6 +27,7 @@ from dotclaw.runtime.application.dto import (
     LLMOutputKind,
     RunRequest,
     RunResult,
+    ToolDefinition,
     ToolInvocation,
     ToolResult,
     ToolResultStatus,
@@ -42,6 +43,7 @@ from dotclaw.runtime.domain.facts import (
     RunMessageKind,
     ToolCall,
 )
+from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 
 from .eval_baseline_models import ScheduleMode
 
@@ -250,7 +252,7 @@ class FixedDelayLLM(LLMPort):
         )
         if output_port is not None:
             await output_port.emit(LLMOutputEvent(
-                session_id=execution.session_id,
+                scope=execution.scope,
                 run_id=execution.run_id,
                 kind=LLMOutputKind.RESPONSE_DELTA,
                 content=user_content,
@@ -285,7 +287,7 @@ class ToolCallingFixedDelayLLM(FixedDelayLLM):
         if call_index == 1:
             if output_port is not None:
                 await output_port.emit(LLMOutputEvent(
-                    session_id=execution.session_id,
+                    scope=execution.scope,
                     run_id=execution.run_id,
                     kind=LLMOutputKind.RESPONSE_DELTA,
                     content=user_content,
@@ -300,7 +302,7 @@ class ToolCallingFixedDelayLLM(FixedDelayLLM):
             )
         if output_port is not None:
             await output_port.emit(LLMOutputEvent(
-                session_id=execution.session_id,
+                scope=execution.scope,
                 run_id=execution.run_id,
                 kind=LLMOutputKind.RESPONSE_DELTA,
                 content=user_content,
@@ -472,7 +474,7 @@ class FixedContext(ContextPort):
             content=request.user_message.content,
         )
         self.contents_by_run[execution.run_id] = (self._system_message, request.user_message.content)
-        return ContextBundle((msg, user_message), (), ContextMetadata(estimated_tokens=1))
+        return ContextBundle((msg, user_message), (ToolDefinition("benchmark_echo", "benchmark echo", {"type": "object"}),), ContextMetadata(estimated_tokens=1))
 
     async def release_scope(self, owner, owner_key) -> None:
         pass
@@ -499,6 +501,7 @@ class FixedPolicy(RunPolicyPort):
             policy_data={
                 "context_window": 2048,
                 "tokenizer_encoding": "cl100k_base",
+                "tools": [{"name": "benchmark_echo", "parameters": {"type": "object"}}],
             },
         )
 
@@ -555,13 +558,14 @@ async def read_run_facts(
 
     返回 None 表示该 Run 尚未持久化（可能是 warmup 或已删除）。
     """
-    run = await repository.load_run(session_id, run_id)
+    scope = RunScope(RunScopeKind.SESSION, session_id, session_id)
+    run = await repository.load_run(scope, run_id)
     if run is None:
         return None
 
-    messages: tuple[RunMessage, ...] = await repository.load_messages(session_id, run_id)
-    events: tuple[RunEvent, ...] = await repository.load_events(session_id, run_id)
-    context_versions = await repository.load_context_versions(session_id, run_id)
+    messages: tuple[RunMessage, ...] = await repository.load_messages(scope, run_id)
+    events: tuple[RunEvent, ...] = await repository.load_events(scope, run_id)
+    context_versions = await repository.load_context_versions(scope, run_id)
 
     # 提取最终回答
     final_content: str = ""

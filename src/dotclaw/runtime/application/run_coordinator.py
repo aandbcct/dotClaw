@@ -1,4 +1,4 @@
-"""按 Session 串行提交 RuntimeEngine 请求的协调器。"""
+"""按运行归属串行提交请求的通用协调器。"""
 
 from __future__ import annotations
 
@@ -28,30 +28,27 @@ class RuntimeExecutionPort(Protocol):
     async def recover_cancellations(self) -> tuple[str, ...]: ...
     async def confirm_cancellation_cleanup(self, run_id: str, reason: str) -> RunResult: ...
 
-    async def execute(self, request: RunRequest, output_port: LLMOutputPort | None = None) -> RunResult:
-        """执行已获得 Session 租约的请求；output_port 为本提交的运行级输出端口。"""
-
 
 class RuntimeControlPort(RuntimeExecutionPort, Protocol):
     """由协调器串行化的审批恢复和取消控制接口。"""
 
     async def get_approval_scope(self, approval_id: str) -> RunScope | None:
-        """定位待处理审批所属的 Session。"""
+        """定位待处理审批所属的运行归属。"""
 
     async def resolve_approval(self, approval_id: str, approved: bool, output_port: LLMOutputPort | None = None) -> RunResult:
         """恢复指定审批关联的运行；output_port 为本恢复的运行级输出端口。"""
 
     async def get_delegation_scope(self, child_run_id: str) -> RunScope | None:
-        """定位 delegation 子运行所属的 Session（即父运行 Session）。"""
+        """通过委派子运行定位需要恢复的父运行归属。"""
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """恢复指定 delegation 子运行关联的父运行；output_port 为本恢复的运行级输出端口。"""
 
     async def get_run_scope(self, run_id: str) -> RunScope | None:
-        """定位运行所属的 Session。"""
+        """定位运行所属的运行归属。"""
 
     async def request_cancel(self, run_id: str, reason: str, origin: CancellationOrigin = CancellationOrigin.USER, parent_request_id: str | None = None) -> CancellationReceipt:
-        """持久化取消请求，不等待 Session 租约。"""
+        """持久化取消请求，不等待执行顺序锁。"""
 
     async def complete_cancellation(self, run_id: str) -> RunResult:
         """依据运行 gate 与资源状态补齐取消收尾。"""
@@ -60,7 +57,7 @@ class RuntimeControlPort(RuntimeExecutionPort, Protocol):
         """刷新清理进度，不追加运行事件。"""
 
     async def active_run(self, scope: RunScope) -> AgentRun | None:
-        """读取持久化的当前 Session 占用。"""
+        """读取持久化的当前运行归属占用。"""
 
     async def resume_run(self, run_id: str, output_port: LLMOutputPort | None = None, frozen_request: RunRequest | None = None) -> RunResult:
         """恢复未结束 Run；output_port 为本恢复的运行级输出端口。"""
@@ -78,7 +75,7 @@ class RunNotRecoverableError(ValueError):
 
 
 class RunCoordinator:
-    """同一 Session FIFO、不同 Session 可并行的轻量租约协调器。"""
+    """同一运行归属 FIFO、不同归属可并行的轻量租约协调器。"""
 
     def __init__(self, engine: RuntimeControlPort, *, run_change_notifier: RunChangeNotifier) -> None:
         """绑定纯运行执行入口。"""
@@ -88,7 +85,6 @@ class RunCoordinator:
         self._locks: dict[str, asyncio.Lock] = {}
         self._scope_locks: dict[str, asyncio.Lock] = {}
         self._locks_guard: asyncio.Lock = asyncio.Lock()
-        self._foreground_waiters: dict[str, int] = {}
         self._cancellation_jobs: dict[str, asyncio.Task[None]] = {}
         self._accepting_submissions: bool = True
 
@@ -109,18 +105,14 @@ class RunCoordinator:
     async def submit(self, request: RunRequest, output_port: LLMOutputPort | None = None) -> RunResult:
         """按 scope FIFO 建立运行，状态锁只保护检查点创建，不覆盖实际执行。"""
         scope = request.scope
-        self._mark_foreground_waiting(scope.key, 1)
-        try:
-            async with await self._get_lock(scope.key):
-                self._assert_accepting_business()
-                async with await self._get_scope_lock(scope.key):
-                    occupied = await self._prepare_new_request(scope)
-                    if occupied is not None:
-                        return occupied
-                    run_id = await self._engine.prepare_run(request)
-                return await self._start_prepared_owned(run_id, output_port)
-        finally:
-            self._mark_foreground_waiting(scope.key, -1)
+        async with await self._get_lock(scope.key):
+            self._assert_accepting_business()
+            async with await self._get_scope_lock(scope.key):
+                occupied = await self._prepare_new_request(scope)
+                if occupied is not None:
+                    return occupied
+                run_id = await self._engine.prepare_run(request)
+            return await self._start_prepared_owned(run_id, output_port)
 
     async def submit_prepared(
         self,
@@ -129,21 +121,17 @@ class RunCoordinator:
         output_port: LLMOutputPort | None = None,
     ) -> RunResult:
         """在 scope FIFO 队列中冻结请求，并在短状态锁外驱动执行。"""
-        self._mark_foreground_waiting(scope.key, 1)
-        try:
-            async with await self._get_lock(scope.key):
-                self._assert_accepting_business()
-                async with await self._get_scope_lock(scope.key):
-                    occupied = await self._prepare_new_request(scope)
-                    if occupied is not None:
-                        return occupied
-                    request = await request_factory()
-                    if request.scope != scope:
-                        raise ValueError("冻结请求 scope 与提交归属不一致")
-                    run_id = await self._engine.prepare_run(request)
-                return await self._start_prepared_owned(run_id, output_port)
-        finally:
-            self._mark_foreground_waiting(scope.key, -1)
+        async with await self._get_lock(scope.key):
+            self._assert_accepting_business()
+            async with await self._get_scope_lock(scope.key):
+                occupied = await self._prepare_new_request(scope)
+                if occupied is not None:
+                    return occupied
+                request = await request_factory()
+                if request.scope != scope:
+                    raise ValueError("冻结请求 scope 与提交归属不一致")
+                run_id = await self._engine.prepare_run(request)
+            return await self._start_prepared_owned(run_id, output_port)
 
     async def get_run_result(self, run_id: str) -> RunResult | None:
         """读取 Runtime 已持久化的运行结果。"""
@@ -165,13 +153,6 @@ class RunCoordinator:
         """只读查询协调器是否仍跟踪该运行的驱动任务。"""
         task = self._driver_tasks.get(run_id)
         return task is not None and not task.done()
-
-    def _mark_foreground_waiting(self, session_id: str, delta: int) -> None:
-        count = self._foreground_waiters.get(session_id, 0) + delta
-        if count:
-            self._foreground_waiters[session_id] = count
-        else:
-            self._foreground_waiters.pop(session_id, None)
 
     async def _start_prepared_owned(self, run_id: str, output_port: LLMOutputPort | None) -> RunResult:
         """登记并驱动已经持久化的冻结运行。"""
@@ -207,12 +188,12 @@ class RunCoordinator:
         self._assert_accepting_business()
         lock = await self._get_scope_lock(request.scope.key)
         if lock.locked():
-            raise SessionBusyError("不能持父gate等待已有子Session运行租约")
+            raise SessionBusyError("不能持父gate等待已有子运行顺序锁")
         async with lock:
             self._assert_accepting_business()
             occupied = await self._engine.active_run(request.scope)
             if occupied is not None and occupied.run_id != request.run_id:
-                raise SessionBusyError("委派只能在空闲的新目标Session准备")
+                raise SessionBusyError("委派只能在空闲的新子运行上下文准备")
             self._assert_accepting_business()
             return await self._engine._prepare_run(request)
 
@@ -242,10 +223,10 @@ class RunCoordinator:
         task.add_done_callback(lambda completed: self._driver_done(run_id, completed))
 
     async def _resume_serial(self, run_id: str) -> RunResult:
-        session_id = await self._engine.get_run_scope(run_id)
-        if session_id is None:
+        scope = await self._engine.get_run_scope(run_id)
+        if scope is None:
             raise ValueError("恢复运行不存在")
-        lock = await self._get_lock(session_id)
+        lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
             result = await self._engine.resume_run(run_id)
@@ -261,10 +242,10 @@ class RunCoordinator:
         self._notifier.notify(run_id)
 
     async def _start_prepared_serial(self, run_id: str) -> RunResult:
-        session_id = await self._engine.get_run_scope(run_id)
-        if session_id is None:
+        scope = await self._engine.get_run_scope(run_id)
+        if scope is None:
             raise ValueError("准备运行不存在")
-        lock = await self._get_lock(session_id)
+        lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
             result = await self._engine.start_prepared(run_id)
@@ -294,10 +275,10 @@ class RunCoordinator:
             self._schedule_cancellation_drain(run_id)
 
     async def confirm_cancellation_cleanup(self, run_id: str, reason: str) -> RunResult:
-        session_id = await self._engine.get_run_scope(run_id)
-        if session_id is None:
+        scope = await self._engine.get_run_scope(run_id)
+        if scope is None:
             raise ValueError("运行不存在")
-        lock = await self._get_lock(session_id)
+        lock = await self._get_lock(scope)
         if lock.locked():
             raise SessionBusyError("仍有运行驱动或收尾作业，不接受人工确认")
         async with lock:
@@ -320,15 +301,15 @@ class RunCoordinator:
                         await self._engine.refresh_cancellation_progress(run.run_id)
 
     async def resolve_approval(self, approval_id: str, approved: bool, output_port: LLMOutputPort | None = None) -> RunResult:
-        """在审批所属 Session 的租约内恢复原运行；output_port 为本恢复运行级端口。"""
-        session_id: RunScope | None = await self._engine.get_approval_scope(approval_id)
-        if session_id is None:
+        """在审批所属运行归属 的租约内恢复原运行；output_port 为本恢复运行级端口。"""
+        scope: RunScope | None = await self._engine.get_approval_scope(approval_id)
+        if scope is None:
             self._assert_accepting_business()
             result = await self._engine.resolve_approval(approval_id, approved, output_port)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(result.run_id)
             return result
-        lock: asyncio.Lock = await self._get_lock(session_id)
+        lock: asyncio.Lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
             result = await self._engine.resolve_approval(approval_id, approved, output_port)
@@ -337,15 +318,15 @@ class RunCoordinator:
             return result
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
-        """在 delegation 父运行所属 Session 的租约内恢复父运行；output_port 为本恢复运行级端口。"""
-        session_id: RunScope | None = await self._engine.get_delegation_scope(child_run_id)
-        if session_id is None:
+        """在 delegation 父运行所属运行归属 的租约内恢复父运行；output_port 为本恢复运行级端口。"""
+        scope: RunScope | None = await self._engine.get_delegation_scope(child_run_id)
+        if scope is None:
             self._assert_accepting_business()
             result = await self._engine.resume_delegation(child_run_id, output_port)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(result.run_id)
             return result
-        lock: asyncio.Lock = await self._get_lock(session_id)
+        lock: asyncio.Lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
             result = await self._engine.resume_delegation(child_run_id, output_port)
@@ -362,7 +343,7 @@ class RunCoordinator:
         return receipt
 
     def _schedule_cancellation_drain(self, run_id: str) -> None:
-        """去重登记取消收尾；作业会在驱动释放 Session 租约后继续。"""
+        """去重登记取消收尾；作业通过短状态锁检查驱动与资源释放。"""
         current = self._cancellation_jobs.get(run_id)
         if current is not None and not current.done():
             return
@@ -394,15 +375,15 @@ class RunCoordinator:
                 return
 
     async def resume_run(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
-        """在所属 Session 锁内恢复未结束 Run，避免与普通请求并发；output_port 为本恢复运行级端口。"""
-        session_id: RunScope | None = await self._engine.get_run_scope(run_id)
-        if session_id is None:
+        """在所属运行归属 锁内恢复未结束 Run，避免与普通请求并发；output_port 为本恢复运行级端口。"""
+        scope: RunScope | None = await self._engine.get_run_scope(run_id)
+        if scope is None:
             self._assert_accepting_business()
             result = await self._engine.resume_run(run_id, output_port)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(run_id)
             return result
-        lock: asyncio.Lock = await self._get_lock(session_id)
+        lock: asyncio.Lock = await self._get_lock(scope)
         async with lock:
             self._assert_accepting_business()
             result = await self._engine.resume_run(run_id, output_port)
@@ -411,21 +392,21 @@ class RunCoordinator:
             return result
 
     async def abandon_run(self, run_id: str, *, only_recoverable: bool = False) -> RunResult:
-        """在所属 Session 锁内显式放弃未结束 Run。"""
-        session_id: RunScope | None = await self._engine.get_run_scope(run_id)
-        if session_id is None:
+        """在所属运行归属 锁内显式放弃未结束 Run。"""
+        scope: RunScope | None = await self._engine.get_run_scope(run_id)
+        if scope is None:
             if only_recoverable:
                 raise RunNotRecoverableError("运行不存在或不可恢复")
             result = await self._engine.abandon_run(run_id)
             if result.control_status == "cancelling":
                 self._schedule_cancellation_drain(run_id)
             return result
-        lock: asyncio.Lock = await self._get_lock(session_id)
+        lock: asyncio.Lock = await self._get_lock(scope)
         if only_recoverable and lock.locked():
             raise SessionBusyError("会话正在运行，不能放弃")
         async with lock:
             if only_recoverable:
-                active = await self._engine.active_run(session_id)
+                active = await self._engine.active_run(scope)
                 if active is None or active.run_id != run_id or active.state.is_ended() or active.state.is_waiting_approval() or active.state.is_waiting_delegation():
                     raise RunNotRecoverableError("只能放弃当前可恢复运行")
             result = await self._engine.abandon_run(run_id)
@@ -434,7 +415,7 @@ class RunCoordinator:
             return result
 
     async def _prepare_new_request(self, scope: RunScope) -> RunResult | None:
-        """以持久化占用表保证跨进程 scope 串行。"""
+        """读取持久化活动运行，拒绝覆盖未完成的同归属工作。"""
         if not self._accepting_submissions:
             raise RuntimeError("宿主已停止接受新运行")
         active: AgentRun | None = await self._engine.active_run(scope)
@@ -447,7 +428,7 @@ class RunCoordinator:
             active.run_id,
             scope,
             result.state,
-            error=RunError(RunErrorCode.SESSION_BUSY, "Session 存在未终态 Run，暂不接受普通请求"),
+            error=RunError(RunErrorCode.SESSION_BUSY, "当前运行归属存在未终态运行，暂不接受新请求"),
             approval_id=result.approval_id,
             child_run_id=result.child_run_id,
             control_status=result.control_status,

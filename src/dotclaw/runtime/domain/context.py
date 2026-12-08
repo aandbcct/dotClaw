@@ -205,10 +205,12 @@ class StagedHistoryCompression:
     source_hash: str
     summary_hash: str
     context_version: int
+    compression_version: int | None = None
+    """待提交的会话摘要版本；旧候选缺此字段时保持原读取语义。"""
 
     def to_dict(self) -> JSONMap:
         """转换为 run.json 控制字段，禁止写入摘要正文。"""
-        return {"candidate_id": self.candidate_id, "status": self.status.value, "session_baseline_version": self.session_baseline_version, "covered_through_conversation_id": self.covered_through_conversation_id, "source_hash": self.source_hash, "summary_hash": self.summary_hash, "context_version": self.context_version}
+        return {"candidate_id": self.candidate_id, "status": self.status.value, "session_baseline_version": self.session_baseline_version, "covered_through_conversation_id": self.covered_through_conversation_id, "source_hash": self.source_hash, "summary_hash": self.summary_hash, "context_version": self.context_version, "compression_version": self.compression_version}
 
 
 @dataclass(frozen=True)

@@ -284,27 +284,25 @@ async def main(args):
                                 break
                             await asyncio.sleep(.01)
                     target_run = await interaction.get_run(target_session_id)
-                    assert target_run is not None and target_run.session_id == target_session_id
+                    assert target_run is not None and target_run.projection_session_id == target_session_id
                     record["target_run_id"] = target_run.run_id
-                    input_messages = await repository.load_messages(target_session_id, target_run.run_id)
+                    input_messages = await repository.load_messages(target_run.scope, target_run.run_id)
                     assert any(message.content == target_input for message in input_messages), "后端目标运行输入必须属于本样本"
                     if scenario in ("before_first", "streaming"):
                         assert state["barrier_input"] == target_input, "模型等待屏障必须属于本样本目标"
                     elif scenario == "command":
                         assert state["command_input"] == target_input, "进程工具输入必须属于本样本目标"
                     else:
-                        children = []
-                        for session in await manager.list_all():
-                            if session.agent_id == "target-agent":
-                                child = await interaction.get_run(session.id)
-                                if child is not None and child.parent_run_id == target_run.run_id:
-                                    children.append(child)
+                        children = [
+                            child for child in await repository.list_runs()
+                            if child.parent_run_id == target_run.run_id and child.agent_id == "target-agent"
+                        ]
                         assert len(children) == 1, "委派等待必须能追溯到当前父运行的唯一原版子运行"
                         child = children[0]
-                        child_messages = await repository.load_messages(child.session_id, child.run_id)
+                        child_messages = await repository.load_messages(child.scope, child.run_id)
                         assert any(message.content == state["barrier_input"] for message in child_messages), "委派屏障输入必须属于当前父运行的真实子运行"
                         assert state["barrier_input"] == "任务：固定子任务\n\n目标：child_wait", "委派屏障必须保留原版任务包装内容"
-                        record.update(child_run_id=child.run_id, child_session_id=child.session_id)
+                        record.update(child_run_id=child.run_id, child_session_id=child.projection_session_id, child_scope=child.scope.to_dict())
                     barrier_ready = True
                     if scenario == "streaming":
                         await page.get_by_text("fixture-stream-start", exact=True).wait_for()
@@ -345,7 +343,7 @@ async def main(args):
                     commits = state.get("terminal_commits", {})
                     record["cancel_http_target"] = state.get("cancel_http_target")
                     record["target_commit_confirmed"] = target_run.run_id in commits
-                    persisted = await repository.load_run(target_session_id, target_run.run_id)
+                    persisted = await repository.load_run(target_run.scope, target_run.run_id)
                     record["persisted_target_outcome"] = persisted.state.outcome().value if persisted and persisted.state.outcome() else None
                     if record["status"] == "success" and record["persisted_target_outcome"] != "cancelled":
                         record["status"] = "failure"

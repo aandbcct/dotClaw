@@ -10,8 +10,7 @@
   4. 两个 Identity 的不同 `context_slot_ids` 都应生效；
   5. 删除活动 Session 被拒绝；终态 Session 删除后其运行目录与审批记录均不可查询。
 
-阶段 0 不修改生产代码：这些契约在旧实现上**明确失败（xfail）或标注待迁移**，
-既有 Runtime 核心测试维持通过。后续阶段实现对应能力后，应移除相关 xfail 使其转为通过。
+上述迁移已完成，这些用例作为当前运行入口的长期回归契约执行。
 """
 
 from __future__ import annotations

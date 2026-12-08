@@ -16,17 +16,23 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from dotclaw.runtime.domain.context import ContextOwner
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 from dotclaw.runtime.application.request_factory import create_run_request
 from dotclaw.context import ContextDependencies, build_context_provider
 from dotclaw.context.ports import UserProfile
 
 from .context_assertions import assert_comparable_controls, assert_context_versions_equal, normalized_slot_hashes, owner_leak_counts, tool_pair_break_count
-from .context_runtime_fixture import BenchmarkAgentDirectory, BenchmarkCompactor, BlockingLLM, CapturingLLM, CompletingTool, FixedTokenizerCounter, ObservedKnowledgeBase, ToolThenFinalLLM, build_engine, session_with_history
+from .context_runtime_fixture import BenchmarkAgentDirectory, BenchmarkCompactor, BlockingLLM, CapturingLLM, CompletingTool, FixedTokenizerCounter, ObservedKnowledgeBase, ToolThenFinalLLM, build_engine, context_profile, session_with_history
 from .context_stats import absolute_error_count, budget_pass_rate, latency_stats, wilson_interval
 from .context_workloads import ContextScenario, compression_corpus
 from .eval_baseline_models import BENCHMARK_SCHEMA_VERSION, BenchmarkSample
 
 SUITE_CONTEXT = "reliability_context_v1"
+
+
+def _session_scope(session_id: str) -> RunScope:
+    """根据真实 Session 标识构造运行仓储所需的 Scope。"""
+    return RunScope(RunScopeKind.SESSION, session_id, session_id)
 
 
 @dataclass(frozen=True)
@@ -76,9 +82,9 @@ async def _cold_recovery(config: ContextRunConfig, attempt: int, warmup: bool) -
     initial_llm = CapturingLLM(unavailable_first=True)
     engine, repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), initial_llm, initial_source)
     interrupted = await engine.execute(request)
-    before = await repository.load_context_versions(session.id, interrupted.run_id)
-    before_messages = await repository.load_messages(session.id, interrupted.run_id)
-    before_events = await repository.load_events(session.id, interrupted.run_id)
+    before = await repository.load_context_versions(_session_scope(session.id), interrupted.run_id)
+    before_messages = await repository.load_messages(_session_scope(session.id), interrupted.run_id)
+    before_events = await repository.load_events(_session_scope(session.id), interrupted.run_id)
     before_session = await manager.load(session.id)
     # 新对象使用 v2 来源；若 replay 生效，该对象不会被生产 ContextProvider 调用。
     resumed_source = ObservedKnowledgeBase("RUN:v2", config.provider_delay_ms)
@@ -87,9 +93,9 @@ async def _cold_recovery(config: ContextRunConfig, attempt: int, warmup: bool) -
     started = time.perf_counter()
     resumed = await resumed_engine.resume_run(interrupted.run_id)
     elapsed = (time.perf_counter() - started) * 1000
-    after = await resumed_repository.load_context_versions(session.id, interrupted.run_id)
-    after_messages = await resumed_repository.load_messages(session.id, interrupted.run_id)
-    after_events = await resumed_repository.load_events(session.id, interrupted.run_id)
+    after = await resumed_repository.load_context_versions(_session_scope(session.id), interrupted.run_id)
+    after_messages = await resumed_repository.load_messages(_session_scope(session.id), interrupted.run_id)
+    after_events = await resumed_repository.load_events(_session_scope(session.id), interrupted.run_id)
     after_session = await manager.load(session.id)
     actual = _messages(resumed_llm.contexts[-1].messages) if resumed_llm.contexts else ()
     actual_text = "\n".join(content for _, content in actual)
@@ -106,14 +112,14 @@ async def _replay_control(config: ContextRunConfig, attempt: int, warmup: bool, 
     manager, session, request = await session_with_history(root)
     engine, repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(unavailable_first=True), ObservedKnowledgeBase("RUN:v1", config.provider_delay_ms))
     interrupted = await engine.execute(request)
-    before = await repository.load_context_versions(session.id, interrupted.run_id)
+    before = await repository.load_context_versions(_session_scope(session.id), interrupted.run_id)
     source = ObservedKnowledgeBase("RUN:v1", config.provider_delay_ms)
     llm = CapturingLLM()
     resumed_engine, resumed_repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), llm, source, force_rebuild=forced)
     started = time.perf_counter()
     resumed = await resumed_engine.resume_run(interrupted.run_id)
     elapsed = (time.perf_counter() - started) * 1000
-    after = await resumed_repository.load_context_versions(session.id, interrupted.run_id)
+    after = await resumed_repository.load_context_versions(_session_scope(session.id), interrupted.run_id)
     expected_loads = 1 if forced else 0
     passed = resumed.state.outcome() is not None and source.load_count == expected_loads
     return _sample(ContextScenario.REPLAY_EFFICIENCY.value + ("_forced" if forced else "_replay"), attempt, warmup, passed, elapsed, replay_mode="forced_rebuild" if forced else "snapshot_replay", provider_load_count=source.load_count, context_version_count_delta=len(after) - len(before), recovery_stage_duration_ms=elapsed)
@@ -125,14 +131,15 @@ async def _compression_history(root: Path, config: ContextRunConfig) -> tuple[ob
     historical_llm = ToolThenFinalLLM()
     historical_engine, historical_repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), historical_llm, context_window=200, tool=CompletingTool())
     historical_result = await historical_engine.execute(historical_request)
-    historical_messages = await historical_repository.load_messages(session.id, historical_result.run_id)
+    historical_messages = await historical_repository.load_messages(_session_scope(session.id), historical_result.run_id)
     historical_session = await manager.load(session.id)
     if historical_session is None:
         raise RuntimeError("PR6 历史工具 Run 未投影 Session")
     for index in range(3):
         historical_session.add_conversation(f"旧问题-{index}", f"旧回答-{index}", [f"old-{index}"])
     await manager.save(historical_session)
-    return manager, historical_session, create_run_request(historical_session, historical_session.agent_id, "当前问题"), historical_messages, historical_result.run_id
+    compression_profile = RunProfile(("identity", "tools", "conversation", "run_messages", "history_compressions"), "", 8, True)
+    return manager, historical_session, create_run_request(historical_session, historical_session.agent_id, "当前问题", compression_profile), historical_messages, historical_result.run_id
 
 
 async def _compression(config: ContextRunConfig) -> list[BenchmarkSample]:
@@ -151,7 +158,7 @@ async def _compression(config: ContextRunConfig) -> list[BenchmarkSample]:
             manager, session, request, historical_messages, historical_run_id = await _compression_history(root, config)
             counter, compactor = FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor()
             llm = BlockingLLM() if outcome == "cancelled" else ToolThenFinalLLM() if outcome == "success" else CapturingLLM(unavailable_first=outcome == "abandoned", fail_first=outcome == "failure")
-            engine, repository = build_engine(root, manager, counter, compactor, llm, context_window=70, tool=CompletingTool() if outcome == "success" else None)
+            engine, repository = build_engine(root, manager, counter, compactor, llm, context_window=57, tool=CompletingTool() if outcome == "success" else None)
             compression_started = time.perf_counter()
             if outcome == "cancelled":
                 task = asyncio.create_task(engine.execute(request)); await llm.started.wait(); await engine.request_cancel(llm.run_id, "PR6 取消"); result = await task
@@ -161,9 +168,34 @@ async def _compression(config: ContextRunConfig) -> list[BenchmarkSample]:
                 result = await engine.execute(request)
             if outcome == "abandoned":
                 result = await engine.abandon_run(result.run_id)
-            persisted = await manager.load(session.id); versions = await repository.load_context_versions(session.id, result.run_id)
+            persisted = await manager.load(session.id); versions = await repository.load_context_versions(_session_scope(session.id), result.run_id)
             before, after = counter.requests[0], counter.requests[-1]
             active = persisted.active_history_compression() if persisted is not None else None
+            run_record = await repository.find_run(result.run_id)
+            committed_candidates = tuple(
+                candidate for candidate in run_record.staged_history_compressions
+                if candidate.status.value == "committed"
+            ) if run_record is not None else ()
+            committed_candidate = committed_candidates[0] if len(committed_candidates) == 1 else None
+            candidate_version = next(
+                (version for version in versions if committed_candidate is not None and version.version == committed_candidate.context_version),
+                None,
+            )
+            candidate_slot = next(
+                (slot for slot in candidate_version.slots if slot.contribution_kind.value == "history_compressions"),
+                None,
+            ) if candidate_version is not None else None
+            candidate_summary = getattr(candidate_slot.content, "text", None) if candidate_slot is not None else None
+            compression_snapshot_matches = bool(
+                outcome != "success"
+                or (
+                    persisted is not None and active is not None and committed_candidate is not None
+                    and len(persisted.history_compressions) == 1
+                    and active.version == 1
+                    and active.covered_through_conversation_id == committed_candidate.covered_through_conversation_id
+                    and active.content == candidate_summary
+                )
+            )
             projected, pollution = int(active is not None), int(outcome != "success" and active is not None)
             token_before, token_after = (await counter.count(before)).input_tokens, (await counter.count(after)).input_tokens
             expected_state = {"success": "completed", "failure": "failed", "cancelled": "cancelled", "abandoned": "abandoned"}[outcome]
@@ -172,22 +204,22 @@ async def _compression(config: ContextRunConfig) -> list[BenchmarkSample]:
             if outcome == "success" and persisted is not None:
                 next_llm = CapturingLLM()
                 next_engine, _ = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), next_llm, context_window=200)
-                await next_engine.execute(create_run_request(persisted, session.agent_id, "下一次请求"))
+                await next_engine.execute(create_run_request(persisted, session.agent_id, "下一次请求", context_profile()))
                 next_text = "\n".join(content for _, content in _messages(next_llm.contexts[0].messages))
                 next_request_ok = "PR6 固定摘要" in next_text and "旧问题-2" in next_text
             historical_conversation = next((conversation for conversation in session.conversations if historical_run_id in conversation.agent_run_ids), None)
             candidate_covers_tool = active is not None and historical_conversation is not None and session.conversations.index(historical_conversation) <= next(index for index, conversation in enumerate(session.conversations) if conversation.conversation_id == active.covered_through_conversation_id)
             tool_facts = tuple({"kind": "tool_call" if message.tool_calls else "tool_result" if message.kind.value == "tool_result" else "other", "call_id": message.tool_call_id or (message.tool_calls[0].call_id if message.tool_calls else "")} for message in historical_messages)
             tool_breaks = tool_pair_break_count(tool_facts)
-            passed = bool(compactor.requests) and actual_state == expected_state and next_request_ok and tool_breaks == 0 and (outcome != "success" or candidate_covers_tool) and (outcome != "success" or projected == 1) and (outcome == "success" or pollution == 0)
+            passed = bool(compactor.requests) and actual_state == expected_state and next_request_ok and tool_breaks == 0 and (outcome != "success" or candidate_covers_tool) and (outcome != "success" or projected == 1) and compression_snapshot_matches and (outcome == "success" or pollution == 0)
             duration = (time.perf_counter() - compression_started) * 1000
-            samples.append(_sample(getattr(ContextScenario, f"COMPRESSION_{outcome.upper()}").value, attempt, attempt < config.boundary_warmup, passed, duration, replay_mode="compression_enabled", tokens_before=token_before, tokens_after=token_after, token_reduction_ratio=(token_before - token_after) / token_before, budget_passed=token_after <= 70, retained_conversation_count=len(after.history_messages) // 2, covered_through_id=active.covered_through_conversation_id if active is not None else None, compression_duration_ms=duration, tool_pair_break_count=tool_breaks, session_projection_count=projected, session_pollution_count=pollution, run_outcome=outcome, context_version_count_delta=len(versions)))
+            samples.append(_sample(getattr(ContextScenario, f"COMPRESSION_{outcome.upper()}").value, attempt, attempt < config.boundary_warmup, passed, duration, replay_mode="compression_enabled", tokens_before=token_before, tokens_after=token_after, token_reduction_ratio=(token_before - token_after) / token_before, budget_passed=token_after <= 70, retained_conversation_count=len(after.history_messages) // 2, covered_through_id=active.covered_through_conversation_id if active is not None else None, compression_duration_ms=duration, tool_pair_break_count=tool_breaks, session_projection_count=projected, session_pollution_count=pollution, run_outcome=outcome, context_version_count_delta=len(versions), evidence_summary={"session_compression_version": active.version if active is not None else None, "run_snapshot_matches": compression_snapshot_matches, "committed_candidate_count": len(committed_candidates), "run_snapshot_boundary": committed_candidate.covered_through_conversation_id if committed_candidate is not None else None, "run_snapshot_summary_matches": candidate_summary == (active.content if active is not None else None)}))
     return samples
 
 
 async def _owner_samples(config: ContextRunConfig) -> list[BenchmarkSample]:
     """以不同 Agent、Session、Run 的真实 ContextVersion 互相检查禁止标识。"""
-    identifiers = {ContextOwner.GLOBAL: "GLOBAL", ContextOwner.AGENT: "AGENT:alpha", ContextOwner.SESSION: "SESSION:summary-one", ContextOwner.RUN: "RUN:one"}
+    identifiers = {ContextOwner.GLOBAL: "GLOBAL", ContextOwner.AGENT: "AGENT:alpha", ContextOwner.SCOPE: "SESSION:summary-one", ContextOwner.RUN: "RUN:one"}
     forbidden = ("AGENT:beta", "SESSION:summary-two", "RUN:two")
     root = Path(tempfile.mkdtemp(prefix="dotclaw-pr6-owner-"))
     shared_source = ObservedKnowledgeBase("RUN:one")
@@ -195,18 +227,18 @@ async def _owner_samples(config: ContextRunConfig) -> list[BenchmarkSample]:
     manager, session, request = await session_with_history(root, agent_id="alpha", session_marker="HISTORY")
     session.append_history_compression(1, session.conversations[0].conversation_id, "SESSION:summary-one", hashlib.sha256(b"SESSION:summary-one").hexdigest(), "source-one")
     await manager.save(session)
-    request = create_run_request(session, "alpha", "RUN:current")
+    request = create_run_request(session, "alpha", "RUN:current", context_profile())
     engine, repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider)
     result = await engine.execute(request)
-    version = (await repository.load_context_versions(session.id, result.run_id))[0]
+    version = (await repository.load_context_versions(_session_scope(session.id), result.run_id))[0]
     shared_source.value = "RUN:two"
     other_manager, other_session, other_request = await session_with_history(root, agent_id="beta", session_marker="HISTORY")
     other_session.append_history_compression(1, other_session.conversations[0].conversation_id, "SESSION:summary-two", hashlib.sha256(b"SESSION:summary-two").hexdigest(), "source-two")
     await other_manager.save(other_session)
-    other_request = create_run_request(other_session, "beta", "RUN:current")
+    other_request = create_run_request(other_session, "beta", "RUN:current", context_profile())
     other_engine, other_repository = build_engine(root, other_manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider)
     other_result = await other_engine.execute(other_request)
-    other_version = (await other_repository.load_context_versions(other_session.id, other_result.run_id))[0]
+    other_version = (await other_repository.load_context_versions(_session_scope(other_session.id), other_result.run_id))[0]
     visible_by_owner: dict[ContextOwner, str] = {}
     for slot in version.slots:
         visible_by_owner[slot.owner] = visible_by_owner.get(slot.owner, "") + json.dumps(slot.to_dict(), ensure_ascii=False)
@@ -217,7 +249,7 @@ async def _owner_samples(config: ContextRunConfig) -> list[BenchmarkSample]:
         leaks = owner_leak_counts(visible, owner, identifiers)
         cross_leaks = sum(marker_text in visible for marker_text in forbidden)
         allowed = marker in visible and "AGENT:alpha" in json.dumps([slot.to_dict() for slot in version.slots], ensure_ascii=False) and all(marker_text in other_text for marker_text in forbidden)
-        samples.append(_sample(ContextScenario.OWNER_ISOLATION.value + f"_{owner.value}", 0, False, allowed and sum(leaks.values()) == 0 and cross_leaks == 0, 0.0, owner_case_id=owner.value, global_leak_count=leaks["global"], agent_leak_count=leaks["agent"], session_leak_count=leaks["session"], run_leak_count=leaks["run"], provider_load_count=shared_source.load_count, cache_hit_count=0))
+        samples.append(_sample(ContextScenario.OWNER_ISOLATION.value + f"_{owner.value}", 0, False, allowed and sum(leaks.values()) == 0 and cross_leaks == 0, 0.0, owner_case_id=owner.value, global_leak_count=leaks["global"], agent_leak_count=leaks["agent"], session_leak_count=leaks.get(ContextOwner.SCOPE.value, 0), run_leak_count=leaks["run"], provider_load_count=shared_source.load_count, cache_hit_count=0))
     return samples
 
 
@@ -233,7 +265,7 @@ async def run_context_suite(config: ContextRunConfig) -> list[BenchmarkSample]:
     manager_two, session_two, request_two = await session_with_history(root_two)
     llm_two = CapturingLLM(); engine_two, repository_two = build_engine(root_two, manager_two, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), llm_two, ObservedKnowledgeBase("RUN:one"))
     result_two = await engine_two.execute(request_two)
-    baseline, rebuilt = (await repository_one.load_context_versions(session_one.id, result_one.run_id))[0], (await repository_two.load_context_versions(session_two.id, result_two.run_id))[0]
+    baseline, rebuilt = (await repository_one.load_context_versions(_session_scope(session_one.id), result_one.run_id))[0], (await repository_two.load_context_versions(_session_scope(session_two.id), result_two.run_id))[0]
     try:
         assert_context_versions_equal(baseline, rebuilt)
         consistency = _messages(llm_one.contexts[-1].messages) == _messages(llm_two.contexts[-1].messages)

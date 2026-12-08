@@ -2,7 +2,7 @@
 
 链路：固定并发场景 + 固定延迟 Fake LLM / Fake Tool
     → SessionInteractionService
-    → SessionRunCoordinator → RuntimeEngine
+    → SessionInteractionService → RuntimeEngine
     → 持久化事实读取 → BenchmarkSample（JSONL）
     → ConcurrencySnapshot（JSON + Markdown 报告）
 
@@ -34,14 +34,15 @@ from dotclaw.runtime.application.approval_service import ApprovalService
 from dotclaw.runtime.application.cancellation_service import CancellationService
 from dotclaw.runtime.application.dto import (
     ConversationMessage,
-    ConversationSnapshot,
+    InputSnapshot,
     RunRequest,
 )
 from dotclaw.runtime.application.engine import RuntimeEngine
-from dotclaw.runtime.application.session_run_coordinator import SessionRunCoordinator
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 from dotclaw.runtime.domain.facts import MessageRole
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 
 from .concurrency_assertions import (
     AssertionResult,
@@ -183,7 +184,7 @@ def _build_services(
     llm_port,
     tool_port,
     delay_ms: int,
-) -> tuple[SessionRunCoordinator, RunRepositoryAdapter, SessionManager, _FakeAgentRegistry, FixedContext]:
+) -> tuple[RunCoordinator, RunRepositoryAdapter, SessionManager, _FakeAgentRegistry, FixedContext]:
     """组装 Benchmark Runtime 服务。
 
     ``abs_data_dir`` 是绝对路径的临时数据目录。
@@ -192,7 +193,7 @@ def _build_services(
     context_port = FixedContext()
     notifier = RunChangeNotifier()
     engine: RuntimeEngine = _build_engine(root, llm_port, tool_port, delay_ms, context_port, notifier)
-    coordinator = SessionRunCoordinator(engine, run_change_notifier=notifier)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     repository = RunRepositoryAdapter(root)
     # SessionManager 需要相对路径，但我们直接用绝对路径创建 Session
     # 通过 monkey-patch data_dir 来绕过路径解析
@@ -245,15 +246,14 @@ def _make_request_factory(
             created_at=datetime.now(timezone.utc).isoformat(),
         )
         return RunRequest(
-            session_id=session_id,
+            scope=RunScope(RunScopeKind.SESSION, session_id, session_id),
             lease_id=f"lease-{session_id}",
             agent_id=agent_id,
             user_message=user_msg,
-            conversation=ConversationSnapshot(
-                session_id=session_id,
-                messages=(),
-                version=0,
-            ),
+            input_snapshot=InputSnapshot((), 0),
+            profile=RunProfile(("identity", "tools", "conversation", "run_messages"), "", 8, True),
+            projection_session_id=session_id,
+            execution_binding=None,
         )
     return factory
 
@@ -264,7 +264,7 @@ def _make_request_factory(
 
 
 async def _run_fifo_same_session(
-    coordinator: SessionRunCoordinator,
+    coordinator: SessionInteractionService,
     repository: RunRepositoryAdapter,
     session: Session,
     agent_id: str,
@@ -390,7 +390,7 @@ async def _run_fifo_same_session(
 
 
 async def _run_multi_session_isolation(
-    coordinator: SessionRunCoordinator,
+    coordinator: SessionInteractionService,
     repository: RunRepositoryAdapter,
     session_ids: list[str],
     agent_id: str,
@@ -495,7 +495,7 @@ async def _run_multi_session_isolation(
 
 
 async def _run_session_scaling(
-    coordinator: SessionRunCoordinator,
+    coordinator: SessionInteractionService,
     repository: RunRepositoryAdapter,
     session_ids: list[str],
     agent_id: str,
@@ -1379,7 +1379,7 @@ def _build_concurrency_report(
         "",
         "## 边界说明",
         "",
-        "- FIFO 结论只针对受控、同进程、单 SessionRunCoordinator 实例内的同 Session 提交。",
+        "- FIFO 结论只针对受控、同进程、单 SessionInteractionService 实例内的同 Session 提交。",
         "- 隔离判据以持久化运行事实中的标识回显为准；Fake LLM/Tool 只消除外部不确定性。",
         "- 全局锁对照仅证明调度结构的容量影响，不能表述为真实 Provider/API 端到端加速。",
         "- 取消结论仅证明 Runtime 内取消信号、终态收口与租约释放；不涉及外部副作用停止。",
@@ -1420,7 +1420,7 @@ def _build_correctness_report(
         )
     lines.extend([
         "",
-        "FIFO 仅覆盖受控、单进程、单 SessionRunCoordinator 实例；隔离与取消均以该快照的原始 JSONL 为证据。",
+        "FIFO 仅覆盖受控、单进程、单 SessionInteractionService 实例；隔离与取消均以该快照的原始 JSONL 为证据。",
     ])
     return "\n".join(lines)
 

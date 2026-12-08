@@ -5,8 +5,13 @@ from dotclaw.runtime.domain.context import ContextOwner
 
 
 def test_fixed_fixtures_cover_each_owner_once() -> None:
-    """有限 Owner 表覆盖四层归属。"""
-    assert {item.owner for item in fixed_context_fixtures()} == set(ContextOwner)
+    """固定夹具覆盖当前 Scope 运行的四类 Owner。"""
+    assert {item.owner for item in fixed_context_fixtures()} == {
+        ContextOwner.GLOBAL,
+        ContextOwner.AGENT,
+        ContextOwner.SCOPE,
+        ContextOwner.RUN,
+    }
 
 
 def test_compression_corpus_keeps_latest_conversation() -> None:

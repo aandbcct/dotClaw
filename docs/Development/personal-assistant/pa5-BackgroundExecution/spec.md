@@ -94,6 +94,8 @@ RunRepository（运行仓储端口）所有 `(session_id, run_id)` 参数替换�
 
 成功提交顺序沿用既有意图协议：冻结意图 → 可选真实会话投影 → 完成事件 → 终态 → 清理意图/检查点。无 projection_session_id 时跳过会话投影，不跳过运行事实提交。后台业务之后独立幂等交付结果。不能把业务回写失败回滚成运行未执行。
 
+历史摘要的候选提交版本与上下文快照版本分别表达：StagedHistoryCompression（历史压缩候选）新增 `compression_version: int | None`。新候选写入本次运行进入时已提交摘要版本 + 1，多轮压缩沿用该值；`context_version` 仅定位正文快照，不能用作会话摘要版本。成功意图重建从候选恢复该值，确保重启重放一致。旧候选缺少该字段时保留原 context_version 读取语义，不改写历史记录。
+
 ## 3. 后台业务模型与持久化
 
 新增 `src/dotclaw/background/{models,schemas,repository,sqlite_repository,service,coordinator,runtime_adapter,prompt}.py`。Service（业务服务）仅接收精确结构；Web 和工具共享服务，不通过 assistant 固定会话路由。

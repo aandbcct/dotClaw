@@ -9,6 +9,7 @@ from dotclaw.runtime.adapters import CheckpointRepositoryAdapter, RunRepositoryA
 from dotclaw.runtime.domain.control import AgentAction
 from dotclaw.runtime.domain.events import RunEventType
 from dotclaw.runtime.domain.state import RunOutcome
+from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 from dotclaw.session.session import SessionManager
 
 
@@ -49,7 +50,8 @@ class RecoveryFacts:
 
 async def checkpoint_summary(root: Path, session_id: str, run_id: str) -> tuple[str | None, int]:
     """读取 checkpoint action（检查点动作）与冻结 ContextVersion（上下文版本）编号。"""
-    checkpoint = await CheckpointRepositoryAdapter(root).load(session_id, run_id)
+    scope = RunScope(RunScopeKind.SESSION, session_id, session_id)
+    checkpoint = await CheckpointRepositoryAdapter(root).load(scope, run_id)
     if checkpoint is None:
         return None, 0
     return checkpoint.action.value, checkpoint.active_context_version or 0
@@ -61,10 +63,11 @@ async def collect_recovery_facts(root: Path, session_id: str, run_id: str, *, be
     run = await repository.find_run(run_id)
     if run is None:
         raise ValueError("恢复事实读取不到 Run")
-    versions = await repository.load_context_versions(session_id, run_id)
-    events = await repository.load_events(session_id, run_id)
-    messages = await repository.load_messages(session_id, run_id)
-    checkpoint = await CheckpointRepositoryAdapter(root).load(session_id, run_id)
+    scope = RunScope(RunScopeKind.SESSION, session_id, session_id)
+    versions = await repository.load_context_versions(scope, run_id)
+    events = await repository.load_events(scope, run_id)
+    messages = await repository.load_messages(scope, run_id)
+    checkpoint = await CheckpointRepositoryAdapter(root).load(scope, run_id)
     session = await SessionManager(root).load(session_id)
     tool_result_count = sum(message.kind.value == "tool_result" for message in messages)
     transition_count = sum(event.event_type is RunEventType.STATE_TRANSITION for event in events)

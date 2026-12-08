@@ -206,6 +206,7 @@ async def test_v5_messages_payload_keeps_context_versions_and_messages_separate(
         "source_hash",
         "summary_hash",
         "context_version",
+        "compression_version",
     }
     assert set(messages_payload) == {"run_id", "scope", "version", "context_versions", "messages"}
 

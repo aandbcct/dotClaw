@@ -20,6 +20,10 @@ from benchmarks.eval_baseline import (
 from benchmarks.eval_baseline_models import BENCHMARK_SCHEMA_VERSION, BenchmarkSample, BenchmarkSnapshot
 from dotclaw.eval.reexecution import ReexecutionRunner
 from dotclaw.eval.results import EvaluationFailureKind
+from dotclaw.eval.dataset import load_case
+from dotclaw.eval.scorers._helpers import approval_spans, tool_spans
+from dotclaw.runtime.domain.state import RunOutcome
+from dotclaw.trace.models import TraceSpanStatus
 
 from .helpers import make_sample
 
@@ -108,6 +112,23 @@ async def test_real_repo_dataset_loads_and_runs(tmp_path: Path) -> None:
     assert [case.case_id for case in snapshot.cases] == list(_CASE_IDS)
     assert snapshot.global_summary.passed_count == 4
     assert snapshot.global_summary.success_rate == 1.0
+
+
+@pytest.mark.asyncio
+async def test_approval_rejected_returns_receipt_without_executing_tool() -> None:
+    """拒绝审批后模型收到回执并完成，Trace 仍证明工具执行入口未进入。"""
+    root = Path(__file__).resolve().parents[2] / "benchmarks" / "datasets"
+    case = load_case(root, _DATASET, "approval_rejected")
+    result = await ReexecutionRunner().run_case(case)
+
+    assert result.passed is True
+    assert result.trace is not None
+    assert result.trace.run.state.outcome() is RunOutcome.COMPLETED
+    assert approval_spans(result.trace)[0].status is TraceSpanStatus.CANCELLED
+    rejected_tool = tool_spans(result.trace)
+    assert len(rejected_tool) == 1
+    assert rejected_tool[0].status is TraceSpanStatus.FAILED
+    assert rejected_tool[0].started_at == ""
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,7 @@ from ..domain.cancellation import CancellationRequest
 from ..domain.control import AgentAction
 from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
-from ..domain.facts import AgentPolicySnapshot, JSONMap, RunMessage, ToolCall
+from ..domain.facts import AgentPolicySnapshot, HistoryCompressionSnapshot, JSONMap, RunMessage, ToolCall
 from ..domain.scope import ExecutionBinding, RunScope
 from dotclaw.runtime.domain.state import AgentRunState
 from .context_budget import ContextBudgetDecision
@@ -94,6 +94,8 @@ class RunExecution:
     policy: AgentPolicySnapshot
     state: AgentRunState
     budget: RunBudget
+    history_compression_version: int = field(init=False)
+    """本次运行最终提交的摘要版本；多轮压缩只替换同一候选版本。"""
     action: AgentAction = AgentAction.INVOKE_LLM
     """状态机经 ``transition()`` 计算出的下一项原子动作；``_drive`` 据此分支选执行器。"""
     message_cursor: int = 0
@@ -117,6 +119,11 @@ class RunExecution:
     """当前账本工具批次的原始助手消息标识。"""
     run_events: tuple[RunEvent, ...] = ()
     """Context Provider 用于精确排除旧审批假结果的只读运行事件。"""
+
+    def __post_init__(self) -> None:
+        """按进入运行时的已提交摘要固定本次候选版本。"""
+        previous: HistoryCompressionSnapshot | None = self.request.input_snapshot.compressed_history
+        self.history_compression_version = 1 if previous is None else previous.compression_version + 1
 
     def view(self) -> RunExecutionView:
         """生成提供给 Port 的只读执行视图。"""

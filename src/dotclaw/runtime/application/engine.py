@@ -332,7 +332,7 @@ class RuntimeEngine:
             return await self._result_from_run(run)
 
     async def recover_success_commit(self, run_id: str) -> RunResult | None:
-        """在调用方持有 Session 租约时，收敛已有成功提交意图。"""
+        """在调用方持有归属锁时，收敛已有成功提交意图。"""
         run = await self._run_repository.find_run(run_id)
         if run is None:
             return None
@@ -427,7 +427,7 @@ class RuntimeEngine:
         child_run: AgentRun | None = await self._run_repository.find_run(child_run_id)
         if child_run is None or child_run.parent_run_id is None:
             raise LookupError("子运行不存在或缺少父运行关联")
-        # 子运行由适配器创建在独立目标 Session，需经跨 Session 定位父运行取得其所属 Session。
+        # 子运行拥有独立上下文，通过持久父子关系定位父运行归属。
         parent_run_id: str = child_run.parent_run_id
         parent_run: AgentRun | None = await self._run_repository.find_run(parent_run_id)
         if parent_run is None:
@@ -650,7 +650,7 @@ class RuntimeEngine:
         messages.append(result_message)
         await self._save_messages(parent_run, execution, messages)
         event_sequence: int = checkpoint.event_sequence
-        # 新状态机仅用 child_run_id 校验挂起控制标识；succeeded 供旧状态机兼容路径使用。
+        # 状态机用 child_run_id 校验当前等待的委派目标。
         completion_transition = await self._apply_transition(
             execution,
             parent_run,
@@ -1143,7 +1143,7 @@ class RuntimeEngine:
 
     async def request_cancel(self, run_id: str, reason: str, origin: CancellationOrigin = CancellationOrigin.USER,
                              parent_request_id: str | None = None) -> CancellationReceipt:
-        """只受理持久化控制请求，不等待 Session 锁或能力清理。"""
+        """只受理持久化控制请求，不等待执行顺序锁或能力清理。"""
         async with self._cancellation_service.gate(run_id):
             receipt = await _await_control(self._request_cancel_locked(run_id, reason, origin, parent_request_id))
         # 持久父子关系覆盖准备中、挂起和运行中的所有直接子运行。
@@ -1226,7 +1226,7 @@ class RuntimeEngine:
             return updated
 
     async def complete_cancellation(self, run_id: str) -> RunResult:
-        """调用方持 Session 锁；资源和直接子运行收尾后才提交终态。"""
+        """调用方持短状态锁；资源和直接子运行收尾后才提交终态。"""
         recovered_result: RunResult | None = None
         async with self._cancellation_service.gate(run_id):
             run = await _await_control(self._run_repository.find_run(run_id))
@@ -2164,6 +2164,7 @@ class RuntimeEngine:
             execution.request,
             selected,
             summary_result.summary,
+            execution.history_compression_version,
         )
         execution.request = rebuilt_request
         rebuilt_context: ContextBundle = await self._context_port.build(rebuilt_request, execution.view())
@@ -2189,6 +2190,7 @@ class RuntimeEngine:
             source_hash=source_hash,
             summary_hash=_hash_text(summary_result.summary),
             context_version=0,
+            compression_version=execution.history_compression_version,
         )
         return _PreparedContext(rebuilt_context, candidate)
 
@@ -2402,7 +2404,7 @@ class RuntimeEngine:
         return context_version
 
     async def _finish_cancelled(self, run: AgentRun, reason: str) -> RunResult:
-        """活驱动只报告取消已受理，终态由释放 Session 租约后的协调器收尾。"""
+        """活驱动只报告取消已受理，终态由驱动与资源释放后的协调器收尾。"""
         record = await self._run_repository.load_cancellation(run.scope, run.run_id)
         if record is None:
             await self.request_cancel(run.run_id, reason or "运行已取消")
@@ -2727,6 +2729,7 @@ def _request_with_compressed_history(
     request: RunRequest,
     selected: tuple[ConversationBatch, ...],
     summary: str,
+    compression_version: int,
 ) -> RunRequest:
     """以候选摘要替换已覆盖 Conversation，原 Session 绝不在此时被写入。"""
     selected_ids: frozenset[str] = frozenset(batch.conversation_id for batch in selected)
@@ -2740,8 +2743,6 @@ def _request_with_compressed_history(
             current_conversation_id = message.message_id
         if current_conversation_id not in selected_ids:
             remaining.append(message)
-    previous: HistoryCompressionSnapshot | None = request.input_snapshot.compressed_history
-    compression_version: int = 1 if previous is None else previous.compression_version + 1
     compressed: HistoryCompressionSnapshot = HistoryCompressionSnapshot(
         compression_version=compression_version,
         covered_through_conversation_id=selected[-1].conversation_id,

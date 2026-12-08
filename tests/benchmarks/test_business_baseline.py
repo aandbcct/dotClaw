@@ -156,7 +156,12 @@ def test_ext_cli_transmits_timeout_and_retry_to_runtime_adapter_and_judge(monkey
         """只走 CLI 装配后的 Adapter 与 Judge，不启动真实采样。"""
         await dependencies.llm_port.complete(
             SimpleNamespace(messages=(), tools=()),
-            SimpleNamespace(run_id="candidate-run", session_id="candidate-session", policy=SimpleNamespace(model_id="candidate-model")),
+            SimpleNamespace(
+                run_id="candidate-run",
+                scope=SimpleNamespace(kind=SimpleNamespace(value="assistant"), owner_id="candidate-agent", context_id="candidate-run"),
+                projection_session_id=None,
+                policy=SimpleNamespace(model_id="candidate-model", policy_data={}),
+            ),
         )
         await judge.judge("judge prompt")
         return SimpleNamespace()

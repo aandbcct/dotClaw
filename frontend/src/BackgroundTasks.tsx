@@ -8,10 +8,10 @@ import "./background-workspace.css";
 const lifecycleLabels: Record<BackgroundLifecycle | "all", string> = { all: "未归档", active: "安排中", stopped: "已停止", finished: "已完成", expired: "已过期", archived: "已归档" };
 const outcomeLabels: Record<string, string> = { completed: "已完成", partial: "部分完成", failed: "失败", cancelled: "已取消", expired: "已过期", interrupted: "已中断", superseded: "已替代", needs_attention: "需要关注", queued: "排队中", preparing: "准备中", dispatched: "运行中" };
 
-export function BackgroundTasks({ active, jobId, executionId, onSelect, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
-  active: boolean; jobId: string | null; executionId: string | null; onSelect: (jobId: string | null, executionId: string | null) => void; onOpenTask: (id: string) => void; onOpenNavigation: () => void; onOpenSourceSession: (id: string) => void;
+export function BackgroundTasks({ jobId, executionId, onSelect, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
+  jobId: string | null; executionId: string | null; onSelect: (jobId: string | null, executionId: string | null) => void; onOpenTask: (id: string) => void; onOpenNavigation: () => void; onOpenSourceSession: (id: string) => void;
 }) {
-  const { jobs, loading, loadingMore, error, lifecycle, setLifecycle, nextBeforeId, refresh, loadMore } = useBackgroundTasks(active && !jobId);
+  const { jobs, loading, loadingMore, error, lifecycle, setLifecycle, nextBeforeId, refresh, loadMore } = useBackgroundTasks(!jobId);
   if (jobId) return <BackgroundTaskDetail key={jobId} jobId={jobId} executionId={executionId} onBack={() => onSelect(null, null)} onSelectExecution={(id) => onSelect(jobId, id)} onOpenTask={onOpenTask} onOpenNavigation={onOpenNavigation} onOpenSourceSession={onOpenSourceSession} />;
   return <section className="background-workspace">
     <header className="background-workspace__header"><button className="menu-button" type="button" onClick={onOpenNavigation}>☰</button><div><h1>后台任务</h1><p>独立安排、执行记录与结果</p></div><button type="button" onClick={() => void refresh()} disabled={loading}>{loading ? "正在刷新…" : "刷新"}</button></header>

@@ -24,6 +24,7 @@ from dotclaw.runtime.application.history_compaction import HistoryCompactionRequ
 from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 from dotclaw.runtime.application.ports import ContextPort, HistoryCompactorPort, LLMPort, LLMOutputPort, LLMUnavailableError, RunPolicyPort, ToolPort
 from dotclaw.runtime.application.request_factory import create_run_request
+from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.runtime.domain.context import ContextOwner
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.session.session import Session, SessionManager
@@ -80,6 +81,7 @@ class BenchmarkPolicy(RunPolicyPort):
                 "context_window": self._context_window,
                 "tokenizer_encoding": "cl100k_base",
                 "system_prompt": f"AGENT:{request.agent_id}",
+                "tools": [{"name": "lookup", "description": "fixture lookup", "parameters": {"type": "object"}}],
             },
         )
 
@@ -247,6 +249,12 @@ def build_engine(root: Path, manager: SessionManager, counter: FixedTokenizerCou
     return engine, repository
 
 
+def context_profile() -> RunProfile:
+    """冻结上下文基准需观察的 Slot（上下文槽）与工具集合。"""
+    return RunProfile(("identity", "tools", "skills", "conversation", "run_messages", "available_agents",
+                       "user_info", "memory", "knowledge", "history_compressions"), "", 8, True)
+
+
 async def session_with_history(root: Path, count: int = 3, agent_id: str = "agent-pr6", session_marker: str = "SESSION:default") -> tuple[SessionManager, Session, RunRequest]:
     """在临时根创建真实 Session、Conversation 与本次 Run 请求。"""
     manager = SessionManager(root)
@@ -257,4 +265,4 @@ async def session_with_history(root: Path, count: int = 3, agent_id: str = "agen
         conversation.conversation_id = f"pr6-conversation-{index}"
         conversation.created_at = f"2026-01-01T00:00:0{index}"
     await manager.save(session)
-    return manager, session, create_run_request(session, agent_id, "RUN:current")
+    return manager, session, create_run_request(session, agent_id, "RUN:current", context_profile())

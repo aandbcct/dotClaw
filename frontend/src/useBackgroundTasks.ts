@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listBackgroundJobs } from "./api";
 import type { BackgroundJobListItem, BackgroundLifecycle } from "./types";
 
-export function useBackgroundTasks(active: boolean, taskId?: string | null) {
+export function useBackgroundTasks(active: boolean) {
   const [jobs, setJobs] = useState<BackgroundJobListItem[]>([]);
   const [nextBeforeId, setNextBeforeId] = useState<string | null>(null);
   const [lifecycle, setLifecycle] = useState<BackgroundLifecycle | "all">("all");
@@ -24,7 +24,7 @@ export function useBackgroundTasks(active: boolean, taskId?: string | null) {
       let cursor: string | undefined;
       let nextCursor: string | null = null;
       for (let pageIndex = 0; pageIndex < pagesLoaded.current; pageIndex += 1) {
-        const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, task_id: taskId || undefined, before_id: cursor, limit: 30 }, controller.signal);
+        const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, before_id: cursor, limit: 30 }, controller.signal);
         if (controller.signal.aborted) return;
         for (const item of page.items) if (!items.some((entry) => entry.id === item.id)) items.push(item);
         nextCursor = page.next_before_id;
@@ -43,7 +43,7 @@ export function useBackgroundTasks(active: boolean, taskId?: string | null) {
         setLoading(false);
       }
     }
-  }, [lifecycle, taskId]);
+  }, [lifecycle]);
 
   useEffect(() => {
     if (!active) return;
@@ -65,7 +65,7 @@ export function useBackgroundTasks(active: boolean, taskId?: string | null) {
     loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, task_id: taskId || undefined, before_id: cursor, limit: 30 }, controller.signal);
+      const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, before_id: cursor, limit: 30 }, controller.signal);
       if (controller.signal.aborted || request.current !== controller) return;
       setJobs((current) => [...current, ...page.items.filter((item) => !current.some((entry) => entry.id === item.id))]);
       pagesLoaded.current += 1;
@@ -76,7 +76,7 @@ export function useBackgroundTasks(active: boolean, taskId?: string | null) {
     } finally {
       if (request.current === controller) { request.current = null; loadingMoreRef.current = false; setLoadingMore(false); }
     }
-  }, [lifecycle, loadingMore, nextBeforeId, taskId]);
+  }, [lifecycle, loadingMore, nextBeforeId]);
 
   return { jobs, loading, loadingMore, error, lifecycle, setLifecycle, nextBeforeId, refresh: () => load(), loadMore };
 }

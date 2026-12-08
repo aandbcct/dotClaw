@@ -40,13 +40,45 @@
           "metadata": {}
         }
       ],
-      "tools": [],
+      "tools": [
+        {
+          "name": "search",
+          "description": "查询天气",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "q"
+            ]
+          }
+        }
+      ],
       "estimated_tokens": 1
     },
     {
       "fixture_id": "ctx-2",
       "messages": [],
-      "tools": [],
+      "tools": [
+        {
+          "name": "search",
+          "description": "查询天气",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "q"
+            ]
+          }
+        }
+      ],
       "estimated_tokens": 1
     }
   ],
@@ -98,7 +130,9 @@
     {
       "kind": "tool_sequence",
       "target": "tool_name",
-      "expected": ["search"],
+      "expected": [
+        "search"
+      ],
       "options": {}
     },
     {
@@ -124,7 +158,10 @@
       "options": {}
     }
   ],
-  "tags": ["tool", "runtime-core"],
+  "tags": [
+    "tool",
+    "runtime-core"
+  ],
   "source_trace": null,
   "execution_mode": "playback",
   "allow_partial_trace": false

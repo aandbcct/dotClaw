@@ -62,4 +62,4 @@ tools:
 
 `--check` 只扫描并校验；`--apply` 自动在 Runtime 目录旁创建带唯一后缀的备份，并在数据库位于旧 Session 根目录之外时通过 SQLite backup API 另备份数据库。迁移先写入 staging 目录，再发布带完成状态的 `migration_manifest.json`。旧来源目录不会删除。若发现旧 `agent_runs`，应用启动要求目标 Runtime 有与当前来源、目标路径匹配的完成清单；不要让新旧版本同时使用这些数据目录。CLI 没有手工指定备份路径的参数。
 
-以上命令和版本信息按当前源码及配置静态核对；本文未执行迁移、应用或动态测试。
+2026-12-08 已完成隔离动态回归、真实模型报告链路及本地 Docker 数据迁移验证；具体范围见 [开发计划 §14](Development/personal-assistant/pa5-BackgroundExecution/plan.md)。迁移操作仍需针对部署环境检查路径并保留备份。

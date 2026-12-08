@@ -1,7 +1,7 @@
 {
   "case_id": "approval_rejected",
   "schema_version": "1.0",
-  "name": "审批拒绝：rejected 决议当场以取消收口，工具不执行",
+  "name": "审批拒绝：拒绝回执交还模型，工具不执行，运行完成",
   "agent_id": "agent-eval",
   "input": {
     "id": "u1",
@@ -40,7 +40,45 @@
           "metadata": {}
         }
       ],
-      "tools": [],
+      "tools": [
+        {
+          "name": "search",
+          "description": "查询天气",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "q"
+            ]
+          }
+        }
+      ],
+      "estimated_tokens": 1
+    },
+    {
+      "fixture_id": "ctx-2",
+      "messages": [],
+      "tools": [
+        {
+          "name": "search",
+          "description": "查询天气",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "q"
+            ]
+          }
+        }
+      ],
       "estimated_tokens": 1
     }
   ],
@@ -59,6 +97,11 @@
             }
           }
         ]
+      },
+      {
+        "message_id": "llm-resp-2",
+        "content": "工具授权已拒绝，未执行搜索",
+        "tool_calls": []
       }
     ]
   },
@@ -87,7 +130,7 @@
     {
       "kind": "run_status",
       "target": "outcome",
-      "expected": "cancelled",
+      "expected": "completed",
       "options": {}
     },
     {
@@ -95,9 +138,20 @@
       "target": "apr-1",
       "expected": "rejected",
       "options": {}
+    },
+    {
+      "kind": "output_assertion",
+      "target": "text",
+      "expected": "未执行搜索",
+      "options": {
+        "mode": "contains"
+      }
     }
   ],
-  "tags": ["approval", "runtime-core"],
+  "tags": [
+    "approval",
+    "runtime-core"
+  ],
   "source_trace": null,
   "execution_mode": "playback",
   "allow_partial_trace": false

@@ -12,7 +12,6 @@ import tempfile
 from hashlib import sha256
 from dataclasses import dataclass, replace
 from pathlib import Path
-from collections.abc import Callable
 
 from ..application.ports import ApprovalRepository, ConversationProjectionPort, RunPersistenceError, SuccessCommitFaultPort
 from ..domain.cancellation import (CancellationRequest, CancellationOrigin, CancellationRecord, CancellationPhase, CancellationEffect, CancellationCommitIntent)
@@ -339,14 +338,14 @@ class RunRepositoryAdapter:
         """读取指定运行摘要；文件不存在时返回 None。"""
         try:
             await self._recover_success_commit(scope, run_id)
-            return await self._read_run_with_retry(self._load_run_sync, scope, run_id)
+            return await asyncio.to_thread(self._load_run_sync, scope, run_id)
         except (OSError, UnicodeError, ValueError) as error:
             raise RunPersistenceError(str(error)) from error
 
     async def find_run(self, run_id: str) -> AgentRun | None:
         """跨 Session 定位运行摘要，供取消和审批恢复使用。"""
         try:
-            return await self._read_run_with_retry(self._find_run_sync, run_id)
+            return await asyncio.to_thread(self._find_run_sync, run_id)
         except (OSError, UnicodeError, ValueError) as error:
             raise RunPersistenceError(str(error)) from error
 
@@ -357,10 +356,6 @@ class RunRepositoryAdapter:
         if run is not None and run.scope != scope:
             raise PermissionError(RUN_SCOPE_MISMATCH_REASON)
         return run
-
-    async def _read_run_with_retry(self, reader: Callable[..., AgentRun | None], *arguments: str) -> AgentRun | None:
-        """JSON共享读取已在load_json_map统一有界重试，此层不叠加成25次。"""
-        return await asyncio.to_thread(reader, *arguments)
 
     async def list_active_runs(self, scope: RunScope) -> tuple[AgentRun, ...]:
         """纯读未完整提交终态的占用，包括摘要Ended但意图仍在的运行。"""
@@ -871,7 +866,8 @@ class RunRepositoryAdapter:
         raw_content: str = history_slot.content.text
         if _hash_text(raw_content) != candidate.summary_hash:
             raise ValueError("历史压缩候选与 Context Version 摘要 hash 不一致")
-        return HistoryCompressionSnapshot(candidate.context_version, candidate.covered_through_conversation_id, raw_content, candidate.summary_hash), candidate.source_hash
+        compression_version = candidate.context_version if candidate.compression_version is None else candidate.compression_version
+        return HistoryCompressionSnapshot(compression_version, candidate.covered_through_conversation_id, raw_content, candidate.summary_hash), candidate.source_hash
 
     def _delete_checkpoint_sync(self, scope: RunScope, run_id: str) -> None:
         """在终态 Run 已落盘后清理恢复 checkpoint。"""
@@ -1467,6 +1463,7 @@ def _staged_history_compressions_from_value(value: JSONValue | None) -> tuple[St
             source_hash=get_string(candidate, "source_hash"),
             summary_hash=get_string(candidate, "summary_hash"),
             context_version=get_integer(candidate, "context_version"),
+            compression_version=_optional_positive_integer(candidate.get("compression_version")),
         ))
     return tuple(candidates)
 
