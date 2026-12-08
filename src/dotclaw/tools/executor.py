@@ -566,9 +566,26 @@ class ToolExecutor:
                         agent_rules[profile] = PolicyDecision(decision)
                     except ValueError:
                         logger.warning("忽略非法 Agent 策略规则: %s=%s", profile, decision)
+            # 冻结绑定中的策略上限继续收窄当前 Agent，供预检与执行共用。
+            binding = execution_context.execution_binding
+            if binding is not None:
+                for profile, value in binding.policy_ceiling:
+                    decision = PolicyDecision(value)
+                    current = agent_rules.get(profile, self._policy_scope.global_rules.get(profile, PolicyDecision.ASK))
+                    if decision.severity > current.severity:
+                        agent_rules[profile] = decision
             # 无论该 Agent 是否有规则，都返回独立 scope：有规则用其收窄规则，
             # 无规则则 agent_rules 为空（仅全局上限生效），绝不回退已被污染的共享
             # scope，避免 delegation 子 Agent 继承主 Agent 的收窄规则（四次审计修复）。
+            return dataclasses.replace(self._policy_scope, agent_rules=agent_rules)
+        binding = execution_context.execution_binding if execution_context is not None else None
+        if binding is not None and binding.policy_ceiling:
+            agent_rules = dict(self._policy_scope.agent_rules)
+            for profile, value in binding.policy_ceiling:
+                decision = PolicyDecision(value)
+                current = agent_rules.get(profile, self._policy_scope.global_rules.get(profile, PolicyDecision.ASK))
+                if decision.severity > current.severity:
+                    agent_rules[profile] = decision
             return dataclasses.replace(self._policy_scope, agent_rules=agent_rules)
         return self._policy_scope
 

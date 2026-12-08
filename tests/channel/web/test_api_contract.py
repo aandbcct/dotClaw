@@ -68,6 +68,8 @@ class _FakeSessionInteraction:
         self.create_calls: list[tuple[str | None, str, str | None]] = []
         self.cancel_calls: list[tuple[str, str]] = []
         self.activity_run: AgentRun | None = None
+        self.runs_by_id: dict[str, AgentRun] = {}
+        self.run_lookup_calls: list[tuple[str, str]] = []
         self.activity_events: tuple[RunEvent, ...] = ()
         self.activity_messages: tuple[RunMessage, ...] = ()
         self.executing = False
@@ -115,6 +117,8 @@ class _FakeSessionInteraction:
 
     async def get_run(self, session_id: str, run_id: str | None = None) -> AgentRun | None:
         """返回预设运行，同时校验 Session 与可选运行标识。"""
+        if run_id is not None:
+            self.run_lookup_calls.append((session_id, run_id))
         run = self.activity_run
         if run is None or run.projection_session_id != session_id:
             return None
@@ -122,7 +126,14 @@ class _FakeSessionInteraction:
 
     async def get_run_by_id(self, run_id: str) -> AgentRun | None:
         """按标识返回预设运行。"""
-        return self.activity_run if self.activity_run and self.activity_run.run_id == run_id else None
+        return self.runs_by_id.get(run_id) or (self.activity_run if self.activity_run and self.activity_run.run_id == run_id else None)
+
+    async def get_approval_run(self, approval_id: str) -> AgentRun:
+        """返回审批预检所需的已归属测试运行。"""
+        del approval_id
+        if self.activity_run is None:
+            raise LookupError("审批测试缺少运行")
+        return self.activity_run
 
     async def resolve_approval(
         self, approval_id: str, approved: bool, output_port=None,
@@ -320,8 +331,13 @@ async def test_completion_and_model_edit_share_the_same_execution_lease(tmp_path
     frozen_models: list[str] = []
     session = await host.session_manager.create(agent_id="default", model="chat-model")
 
-    async def execute(request, output_port=None):
+    async def prepare_run(request):
         frozen_models.append(request.model_id)
+        return "r1"
+
+    async def start_prepared(run_id, output_port=None):
+        assert run_id == "r1"
+        del output_port
         entered.set()
         await release.wait()
         latest = await host.session_manager.load(session.id)
@@ -329,7 +345,8 @@ async def test_completion_and_model_edit_share_the_same_execution_lease(tmp_path
         await host.session_manager.save(latest)
         return RunResult("r1", runtime_scope(session.id), AgentRunState(mode=Ended(RunOutcome.COMPLETED)))
 
-    engine.execute = execute
+    engine.prepare_run = prepare_run
+    engine.start_prepared = start_prepared
     running = asyncio.create_task(host.session_interaction.submit(session.id, "问题"))
     await asyncio.wait_for(entered.wait(), 2)
     async with _client(host) as client:
@@ -351,17 +368,15 @@ async def test_submit_waits_for_delete_and_does_not_recreate_deleted_session(tmp
     host, coordinator = _persistent_host(tmp_path)
     engine = coordinator._engine
     engine.active_run = AsyncMock(return_value=None)
-    engine.execute = AsyncMock()
-    repository = Mock()
     entered, release = asyncio.Event(), asyncio.Event()
+    original_delete = host.session_manager.delete
 
-    async def list_active_runs(session_id):
+    async def delayed_delete(session_id):
         entered.set()
         await release.wait()
-        return []
+        await original_delete(session_id)
 
-    repository.list_active_runs = list_active_runs
-    host.session_interaction._run_repository = repository
+    host.session_manager.delete = delayed_delete
     session = await host.session_manager.create(agent_id="default", model="chat-model")
     deleting = asyncio.create_task(host.session_interaction.delete_session(session.id))
     await asyncio.wait_for(entered.wait(), 2)
@@ -371,7 +386,7 @@ async def test_submit_waits_for_delete_and_does_not_recreate_deleted_session(tmp
     await asyncio.wait_for(deleting, 2)
     with pytest.raises(UnknownIdentityError):
         await asyncio.wait_for(submitting, 2)
-    engine.execute.assert_not_called()
+    engine.prepare_run.assert_not_called()
     assert await host.session_manager.load(session.id) is None
 
 
@@ -702,15 +717,8 @@ async def test_assistant_history_restores_reply_reference_from_exact_run_input()
         projection_session_id=ASSISTANT_SESSION_ID,
     )
 
-    class _RunRepository:
-        def __init__(self) -> None:
-            self.calls: list[tuple[object, str]] = []
-
-        async def load_run(self, scope, run_id: str) -> AgentRun | None:
-            self.calls.append((scope, run_id))
-            return run if run_id == "root-run" else None
-
-    host.run_repository = _RunRepository()
+    interaction = host.session_interaction
+    interaction.activity_run = run
     host.notification_service = SimpleNamespace(
         list_reply_notifications=AsyncMock(return_value={
             "actual-user-input-id": (17, "跟进事务", "当前进度如何？"),
@@ -731,16 +739,16 @@ async def test_assistant_history_restores_reply_reference_from_exact_run_input()
     assert detail.json()["messages"][0]["reply_to_notification"] == expected_reference
     assert ensured.json()["messages"][0]["reply_to_notification"] == expected_reference
     assert detail.json()["messages"][1]["reply_to_notification"] is None
-    assert host.run_repository.calls == [(runtime_scope(ASSISTANT_SESSION_ID), "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
     assert host.notification_service.list_reply_notifications.await_args_list == [
         ((ASSISTANT_SESSION_ID,), {}),
         ((ASSISTANT_SESSION_ID,), {}),
         ((ASSISTANT_SESSION_ID,), {}),
     ]
     assert ordinary.status_code == 200
-    assert host.run_repository.calls == [(runtime_scope(ASSISTANT_SESSION_ID), "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
     assert unlinked.json()["messages"][0]["reply_to_notification"] is None
-    assert host.run_repository.calls == [(runtime_scope(ASSISTANT_SESSION_ID), "root-run")] * 2
+    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
 
 
 @pytest.mark.asyncio
@@ -756,6 +764,18 @@ async def test_web_can_resume_delegation_and_interrupted_run() -> None:
         policy=AgentPolicySnapshot("default", "v1", "chat-model", 10),
         input_message_id="input-1",
         projection_session_id="session-1",
+    )
+    interaction.runs_by_id["run-1"] = interaction.activity_run
+    interaction.runs_by_id["child-1"] = AgentRun(
+        run_id="child-1",
+        scope=runtime_scope("session-1"),
+        agent_id="default",
+        state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
+        started_at="2026-09-01T09:00:01+08:00",
+        policy=AgentPolicySnapshot("default", "v1", "chat-model", 10),
+        input_message_id="child-input",
+        projection_session_id="session-1",
+        parent_run_id="run-1",
     )
 
     async with _client(host) as client:

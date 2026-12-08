@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..domain.facts import ApprovalRecord, ApprovalStatus, JSONMap, JSONValue, get_string, require_json_map
-from ..domain.scope import RunScopeKind
+from ..domain.scope import RunScope, RunScopeKind
 from ._file_support import StorageFormatVersion, load_json_map, validate_path_segment, write_json_atomic
 from .legacy_codec import LegacyBinding, decode_legacy_approval
 

@@ -18,6 +18,7 @@ from dotclaw.runtime.application.history_compaction import HistoryCompactionRequ
 from dotclaw.runtime.application.ports import HistoryCompactorPort, LLMPort, LLMOutputPort, RunPolicyPort, ToolPort
 from dotclaw.runtime.application.request_factory import create_run_request
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind
+from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.session.session import Conversation, HistoryCompression, Session, SessionManager
 
 
@@ -87,7 +88,8 @@ async def test_real_session_history_compression_commits_and_is_injected_on_next_
     second: Conversation = session.add_conversation("旧问题二", "旧回答二", ["old-run-2"])
     third: Conversation = session.add_conversation("最新旧问题", "最新旧回答", ["old-run-3"])
     await session_manager.save(session)
-    request: RunRequest = create_run_request(session, "agent-history", "本轮问题")
+    profile = RunProfile(("conversation", "run_messages", "history_compressions"), "", 4, True)
+    request: RunRequest = create_run_request(session, "agent-history", "本轮问题", profile)
     compactor: SessionLoopCompactor = SessionLoopCompactor()
     engine: RuntimeEngine = RuntimeEngine(
         RunRepositoryAdapter(tmp_path, SessionConversationProjector(session_manager)),
@@ -117,15 +119,15 @@ async def test_real_session_history_compression_commits_and_is_injected_on_next_
     assert active.covered_through_conversation_id == second.conversation_id
     assert active.content == "已归纳最早两轮对话"
 
-    next_request: RunRequest = create_run_request(persisted, "agent-history", "下一轮问题")
+    next_request: RunRequest = create_run_request(persisted, "agent-history", "下一轮问题", profile)
 
-    assert next_request.conversation.compressed_history is not None
-    assert next_request.conversation.compressed_history.covered_through_conversation_id == second.conversation_id
-    assert [message.message_id for message in next_request.conversation.messages] == [
+    assert next_request.input_snapshot.compressed_history is not None
+    assert next_request.input_snapshot.compressed_history.covered_through_conversation_id == second.conversation_id
+    assert [message.message_id for message in next_request.input_snapshot.messages] == [
         third.conversation_id,
         f"{third.conversation_id}:assistant",
         persisted.conversations[-1].conversation_id,
         f"{persisted.conversations[-1].conversation_id}:assistant",
     ]
-    assert next_request.conversation.messages[0].content == "最新旧问题"
-    assert next_request.conversation.version == persisted.conversation_version
+    assert next_request.input_snapshot.messages[0].content == "最新旧问题"
+    assert next_request.input_snapshot.version == persisted.conversation_version

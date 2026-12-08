@@ -352,7 +352,9 @@ def migrate(config_path: str, apply: bool) -> JSONMap:
     if runtime_root.exists():
         if manifest_path.is_file():
             manifest = load_json_map(manifest_path)
-            if all(manifest.get(key) == value for key, value in summary.items()):
+            if (isinstance(manifest.get("database_files"), dict)
+                    and all(manifest.get(key) == value for key, value in summary.items()
+                            if key != "database_files")):
                 from .adapters.checkpoint_repository import CheckpointRepositoryAdapter
                 from .adapters.run_repository import RunRepositoryAdapter
                 published_runs = RunRepositoryAdapter(runtime_root)

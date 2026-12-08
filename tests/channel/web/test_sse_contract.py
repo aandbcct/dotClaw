@@ -5,7 +5,7 @@ from __future__ import annotations
 from tests.runtime_v2.pa5_test_support import runtime_scope
 from dataclasses import replace
 from dotclaw.runtime.application.run_watch_service import RunObservation, RunWatchCursor, RunWatchService
-from dotclaw.runtime.application.ports import RUN_SESSION_MISMATCH_REASON
+from dotclaw.runtime.application.ports import RUN_SCOPE_MISMATCH_REASON
 from dotclaw.runtime.domain.facts import AgentRun, AgentPolicySnapshot
 
 
@@ -246,7 +246,7 @@ def _parse_sse(text: str) -> list[_ParsedEvent]:
 @pytest.mark.asyncio
 async def test_sse_adapter_preserves_delta_order_and_ignores_empty_content() -> None:
     """输出适配器只转发非空增量，并保持 Runtime 交付顺序。"""
-    adapter = SSEOutputAdapter(queue_capacity=4)
+    adapter = SSEOutputAdapter(queue_capacity=4, projection_session_id="session-1")
     await adapter.emit(
         LLMOutputEvent(runtime_scope("session-1"), "run-1", LLMOutputKind.REASONING_DELTA, "思考")
     )
@@ -641,7 +641,7 @@ async def test_web_exception_logs_locations_and_chain_without_body(caplog) -> No
 
 @pytest.mark.asyncio
 async def test_acceptance_is_idempotent_and_not_a_terminal_event() -> None:
-    adapter = SSEOutputAdapter()
+    adapter = SSEOutputAdapter(projection_session_id="s")
     await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "r"))
     await adapter.on_run_accepted(RunAcceptedEvent(runtime_scope("s"), "r"))
     with pytest.raises(RuntimeError, match="不同运行"):
@@ -689,12 +689,12 @@ class _EngineInteraction(_FakeSessionInteraction):
         try:
             return await self.repository.load_run_snapshot(runtime_scope(session_id), run_id) if run_id else await self.engine.active_run(runtime_scope(session_id))
         except PermissionError as error:
-            if error.args == (RUN_SESSION_MISMATCH_REASON,):
+            if error.args == (RUN_SCOPE_MISMATCH_REASON,):
                 return None
             raise
 
     async def snapshot_run(self, session_id, run_id):
-        return await self.watcher.snapshot(runtime_scope(session_id), run_id)
+        return await self.watcher.snapshot(session_id, run_id)
 
     def watch_run(self, session_id, run_id, cursor=None):
         return self.watcher.watch(session_id, run_id, cursor)

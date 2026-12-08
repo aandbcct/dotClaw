@@ -127,8 +127,8 @@ async def test_projection_intent_recovers_after_each_persisted_stage(failure_sta
         await service.begin_attempt(run, "call-1", checkpoint)
     else:
         resumed = ToolRecoveryService(runs, checkpoints, approvals)
-        await resumed.recover_projection("session-1", "run-1")
-        await resumed.recover_projection("session-1", "run-1")
+        await resumed.recover_projection(runtime_scope("session-1"), "run-1")
+        await resumed.recover_projection(runtime_scope("session-1"), "run-1")
 
     committed = await runs.load_tool_ledger(runtime_scope("session-1"), "run-1")
     events = await runs.load_events(runtime_scope("session-1"), "run-1")
@@ -145,7 +145,7 @@ async def test_projection_intent_recovers_after_each_persisted_stage(failure_sta
     assert events[0].data["commit_id"] == expected_commit_id
     persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")
     assert persisted_run is not None and persisted_run.statistics.tool_call_count == 0
-    assert await checkpoints.load("session-1", "run-1") == replace(
+    assert await checkpoints.load(runtime_scope("session-1"), "run-1") == replace(
         checkpoint,
         checkpoint_id="run-1-checkpoint-2",
         checkpoint_sequence=2,
@@ -178,8 +178,8 @@ async def test_approval_projection_is_replayed_from_saved_intent() -> None:
         await service.wait_approval(run, "call-1", "approval-1", checkpoint)
 
     resumed = ToolRecoveryService(runs, checkpoints, approvals)
-    await resumed.recover_projection("session-1", "run-1")
-    await resumed.recover_projection("session-1", "run-1")
+    await resumed.recover_projection(runtime_scope("session-1"), "run-1")
+    await resumed.recover_projection(runtime_scope("session-1"), "run-1")
     committed = await runs.load_tool_ledger(runtime_scope("session-1"), "run-1")
     approval = await approvals.find("approval-1")
     events = await runs.load_events(runtime_scope("session-1"), "run-1")
@@ -196,7 +196,7 @@ async def test_approval_projection_is_replayed_from_saved_intent() -> None:
 async def test_result_commit_adds_logical_call_stat_once_and_keeps_result_event_metadata() -> None:
     runs, checkpoints, approvals, service, run, checkpoint = await _seed()
     started = await service.begin_attempt(run, "call-1", checkpoint)
-    checkpoint_after_start = await checkpoints.load("session-1", "run-1")
+    checkpoint_after_start = await checkpoints.load(runtime_scope("session-1"), "run-1")
     assert checkpoint_after_start is not None
     outcome = ToolOutcomeSnapshot(
         ToolOutcomeStatus.COMPLETED, "ok", None, "result-1", "2026-11-12T00:00:01+00:00",
@@ -246,7 +246,7 @@ async def test_plan_batch_does_not_count_unexecuted_logical_calls() -> None:
 async def test_cancelled_call_without_result_does_not_increment_logical_call_stat() -> None:
     runs, checkpoints, _, service, run, checkpoint = await _seed()
     await service.begin_attempt(run, "call-1", checkpoint)
-    checkpoint_after_start = await checkpoints.load("session-1", "run-1")
+    checkpoint_after_start = await checkpoints.load(runtime_scope("session-1"), "run-1")
     assert checkpoint_after_start is not None
     outcome = ToolOutcomeSnapshot(
         ToolOutcomeStatus.CANCELLED, "", None, None, "2026-11-12T00:00:01+00:00",

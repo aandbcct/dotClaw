@@ -13,6 +13,7 @@ from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 from dotclaw.runtime.adapters import RunRepositoryAdapter, InMemoryRunRepository
 from dotclaw.runtime.adapters._file_support import StoragePersistenceError
 from dotclaw.runtime.application.ports import RunPersistenceError
+from dotclaw.runtime.application.ports import RUN_SCOPE_MISMATCH_REASON
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.context import SuccessCommitFaultPoint
 from dotclaw.runtime.domain.context import SuccessCommitIntent
@@ -55,13 +56,15 @@ async def test_snapshot_is_pure_and_strict_about_ownership(tmp_path, monkeypatch
         raise AssertionError("观察不得触发补偿")
     monkeypatch.setattr(repository, "load_run", forbidden)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "generation-one")
-    assert (await watcher.snapshot(runtime_scope('session'), "run")).generation == "generation-one"
-    with pytest.raises(PermissionError, match="run_session_mismatch"):
-        await watcher.snapshot(runtime_scope('another-session'), "run")
+    assert (await watcher.snapshot("session", "run")).generation == "generation-one"
     with pytest.raises(FileNotFoundError):
-        await watcher.snapshot(runtime_scope('session'), "absent")
-    with pytest.raises(ValueError):
-        await watcher.snapshot(runtime_scope('../session'), "run")
+        await watcher.snapshot("another-session", "run")
+    with pytest.raises(FileNotFoundError):
+        await watcher.snapshot("session", "absent")
+    with pytest.raises(PermissionError, match=RUN_SCOPE_MISMATCH_REASON):
+        await repository.load_run_snapshot(runtime_scope("another-scope"), "run")
+    with pytest.raises(FileNotFoundError):
+        await watcher.snapshot("../session", "run")
 
 
 @pytest.mark.parametrize("memory", [False, True])
@@ -149,7 +152,8 @@ async def test_success_intent_masks_terminal_without_recovery_or_fact_mutation(t
         await repository.commit_success(completed, message, event, intent)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "one")
     before = (tmp_path / "runs" / completed.run_id / "run.json").read_bytes()
-    observation = await watcher.snapshot(completed.scope, completed.run_id)
+    assert completed.projection_session_id is not None
+    observation = await watcher.snapshot(completed.projection_session_id, completed.run_id)
     assert observation.run.state.is_ended() and observation.committing and not observation.terminal
     assert _observation_activity(observation).status == "running"
     assert observation.cursor.event_sequence == 0
@@ -169,13 +173,13 @@ async def test_cancellation_intent_masks_settled_summary_until_intent_deleted(tm
         await repository.commit_cancellation(_intent(run, record))
     assert isinstance(captured.value.__cause__, OSError)
     watcher = RunWatchService(repository, CancellationService(), RunChangeNotifier(), "one")
-    observation = await watcher.snapshot(runtime_scope('session'), "run")
+    observation = await watcher.snapshot("session", "run")
     assert observation.run.state.is_ended() and not observation.terminal
     activity = _observation_activity(observation)
     assert activity.status == "cancelling" and activity.event_sequence == 1
     monkeypatch.setattr(repository, "_delete_cancellation_intent_sync", original)
     await repository.recover_cancellation_commit(runtime_scope('session'), "run")
-    assert (await watcher.snapshot(runtime_scope('session'), "run")).terminal
+    assert (await watcher.snapshot("session", "run")).terminal
 
 
 @pytest.mark.parametrize("point", [SuccessCommitFaultPoint.BEFORE_SESSION_PROJECTION, SuccessCommitFaultPoint.AFTER_RUN_FINALIZATION])

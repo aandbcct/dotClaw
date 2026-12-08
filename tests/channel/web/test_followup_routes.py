@@ -29,12 +29,12 @@ from dotclaw.personal_tasks.reminder_service import ReminderService
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.assistant.context import AssistantContextReader
-from dotclaw.assistant.models import AssistantInputRef
 from dotclaw.assistant.schemas import FollowupFeedbackToolInput, FollowupGetInput
 from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
 from dotclaw.tools.base import ToolExecutionContext
 from dotclaw.channel.web.followup_schemas import FollowupFeedbackRequest
 from tests.assistant.test_service import make_service
+from tests.runtime_v2.pa5_test_support import assistant_chat_scope
 
 
 @pytest.mark.asyncio
@@ -341,7 +341,8 @@ async def test_isolated_business_closure_survives_restart_and_matches_tool_and_p
     feedback_text = "已整理一半，今天下午三点后继续联系"
     run_repository.runs[feedback_run_id] = SimpleNamespace(
         run_id=feedback_run_id,
-        session_id="personal-assistant",
+        scope=assistant_chat_scope("personal-assistant"),
+        projection_session_id="personal-assistant",
         agent_id="personal-assistant",
         input_message_id=feedback_message_id,
         state=SimpleNamespace(is_ended=lambda: False),
@@ -363,7 +364,7 @@ async def test_isolated_business_closure_survives_restart_and_matches_tool_and_p
         assistant._repository, zone, False, notification_service=reopened_notifications
     ).read(
         "personal-assistant",
-        AssistantInputRef(run_id=feedback_run_id, message_id=feedback_message_id, created_at=clock[0]),
+        feedback_run_id, feedback_message_id, clock[0],
     ))
     assert input_context["input_notification"]["id"] == applied.notification_id
 

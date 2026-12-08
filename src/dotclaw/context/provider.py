@@ -49,6 +49,10 @@ class ContextProvider:
             for binding in plan.bindings
             if binding.descriptor.slot_id in request.profile.context_slots
         ))
+        if "assistant_context" in request.profile.context_slots and not any(
+            binding.descriptor.slot_id == "assistant_context" for binding in plan.bindings
+        ):
+            raise ValueError("personal-assistant 缺少有效 assistant_context Slot")
         if any(binding.descriptor.slot_id == "assistant_context" for binding in plan.bindings):
             reader = self._dependencies.assistant_context_reader
             if reader is None:

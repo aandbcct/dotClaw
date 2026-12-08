@@ -6,6 +6,7 @@ from tests.runtime_v2.pa5_test_support import runtime_scope
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from dotclaw.runtime.domain.facts import (
     RunMessageKind, ToolCall,
 )
 from dotclaw.runtime.domain.state import RunOutcome
+from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.runtime.domain.tool_recovery import ToolEffectCertainty, ToolOutcomeSnapshot, ToolOutcomeStatus
 from dotclaw.context import ContextDependencies, build_context_provider
 from dotclaw.runtime.adapters import ToolExecutorAdapter
@@ -102,30 +104,45 @@ class _PreflightCorrectionTool(ScriptedTool):
 class _BudgetPolicy(RunPolicyPort):
     """为预算用例冻结指定的最大模型轮数。"""
 
-    def __init__(self, limit: int, failure_limit: int) -> None:
+    def __init__(self, limit: int, failure_limit: int, tool_names: tuple[str, ...]) -> None:
         self.limit = limit
         self.failure_limit = failure_limit
+        self.tool_names = tool_names
 
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         return AgentPolicySnapshot(
             request.agent_id, "identity-v1", "model-v1", self.limit,
             policy_data={
                 "context_window": 128, "tokenizer_encoding": "cl100k_base",
+                "tools": [
+                    {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}
+                    for name in self.tool_names
+                ],
                 "tool_correction": {"version": 1, "repeat_failure_limit": self.failure_limit},
             },
         )
 
 
-def _engine(root: Path, llm: LLMPort, tool: ToolPort, *, limit: int = 10, failure_limit: int = 3) -> RuntimeEngine:
+def _engine(
+    root: Path, llm: LLMPort, tool: ToolPort, *, tool_names: tuple[str, ...], limit: int = 10, failure_limit: int = 3,
+) -> RuntimeEngine:
     """通过真实文件仓储组装 Engine，仅替换模型和工具 Port。"""
     approval_repository = ApprovalRepositoryAdapter(root)
     return RuntimeEngine(
         RunRepositoryAdapter(root, approval_repository=approval_repository),
-        CheckpointRepositoryAdapter(root), build_context_provider(ContextDependencies()), llm, tool, _BudgetPolicy(limit, failure_limit),
+        CheckpointRepositoryAdapter(root), build_context_provider(ContextDependencies()), llm, tool,
+        _BudgetPolicy(limit, failure_limit, tool_names),
         ApprovalService(approval_repository), CancellationService(),
         token_counter=AlwaysWithinBudgetCounter(), tool_recovery=file_tool_recovery(root),
         history_compactor=UnexpectedHistoryCompactor(),
     )
+
+
+def _tool_request(session_id: str) -> RunRequest:
+    """为工具纠错用例冻结其实际需要的 tools Slot。"""
+    request = _request(session_id)
+    profile = RunProfile(("identity", "tools", "conversation", "run_messages"), "", 8, True)
+    return replace(request, profile=profile)
 
 
 async def test_failed_tool_result_is_in_next_round_and_corrected(tmp_path: Path) -> None:
@@ -134,7 +151,7 @@ async def test_failed_tool_result_is_in_next_round_and_corrected(tmp_path: Path)
     fixed = ToolCall("fixed-call", "lookup", {"query": "fixed"})
     llm = ScriptedLLM([(first,), (fixed,), None])
     tool = ScriptedTool([ToolResultStatus.FAILED, ToolResultStatus.COMPLETED])
-    result = await _engine(tmp_path, llm, tool).execute(_request("feedback-success"))
+    result = await _engine(tmp_path, llm, tool, tool_names=("lookup",)).execute(_tool_request("feedback-success"))
     next_context = llm.contexts[1]
     assert result.state.outcome() is RunOutcome.COMPLETED, result.error
     assert [invocation.call.arguments for invocation in tool.calls] == [{"query": "bad"}, {"query": "fixed"}]
@@ -148,8 +165,8 @@ async def test_preflight_not_started_failure_is_recovered_with_corrected_argumen
         (ToolCall("corrected", "lookup", {"query": "good"}),), None,
     ])
     tool = _PreflightCorrectionTool()
-    engine = _engine(tmp_path, llm, tool)
-    result = await engine.execute(_request("preflight-correction"))
+    engine = _engine(tmp_path, llm, tool, tool_names=("lookup",))
+    result = await engine.execute(_tool_request("preflight-correction"))
     ledger = await engine._run_repository.load_tool_ledger(runtime_scope("preflight-correction"), result.run_id)
     events = await engine._run_repository.load_events(runtime_scope("preflight-correction"), result.run_id)
     assert result.state.outcome() is RunOutcome.COMPLETED
@@ -165,7 +182,7 @@ async def test_multiple_calls_continue_after_failure(tmp_path: Path) -> None:
     """同批首个调用失败后仍执行其他调用，再把完整结果交给下一轮。"""
     llm = ScriptedLLM([(ToolCall("a", "lookup", {}), ToolCall("b", "lookup", {})), None])
     tool = ScriptedTool([ToolResultStatus.FAILED, ToolResultStatus.COMPLETED])
-    result = await _engine(tmp_path, llm, tool).execute(_request("multi-call"))
+    result = await _engine(tmp_path, llm, tool, tool_names=("lookup",)).execute(_tool_request("multi-call"))
     assert result.state.outcome() is RunOutcome.COMPLETED, result.error
     assert [item.call.call_id for item in tool.calls] == ["a", "b"]
     assert [item.tool_call_id for item in llm.contexts[1].messages if item.tool_call_id] == ["a", "b"]
@@ -177,9 +194,9 @@ async def test_repeat_failure_blocks_at_configured_threshold(limit: int, tmp_pat
     calls = tuple(ToolCall(f"call-{i}", "lookup", {"q": 1}) for i in range(limit + 2))
     llm = ScriptedLLM([(call,) for call in calls] + [None])
     tool = ScriptedTool([ToolResultStatus.FAILED] * limit)
-    engine = _engine(tmp_path, llm, tool, failure_limit=limit)
-    result = await engine.execute(_request(f"repeat-{limit}"))
-    ledger = await engine._run_repository.load_tool_ledger(f"repeat-{limit}", result.run_id)
+    engine = _engine(tmp_path, llm, tool, tool_names=("lookup",), failure_limit=limit)
+    result = await engine.execute(_tool_request(f"repeat-{limit}"))
+    ledger = await engine._run_repository.load_tool_ledger(runtime_scope(f"repeat-{limit}"), result.run_id)
     assert len(tool.calls) == limit
     assert ledger is not None and ledger.calls[limit].result is not None
     assert ledger.calls[limit].result.tool_error_code == "REPEAT_FAILURE_LIMIT"
@@ -192,7 +209,7 @@ async def test_success_clears_consecutive_failure_counter(tmp_path: Path) -> Non
         ToolResultStatus.FAILED, ToolResultStatus.FAILED, ToolResultStatus.COMPLETED,
         ToolResultStatus.FAILED, ToolResultStatus.FAILED, ToolResultStatus.FAILED,
     ])
-    result = await _engine(tmp_path, llm, tool).execute(_request("repeat-reset"))
+    result = await _engine(tmp_path, llm, tool, tool_names=("lookup",)).execute(_tool_request("repeat-reset"))
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert len(tool.calls) == 6
 
@@ -202,8 +219,8 @@ async def test_iteration_budget_one_and_disabled_budget(tmp_path: Path, max_roun
     """预算为一时终止额外轮次，为零时允许超过默认十轮。"""
     llm = ScriptedLLM([(ToolCall(f"round-{i}", "lookup", {"round": i}),) for i in range(12)])
     tool = ScriptedTool()
-    engine = _engine(tmp_path, llm, tool, limit=max_rounds)
-    result = await engine.execute(_request(f"budget-{max_rounds}"))
+    engine = _engine(tmp_path, llm, tool, tool_names=("lookup",), limit=max_rounds)
+    result = await engine.execute(_tool_request(f"budget-{max_rounds}"))
     if max_rounds == 1:
         assert result.state.outcome() is RunOutcome.FAILED
         assert llm.index == 1
@@ -216,8 +233,8 @@ async def test_iteration_budget_one_and_disabled_budget(tmp_path: Path, max_roun
 
 async def test_file_engine_result_is_projected_once(tmp_path: Path) -> None:
     """文件仓储正常提交后结果消息、事件及调用统计各只出现一次。"""
-    engine = _engine(tmp_path, ScriptedLLM([(ToolCall("once", "lookup", {}),), None]), ScriptedTool())
-    result = await engine.execute(_request("projection-once"))
+    engine = _engine(tmp_path, ScriptedLLM([(ToolCall("once", "lookup", {}),), None]), ScriptedTool(), tool_names=("lookup",))
+    result = await engine.execute(_tool_request("projection-once"))
     messages = await engine._run_repository.load_messages(runtime_scope("projection-once"), result.run_id)
     events = await engine._run_repository.load_events(runtime_scope("projection-once"), result.run_id)
     ledger = await engine._run_repository.load_tool_ledger(runtime_scope("projection-once"), result.run_id)
@@ -270,8 +287,8 @@ async def test_approval_denial_blocks_reordered_and_same_resource_calls_but_allo
         ), None,
     ])
     tool = _ApprovalThenContinueTool()
-    engine = _engine(tmp_path, llm, tool)
-    waiting = await engine.execute(_request("approval-denied-targeted"))
+    engine = _engine(tmp_path, llm, tool, tool_names=("danger", "lookup"))
+    waiting = await engine.execute(_tool_request("approval-denied-targeted"))
     assert waiting.approval_id == "approval-targeted"
     result = await engine.resolve_approval("approval-targeted", approved=False)
     assert result.state.outcome() is RunOutcome.COMPLETED
@@ -314,8 +331,8 @@ async def test_unknown_side_effect_blocks_tool_and_continues_other_tools(tmp_pat
         None,
     ])
     tool = ScriptedTool(uncertain_call_ids={"maybe"})
-    engine = _engine(tmp_path, llm, tool)
-    result = await engine.execute(_request("unknown-block"))
+    engine = _engine(tmp_path, llm, tool, tool_names=("write", "lookup"))
+    result = await engine.execute(_tool_request("unknown-block"))
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert [item.call.call_id for item in tool.calls] == ["maybe", "safe"]
     ledger = await engine._run_repository.load_tool_ledger(runtime_scope("unknown-block"), result.run_id)
@@ -330,15 +347,15 @@ async def test_unknown_block_survives_engine_rebuild(tmp_path: Path) -> None:
         (ToolCall("uncertain", "write", {"value": 1}), ToolCall("pause-call", "pause", {})),
     ])
     first_tool = _UnknownThenApprovalTool(uncertain_call_ids={"uncertain"})
-    engine = _engine(tmp_path, first_llm, first_tool)
-    waiting = await engine.execute(_request("unknown-engine-rebuild"))
+    engine = _engine(tmp_path, first_llm, first_tool, tool_names=("write", "pause", "lookup"))
+    waiting = await engine.execute(_tool_request("unknown-engine-rebuild"))
     assert waiting.approval_id == "resume-approval"
     rebuilt_llm = ScriptedLLM([
         (ToolCall("write-after-restart", "write", {"value": 2}), ToolCall("safe-after-restart", "lookup", {})),
         None,
     ], prefix="rebuilt")
     rebuilt_tool = _UnknownThenApprovalTool()
-    rebuilt = _engine(tmp_path, rebuilt_llm, rebuilt_tool)
+    rebuilt = _engine(tmp_path, rebuilt_llm, rebuilt_tool, tool_names=("write", "lookup"))
     result = await rebuilt.resolve_approval("resume-approval", approved=True)
     events = await rebuilt._run_repository.load_events(runtime_scope("unknown-engine-rebuild"), result.run_id)
     ledger = await rebuilt._run_repository.load_tool_ledger(runtime_scope("unknown-engine-rebuild"), result.run_id)
@@ -360,7 +377,7 @@ async def test_projection_failure_is_compensated_after_recovery_service_rebuild(
     """三种投影故障退出后重建服务并重复恢复，消息、事件、计数仍仅一次。"""
     runs, checkpoints, approvals, service, run, checkpoint = await _seed()
     await service.begin_attempt(run, "call-1", checkpoint)
-    checkpoint = await checkpoints.load("session-1", "run-1")
+    checkpoint = await checkpoints.load(runtime_scope("session-1"), "run-1")
     assert checkpoint is not None
     outcome = ToolOutcomeSnapshot(
         ToolOutcomeStatus.COMPLETED, "ok", None, "result-once", "2026-11-16T00:00:01+00:00",
@@ -373,8 +390,8 @@ async def test_projection_failure_is_compensated_after_recovery_service_rebuild(
     with pytest.raises(OSError, match=failure_stage):
         await service.commit_outcome(run, "call-1", outcome, checkpoint)
     recovered = ToolRecoveryService(runs, checkpoints, approvals)
-    await recovered.recover_projection("session-1", "run-1")
-    await recovered.recover_projection("session-1", "run-1")
+    await recovered.recover_projection(runtime_scope("session-1"), "run-1")
+    await recovered.recover_projection(runtime_scope("session-1"), "run-1")
     messages = await runs.load_messages(runtime_scope("session-1"), "run-1")
     events = await runs.load_events(runtime_scope("session-1"), "run-1")
     persisted_run = await runs.load_run(runtime_scope("session-1"), "run-1")

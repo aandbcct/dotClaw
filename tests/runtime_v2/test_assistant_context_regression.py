@@ -6,10 +6,10 @@ from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.domain.scope import RunProfile
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 import pytest
 
-from dotclaw.assistant.models import AssistantInputRef
 from dotclaw.context import (
     ContextCacheScope,
     ContextContribution,
@@ -39,12 +39,12 @@ class AssistantSummaryReader:
     """返回本轮助理业务摘要并记录读取参数。"""
 
     summary: str = '{"version":1,"summary":"助理摘要"}'
-    reads: list[tuple[str, str, str]] | None = None
+    reads: list[tuple[str, str, str, datetime]] | None = None
 
-    async def read(self, session_id: str, input_ref: AssistantInputRef) -> str:
+    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
         if self.reads is None:
             self.reads = []
-        self.reads.append((session_id, input_ref.run_id, input_ref.message_id))
+        self.reads.append((session_id, run_id, message_id, created_at))
         return self.summary
 
 
@@ -65,7 +65,13 @@ def _execution() -> RunExecution:
         "personal-assistant",
         user,
         InputSnapshot((history,), 1),
-        RunProfile(("assistant",), "个人助理系统提示", 10, True),
+        RunProfile(
+            ("identity", "tools", "skills", "available_agents", "user_info", "history_compressions",
+             "conversation", "memory", "knowledge", "run_messages", "assistant_context"),
+            "个人助理系统提示",
+            10,
+            True,
+        ),
         "personal-assistant",
         None,
         run_id="run-assistant-1",
@@ -110,7 +116,10 @@ async def test_assistant_context_includes_current_input_history_summary_and_tool
     assert any("助理摘要" in content for content in contents)
     assert "查询结果" in contents
     assert bundle.tools[0].name == "lookup"
-    assert reader.reads == [("personal-assistant", "run-assistant-1", "input-1")]
+    assert reader.reads == [(
+        "personal-assistant", "run-assistant-1", "input-1",
+        datetime.fromisoformat("2026-11-23T09:30:00+08:00"),
+    )]
 
 
 @pytest.mark.asyncio

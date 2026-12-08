@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from tests.runtime_v2.pa5_test_support import runtime_scope
+
 from dotclaw.runtime.adapters import ToolExecutorAdapter
 from dotclaw.runtime.application.dto import ToolCall, ToolInvocation, ToolResultStatus
 from dotclaw.runtime.application.execution import RunBudget, RunExecutionView
@@ -67,10 +69,12 @@ def _build_executor() -> ToolExecutor:
 def _execution(agent_id: str) -> RunExecutionView:
     return RunExecutionView(
         "run-1",
+        runtime_scope("session-1"),
         AgentPolicySnapshot(agent_id, "v1", "model", 3),
         AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         RunBudget(3),
         0,
+        None,
         None,
     )
 

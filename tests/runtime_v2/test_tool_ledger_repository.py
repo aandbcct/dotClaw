@@ -103,7 +103,9 @@ async def test_file_ledger_rejects_corruption_and_wrong_storage_identity(tmp_pat
     with pytest.raises(RunPersistenceError) as captured:
         await repository.load_tool_ledger(run.scope, run.run_id)
     assert captured.value.__cause__ is not None
-    path.write_text(json.dumps(ToolCallLedger(runtime_scope('other-session'), run.run_id, 1, ()).to_dict()), encoding="utf-8")
+    wrong_scope_payload = ToolCallLedger(runtime_scope('other-session'), run.run_id, 1, ()).to_dict()
+    wrong_scope_payload["storage_version"] = 5
+    path.write_text(json.dumps(wrong_scope_payload), encoding="utf-8")
     with pytest.raises(RunPersistenceError, match="存储路径") as captured:
         await repository.load_tool_ledger(run.scope, run.run_id)
     assert isinstance(captured.value.__cause__, ValueError)

@@ -228,8 +228,8 @@ class RuntimeEngine:
                 message = RunMessage(request.user_message.message_id, 1, message_kind,
                     request.user_message.role, request.user_message.content,
                     metadata={"created_at": request.user_message.created_at})
-                await self._run_repository.save_messages(run.scope, run_id, (message,))
                 await self._run_repository.create_run(run)
+                await self._run_repository.save_messages(run.scope, run_id, (message,))
                 await self._checkpoint_repository.save(RunCheckpoint(f"checkpoint-{run_id}", run_id,
                     run.scope, 1, 0, 1,
                     pending={"prepared_request": request.to_dict()},
@@ -1174,7 +1174,7 @@ class RuntimeEngine:
                 run.state.mode.outcome, current.request.requested_at if current else None)
         if current is None:
             now = utc_now_iso()
-            request = CancellationRequest(uuid.uuid4().hex, run_id, reason, origin, now, parent_request_id)
+            request = CancellationRequest(uuid.uuid4().hex, run_id, run.scope, reason, origin, now, parent_request_id)
             operations = self._cancellation_service.pending_operations(run_id)
             effect = CancellationEffect.LOCAL_ONLY
             if operations:

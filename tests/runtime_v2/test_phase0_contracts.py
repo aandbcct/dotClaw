@@ -1,5 +1,3 @@
-from tests.runtime_v2.pa5_test_support import runtime_scope
-
 """ApplicationHost 收口 · 阶段 0 基线与契约测试。
 
 依据《runtime-application-host收口开发计划.md》§3：冻结现有 Runtime v4 的有效行为，
@@ -19,6 +17,7 @@ from tests.runtime_v2.pa5_test_support import runtime_scope
 from __future__ import annotations
 
 import asyncio
+from tests.runtime_v2.pa5_test_support import runtime_scope
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 
 from collections.abc import AsyncIterator
@@ -121,6 +120,7 @@ def _make_execution_view(run_id: str, agent_id: str) -> RunExecutionView:
     )
     return RunExecutionView(
         run_id=run_id,
+        scope=runtime_scope(run_id),
         policy=policy,
         state=AgentRunState(mode=Running(RunStage.CALLING_LLM)),
         budget=RunBudget(max_iterations=10),

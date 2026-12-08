@@ -17,6 +17,7 @@ from tests.runtime_v2.pa5_test_support import runtime_scope
 from dataclasses import replace
 
 import pytest
+import json
 
 from dotclaw.runtime.adapters.checkpoint_repository import CheckpointRepositoryAdapter
 from dotclaw.runtime.adapters.in_memory_run_repository import InMemoryRunRepository
@@ -239,7 +240,7 @@ async def test_success_commit_requires_completed_state() -> None:
         latest_candidate_id=None,
         target_outcome=RunOutcome.COMPLETED,
         run_id="ok-1",
-        session_id="session-1",
+        projection_session_id="session-1",
     )
     # 不应抛出异常。
     await repository.create_run(completed)

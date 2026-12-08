@@ -27,7 +27,7 @@ def test_pa5_legacy_fixture_loader_preserves_frozen_v4_records(tmp_path: Path) -
 
     followup = _read(tmp_path / "personal-assistant" / "agent_runs" / "run-followup" / "run.json")
     chat = _read(tmp_path / "personal-assistant" / "agent_runs" / "run-assistant-chat" / "run.json")
-    assert followup["origin"] == {"kind": "assistant_followup", "reference_id": "check-fixture"}
+    assert followup["origin"] == {"kind": "assistant_followup", "reference_id": "fixture-followup"}
     assert chat["origin"]["kind"] == "user"
     assert chat["agent_id"] == "personal-assistant"
     assistant_session = _read(tmp_path / "personal-assistant" / "session.json")

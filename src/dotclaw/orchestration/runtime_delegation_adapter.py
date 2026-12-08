@@ -10,9 +10,10 @@ from typing import Protocol
 from ..runtime.application.dto import ConversationMessage, DelegationRequest, DelegationResult, DelegationSubmission, InputSnapshot, RunRequest, RunResult
 from ..runtime.application.ports import DelegationPort, RunRepository
 from ..runtime.domain.cancellation import CancellationOrigin, CancellationReceipt
-from ..runtime.domain.facts import AgentRun, MessageRole
+from ..runtime.domain.facts import AgentRun, MessageRole, RunOrigin, RunOriginKind
 from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope
 from ..runtime.domain.context import ContextOwner
+from ..tools.policy import PolicyDecision
 from ..runtime.domain.state import Created, Running, Suspended
 from ..context.defaults import default_context_plan_configuration
 from .dispatcher import AgentDispatcher
@@ -85,7 +86,7 @@ class RuntimeDelegationAdapter(DelegationPort):
         task = await self._dispatcher.start_v2_delegation(
             parent.agent_id, parent.scope, parent_projection, parent.run_id,
             identity.agent_id, child_scope, None,
-            TaskSpecification("Runtime delegation", request.input_message.content),
+            TaskSpecification("Runtime v2 delegation", request.input_message.content),
         )
         plan = default_context_plan_configuration()
         target_slots = tuple(dict.fromkeys(
@@ -100,6 +101,7 @@ class RuntimeDelegationAdapter(DelegationPort):
                 identity.context_slot_ids if owner is ContextOwner.AGENT and identity.context_slot_ids is not None
                 else plan.enabled_slot_ids(owner, owner_key)
             )
+            if slot != "assistant_context"
         ))
         restricted = parent.execution_binding is not None or parent.scope.kind.value == "background"
         if restricted:
@@ -114,7 +116,19 @@ class RuntimeDelegationAdapter(DelegationPort):
         )
         binding: ExecutionBinding | None = parent.execution_binding
         if binding is not None:
-            binding = replace(binding, allowed_tool_names=tuple(sorted(child_tool_names)))
+            ceiling = {policy_profile: PolicyDecision(value) for policy_profile, value in binding.policy_ceiling}
+            parent_identity = self._agent_registry.get(parent.agent_id)
+            if parent_identity is not None and parent_identity.policy_rules:
+                for policy_profile, value in parent_identity.policy_rules.items():
+                    decision = PolicyDecision(value)
+                    current = ceiling.get(policy_profile, PolicyDecision.ALLOW)
+                    if decision.severity > current.severity:
+                        ceiling[policy_profile] = decision
+            binding = replace(
+                binding,
+                allowed_tool_names=tuple(sorted(child_tool_names)),
+                policy_ceiling=tuple(sorted((profile, decision.value) for profile, decision in ceiling.items())),
+            )
         child_request = RunRequest(
             scope=child_scope,
             lease_id=f"delegation-{child_id}",
@@ -130,6 +144,7 @@ class RuntimeDelegationAdapter(DelegationPort):
             run_id=child_id,
             model_id=self._preferred_model,
             delegation_task_id=task.task_id,
+            origin=RunOrigin(RunOriginKind.DELEGATION, request.source_tool_call_id or request.input_message.message_id),
         )
         try:
             await self._require_coordinator()._prepare_child_run_locked(child_request)

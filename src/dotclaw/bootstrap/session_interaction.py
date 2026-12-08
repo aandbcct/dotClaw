@@ -240,6 +240,7 @@ class SessionInteractionService:
                     (ContextOwner.RUN, "pending-run"),
                 )
                 for slot_id in plan.enabled_slot_ids(owner, owner_key)
+                if slot_id != "assistant_context" or latest_session.id == ASSISTANT_SESSION_ID
             ))
             profile = RunProfile(
                 slots,

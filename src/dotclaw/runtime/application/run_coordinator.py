@@ -95,14 +95,16 @@ class RunCoordinator:
     @asynccontextmanager
     async def edit_session(self, scope: RunScope) -> AsyncIterator[None]:
         """在执行租约内编辑会话元数据，运行中立即拒绝而不排队等待。"""
-        async with await self._get_scope_lock(scope.key):
-            if await self._engine.active_run(scope) is not None:
-                raise SessionBusyError("会话正在运行，请结束后再修改")
+        lock = await self._get_lock(scope.key)
+        if lock.locked():
+            raise SessionBusyError("会话正在运行，请结束后再修改")
+        async with lock:
             yield
 
     async def is_session_executing(self, scope: RunScope) -> bool:
         """判断当前进程是否正持有 Session 执行租约。"""
-        return await self._engine.active_run(scope) is not None
+        lock = await self._get_lock(scope.key)
+        return lock.locked()
 
     async def submit(self, request: RunRequest, output_port: LLMOutputPort | None = None) -> RunResult:
         """按 scope FIFO 建立运行，状态锁只保护检查点创建，不覆盖实际执行。"""
@@ -386,7 +388,7 @@ class RunCoordinator:
                 result = await self._engine.complete_cancellation(run_id)
             if result.state.is_ended() or result.control_status != "cancelling":
                 return
-            await self._notifier.wait(run_id, version, 15)
+            await self._notifier.wait(run_id, version, 5)
             progress = await self._engine.refresh_cancellation_progress(run_id)
             if progress is not None and progress.phase.value == "blocked":
                 return

@@ -510,6 +510,8 @@ class SqliteBackgroundRepository:
             notification_title = f"后台任务需要处理：{final_job.title}"
         elif outcome is ExecutionOutcome.CANCELLED:
             notification_title = f"后台任务已取消：{final_job.title}"
+        elif outcome is ExecutionOutcome.PARTIAL:
+            notification_title = f"后台任务部分完成：{final_job.title}"
         elif outcome is ExecutionOutcome.EXPIRED:
             notification_title = f"后台任务已过期：{final_job.title}"
         notification_body = result.answer if result is not None else (error_message or outcome.value)

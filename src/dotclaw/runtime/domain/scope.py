@@ -95,6 +95,7 @@ class ExecutionBinding:
     allowed_tool_names: tuple[str, ...]
     credential_refs: tuple[str, ...]
     file_guard_required: bool
+    policy_ceiling: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if ((self.workspace_root is not None and not isinstance(self.workspace_root, str))
@@ -108,22 +109,36 @@ class ExecutionBinding:
             raise ValueError("执行绑定列表不能重复")
         if not isinstance(self.file_guard_required, bool):
             raise ValueError("file_guard_required 必须为布尔值")
+        if (not isinstance(self.policy_ceiling, tuple)
+                or any(not isinstance(item, tuple) or len(item) != 2
+                       or not all(isinstance(value, str) and value for value in item)
+                       for item in self.policy_ceiling)
+                or len({item[0] for item in self.policy_ceiling}) != len(self.policy_ceiling)):
+            raise ValueError("policy_ceiling 必须是按档案唯一的字符串对元组")
+        if any(decision not in {"allow", "ask", "deny"} for _, decision in self.policy_ceiling):
+            raise ValueError("policy_ceiling 决策无效")
 
     def to_dict(self) -> dict[str, object]:
         return {"workspace_root": self.workspace_root, "artifact_root": self.artifact_root,
                 "allowed_tool_names": list(self.allowed_tool_names), "credential_refs": list(self.credential_refs),
-                "file_guard_required": self.file_guard_required}
+                "file_guard_required": self.file_guard_required,
+                "policy_ceiling": [list(item) for item in self.policy_ceiling]}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, object]) -> ExecutionBinding:
-        if set(value) != {"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required"}:
+        if set(value) not in ({"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required"},
+                              {"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required", "policy_ceiling"}):
             raise ValueError("ExecutionBinding 字段不匹配")
         workspace, artifacts = value["workspace_root"], value["artifact_root"]
         tools, credentials, guard = value["allowed_tool_names"], value["credential_refs"], value["file_guard_required"]
+        ceiling = value.get("policy_ceiling", [])
         if (workspace is not None and not isinstance(workspace, str)) or (artifacts is not None and not isinstance(artifacts, str)):
             raise ValueError("执行绑定根目录必须为字符串或 null")
         if not isinstance(tools, list) or not all(isinstance(item, str) for item in tools):
             raise ValueError("allowed_tool_names 必须为字符串数组")
-        if not isinstance(credentials, list) or not all(isinstance(item, str) for item in credentials) or not isinstance(guard, bool):
+        if (not isinstance(credentials, list) or not all(isinstance(item, str) for item in credentials)
+                or not isinstance(guard, bool) or not isinstance(ceiling, list)
+                or any(not isinstance(item, list) or len(item) != 2
+                       or not all(isinstance(part, str) for part in item) for item in ceiling)):
             raise ValueError("ExecutionBinding 字段类型无效")
-        return cls(workspace, artifacts, tuple(tools), tuple(credentials), guard)
+        return cls(workspace, artifacts, tuple(tools), tuple(credentials), guard, tuple(tuple(item) for item in ceiling))

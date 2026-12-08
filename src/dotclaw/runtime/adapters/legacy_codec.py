@@ -170,10 +170,13 @@ def decode_legacy_tool_ledger(data: JSONMap, binding: LegacyBinding) -> JSONMap:
 
 
 def decode_legacy_event(data: JSONMap, binding: LegacyBinding) -> JSONMap:
-    """仅在内存中为历史事件补入显式运行归属。"""
+    """在内存中映射归属，并保留旧事件可省略字段的读取语义。"""
     if "scope" in data or "storage_version" in data:
         raise ValueError("旧运行事件意外包含新格式字段")
     mapped = dict(data)
+    mapped.setdefault("message_ids", [])
+    mapped.setdefault("summary", "")
+    mapped.setdefault("data", {})
     mapped["scope"] = binding.scope.to_dict()
     mapped["storage_version"] = 5
     return mapped

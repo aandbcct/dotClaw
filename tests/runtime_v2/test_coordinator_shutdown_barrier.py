@@ -74,7 +74,8 @@ async def test_shutdown_rejects_queued_new_run_without_materializing_it(tmp_path
 @pytest.mark.parametrize("entry", ["resume_created", "approval", "delegation"])
 async def test_shutdown_rejects_queued_business_recovery(tmp_path, monkeypatch, entry):
     model = ParentChildLLM() if entry == "delegation" else ApprovalLLM() if entry == "approval" else BlockedLLM()
-    engine, repository, coordinator, adapter, _ = _stack(tmp_path, model)
+    context_tool_names = ("delegate",) if entry == "delegation" else ("dangerous",) if entry == "approval" else ()
+    engine, repository, coordinator, adapter, _ = _stack(tmp_path, model, context_tool_names)
     request = replace(_node("parent"), agent_id="parent-agent")
     if entry == "resume_created":
         await coordinator.prepare_run(request)
@@ -164,7 +165,7 @@ async def test_shutdown_allows_waiting_for_existing_driver_but_refuses_new_start
 @pytest.mark.parametrize("entry", ["engine", "coordinator"])
 async def test_abandon_parent_with_live_child_is_rejected_without_releasing_occupancy(tmp_path, entry):
     model = BlockingChildLLM()
-    engine, repository, coordinator, adapter, _ = _stack(tmp_path, model)
+    engine, repository, coordinator, adapter, _ = _stack(tmp_path, model, ("delegate",))
     request = replace(_node("parent"), agent_id="parent-agent")
     parent = await coordinator.submit(request)
     await asyncio.wait_for(model.child_started.wait(), 2)
@@ -179,7 +180,7 @@ async def test_abandon_parent_with_live_child_is_rejected_without_releasing_occu
 
 
 async def test_completed_child_does_not_block_parent_abandon(tmp_path):
-    engine, repository, coordinator, adapter, _ = _stack(tmp_path, ParentChildLLM())
+    engine, repository, coordinator, adapter, _ = _stack(tmp_path, ParentChildLLM(), ("delegate",))
     request = replace(_node("parent"), agent_id="parent-agent")
     parent = await coordinator.submit(request)
     await adapter.wait_terminal(parent.child_run_id)

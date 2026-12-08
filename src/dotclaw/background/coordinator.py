@@ -7,6 +7,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from pydantic import ValidationError
 from ..runtime.domain.cancellation import CancellationOrigin
@@ -137,7 +138,7 @@ class BackgroundCoordinator:
         if any(item.pending_success or item.pending_cancel
                or (item.ledger is not None and item.ledger.pending_projection is not None)
                for item in inspections):
-            if any(item.has_driver or item.pending_operation_count for item in inspections):
+            if any(item.has_driver or item.active_operation_count for item in inspections):
                 return False
             await self._repository.settle_execution(execution.id, ExecutionOutcome.NEEDS_ATTENTION, None, "commit_pending", "运行提交事实无法完成补偿", now, True)
             return False
@@ -145,7 +146,7 @@ class BackgroundCoordinator:
         if current is None:
             raise ValueError("后台执行记录在恢复期间消失")
         if root.run.state.is_ended():
-            if any(item.has_driver or item.pending_operation_count for item in inspections):
+            if any(item.has_driver or item.active_operation_count for item in inspections):
                 return False
             _artifacts, artifacts_unavailable = await self._artifacts.reconcile(current, inspections)
             if artifacts_unavailable:
@@ -195,7 +196,7 @@ class BackgroundCoordinator:
         if self._waiting_approval(root.run):
             await self._repository.record_execution_attention(current.id, "后台执行等待审批", "该运行正在等待工具审批。", now)
             return False
-        if any(item.has_driver or item.pending_operation_count for item in inspections):
+        if any(item.has_driver or item.active_operation_count for item in inspections):
             return False
         _artifacts, artifacts_unavailable = await self._artifacts.reconcile(current, inspections)
         if artifacts_unavailable:
@@ -243,7 +244,7 @@ class BackgroundCoordinator:
         if not blocked and len(inspections) == 1 and (root.ledger is None or not root.ledger.calls):
             await self._runtime.abandon_without_side_effects(current.run_id)
         await self._repository.settle_execution(current.id, ExecutionOutcome.NEEDS_ATTENTION if blocked else ExecutionOutcome.INTERRUPTED,
-                           None, "driver_missing", "进程重启后未恢复已派发运行", now, blocked)
+                           None, "driver_missing", "运行已无活动驱动，本期不会自动续跑，请检查运行日志", now, blocked)
         return False
 
     async def _recover_preparing(self, execution: BackgroundExecution, now: datetime, *, allow_start: bool) -> bool:
@@ -265,8 +266,40 @@ class BackgroundCoordinator:
             if execution.request_json is None:
                 latest_failure = await self._repository.latest_failure_execution(execution.job_id, execution.context_epoch)
                 previous = await self._repository.load_execution_record(execution.previous_execution_id) if execution.previous_execution_id else None
+                artifact_ids = [ref.value for ref in execution.job_snapshot.job.input_refs if ref.kind.value == "artifact"]
+                if previous is not None and previous.result is not None:
+                    artifact_ids.extend(previous.result.artifact_ids)
+                artifact_locations: list[tuple[str, str, str]] = []
+                artifact_unavailable = False
+                for artifact_id in dict.fromkeys(artifact_ids):
+                    artifact = await self._repository.get_artifact(artifact_id)
+                    if artifact is None:
+                        artifact_unavailable = True
+                        break
+                    source_execution = await self._repository.load_execution_record(artifact.execution_id)
+                    if source_execution is None:
+                        raise RuntimeError("后台产物索引引用了不存在的执行")
+                    root = self._artifacts.artifact_root_for(source_execution)
+                    path = (root / Path(*artifact.relative_path.split("/"))).resolve()
+                    if not path.is_relative_to(root):
+                        raise RuntimeError("后台产物索引路径超出执行目录")
+                    try:
+                        contents = await asyncio.to_thread(path.read_bytes)
+                    except FileNotFoundError:
+                        artifact_unavailable = True
+                        break
+                    if len(contents) != artifact.size_bytes or hashlib.sha256(contents).hexdigest() != artifact.sha256:
+                        artifact_unavailable = True
+                        break
+                    artifact_locations.append((artifact.id, artifact.execution_id, str(path)))
+                if artifact_unavailable:
+                    await self._repository.settle_execution(execution.id, ExecutionOutcome.FAILED, None,
+                        "artifact_unavailable", "后台输入产物不存在或内容已变化", now, False)
+                    return False
                 try:
-                    request = self._runtime.build_request(execution, latest_failure, previous.result if previous else None)
+                    request = self._runtime.build_request(
+                        execution, latest_failure, previous.result if previous else None, tuple(artifact_locations),
+                    )
                 except (TypeError, ValueError) as error:
                     if type(error) not in {TypeError, ValueError}:
                         raise
@@ -352,7 +385,7 @@ class BackgroundCoordinator:
 
     async def _tree_active(self, run_id: str) -> bool:
         inspections = await self._inspect_tree(run_id)
-        return any(item.has_driver or item.pending_operation_count for item in inspections)
+        return any(item.has_driver or item.active_operation_count for item in inspections)
 
     @staticmethod
     def _tree_blocked(inspections: tuple[RunInspection, ...]) -> bool:

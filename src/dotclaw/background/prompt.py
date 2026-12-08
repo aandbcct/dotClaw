@@ -10,6 +10,7 @@ def build_background_prompt(
     task_title: str | None,
     latest_failure: ExecutionDetail | None,
     previous_progress: ResultEnvelope | None = None,
+    artifact_locations: tuple[tuple[str, str, str], ...] = (),
 ) -> str:
     """将冻结的委托目标转为本轮用户指令。"""
     sections = [
@@ -25,6 +26,11 @@ def build_background_prompt(
         sections.append("约束：\n" + "\n".join(f"- {item}" for item in job.constraints))
     if job.input_refs:
         sections.append("授权资料引用：\n" + "\n".join(f"- {item.kind.value}: {item.value}" for item in job.input_refs))
+    if artifact_locations:
+        sections.append("可读取的后台产物（使用现有文件读取工具，并遵守文件权限）：\n" + "\n".join(
+            f"- artifact_id={artifact_id}，来源执行={execution_id}，文件位置={path}"
+            for artifact_id, execution_id, path in artifact_locations
+        ))
     if latest_failure is not None:
         sections.append(
             f"上一轮失败记录：id={latest_failure.id}，outcome={latest_failure.outcome.value}，error_code={latest_failure.error_code}"

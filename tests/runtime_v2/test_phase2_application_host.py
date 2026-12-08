@@ -108,7 +108,7 @@ class _FakeApprovalRepository:
 def _fake_config(session_dir: str) -> types.SimpleNamespace:
     """构造 initialize() 实际读取的最小配置（其余组件已打桩，不再深度读取）。"""
     tools_policy = types.SimpleNamespace(
-        workspace_root="",
+        workspace_root=".",
         rules={},
         denied_paths=[],
         allowed_mcp_servers=[],
@@ -135,9 +135,14 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
         web_origin="http://127.0.0.1:8765",
     )
     scheduler = types.SimpleNamespace(enabled=False)
+    agent = types.SimpleNamespace(system_prompt="测试系统提示")
+    runtime = types.SimpleNamespace(directory="./data/runtime")
+    background = types.SimpleNamespace(
+        workspace_root=".", enabled=False, model_id=None, max_concurrent=1, max_run_seconds=30,
+    )
     return types.SimpleNamespace(session=session, skills=skills, tools=tools, memory=memory, llm=llm, debug=debug,
                                  eval=types.SimpleNamespace(dataset_directory="./data/datasets"), personal_tasks=personal_tasks,
-                                 scheduler=scheduler)
+                                 scheduler=scheduler, runtime=runtime, background=background, agent=agent)
 
 
 def _patch_registry(identities: list[AgentIdentity]):
@@ -153,6 +158,9 @@ def _patch_registry(identities: list[AgentIdentity]):
 
         def get(self, agent_id: str):
             return self._identities.get(agent_id)
+
+        def register(self, identity: AgentIdentity) -> None:
+            self._identities[identity.agent_id] = identity
 
         def list_all(self) -> list[AgentIdentity]:
             return list(self._identities.values())
@@ -224,12 +232,13 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model):
+                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model,
+                                      assistant_context_reader):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -237,6 +246,8 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
             run_repository=_FakeRunRepository(),
             agent_registry=agent_registry,
             approval_repository=_FakeApprovalRepository(),
+            cancellation_service=object(),
+            tool_recovery=object(),
         )
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)
@@ -255,7 +266,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
@@ -269,6 +280,8 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
             run_repository=_FakeRunRepository(),
             agent_registry=agent_registry,
             approval_repository=_FakeApprovalRepository(),
+            cancellation_service=object(),
+            tool_recovery=object(),
         )
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)
@@ -298,7 +311,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
 
     fake_mcp = _FakeMCP()

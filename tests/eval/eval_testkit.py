@@ -18,6 +18,7 @@ from .helpers import (
     make_llm_fixture,
     make_policy,
     tool_call,
+    tool_definition,
     tool_fixture,
 )
 from dotclaw.eval.environment import EvalEnvironment
@@ -57,8 +58,8 @@ def tool_case(**kwargs) -> object:
     base = dict(
         case_id="tool-case",
         context_fixtures=(
-            context_fixture("ctx-1", messages=(sys_message(),)),
-            context_fixture("ctx-2"),
+            context_fixture("ctx-1", messages=(sys_message(),), tools=(tool_definition("search"),)),
+            context_fixture("ctx-2", tools=(tool_definition("search"),)),
         ),
         llm_fixture=make_llm_fixture(
             "llm-1",
@@ -102,22 +103,17 @@ def approval_required_case() -> object:
 def approval_resolved_case(approved: bool, **kwargs) -> object:
     """构造工具需审批、且由审批 Fixture 给出决议的 Case；隔离 Run 会自动批准/拒绝。
 
-    两个分支的 Fixture 数量不同，且都必须被完整消费：
-
-    * 批准：审批通过后引擎以 ``approved=True`` 重放同一工具调用并继续下一轮 LLM，
-      因此需要两次上下文构建与两条模型响应；
-    * 拒绝：决议当场以取消收口，工具不再执行，只需一次上下文与一条模型响应。
+    批准后执行工具；拒绝后将拒绝回执交还模型。两个分支均继续下一轮模型，
+    拒绝不等同于取消整个运行。
     """
     first = llm_response(
         "llm-resp-1",
         content="",
         tool_calls=(tool_call("call-1", "search", {"q": "weather"}),),
     )
-    followups = (llm_response("llm-resp-2", content="The weather is sunny today"),) if approved else ()
+    followups = (llm_response("llm-resp-2", content="The weather is sunny today" if approved else "工具授权已拒绝，未执行搜索"),)
     contexts = (
-        (context_fixture("ctx-1", messages=(sys_message(),)), context_fixture("ctx-2"))
-        if approved
-        else (context_fixture("ctx-1", messages=(sys_message(),)),)
+        (context_fixture("ctx-1", messages=(sys_message(),), tools=(tool_definition("search"),)), context_fixture("ctx-2", tools=(tool_definition("search"),)))
     )
     base = dict(
         case_id=f"approval-{'approved' if approved else 'rejected'}-case",

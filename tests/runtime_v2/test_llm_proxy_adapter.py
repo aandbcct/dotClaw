@@ -1,7 +1,5 @@
 """LLMProxyAdapter 对旧流式 LLM 的转换测试。"""
 
-from tests.runtime_v2.pa5_test_support import runtime_scope, followup_scope
-
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +7,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
+from tests.runtime_v2.pa5_test_support import followup_scope, runtime_scope
 
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, TokenUsage, ToolCall as LegacyToolCall
 from dotclaw.llm.proxy import LLMProxy
@@ -280,7 +279,7 @@ async def test_cancellation_effect_uses_resource_scope_and_survives_settlement(t
     from dotclaw.runtime.domain.facts import ToolCall
     from dotclaw.runtime.application.dto import ToolRecoveryContract, ToolResult, ToolResultStatus
     from dotclaw.common.tool_replay import ToolExecutionEvidence
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=(kind,))
     entered = asyncio.Event()
     async def blocked(*args):
         entered.set()

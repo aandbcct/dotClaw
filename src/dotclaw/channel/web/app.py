@@ -29,7 +29,7 @@ from ...runtime.application.run_coordinator import RunNotRecoverableError, Sessi
 from ...runtime.application.dto import RunResult
 from ...runtime.domain.scope import RunScopeKind
 from ...runtime.application.run_watch_service import RunObservation, RunWatchCursor
-from ...runtime.application.ports import RUN_SESSION_MISMATCH_REASON, RunPersistenceError
+from ...runtime.application.ports import RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ...runtime.domain.cancellation import CancellationDisposition, CancellationPhase
 from ...runtime.domain.events import RunEvent, RunEventType
 from ...runtime.domain.facts import AgentRun, JSONMap, MessageRole, RunError, RunErrorCode, RunMessage, RunMessageKind
@@ -1055,7 +1055,7 @@ def _observation_activity(observation: RunObservation) -> RunActivityResponse:
 
 def _run_storage_error(error: OSError | ValueError | RunPersistenceError) -> JSONResponse:
     """归属拒绝只匹配稳定标识；磁盘和格式错误保留服务端失败并脱敏记录。"""
-    if isinstance(error, PermissionError) and error.args == (RUN_SESSION_MISMATCH_REASON,):
+    if isinstance(error, PermissionError) and error.args == (RUN_SCOPE_MISMATCH_REASON,):
         return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不属于此会话")
     logger.error("web.run.storage_failed diagnostic=%s", exception_diagnostic(error))
     return _error_response(500, WebErrorCode.INTERNAL_ERROR, "运行记录暂时无法读取，请稍后重试")

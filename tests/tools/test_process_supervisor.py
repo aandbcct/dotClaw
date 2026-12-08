@@ -233,6 +233,18 @@ async def test_real_runtime_approved_command_cancellation_reclaims_entire_tree(t
         registry.register(handler)
     engine = _engine(tmp_path, run_change_notifier=notifier)
     engine._tool_port = ToolExecutorAdapter(ToolExecutor(registry))
+    from dataclasses import replace
+    from dotclaw.runtime.application.dto import ToolDefinition
+    context_build = engine._context_port.build
+    process_definition = registry.get("builtin.process.execute").definition()
+
+    async def process_context(request, execution):
+        context = await context_build(request, execution)
+        return replace(context, tools=(ToolDefinition(
+            process_definition.name, process_definition.description, process_definition.parameters,
+        ),))
+
+    engine._context_port.build = process_context
     model_calls = []
     async def model(*args):
         model_calls.append(True)

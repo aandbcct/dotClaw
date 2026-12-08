@@ -37,6 +37,7 @@ class RunInspection:
     pending_operation_count: int
     pending_success: bool
     pending_cancel: bool
+    active_operation_count: int = 0
 
 
 class BackgroundRuntimeAdapter:
@@ -72,10 +73,11 @@ class BackgroundRuntimeAdapter:
         execution: BackgroundExecution,
         latest_failure: ExecutionDetail | None,
         previous_progress: ResultEnvelope | None = None,
+        artifact_locations: tuple[tuple[str, str, str], ...] = (),
     ) -> RunRequest:
         snapshot: BackgroundJobSnapshot = execution.job_snapshot
         job = snapshot.job
-        prompt = build_background_prompt(job, snapshot.task_title, latest_failure, previous_progress)
+        prompt = build_background_prompt(job, snapshot.task_title, latest_failure, previous_progress, artifact_locations)
         scope = RunScope(RunScopeKind.BACKGROUND, job.id, execution.id)
         slots = ["identity", "tools", "conversation", "run_messages"]
         parent_tools = set(self._allowed_tool_names) & set(self._registered_tool_names)
@@ -132,6 +134,7 @@ class BackgroundRuntimeAdapter:
             events = await self._runs.load_events(run.scope, run_id)
             cancellation = await self._runs.load_cancellation(run.scope, run_id)
             ledger = await self._runs.load_tool_ledger(run.scope, run_id)
+            operations = self._cancellation.pending_operations(run_id)
             return RunInspection(
                 snapshot,
                 messages,
@@ -139,9 +142,10 @@ class BackgroundRuntimeAdapter:
                 events,
                 ledger,
                 self._coordinator.is_run_driving(run_id) or self._cancellation.has_driver(run_id),
-                len(self._cancellation.pending_operations(run_id)),
+                len(operations),
                 await self._runs.has_pending_success_commit(run.scope, run_id),
                 await self._runs.has_pending_cancellation_commit(run.scope, run_id),
+                sum(not operation.task.done() for operation in operations),
             )
 
     async def children(self, run_id: str) -> tuple[AgentRun, ...]:

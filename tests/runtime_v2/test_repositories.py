@@ -13,6 +13,7 @@ import pytest
 
 from dotclaw.runtime.adapters import CheckpointRepositoryAdapter, InMemoryRunRepository, RunRepositoryAdapter
 from dotclaw.runtime.adapters.run_repository import _run_event_from_dict
+from dotclaw.runtime.adapters.legacy_codec import LegacyBinding, decode_legacy_event
 from dotclaw.runtime.adapters import _file_support as storage
 from dotclaw.runtime.application.ports import RunPersistenceError, RunRepository
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
@@ -206,7 +207,7 @@ async def test_v5_messages_payload_keeps_context_versions_and_messages_separate(
         "summary_hash",
         "context_version",
     }
-    assert set(messages_payload) == {"run_id", "version", "context_versions", "messages"}
+    assert set(messages_payload) == {"run_id", "scope", "version", "context_versions", "messages"}
 
 
 async def test_v1_and_v2_messages_are_rejected_without_conversion(tmp_path: Path) -> None:
@@ -261,7 +262,9 @@ async def test_file_repository_uses_atomic_replacement_for_v5_payload(tmp_path: 
 def _valid_event_dict() -> JSONMap:
     """构造一个字段齐全的合法事件字典。"""
     return {
+        "storage_version": 5,
         "run_id": "run-1",
+        "scope": runtime_scope("session-1").to_dict(),
         "sequence": 2,
         "event_type": RunEventType.LLM_COMPLETED.value,
         "occurred_at": "2026-07-20T00:00:00+00:00",
@@ -293,7 +296,8 @@ def test_event_uses_defaults_when_optional_fields_absent() -> None:
         "event_type": RunEventType.RUN_STARTED.value,
         "occurred_at": "2026-07-20T00:00:00+00:00",
     }
-    event: RunEvent = _run_event_from_dict(data)
+    binding = LegacyBinding("session-1", runtime_scope("session-1"), "session-1", None, None, None)
+    event: RunEvent = _run_event_from_dict(decode_legacy_event(data, binding))
     assert event.message_ids == ()
     assert event.summary == ""
     assert event.data == {}
@@ -379,7 +383,8 @@ def test_historical_approval_event_without_data_is_readable() -> None:
         "event_type": RunEventType.APPROVAL_RESOLVED.value,
         "occurred_at": "2026-07-20T00:00:00+00:00",
     }
-    event: RunEvent = _run_event_from_dict(data)
+    binding = LegacyBinding("session-1", runtime_scope("session-1"), "session-1", None, None, None)
+    event: RunEvent = _run_event_from_dict(decode_legacy_event(data, binding))
     assert event.event_type is RunEventType.APPROVAL_RESOLVED
     assert event.data == {}
 
@@ -396,18 +401,13 @@ def _write_events(path: Path, lines: list[str]) -> None:
 
 def _event_line(run_id: str, sequence: int, event_type: RunEventType = RunEventType.RUN_STARTED) -> str:
     """构造一条合法事件行。"""
-    return json.dumps(
-        {
-            "run_id": run_id,
-            "sequence": sequence,
-            "event_type": event_type.value,
-            "occurred_at": "2026-07-20T00:00:00+00:00",
-            "message_ids": [],
-            "summary": "",
-            "data": {},
-        },
-        ensure_ascii=False,
-    )
+    return json.dumps(RunEvent(
+        run_id=run_id,
+        scope=runtime_scope("session-1"),
+        sequence=sequence,
+        event_type=event_type,
+        occurred_at="2026-07-20T00:00:00+00:00",
+    ).to_dict(), ensure_ascii=False)
 
 
 def _events_path(tmp_path: Path, run_id: str = "run-1") -> Path:
@@ -424,6 +424,7 @@ async def test_file_load_events_missing_file_returns_empty(tmp_path: Path) -> No
 async def test_file_load_events_empty_file_returns_empty(tmp_path: Path) -> None:
     """空文件返回空元组。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [])
     assert await repository.load_events(runtime_scope("session-1"), "run-1") == ()
 
@@ -431,6 +432,7 @@ async def test_file_load_events_empty_file_returns_empty(tmp_path: Path) -> None
 async def test_file_load_events_single_event(tmp_path: Path) -> None:
     """单个事件正常读取。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1)])
     events = await repository.load_events(runtime_scope("session-1"), "run-1")
     assert len(events) == 1
@@ -441,6 +443,7 @@ async def test_file_load_events_single_event(tmp_path: Path) -> None:
 async def test_file_load_events_multiple_events_in_order(tmp_path: Path) -> None:
     """多个事件按序读取。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [
         _event_line("run-1", 1),
         _event_line("run-1", 2),
@@ -453,6 +456,7 @@ async def test_file_load_events_multiple_events_in_order(tmp_path: Path) -> None
 async def test_file_load_events_rejects_corrupted_json(tmp_path: Path) -> None:
     """JSON 损坏时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), "{not json"])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -519,6 +523,7 @@ async def test_find_run_non_permission_error_is_not_retried(tmp_path: Path, monk
 async def test_file_load_events_rejects_non_object_root(tmp_path: Path) -> None:
     """根节点不是对象时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), ["[1, 2, 3]"])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -527,6 +532,7 @@ async def test_file_load_events_rejects_non_object_root(tmp_path: Path) -> None:
 async def test_file_load_events_rejects_sequence_not_starting_at_one(tmp_path: Path) -> None:
     """sequence 不从 1 开始时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 2)])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -535,6 +541,7 @@ async def test_file_load_events_rejects_sequence_not_starting_at_one(tmp_path: P
 async def test_file_load_events_rejects_sequence_gap(tmp_path: Path) -> None:
     """sequence 跳号时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), _event_line("run-1", 3)])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -543,6 +550,7 @@ async def test_file_load_events_rejects_sequence_gap(tmp_path: Path) -> None:
 async def test_file_load_events_rejects_duplicate_sequence(tmp_path: Path) -> None:
     """sequence 重复时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), _event_line("run-1", 1)])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -551,6 +559,7 @@ async def test_file_load_events_rejects_duplicate_sequence(tmp_path: Path) -> No
 async def test_file_load_events_rejects_mismatched_run_id(tmp_path: Path) -> None:
     """event.run_id 不匹配时失败。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("other-run", 1)])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -559,6 +568,7 @@ async def test_file_load_events_rejects_mismatched_run_id(tmp_path: Path) -> Non
 async def test_file_load_events_rejects_blank_line_in_middle(tmp_path: Path) -> None:
     """中间空白行视为文件损坏。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), "", _event_line("run-1", 2)])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -567,6 +577,7 @@ async def test_file_load_events_rejects_blank_line_in_middle(tmp_path: Path) -> 
 async def test_file_load_events_error_message_includes_line_number(tmp_path: Path) -> None:
     """错误信息包含事件行号。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), _event_line("run-1", 5)])
     with pytest.raises(RunPersistenceError, match="第 2 行"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -575,6 +586,7 @@ async def test_file_load_events_error_message_includes_line_number(tmp_path: Pat
 async def test_file_load_events_rejects_corrupted_last_line(tmp_path: Path) -> None:
     """最后一行 JSON 损坏时失败，不静默返回此前事件。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), "broken"])
     with pytest.raises(RunPersistenceError, match="events.jsonl"):
         await repository.load_events(runtime_scope("session-1"), "run-1")
@@ -583,6 +595,7 @@ async def test_file_load_events_rejects_corrupted_last_line(tmp_path: Path) -> N
 async def test_file_load_events_running_read_returns_contiguous_prefix(tmp_path: Path) -> None:
     """运行中读取返回已持久化且从 1 开始连续的事件前缀（不要求跨文件快照）。"""
     repository: RunRepositoryAdapter = RunRepositoryAdapter(tmp_path)
+    await repository.create_run(_run())
     _write_events(_events_path(tmp_path), [_event_line("run-1", 1), _event_line("run-1", 2)])
     events = await repository.load_events(runtime_scope("session-1"), "run-1")
     assert [event.sequence for event in events] == [1, 2]

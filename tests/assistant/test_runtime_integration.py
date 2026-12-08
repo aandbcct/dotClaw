@@ -56,11 +56,11 @@ class RecordingAssistantContextReader:
         self.references: list[tuple[str, str, datetime]] = []
         self.fail = False
 
-    async def read(self, session_id: str, input_ref) -> str:
-        self.references.append((input_ref.run_id, input_ref.message_id, input_ref.created_at))
+    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
+        self.references.append((run_id, message_id, created_at))
         if self.fail:
             raise ValueError("assistant context unavailable")
-        return await self._reader.read(session_id, input_ref)
+        return await self._reader.read(session_id, run_id, message_id, created_at)
 
 
 class AssistantBatchPolicy(RunPolicyPort):
@@ -229,7 +229,7 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
         "personal-assistant",
         message,
         InputSnapshot((), 0),
-        RunProfile((), "", 8, True),
+        RunProfile(("tools", "assistant_context", "conversation", "run_messages"), "", 8, True),
         "personal-assistant",
         None,
     )

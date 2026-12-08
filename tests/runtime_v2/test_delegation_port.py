@@ -41,6 +41,7 @@ from dotclaw.runtime.application.dto import (
     ToolInvocation,
     ToolResult,
     ToolResultStatus,
+    ToolDefinition,
 )
 from dotclaw.runtime.domain.context import ContextOwner
 from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunProfile
@@ -91,6 +92,9 @@ class FixedPolicy(RunPolicyPort):
 class MinimalContext(ContextPort):
     """构造最小 system 上下文。"""
 
+    def __init__(self, tool_names: tuple[str, ...] = ()) -> None:
+        self.tool_names = tool_names
+
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """返回不含外部基础设施的确定性上下文。"""
         system_message: RunMessage = RunMessage(
@@ -100,7 +104,8 @@ class MinimalContext(ContextPort):
             MessageRole.SYSTEM,
             "system",
         )
-        return ContextBundle((system_message,), (), ContextMetadata(1))
+        tools = tuple(ToolDefinition(name, name, {"type": "object"}) for name in self.tool_names)
+        return ContextBundle((system_message,), tools, ContextMetadata(1))
 
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """测试替身不缓存 Slot 实例。"""
@@ -233,10 +238,11 @@ class CompletedDelegation(DelegationPort):
         self.request = request
         if self.repository is not None and await self.repository.find_run(self.child_run_id) is None:
             task_id = f"task-{self.child_run_id}"
+            child_scope = RunScope(request.scope.kind, request.scope.owner_id, f"delegation:{self.child_run_id}")
             message = RunMessage(request.input_message.message_id, 1, RunMessageKind.USER_INPUT, MessageRole.USER, request.input_message.content)
-            await self.repository.save_messages(runtime_scope("child-session"), self.child_run_id, (message,))
-            await self.repository.create_run(AgentRun(self.child_run_id, runtime_scope('child-session'), request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
-        return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}", "child-session")
+            await self.repository.create_run(AgentRun(self.child_run_id, child_scope, request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
+            await self.repository.save_messages(child_scope, self.child_run_id, (message,))
+        return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}")
 
     async def result(self, child_run_id: str) -> DelegationResult | None:
         """返回成功子运行的标准化结果（阶段3：使用 RunOutcome 而非旧状态枚举）。"""
@@ -279,10 +285,11 @@ class OutcomeDelegation(DelegationPort):
         """保存结构化请求并返回固定子运行标识。"""
         if self.repository is not None and await self.repository.find_run(self.child_run_id) is None:
             task_id = f"task-{self.child_run_id}"
+            child_scope = RunScope(request.scope.kind, request.scope.owner_id, f"delegation:{self.child_run_id}")
             message = RunMessage(request.input_message.message_id, 1, RunMessageKind.USER_INPUT, MessageRole.USER, request.input_message.content)
-            await self.repository.save_messages(runtime_scope("child-session"), self.child_run_id, (message,))
-            await self.repository.create_run(AgentRun(self.child_run_id, runtime_scope('child-session'), request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
-        return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}", "child-session")
+            await self.repository.create_run(AgentRun(self.child_run_id, child_scope, request.target_agent_id, AgentRunState(mode=Created()), utc_now_iso(), AgentPolicySnapshot(request.target_agent_id, 'policy-v1', 'model', 5), request.input_message.message_id, parent_run_id=request.parent_run_id, root_run_id=request.root_run_id, delegation_task_id=task_id))
+            await self.repository.save_messages(child_scope, self.child_run_id, (message,))
+        return DelegationSubmission(self.child_run_id, f"task-{self.child_run_id}")
 
     async def result(self, child_run_id: str) -> DelegationResult | None:
         """返回指定结局的子运行标准化结果。"""
@@ -328,7 +335,7 @@ async def test_engine_submits_delegation_and_suspends_parent(tmp_path: Path) -> 
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         DelegatingLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -376,7 +383,7 @@ async def test_parent_resume_recovers_terminal_delegation_before_parent_commit(t
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         ParentChildLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -430,7 +437,7 @@ async def test_parent_resume_rechecks_child_after_resume_dispatch(tmp_path: Path
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         DelegatingLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -458,7 +465,7 @@ async def test_engine_resume_delegation_rejects_mismatched_child_id(tmp_path: Pa
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         DelegatingLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -591,7 +598,7 @@ async def _submit_then_resume_with_outcome(tmp_path: Path, outcome: RunOutcome) 
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         DelegatingLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -654,8 +661,10 @@ async def test_engine_resume_delegation_with_cancelled_child_writes_result_messa
 async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_root(tmp_path: Path) -> None:
     """真实准备保留父及根归属，启动前没有子能力调用。"""
     notifier = RunChangeNotifier()
+    parent_identity = AgentIdentity(agent_id="parent-agent", agent_name="父 Agent", policy_rules={"workspace.write": "deny"})
     target = AgentIdentity(agent_id="target-agent", agent_name="目标 Agent", allowed_tools=["builtin.files.read_text", "delegate"])
     registry = AgentRegistry()
+    registry.register(parent_identity)
     registry.register(target)
     repository = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
@@ -669,18 +678,23 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
     adapter.bind_coordinator(coordinator)
     parent_request = replace(
         _request(), lease_id="lease", root_run_id="root-run", run_id="parent-run",
+        profile=replace(_request().profile, context_slots=_request().profile.context_slots + ("assistant_context",)),
         execution_binding=ExecutionBinding(None, None, ("builtin.files.read_text", "delegate"), (), False),
     )
     await engine.prepare_run(parent_request)
     request = DelegationRequest(parent_run_id="parent-run", root_run_id="root-run", target_agent_id=target.agent_id,
         input_message=ConversationMessage("delegation", MessageRole.USER, "执行子任务", ""),
-        scope=parent_request.scope, source_agent_id="parent-agent")
+        scope=parent_request.scope, source_agent_id="parent-agent", source_tool_call_id="source-call")
     async with engine._cancellation_service.gate(parent_request.run_id):
         submission = await adapter.prepare(request)
     child = await repository.find_run(submission.child_run_id)
     assert child is not None
     assert child.execution_binding is not None
     assert child.execution_binding.allowed_tool_names == ("builtin.files.read_text", "delegate")
+    assert child.execution_binding.policy_ceiling == (("workspace.write", "deny"),)
+    assert child.origin.reference_id == "source-call"
+    assert child.origin.kind.value == "delegation"
+    assert "assistant_context" not in child.profile.context_slots
     assert isinstance(child.state.mode, Created)
     assert (child.parent_run_id, child.root_run_id, child.agent_id) == ("parent-run", "root-run", target.agent_id)
     assert await adapter.result(child.run_id) is None
@@ -702,7 +716,7 @@ async def test_runtime_delegation_adapter_executes_real_child_run_through_coordi
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         ParentChildLLM(),
         NoToolExecution(),
         FixedPolicy(),
@@ -761,7 +775,7 @@ async def test_parent_cancellation_propagates_to_real_delegated_child_run(tmp_pa
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         llm,
         NoToolExecution(),
         FixedPolicy(),
@@ -834,7 +848,7 @@ async def test_child_run_persists_parent_and_root_relationship(tmp_path: Path) -
         InputSnapshot((), 0), RunProfile(("identity", "tools", "conversation", "run_messages", "available_agents"), "父运行提示", 8, True), "parent-session", None, root_run_id="root-run", run_id="parent-run"))
 
     result: RunResult = await engine.execute(child_request)
-    run = await repository.load_run(runtime_scope("child-session"), result.run_id)
+    run = await repository.load_run(child_request.scope, result.run_id)
     assert run is not None
     assert run.parent_run_id == "parent-run"
     assert run.root_run_id == "root-run"
@@ -851,7 +865,7 @@ async def test_engine_delegation_reaches_handoff_target_action(tmp_path: Path) -
     engine = RuntimeEngine(
         repository,
         CheckpointRepositoryAdapter(tmp_path),
-        MinimalContext(),
+        MinimalContext(("delegate",)),
         DelegatingLLM(),
         NoToolExecution(),
         FixedPolicy(),

@@ -15,7 +15,7 @@ from dotclaw.runtime.application.ports import ContextPort, LLMPort, LLMOutputPor
 from dotclaw.runtime.application.execution import RunBudget, RunExecutionView
 from dotclaw.runtime.application.dto import (
     ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot,
-    RunRequest, ToolInvocation, ToolResultStatus,
+    RunRequest, ToolDefinition, ToolInvocation, ToolResultStatus,
 )
 from dotclaw.runtime.domain.facts import (
     AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall,
@@ -32,7 +32,15 @@ from tests.runtime_v2.context_budget_fakes import AlwaysWithinBudgetCounter, Une
 
 def _execution() -> RunExecutionView:
     """构造最小只读运行视图。"""
-    return RunExecutionView("run-1", AgentPolicySnapshot("agent", "v1", "model", 3), AgentRunState(mode=Running(RunStage.CALLING_LLM)), RunBudget(3), 0, None)
+    return RunExecutionView(
+        "run-1",
+        runtime_scope("session-1"),
+        AgentPolicySnapshot("agent", "v1", "model", 3),
+        AgentRunState(mode=Running(RunStage.CALLING_LLM)),
+        RunBudget(3),
+        0,
+        None,
+    )
 
 
 async def test_tool_executor_adapter_requires_approval_and_has_no_process_local_replay_guard() -> None:
@@ -75,7 +83,11 @@ class FixedPolicy(RunPolicyPort):
             "v1",
             "model",
             4,
-            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": 128,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{"name": "dangerous", "description": "危险操作", "parameters": {"type": "object"}}],
+            },
         )
 
 
@@ -86,7 +98,7 @@ class EmptyContext(ContextPort):
         """构造一条 system 消息。"""
         return ContextBundle(
             (RunMessage("context", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "system"),),
-            (),
+            (ToolDefinition("dangerous", "危险操作", {"type": "object"}),),
             ContextMetadata(1),
         )
 

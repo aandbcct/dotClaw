@@ -26,7 +26,7 @@ from dotclaw.runtime.adapters import run_repository as file_repository
 
 
 def _cancel(run_id="run"):
-    return CancellationRequest("request-" + run_id, run_id, "用户停止", CancellationOrigin.USER, "2026-11-06T00:00:00+00:00")
+    return CancellationRequest("request-" + run_id, run_id, runtime_scope("session"), "用户停止", CancellationOrigin.USER, "2026-11-06T00:00:00+00:00")
 
 
 async def test_request_before_registration_does_not_call_factory() -> None:
@@ -185,7 +185,7 @@ async def test_request_write_survives_repeated_outer_cancel_without_releasing_ga
     signal_records = []
     original_signal = engine._cancellation_service.signal
     def signal(request):
-        signal_records.append(engine._run_repository._load_cancellation_sync("session", run.run_id))
+        signal_records.append(engine._run_repository._load_cancellation_sync(run.scope, run.run_id))
         original_signal(request)
     def blocked_write(path, payload):
         if path.name == "cancellation.json" and payload.get("revision") == 1:
@@ -274,7 +274,7 @@ async def test_duplicate_driver_and_first_request_are_immutable() -> None:
         service.register_driver("run", token, _cancel())
         with pytest.raises(ValueError):
             service.register_driver("run", CancellationToken(), None)
-        service.signal(CancellationRequest("second", "run", "覆盖", CancellationOrigin.USER, "2026-11-06T01:00:00Z"))
+        service.signal(CancellationRequest("second", "run", runtime_scope("session"), "覆盖", CancellationOrigin.USER, "2026-11-06T01:00:00Z"))
     assert token.reason == "用户停止" and token.request_id == "request-run"
 
 
@@ -313,7 +313,7 @@ async def test_runtime_cancel_does_not_cancel_driver_or_start_next_action(tmp_pa
 
 async def test_tool_completed_during_cancel_records_real_output_and_skips_remaining_tools(tmp_path) -> None:
     notifier = RunChangeNotifier()
-    engine = _engine(tmp_path, run_change_notifier=notifier)
+    engine = _engine(tmp_path, context_tool_names=("lookup",), run_change_notifier=notifier)
     engine._llm_port = ReActLLM()
     coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     started = asyncio.Event()
@@ -413,7 +413,7 @@ async def test_slow_cleanup_is_reported_blocked_without_recancelling_finally(tmp
 
 
 async def test_accepted_callback_cancellation_before_operation_registration(tmp_path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     called = []
     async def complete(*args):
         called.append(True)
@@ -452,7 +452,7 @@ async def test_completion_replays_frozen_intent_and_clears_projection(tmp_path, 
 
 async def test_cancelled_approval_never_executes_approved_tool(tmp_path) -> None:
     from tests.runtime_v2.test_runtime_engine import ApprovalLLM, ApprovalTool
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, context_tool_names=("dangerous",))
     engine._llm_port = ApprovalLLM()
     tool = ApprovalTool()
     engine._tool_port = tool

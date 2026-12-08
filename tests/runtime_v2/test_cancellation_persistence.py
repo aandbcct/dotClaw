@@ -13,7 +13,7 @@ import pytest
 from dotclaw.runtime.adapters import RunRepositoryAdapter, InMemoryRunRepository
 from dotclaw.runtime.adapters.approval_repository import ApprovalRepositoryAdapter
 from dotclaw.runtime.adapters import run_repository as file_module
-from dotclaw.runtime.application.ports import RunPersistenceError
+from dotclaw.runtime.application.ports import RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from dotclaw.runtime.domain.cancellation import (
     CancellationRequest, CancellationOrigin, CancellationPhase, CancellationEffect,
     CancellationRecord, CancellationCommitIntent,
@@ -32,7 +32,7 @@ def _run() -> AgentRun:
 
 
 def _record() -> CancellationRecord:
-    return CancellationRecord(CancellationRequest("request", "run", "停止", CancellationOrigin.USER, NOW),
+    return CancellationRecord(CancellationRequest("request", "run", runtime_scope("session"), "停止", CancellationOrigin.USER, NOW),
                               1, CancellationPhase.REQUESTED, (), (), CancellationEffect.LOCAL_ONLY, None, NOW)
 
 
@@ -62,7 +62,9 @@ async def test_revision_request_identity_and_settlement(repository) -> None:
     with pytest.raises(ValueError):
         await repository.save_cancellation(runtime_scope("session"), replace(record, request=replace(record.request, reason="覆盖"), revision=2,
                                            phase=CancellationPhase.DRAINING), expected_revision=1)
-    with pytest.raises(FileNotFoundError):
+    mismatch_error = FileNotFoundError if isinstance(repository, InMemoryRunRepository) else PermissionError
+    mismatch = pytest.raises(mismatch_error, match=None if mismatch_error is FileNotFoundError else RUN_SCOPE_MISMATCH_REASON)
+    with mismatch:
         await repository.save_cancellation(runtime_scope("wrong"), record, expected_revision=0)
     intent = _intent(run, record)
     await repository.commit_cancellation(intent)
@@ -220,7 +222,7 @@ async def test_file_recovery_after_every_commit_boundary(tmp_path, monkeypatch, 
     assert not (directory / "cancel_commit.json").exists()
     assert (await recovered._approval_repository.load("approval")).status is ApprovalStatus.CONSUMED
     assert not (tmp_path / "session" / "conversation.json").exists()
-    assert json.loads((directory / "run.json").read_text(encoding="utf-8"))["version"] == 4
+    assert json.loads((directory / "run.json").read_text(encoding="utf-8"))["version"] == 5
     assert json.loads((directory / "cancellation.json").read_text(encoding="utf-8"))["version"] == 1
 
 
@@ -308,7 +310,7 @@ async def test_memory_checkpoint_dependency_is_explicit() -> None:
         deleted.append(key)
     repository._checkpoint_repository = SimpleNamespace(delete=delete)
     await repository.commit_cancellation(intent)
-    assert deleted == [("session", "run")]
+    assert deleted == [(runtime_scope("session"), "run")]
 
 
 async def test_memory_recovery_retains_fixed_intent_after_checkpoint_failure() -> None:
@@ -364,7 +366,13 @@ async def test_both_intents_are_rejected_by_success_and_cancel_recovery(tmp_path
     intent = _intent(run, record)
     repository._prepare_cancellation_commit_sync(intent)
     directory = tmp_path / "runs" / "run"
-    (directory / "success_commit.json").write_text("{}", encoding="utf-8")
+    completed = replace(run, state=AgentRunState(Ended(RunOutcome.COMPLETED)), ended_at=NOW)
+    success_intent = file_module.SuccessCommitIntent(
+        completed,
+        RunEvent("run", runtime_scope("session"), 1, RunEventType.RUN_COMPLETED, NOW),
+        SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, "run", "session"),
+    )
+    (directory / "success_commit.json").write_text(json.dumps(success_intent.to_dict()), encoding="utf-8")
     with pytest.raises(ValueError, match="冲突"):
         await repository.recover_pending_cancellation_commits()
     with pytest.raises(ValueError, match="同时存在"):

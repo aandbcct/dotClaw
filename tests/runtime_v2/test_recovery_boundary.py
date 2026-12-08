@@ -34,6 +34,7 @@ from dotclaw.runtime.application.dto import (
     InputSnapshot,
     RunMessage,
     RunRequest,
+    ToolDefinition,
     ToolInvocation,
     ToolResult,
     ToolResultStatus,
@@ -63,7 +64,11 @@ class _ContextFake(ContextPort):
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         message = RunMessage("context", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "系统提示")
-        return ContextBundle((message,), (), ContextMetadata(estimated_tokens=1))
+        return ContextBundle(
+            (message,),
+            (ToolDefinition("lookup", "查询", {"type": "object"}),),
+            ContextMetadata(estimated_tokens=1),
+        )
 
     async def release_scope(self, owner, owner_key) -> None:
         """测试替身不缓存 Slot 实例。"""
@@ -165,7 +170,11 @@ class _PolicyPort:
             "identity-v1",
             "model-v1",
             8,
-            policy_data={"context_window": 128, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": 128,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{"name": "lookup", "description": "查询", "parameters": {"type": "object"}}],
+            },
         )
 
 
@@ -185,7 +194,7 @@ async def test_execute_tools_checkpoint_persisted_before_tool_side_effect(tmp_pa
 
     assert tool.run_id is not None, "工具执行应捕获到 run_id"
     checkpoint_repository = CheckpointRepositoryAdapter(tmp_path)
-    checkpoint = await checkpoint_repository.load("session-rb", tool.run_id)
+    checkpoint = await checkpoint_repository.load(runtime_scope("session-rb"), tool.run_id)
     assert checkpoint is not None
     # 恢复边界：崩溃点前的持久化检查点必须是 EXECUTE_TOOLS，而非旧路径遗留的 INVOKE_LLM。
     assert checkpoint.action is AgentAction.EXECUTE_TOOLS, f"检查点 action 应为 EXECUTE_TOOLS，实际 {checkpoint.action}"

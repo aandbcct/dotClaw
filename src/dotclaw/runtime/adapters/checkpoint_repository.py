@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from ..domain.control import AgentAction
-from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, get_integer, get_string
+from ..domain.facts import JSONMap, JSONValue, RunCheckpoint, get_integer, get_string, require_json_map
 from ..domain.scope import ExecutionBinding, RunProfile, RunScope
 from ..application.ports import RunPersistenceError
 from ._file_support import StorageFormatVersion

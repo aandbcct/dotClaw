@@ -45,6 +45,7 @@ def make_run(
     return AgentRun(
         run_id=run_id,
         scope=runtime_scope(session_id),
+        projection_session_id=session_id,
         agent_id="agent-1",
         state=state,
         started_at=started_at,

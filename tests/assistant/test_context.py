@@ -37,7 +37,9 @@ async def test_time_context_maps_two_weeks_from_local_input_date(tmp_path):
         created_at=datetime.fromisoformat("2026-12-31T18:00:00+00:00"),
     )
 
-    context = json.loads(await reader.read("personal-assistant", input_ref))
+    context = json.loads(await reader.read(
+        "personal-assistant", input_ref.run_id, input_ref.message_id, input_ref.created_at,
+    ))
     time_context = context["time"]
     dates = time_context["date_weekday_reference"]
 
@@ -108,11 +110,11 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
 
     current = json.loads(await reader.read(
         "personal-assistant",
-        AssistantInputRef(run_id="reply-run", message_id="current-notification-reply", created_at=now),
+        "reply-run", "current-notification-reply", now,
     ))
     previous = json.loads(await reader.read(
         "personal-assistant",
-        AssistantInputRef(run_id="other-run", message_id="unlinked-input", created_at=now),
+        "other-run", "unlinked-input", now,
     ))
 
     assert current["input_notification"]["id"] == applied.notification_id

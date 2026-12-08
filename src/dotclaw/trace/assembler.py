@@ -290,8 +290,9 @@ def assemble_trace(
             if existing_span is not None and existing_span.attributes.get("waiting_approval") is True:
                 existing_span.attributes = {**existing_span.attributes, "status": data.get("status", "started"), "waiting_approval": False}
                 existing_span.status = TraceSpanStatus.INCOMPLETE
-                existing_span.started_at = event.occurred_at
-                existing_span.start_event_sequence = event.sequence
+                if existing_span.start_event_sequence is None:
+                    existing_span.started_at = event.occurred_at
+                    existing_span.start_event_sequence = event.sequence
                 existing_span.ended_at = None
                 existing_span.end_event_sequence = None
                 if source_id and source_id not in existing_span.message_ids:
@@ -433,6 +434,12 @@ def assemble_trace(
                     span.attributes["tool_name"] = source_call.name
                 pending.append(span)
                 open_tools[call_id] = span
+            span.attributes = {
+                **span.attributes,
+                "recovery_blocked": True,
+                "uncertainty_reason": data.get("reason", "unknown"),
+                "attempt": data.get("attempt", 0),
+            }
             protocol = data.get("tool_protocol_version", 0)
             if not isinstance(protocol, int) or isinstance(protocol, bool) or protocol < 2:
                 span = open_tools.pop(call_id)
@@ -441,12 +448,6 @@ def assemble_trace(
                 span.status = TraceSpanStatus.INCOMPLETE
                 terminal_tool_calls.add(call_id)
                 continue
-            span.attributes = {
-                **span.attributes,
-                "recovery_blocked": True,
-                "uncertainty_reason": data.get("reason", "unknown"),
-                "attempt": data.get("attempt", 0),
-            }
             span.status = TraceSpanStatus.INCOMPLETE
 
         elif event_type is RunEventType.WAITING_APPROVAL:

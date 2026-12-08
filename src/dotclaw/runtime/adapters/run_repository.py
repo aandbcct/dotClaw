@@ -1130,9 +1130,11 @@ class RunRepositoryAdapter:
                 existing_event: JSONMap = require_json_map(decoded_value)
                 if "storage_version" in existing_event:
                     _require_control_format(existing_event, "events.jsonl")
-                    existing_event.pop("storage_version")
-                elif self._legacy_binding(path.parent).scope != scope:
-                    raise ValueError("旧 events.jsonl 缺少匹配的 legacy_binding")
+                else:
+                    binding = self._legacy_binding(path.parent)
+                    if binding.scope != scope:
+                        raise ValueError("旧 events.jsonl 缺少匹配的 legacy_binding")
+                    existing_event = decode_legacy_event(existing_event, binding)
                 parsed_event = _run_event_from_dict(existing_event)
                 if parsed_event.sequence != event.sequence:
                     continue

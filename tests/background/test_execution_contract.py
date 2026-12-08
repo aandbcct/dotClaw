@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,9 +15,12 @@ from dotclaw.background.models import (
     JobQuery,
     ResultCompletion,
     ResultEnvelope,
+    BackgroundArtifact,
     SourceEntry,
     SourceRef,
     StopReason,
+    InputRef,
+    InputRefKind,
 )
 from dotclaw.background.artifacts import BackgroundArtifactService
 from dotclaw.background.schemas import CreateJobInput
@@ -24,6 +28,7 @@ from dotclaw.background.service import BackgroundService
 from dotclaw.background.coordinator import BackgroundCoordinator
 from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
 from dotclaw.background.runtime_adapter import BackgroundRuntimeAdapter, RunInspection
+from dotclaw.background.prompt import build_background_prompt
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, MessageRole, RunOrigin, RunOriginKind
@@ -139,6 +144,21 @@ async def test_silent_execution_keeps_site_notification_out_of_native_queue(tmp_
 
 
 @pytest.mark.asyncio
+async def test_partial_execution_notification_title_says_partial(tmp_path):
+    tasks, repository, execution = await _claim_immediate(tmp_path)
+    await repository.settle_execution(
+        execution.id, ExecutionOutcome.PARTIAL,
+        ResultEnvelope(ResultCompletion.PARTIAL, "完成一部分", (), ("剩余工作",), (), (), True),
+        None, None, datetime.now(UTC), False,
+    )
+    with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
+        row = connection.execute(
+            "SELECT title FROM notifications WHERE background_execution_id=?", (execution.id,),
+        ).fetchone()
+    assert row[0].startswith("后台任务部分完成：")
+
+
+@pytest.mark.asyncio
 async def test_native_attempt_is_retracted_when_contact_window_changes(tmp_path):
     tasks, repository, execution = await _claim_immediate(tmp_path)
     await repository.settle_execution(
@@ -220,7 +240,7 @@ class _CoordinatorRuntime:
     async def find_run(self, run_id):
         return None
 
-    def build_request(self, execution, latest_failure, previous_progress=None):
+    def build_request(self, execution, latest_failure, previous_progress=None, artifact_locations=()):
         return _request(execution)
 
     async def prepare(self, request):
@@ -252,6 +272,88 @@ async def test_tick_never_restarts_dispatched_created_run(tmp_path):
     settled = await repository.load_execution_record(execution.id)
     assert runtime.scheduled == []
     assert settled.outcome is ExecutionOutcome.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_evidence_blocks_job_but_does_not_count_as_active(tmp_path):
+    _, repository, execution = await _claim_immediate(tmp_path)
+    now = datetime.now(UTC)
+    request = _request(execution)
+    run = AgentRun(
+        execution.run_id, request.scope, request.agent_id, AgentRunState(Created()), now.isoformat(),
+        AgentPolicySnapshot(request.agent_id, "policy-v1", request.model_id, 20), request.user_message.message_id,
+        origin=request.origin,
+    )
+    inspection = RunInspection(run, (), None, (), None, False, 1, False, False, 0)
+    runtime = _CoordinatorRuntime(inspection)
+    coordinator = BackgroundCoordinator(
+        repository, BackgroundService(repository, workspace_root=tmp_path), runtime,
+        artifact_service=BackgroundArtifactService(repository, tmp_path), max_concurrent=1, max_run_seconds=30,
+    )
+    assert not await coordinator._tree_active(execution.run_id)
+    assert coordinator._tree_blocked((inspection,))
+
+
+@pytest.mark.asyncio
+async def test_background_prompt_lists_artifact_source_and_keeps_independent_context_clean(tmp_path):
+    _, _, execution = await _claim_immediate(tmp_path)
+    job = replace(execution.job_snapshot.job, input_refs=(InputRef(InputRefKind.ARTIFACT, "artifact-explicit", None),))
+    result = ResultEnvelope(ResultCompletion.COMPLETED, "上轮摘要", (), (), (), ("artifact-previous",), True)
+    prompt = build_background_prompt(
+        job, None, None, result,
+        (("artifact-explicit", "execution-input", "D:/workspace/jobs/input/artifacts/source.md"),
+         ("artifact-previous", "execution-previous", "D:/workspace/jobs/old/artifacts/report.md")),
+    )
+    assert "artifact_id=artifact-explicit" in prompt
+    assert "来源执行=execution-previous" in prompt
+    assert "D:/workspace/jobs/old/artifacts/report.md" in prompt
+    independent = build_background_prompt(job, None, None)
+    assert "artifact-previous" not in independent
+
+
+@pytest.mark.parametrize("mutation", ["deleted", "changed"])
+@pytest.mark.asyncio
+async def test_missing_or_changed_artifact_settles_preparing_input_failure(tmp_path, mutation):
+    _, repository, source = await _claim_immediate(tmp_path)
+    source_root = tmp_path / "jobs" / source.job_id / "executions" / source.id / "artifacts"
+    source_root.mkdir(parents=True)
+    artifact_path = source_root / "report.md"
+    original = b"registered artifact"
+    artifact_path.write_bytes(original)
+    await repository.register_artifact(BackgroundArtifact(
+        "artifact-frozen", source.id, "report.md", "report.md", "text/markdown",
+        len(original), hashlib.sha256(original).hexdigest(), datetime.now(UTC),
+    ))
+    service = BackgroundService(repository, workspace_root=tmp_path)
+    receipt = await service.create_job(
+        CreateJobInput.model_validate({
+            "title": "继续整理", "objective": "读取产物", "instructions": "继续完成",
+            "input_refs": [{"kind": "artifact", "value": "artifact-frozen"}],
+            "schedule": {"kind": "immediate"},
+        }),
+        SourceRef(SourceEntry.WORKBENCH, "session-1", "run-1", "call-1"), "artifact-target-op",
+    )
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    await repository.enqueue_due_job(receipt.id, now, False)
+    target = await repository.claim_execution(receipt.id, now)
+    assert target is not None
+
+    if mutation == "deleted":
+        artifact_path.unlink()
+    else:
+        artifact_path.write_bytes(b"changed content")
+
+    runtime = _CoordinatorRuntime()
+    coordinator = BackgroundCoordinator(
+        repository, service, runtime, artifact_service=BackgroundArtifactService(repository, tmp_path),
+        max_concurrent=1, max_run_seconds=30,
+    )
+    assert not await coordinator._recover_preparing(target, now, allow_start=True)
+    settled = await repository.load_execution_record(target.id)
+    assert settled.state is ExecutionState.SETTLED
+    assert settled.outcome is ExecutionOutcome.FAILED
+    assert settled.error_code == "artifact_unavailable"
+    assert runtime.scheduled == []
 
 
 @pytest.mark.asyncio

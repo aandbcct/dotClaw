@@ -65,6 +65,7 @@ def _tool_call_invocation(name: str, arguments: dict, call_id: str = "c1") -> To
 def _delegation_request(target_agent_id: str) -> DelegationRequest:
     """构造委派请求。"""
     return DelegationRequest(
+        scope=RunScope(RunScopeKind.SESSION, "sess-eval", "sess-eval"),
         parent_run_id="run-1",
         root_run_id="run-1",
         target_agent_id=target_agent_id,

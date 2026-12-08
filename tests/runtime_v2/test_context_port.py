@@ -125,11 +125,11 @@ def _descriptor(slot_id: str, owner: ContextOwner, kind: ContextContributionKind
     return ContextSlotDescriptor(slot_id, owner, kind, mode, scope, ContextRefreshPolicy.SIGNAL, order)
 
 
-def _request() -> RunRequest:
+def _request(slots: tuple[str, ...]) -> RunRequest:
     """构造含一条历史消息的冻结请求。"""
     history = ConversationMessage("history-1", MessageRole.ASSISTANT, "历史回答", "")
     user = ConversationMessage("user-1", MessageRole.USER, "当前问题", "")
-    return RunRequest(runtime_scope("session-1"), "lease-1", "agent-1", user, InputSnapshot((history,), 1), RunProfile((), "", 8, True), "session-1", None)
+    return RunRequest(runtime_scope("session-1"), "lease-1", "agent-1", user, InputSnapshot((history,), 1), RunProfile(slots, "", 8, True), "session-1", None)
 
 
 def _provider(
@@ -181,7 +181,7 @@ async def test_bound_slots_are_snapshotted_and_unenabled_slot_is_absent() -> Non
         ContextSlotManager(registry, ContextSignalBus()),
         ("custom", "empty", "failed"),
     )
-    request = _request()
+    request = _request(('custom', 'empty', 'failed'))
 
     bundle: ContextBundle = await provider.build(request, _execution(request).view())
 
@@ -193,7 +193,7 @@ async def test_bound_slots_are_snapshotted_and_unenabled_slot_is_absent() -> Non
 
 async def test_run_messages_slot_only_snapshots_identifiers_and_tools_stay_structured() -> None:
     """RunMessagesSlot 不复制正文，实际工具 Schema 仅进入 ContextBundle.tools。"""
-    request = _request()
+    request = _request(('identity', 'tools', 'conversation', 'run_messages'))
     source = RunMessage("assistant-1", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, "", tool_calls=(ToolCall("call-1", "lookup", {}),))
     run_message = RunMessage("tool-result-1", 2, RunMessageKind.TOOL_RESULT, MessageRole.TOOL, "私有工具输出", tool_call_id="call-1")
     bundle = await build_context_provider(ContextDependencies()).build(request, _execution(request, (source, run_message)).view())
@@ -217,7 +217,7 @@ async def test_signal_and_direct_refresh_take_effect_at_next_build() -> None:
     signals = ContextSignalBus()
     manager = ContextSlotManager(registry, signals)
     provider = _provider(registry, manager, ("refreshable",))
-    request = _request()
+    request = _request(('refreshable',))
 
     await provider.build(request, _execution(request).view())
     provider.request_refresh("refreshable", ContextOwner.AGENT, "agent-1")
@@ -257,7 +257,7 @@ async def test_release_scope_releases_cached_owner_instances() -> None:
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent", "session", "run"),
     )
-    request = _request()
+    request = _request(('agent', 'session', 'run'))
 
     await provider.build(request, _execution(request).view())
     await provider.release_scope(ContextOwner.RUN, "run-1")
@@ -281,7 +281,7 @@ async def test_release_all_releases_every_cached_instance() -> None:
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent", "session", "run"),
     )
-    request = _request()
+    request = _request(('agent', 'session', 'run'))
 
     await provider.build(request, _execution(request).view())
     await provider.release_all()
@@ -307,7 +307,7 @@ async def test_cache_instance_isolated_by_exact_owner_key() -> None:
         ContextSlotManager(registry, ContextSignalBus()),
         ("agent_cache",),
     )
-    first_request = _request()
+    first_request = _request(('agent_cache',))
     second_request = replace(first_request, agent_id="agent-2")
 
     await provider.build(first_request, _execution(first_request).view())
@@ -342,7 +342,7 @@ async def test_owner_plan_configuration_composes_all_owner_scopes_without_global
         ContextSlotManager(registry, ContextSignalBus()),
         ContextDependencies(),
     )
-    request: RunRequest = _request()
+    request: RunRequest = _request(('global_extra', 'agent_extra', 'session_extra', 'run_extra'))
 
     bundle: ContextBundle = await provider.build(request, _execution(request).view())
 
@@ -364,7 +364,7 @@ async def test_signal_payload_filtering_and_owner_key_isolation() -> None:
     registry.register(_descriptor("filtered", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextCacheScope.AGENT, 10), create_slot)
     signals: ContextSignalBus = ContextSignalBus()
     provider: ContextProvider = _provider(registry, ContextSlotManager(registry, signals), ("filtered",))
-    first_request: RunRequest = _request()
+    first_request: RunRequest = _request(('filtered',))
     second_request: RunRequest = replace(first_request, agent_id="agent-2")
 
     await provider.build(first_request, _execution(first_request).view())

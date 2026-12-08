@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from dotclaw.agent.identity import AgentIdentity
-from dotclaw.config.settings import ModelConfig, RouterConfig
+from dotclaw.config.settings import Config, ModelConfig, RouterConfig
 from dotclaw.runtime.adapters.agent_policy_resolver import AgentPolicyResolver, resolve_compaction_settings
 from dotclaw.runtime.domain.scope import ExecutionBinding
 from dotclaw.tools.base import ToolDefinition as LegacyToolDefinition
@@ -53,7 +53,7 @@ async def test_background_artifact_tool_is_visible_only_with_frozen_artifact_roo
     base_request = SimpleNamespace(
         agent_id="background-default",
         model_id="test-model",
-        profile=SimpleNamespace(system_instructions=""),
+        profile=SimpleNamespace(system_instructions="", max_iterations=8, allow_model_fallback=True),
         execution_binding=None,
     )
     ordinary_snapshot = await resolver.resolve(base_request)

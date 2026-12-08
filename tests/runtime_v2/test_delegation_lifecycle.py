@@ -31,10 +31,10 @@ from dotclaw.runtime.application.operation import RunOperationKind
 from dotclaw.runtime.application.ports import RunPersistenceError
 
 
-def _stack(root, model=None):
+def _stack(root, model=None, context_tool_names: tuple[str, ...] = ()):
     """每个实例只装配一个通知器、取消服务和驱动协调器。"""
     notifier = RunChangeNotifier()
-    engine = _engine(root, run_change_notifier=notifier)
+    engine = _engine(root, context_tool_names=context_tool_names, run_change_notifier=notifier)
     if model is not None:
         engine._llm_port = model
     repository = engine._run_repository
@@ -189,7 +189,7 @@ async def test_completed_child_fact_survives_parent_cancel(tmp_path):
 
 
 async def test_approval_child_cancel_consumes_approval_without_resume(tmp_path):
-    engine, repository, coordinator, _, _ = _stack(tmp_path, ApprovalLLM())
+    engine, repository, coordinator, _, _ = _stack(tmp_path, ApprovalLLM(), ("dangerous",))
     engine._tool_port = ApprovalTool()
     await coordinator.prepare_run(_node("parent"))
     await coordinator.prepare_run(_node("child", "parent", "parent"))
@@ -266,7 +266,7 @@ async def test_prepare_failure_compensates_only_new_session_and_never_duplicates
 
 async def test_prepare_parent_gate_persists_association_before_cancel_and_start(tmp_path, monkeypatch):
     """真实 checkpoint 保存屏障覆盖子准备完成至父关联落盘前窗口。"""
-    engine, repository, coordinator, adapter, _ = _stack(tmp_path, ParentChildLLM())
+    engine, repository, coordinator, adapter, _ = _stack(tmp_path, ParentChildLLM(), ("delegate",))
     entered, release = asyncio.Event(), asyncio.Event()
     original = engine._checkpoint_repository.save
     async def save(checkpoint):
@@ -293,7 +293,7 @@ async def test_prepare_parent_gate_persists_association_before_cancel_and_start(
 @pytest.mark.parametrize("boundary", ["child_checkpoint", "parent_checkpoint", "start"])
 async def test_handoff_fault_windows_stop_prepared_children_without_running_them(tmp_path, monkeypatch, boundary):
     """准备后或挂起后失败均保留唯一子事实，补偿不启动外部能力。"""
-    engine, repository, coordinator, adapter, dispatcher = _stack(tmp_path, ParentChildLLM())
+    engine, repository, coordinator, adapter, dispatcher = _stack(tmp_path, ParentChildLLM(), ("delegate",))
     original = engine._checkpoint_repository.save
     failed = False
     async def save(checkpoint):
@@ -480,13 +480,12 @@ async def test_find_and_result_queries_do_not_recover_another_run(tmp_path):
     assert (await engine.get_run_result(completed.run_id)).state.outcome() is RunOutcome.COMPLETED
 
 
-async def test_v4_without_delegation_binding_loads_none_and_list_is_stable(tmp_path):
+async def test_v5_without_delegation_task_loads_none_and_list_is_stable(tmp_path):
     engine, repository, _, _, _ = _stack(tmp_path)
     for name in ("z", "a"):
         await engine.prepare_run(_node(name))
     path = tmp_path / "runs" / "z" / "run.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data.pop("delegation_task_id")
     path.write_text(json.dumps(data), encoding="utf-8")
     assert (await repository.find_run("z")).delegation_task_id is None
     runs = await repository.list_runs()

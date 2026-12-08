@@ -298,14 +298,6 @@ class ApplicationHost:
                 raise RuntimeError(f"后台默认 Identity 标识不匹配: {background_identity_path}")
             if "max_loop_steps" not in raw_background_identity:
                 background_identity = replace(background_identity, max_loop_steps=20)
-            for name in background_identity.allowed_tools:
-                handler = self._tool_executor.registry.get(name)
-                if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
-                    raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
-                if handler is not None and handler.definition().side_effect.value != "none" and name not in {
-                    "builtin.files.write_text", "builtin.background.save_artifact",
-                }:
-                    raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
         else:
             names = set(self._tool_executor.registry.all_names())
             default_tools = (
@@ -336,6 +328,19 @@ class ApplicationHost:
         self._mcp_provider = await _init_async(
             "MCP", _build_mcp(config, self._tool_executor)
         ) or None
+        if background_identity_path.exists():
+            for name in background_identity.allowed_tools:
+                if name == "delegate":
+                    continue
+                handler = self._tool_executor.registry.get(name)
+                if handler is None:
+                    raise RuntimeError(f"后台默认 Identity 引用了未注册工具: {name}")
+                if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
+                    raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
+                if handler.definition().side_effect.value != "none" and name not in {
+                    "builtin.files.write_text", "builtin.background.save_artifact",
+                }:
+                    raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
 
         # ── 装配 Runtime（Host 私有组装函数）──
         # 文本流端口不再在构造期绑定到 LLMProxyAdapter；改为 CLI 每次消息构造

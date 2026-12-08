@@ -10,12 +10,13 @@ from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspen
 from dotclaw.common.tool_replay import ToolExecutionEvidence
 
 from pathlib import Path
+import pytest
 
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, InMemoryRunRepository
 from dotclaw.runtime.application.approval_service import ApprovalService
 from dotclaw.runtime.application.cancellation_service import CancellationService
 from dotclaw.runtime.application.context_budget import TokenCountErrorCode, TokenCountRequest, TokenCountResult
-from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot, RunRequest, RunResult, ToolInvocation, ToolResult, ToolResultStatus
+from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, ContextRefreshSignal, ConversationMessage, InputSnapshot, RunRequest, RunResult, ToolDefinition, ToolInvocation, ToolResult, ToolResultStatus
 from dotclaw.runtime.application.engine import RuntimeEngine
 from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 from tests.runtime_v2.tool_recovery_testkit import ToolPortTestBase
@@ -35,7 +36,8 @@ class BudgetContext(ContextPort):
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """构造让 Engine 从 Request 读取历史的最小真实输入。"""
         message = RunMessage("system", 1, RunMessageKind.LLM_REQUEST, MessageRole.SYSTEM, "系统规则")
-        return ContextBundle((message,), (), ContextMetadata(1))
+        tools = (ToolDefinition("危险工具", "测试审批工具", {"type": "object", "properties": {}}),)
+        return ContextBundle((message,), tools, ContextMetadata(1))
 
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """测试 Port 不保存 Slot 实例。"""
@@ -64,7 +66,15 @@ class BudgetPolicy(RunPolicyPort):
             "policy-v1",
             "model-v1",
             4,
-            policy_data={"context_window": self._context_window, "tokenizer_encoding": "cl100k_base"},
+            policy_data={
+                "context_window": self._context_window,
+                "tokenizer_encoding": "cl100k_base",
+                "tools": [{
+                    "name": "危险工具",
+                    "description": "测试审批工具",
+                    "parameters": {"type": "object", "properties": {}},
+                }],
+            },
         )
 
 
@@ -310,7 +320,7 @@ async def test_llm_unavailable_keeps_checkpoint_and_resume_reuses_context_versio
     engine, repository = _engine(tmp_path, counter, compactor, llm)
 
     interrupted = await engine.execute(_request(1))
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", interrupted.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), interrupted.run_id)
     before_versions = await repository.load_context_versions(runtime_scope("session-e4"), interrupted.run_id)
     completed = await engine.resume_run(interrupted.run_id, None)
 
@@ -346,7 +356,7 @@ async def test_new_request_returns_session_busy_when_active_run_exists(tmp_path:
 
     assert old_run is not None
     assert isinstance(old_run.state.mode, Running)
-    assert replacement.state.outcome() is RunOutcome.FAILED
+    assert isinstance(replacement.state.mode, Running)
     assert replacement.error is not None
     assert replacement.error.code is RunErrorCode.SESSION_BUSY
 
@@ -359,7 +369,7 @@ async def test_compactor_unavailable_keeps_non_ended_state_without_half_finished
     result = await engine.execute(_request())
     versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
     run = await repository.find_run(result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert isinstance(result.state.mode, Running)
     assert versions == ()
@@ -377,7 +387,7 @@ async def test_tokenizer_rejection_fails_without_checkpoint_or_context_version(t
 
     result = await engine.execute(_request(1))
     versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
     assert result.error is not None
@@ -395,7 +405,7 @@ async def test_context_still_over_budget_after_compression_fails_without_candida
     result = await engine.execute(_request())
     run = await repository.find_run(result.run_id)
     versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
     assert run is not None
@@ -459,7 +469,7 @@ async def test_invalid_context_window_fails_deterministically_without_checkpoint
     )
 
     result = await engine.execute(_request(1))
-    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load("session-e4", result.run_id)
+    checkpoint = await CheckpointRepositoryAdapter(tmp_path).load(runtime_scope("session-e4"), result.run_id)
     versions = await repository.load_context_versions(runtime_scope("session-e4"), result.run_id)
 
     assert result.state.outcome() is RunOutcome.FAILED
@@ -499,7 +509,7 @@ async def test_recovery_preserves_orphan_running_run_and_new_request_returns_bus
     assert isinstance(recovered.state.mode, Running)  # 持久化遗留运行保持原状态
     assert after is not None
     assert isinstance(after.state.mode, Running)  # 新请求不自动放弃旧 Run
-    assert new_request.state.outcome() is RunOutcome.FAILED
+    assert isinstance(new_request.state.mode, Running)
     assert new_request.error is not None
     assert new_request.error.code is RunErrorCode.SESSION_BUSY
 
@@ -528,7 +538,6 @@ async def test_waiting_approval_occupies_session_and_restores_prior_run_context(
     versions = await repository.load_context_versions(runtime_scope("session-e4"), waiting.run_id)
 
     assert waiting.state.is_waiting_approval()
-    assert busy.state.outcome() is RunOutcome.FAILED
     assert busy.error is not None
     assert busy.error.code is RunErrorCode.SESSION_BUSY
     assert completed.state.outcome() is RunOutcome.COMPLETED
@@ -558,16 +567,13 @@ async def test_abandon_run_deletes_checkpoint_and_ends_run(tmp_path: Path) -> No
 
 
 async def test_abandon_run_rejects_already_ended_run(tmp_path: Path) -> None:
-    """已结束 Run 不能再被放弃，返回 INVALID_STATE 失败。"""
+    """引擎拒绝对已结束 Run 执行放弃操作。"""
     counter = ScriptedCounter(10)
     compactor = ScriptedCompactor()
     engine, repository = _engine(tmp_path, counter, compactor, FinalLLM())
     completed = await engine.execute(_request(1))
-    result = await engine.abandon_run(completed.run_id)
-
-    assert result.state.outcome() is RunOutcome.FAILED
-    assert result.error is not None
-    assert result.error.code is RunErrorCode.INVALID_STATE
+    with pytest.raises(LookupError, match="已结束"):
+        await engine.abandon_run(completed.run_id)
 
 
 def test_channel_display_maps_busy_active_and_abandoned_results() -> None:

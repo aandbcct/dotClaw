@@ -27,7 +27,10 @@ async def test_repeated_cancel_waits_for_file_thread_and_actual_close(tmp_path, 
                 raise TimeoutError("测试没有释放文件I/O屏障")
             yield stream
     module = memory_tool if operation.startswith("memory") else file_tool
-    monkeypatch.setattr(module, "open", blocked_open, raising=False)
+    if operation == "read":
+        monkeypatch.setattr(Path, "open", blocked_open)
+    else:
+        monkeypatch.setattr(module, "open", blocked_open, raising=False)
     calls = {
         "read": lambda: file_tool.read_text(str(path), context=ToolContext()),
         "write": lambda: file_tool.write_text(str(path), "new", context=ToolContext()),
