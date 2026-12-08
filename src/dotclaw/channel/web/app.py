@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,19 +23,17 @@ from ...bootstrap.session_interaction import (
     SessionDeletionRejected,
     UnknownIdentityError,
 )
-from ...assistant.entry_service import AssistantSessionInvalidError, AssistantSessionMissingError
 from ...assistant.history.repository import HistoryNotFound
 from ...assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 from ...common.logging_setup import exception_diagnostic
 from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
 from ...runtime.application.dto import RunResult
 from ...runtime.domain.scope import RunScopeKind
-from ...runtime.application.run_watch_service import RunObservation, RunWatchCursor
+from ...runtime.application.run_watch_service import RunWatchCursor
 from ...runtime.application.ports import RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
-from ...runtime.domain.cancellation import CancellationDisposition, CancellationPhase
-from ...runtime.domain.events import RunEvent, RunEventType
-from ...runtime.domain.facts import AgentRun, JSONMap, MessageRole, RunError, RunErrorCode, RunMessage, RunMessageKind
-from ...runtime.domain.state import RunOutcome, Suspended
+from ...runtime.domain.cancellation import CancellationDisposition
+from ...runtime.domain.facts import JSONMap, MessageRole
+from ...runtime.domain.state import RunOutcome
 from ...session.session import Conversation, Session
 from ...personal_tasks.repository import (PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict,
     ReminderNotFound, ReminderVersionConflict, InvalidReminderInput, InvalidReminderTransition,
@@ -42,12 +41,10 @@ from ...personal_tasks.repository import (PersonalTaskNotFound, PersonalTaskStor
 from ...personal_tasks.service import InvalidPersonalTaskInput, InvalidPersonalTaskTransition
 from .schemas import (
     CancelSessionRequest,
-    CancellationActivityResponse,
     CreateSessionRequest,
     AgentOptionResponse,
     ResolveApprovalRequest,
     RunActivityResponse,
-    RunStepResponse,
     RuntimeSettingsResponse,
     GeneralSettingResponse,
     McpServerSettingResponse,
@@ -59,7 +56,6 @@ from .schemas import (
     SessionMessageResponse,
     SessionSummaryResponse,
     SubmitMessageRequest,
-    ToolExecutionResponse,
     ToolSettingResponse,
     ToggleSettingRequest,
     UpdateSessionRequest,
@@ -70,11 +66,12 @@ from .schemas import (
     SearchHitResponse,
     SearchSessionsResponse,
 )
-from .sse import SSEOutputAdapter, encode_sse_event
+from .sse import SSEOutputAdapter, SSEStreamingResponse, encode_sse_event, result_event as _result_event
+from .activity import _run_activity, _run_steps, _observation_activity
 from .personal_task_routes import router as personal_task_router
 from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
-from .assistant_routes import assistant_session_detail, router as assistant_router
+from .assistant_routes import router as assistant_router
 from .followup_routes import router as followup_router
 from .background_routes import router as background_router
 
@@ -126,6 +123,8 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 content={"error": {"code": "invalid_arguments", "message": "请求参数无效"}},
             )
+        if request.url.path.startswith("/api/v1/assistant/"):
+            return _error_response(400, WebErrorCode.INVALID_REQUEST, "请求参数无效")
         del request, error
         return _error_response(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -388,11 +387,11 @@ def create_app(
     ) -> SessionDetailResponse | JSONResponse:
         """返回会话摘要和已成功投影的完整问答历史。"""
         host = _host(request)
+        if session_id == ASSISTANT_SESSION_ID:
+            return _session_not_found()
         session = await host.session_manager.load(session_id)
         if session is None:
             return _session_not_found()
-        if session_id == ASSISTANT_SESSION_ID:
-            return await assistant_session_detail(host, session)
         return _session_detail(session)
 
     @app.post(
@@ -407,29 +406,12 @@ def create_app(
         """提交一条消息，并以 SSE 返回模型增量与唯一终态。"""
         host = _host(request)
         logger.info("web.message.received content_length=%d", len(payload.content), extra={"session_id": session_id})
+        if session_id == ASSISTANT_SESSION_ID:
+            return _error_response(409, WebErrorCode.RESERVED_ASSISTANT_SESSION, "旧助理会话入口已停用")
         if not host.session_manager.exists(session_id):
             return _session_not_found()
-        if session_id == ASSISTANT_SESSION_ID:
-            try:
-                await host.assistant_entry_service.before_submit()
-            except (PersonalTaskStorageError, AssistantSessionInvalidError, AssistantSessionMissingError, OSError, ValueError) as error:
-                logger.error("助理提交前状态同步失败: %s", error)
-                return _error_response(500, WebErrorCode.INTERNAL_ERROR, "助理会话暂时无法提交")
-        elif payload.reply_to_notification_id is not None:
-            return _error_response(422, WebErrorCode.INVALID_REQUEST, "通知引用仅适用于固定助理会话")
-
         if payload.reply_to_notification_id is not None:
-            try:
-                await host.notification_service.get_followup_message(payload.reply_to_notification_id)
-            except NotificationNotFound:
-                return _error_response(404, WebErrorCode.NOTIFICATION_NOT_FOUND, "跟进通知不存在或已删除")
-
-        async def bind_input_link(input_message_id: str, notification_id: int) -> None:
-            await host.notification_service.bind_input_link(
-                input_message_id,
-                ASSISTANT_SESSION_ID,
-                notification_id,
-            )
+            return _error_response(422, WebErrorCode.INVALID_REQUEST, "请通过助理入口回复通知")
 
         return _run_stream(
             request,
@@ -438,8 +420,6 @@ def create_app(
                 session_id,
                 payload.content,
                 adapter,
-                reply_to_notification_id=payload.reply_to_notification_id,
-                input_link_binder=bind_input_link if payload.reply_to_notification_id is not None else None,
             ),
         )
 
@@ -501,6 +481,23 @@ def create_app(
         return StreamingResponse(body(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.get("/api/v1/runs/{run_id}/activity", response_model=RunActivityResponse)
+    async def get_run_activity_by_id(run_id: str, request: Request) -> RunActivityResponse | JSONResponse:
+        """同一事实投影支持无会话助理及后台运行的首次活动读取。"""
+        host = _host(request)
+        try:
+            observation = await host.session_interaction.snapshot_run_by_id(run_id)
+            if observation.run.scope.kind is RunScopeKind.ASSISTANT:
+                await _reconcile_assistant_run(host, run_id)
+            return _observation_activity(observation)
+        except FileNotFoundError:
+            return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在")
+        except (OSError, ValueError, RunPersistenceError) as error:
+            return _run_storage_error(error)
+        except (PersonalTaskStorageError, sqlite3.Error):
+            logger.exception("助理运行原文同步失败")
+            return _error_response(503, WebErrorCode.INTERNAL_ERROR, "运行已存在，原文同步暂时不可用")
+
     @app.get("/api/v1/runs/{run_id}/events")
     async def watch_run_by_id(run_id: str, request: Request) -> Response:
         """通过持久运行关系观察父子或后台运行，不接受客户端 scope。"""
@@ -509,12 +506,17 @@ def create_app(
             raw_cursor = request.headers.get("Last-Event-ID")
             cursor = RunWatchCursor.parse(raw_cursor) if raw_cursor is not None else None
             initial = await service.snapshot_run_by_id(run_id)
+            if initial.run.scope.kind is RunScopeKind.ASSISTANT:
+                await _reconcile_assistant_run(_host(request), run_id)
         except FileNotFoundError:
             return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在")
         except ValueError as error:
             return _error_response(422, WebErrorCode.INVALID_CURSOR, str(error))
         except (OSError, RunPersistenceError) as error:
             return _run_storage_error(error)
+        except (PersonalTaskStorageError, sqlite3.Error):
+            logger.exception("助理观察前原文同步失败")
+            return _error_response(503, WebErrorCode.INTERNAL_ERROR, "运行已存在，原文同步暂时不可用")
         if cursor is not None and (cursor.event_sequence > initial.cursor.event_sequence
                 or cursor.control_revision > initial.cursor.control_revision):
             return _error_response(422, WebErrorCode.INVALID_CURSOR, "运行观察游标超出当前事实")
@@ -524,9 +526,11 @@ def create_app(
                 async for observation in service.watch_run_by_id(run_id, cursor):
                     if await request.is_disconnected():
                         return
+                    if observation.run.scope.kind is RunScopeKind.ASSISTANT:
+                        await _reconcile_assistant_run(_host(request), run_id)
                     yield encode_sse_event(SSEEvent(SSEEventType.RUN_SNAPSHOT,
                         _observation_activity(observation).model_dump(mode="json"), str(observation.cursor)))
-            except (OSError, ValueError, RunPersistenceError) as error:
+            except (OSError, ValueError, RunPersistenceError, PersonalTaskStorageError, sqlite3.Error) as error:
                 logger.error("web.run.watch_failed diagnostic=%s", exception_diagnostic(error))
                 yield encode_sse_event(_stream_error_event(""))
 
@@ -552,9 +556,9 @@ def create_app(
             return _error_response(status.HTTP_409_CONFLICT, WebErrorCode.RUN_NOT_RECOVERABLE, "只能放弃当前可恢复运行")
         if result.state.outcome() is not RunOutcome.ABANDONED:
             return _error_response(status.HTTP_409_CONFLICT, WebErrorCode.RUN_NOT_RECOVERABLE, "运行未被放弃，请查询状态")
-        if session_id == ASSISTANT_SESSION_ID:
+        if owned_run.scope.kind is RunScopeKind.ASSISTANT:
             try:
-                await host.assistant_service.reconcile_controls(session_id)
+                await _reconcile_assistant_run(host, run_id)
             except (PersonalTaskStorageError, OSError, ValueError) as error:
                 logger.error("放弃运行后助理状态同步失败: %s", error)
                 return _error_response(500, WebErrorCode.INTERNAL_ERROR, "助理请求状态暂时无法同步")
@@ -866,25 +870,7 @@ def _run_stream(
             )
             await adapter.finish(_stream_error_event(session_id or ""))
 
-    async def body() -> AsyncIterator[str]:
-        """在响应生命周期内消费事件，断连时只关闭订阅。"""
-        try:
-            async for chunk in adapter.stream():
-                yield chunk
-        finally:
-            adapter.disconnect()
-
-    # 响应body尚未首次迭代就断开，也必须保留已接受工作的生产者。
-    task = asyncio.create_task(produce())
-    tasks = _submission_tasks(request.app)
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
-    return _DisconnectingStreamingResponse(
-        body(),
-        adapter=adapter,
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return SSEStreamingResponse(adapter, produce, _submission_tasks(request.app))
 
 
 async def _reconcile_assistant_run(host: ApplicationHost, run_id: str) -> None:
@@ -893,20 +879,6 @@ async def _reconcile_assistant_run(host: ApplicationHost, run_id: str) -> None:
         await host.assistant_entry_service.reconcile(run_id)
     except HistoryNotFound:
         return
-
-
-class _DisconnectingStreamingResponse(StreamingResponse):
-    """覆盖整个ASGI生命周期，确保未启动body的取消也释放有界输出队列。"""
-
-    def __init__(self, *args, adapter: SSEOutputAdapter, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._adapter = adapter
-
-    async def __call__(self, scope, receive, send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            self._adapter.disconnect()
 
 
 def _session_summary(session: Session) -> SessionSummaryResponse:
@@ -948,253 +920,12 @@ def _session_detail(session: Session) -> SessionDetailResponse:
     return SessionDetailResponse(**summary.model_dump(), messages=messages)
 
 
-def _run_activity(
-    run: AgentRun,
-    events: tuple[RunEvent, ...],
-    messages: tuple[RunMessage, ...],
-    executing: bool,
-    *, observation: RunObservation | None = None,
-) -> RunActivityResponse:
-    """把运行事实整理为前端可增量刷新的工具执行视图。"""
-    calls = {
-        call.call_id: call
-        for message in messages
-        for call in message.tool_calls
-    }
-    results = {
-        message.tool_call_id: message.content
-        for message in messages
-        if message.kind is RunMessageKind.TOOL_RESULT and message.tool_call_id
-    }
-    steps: dict[str, ToolExecutionResponse] = {}
-    for event in sorted(events, key=lambda item: item.sequence):
-        if event.event_type not in {
-            RunEventType.TOOL_STARTED,
-            RunEventType.TOOL_COMPLETED,
-            RunEventType.TOOL_RECOVERY_BLOCKED,
-            RunEventType.WAITING_APPROVAL,
-            RunEventType.APPROVAL_RESOLVED,
-        }:
-            continue
-        call_id = str(event.data.get("call_id", ""))
-        if not call_id:
-            continue
-        call = calls.get(call_id)
-        current = steps.get(call_id)
-        if current is None:
-            current = ToolExecutionResponse(
-                call_id=call_id,
-                name=str(event.data.get("tool_name") or (call.name if call is not None else "工具")),
-                status="running",
-                started_at=event.occurred_at if event.event_type is RunEventType.TOOL_STARTED else "",
-                arguments={} if call is None else call.arguments,
-            )
-            steps[call_id] = current
-        if event.event_type is RunEventType.TOOL_STARTED:
-            current.name = str(event.data.get("tool_name") or current.name)
-            current.started_at = current.started_at or event.occurred_at
-            current.status = "running"
-            current.completed_at = ""
-            current.result = ""
-            current.error = ""
-        elif event.event_type is RunEventType.WAITING_APPROVAL:
-            current.status = "approval_required"
-            current.completed_at = ""
-            current.result = ""
-            current.error = ""
-        elif event.event_type is RunEventType.APPROVAL_RESOLVED:
-            continue
-        elif event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED:
-            current.completed_at = event.occurred_at
-            current.status = "uncertain"
-            current.error = "工具结果待确认：外部操作可能已生效，请先核对。"
-        elif event.data.get("status") == "approval_required":
-            current.status = "approval_required"
-            current.completed_at = ""
-            current.result = ""
-            current.error = ""
-        else:
-            current.completed_at = event.occurred_at
-            current.status = str(event.data.get("status", "completed"))
-            current.result = results.get(call_id, "")
-            current.error = str(event.data.get("error_summary", ""))
-
-    approval_id: str | None = None
-    approval_call_id: str | None = None
-    child_run_id: str | None = None
-    committing = observation.committing if observation else False
-    cancellation = observation.cancellation if observation else None
-    if run.state.is_ended() and not committing:
-        outcome = run.state.outcome()
-        status_value = outcome.value if outcome is not None else WebRunStatus.FAILED.value
-    elif cancellation is not None:
-        status_value = WebRunStatus.CANCELLING.value
-    elif committing:
-        status_value = WebRunStatus.RUNNING.value
-    elif run.state.is_waiting_approval() and isinstance(run.state.mode, Suspended):
-        status_value = WebRunStatus.WAITING_APPROVAL.value
-        approval_id = run.state.mode.control_id
-        for event in sorted(events, key=lambda item: item.sequence):
-            if event.event_type is RunEventType.WAITING_APPROVAL and event.data.get("approval_id") == approval_id:
-                value = event.data.get("call_id")
-                approval_call_id = value if isinstance(value, str) and value else None
-    elif run.state.is_waiting_delegation() and isinstance(run.state.mode, Suspended):
-        status_value = WebRunStatus.WAITING_DELEGATION.value
-        child_run_id = run.state.mode.control_id
-    elif run.state.is_ended():
-        outcome = run.state.outcome()
-        status_value = outcome.value if outcome is not None else WebRunStatus.FAILED.value
-    else:
-        status_value = (
-            WebRunStatus.RUNNING.value if executing else WebRunStatus.RECOVERABLE.value
-        )
-    return RunActivityResponse(
-        run_id=run.run_id,
-        status=status_value,
-        approval_id=approval_id,
-        approval_call_id=approval_call_id,
-        child_run_id=child_run_id,
-        child_run_ids=list(dict.fromkeys(
-            value for event in events
-            if event.event_type is RunEventType.DELEGATION_SUBMITTED
-            and isinstance(value := event.data.get("child_run_id"), str) and value
-        )),
-        tools=list(steps.values()),
-        error=None if committing else run.error,
-        steps=_run_steps(run, events, terminal_committed=not committing),
-        event_sequence=max((event.sequence for event in events), default=0),
-        control_revision=observation.cursor.control_revision if observation else 0,
-        generation=observation.generation if observation else "",
-        committing=committing,
-        cancellation=CancellationActivityResponse(request_id=cancellation.request.request_id,
-            requested_at=cancellation.request.requested_at, phase=cancellation.phase,
-            pending_operation_count=len(cancellation.pending_operation_ids), pending_child_count=len(cancellation.pending_child_run_ids),
-            effect=cancellation.effect, diagnostic="停止尚未完成，请确认相关操作是否已经停止" if cancellation.phase is CancellationPhase.BLOCKED else None) if cancellation else None,
-    )
-
-
-def _observation_activity(observation: RunObservation) -> RunActivityResponse:
-    """统一普通GET和SSE的事实投影，屏蔽未完成提交的终态事件。"""
-    terminal_types = {RunEventType.RUN_COMPLETED, RunEventType.RUN_CANCELLED, RunEventType.RUN_FAILED, RunEventType.RUN_ABANDONED}
-    events = tuple(event for event in observation.events if not observation.committing or event.event_type not in terminal_types)
-    return _run_activity(observation.run, events, observation.messages, observation.executing, observation=observation)
-
-
 def _run_storage_error(error: OSError | ValueError | RunPersistenceError) -> JSONResponse:
     """归属拒绝只匹配稳定标识；磁盘和格式错误保留服务端失败并脱敏记录。"""
     if isinstance(error, PermissionError) and error.args == (RUN_SCOPE_MISMATCH_REASON,):
         return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不属于此会话")
     logger.error("web.run.storage_failed diagnostic=%s", exception_diagnostic(error))
     return _error_response(500, WebErrorCode.INTERNAL_ERROR, "运行记录暂时无法读取，请稍后重试")
-
-
-def _run_steps(run: AgentRun, events: tuple[RunEvent, ...], *, terminal_committed: bool = True) -> list[RunStepResponse]:
-    """只投影允许展示的步骤事实，保留并行工具及不完整历史的真实状态。"""
-    steps: list[RunStepResponse] = []
-    models: list[RunStepResponse] = []
-    tools: dict[str, RunStepResponse] = {}
-    seen: set[int] = set()
-    for event in sorted(events, key=lambda item: item.sequence):
-        if event.sequence in seen:
-            continue
-        seen.add(event.sequence)
-        if event.event_type not in {
-            RunEventType.LLM_STARTED, RunEventType.LLM_COMPLETED,
-            RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED,
-            RunEventType.TOOL_RECOVERY_BLOCKED,
-            RunEventType.WAITING_APPROVAL, RunEventType.APPROVAL_RESOLVED,
-        }:
-            continue
-        is_model = event.event_type in {RunEventType.LLM_STARTED, RunEventType.LLM_COMPLETED}
-        started = event.event_type in {RunEventType.LLM_STARTED, RunEventType.TOOL_STARTED}
-        call_id = None if is_model else str(event.data.get("call_id", ""))
-        if not is_model and not call_id:
-            continue
-        if is_model:
-            current = models.pop(0) if not started and models else None
-        else:
-            current = tools.get(call_id or "")
-        if event.event_type is RunEventType.APPROVAL_RESOLVED:
-            continue
-        if current is None:
-            current = RunStepResponse(id=f"{run.run_id}:{event.sequence}", sequence=event.sequence, kind="model" if is_model else "tool", status="running", started_at=event.occurred_at if started else "", call_id=call_id)
-            steps.append(current)
-        if started:
-            if is_model:
-                models.append(current)
-            else:
-                tools[call_id or ""] = current
-                current.status = "running"
-                current.completed_at = ""
-        elif event.event_type is RunEventType.WAITING_APPROVAL or event.data.get("status") == "approval_required":
-            tools[call_id or ""] = current
-            current.status = "approval_required"
-            current.completed_at = ""
-        elif event.event_type is RunEventType.TOOL_RECOVERY_BLOCKED:
-            current.completed_at = event.occurred_at
-            current.status = "uncertain"
-        else:
-            current.completed_at = event.occurred_at
-            value = str(event.data.get("status", "completed"))
-            current.status = value if value in {"completed", "failed", "cancelled", "approval_required", "uncertain"} else "interrupted"
-            if not is_model:
-                tools.pop(call_id or "", None)
-    if run.state.is_ended() and terminal_committed:
-        outcome = run.state.outcome()
-        for step in steps:
-            if step.status == "running":
-                step.status = "failed" if outcome is RunOutcome.FAILED else "cancelled" if outcome is RunOutcome.CANCELLED else "interrupted"
-    return steps
-
-
-def _result_event(session_id: str | None, result: RunResult) -> SSEEvent:
-    """把 Runtime 结果映射为完成、失败、取消或非终态挂起事件。"""
-    common: JSONMap = {"run_id": result.run_id}
-    if session_id is not None:
-        common["session_id"] = session_id
-    if not result.state.is_ended() and result.control_status in {"cancelling", "recoverable"}:
-        common["status"] = result.control_status
-        if result.error is not None:
-            common["error"] = result.error.to_dict()
-        return SSEEvent(event=SSEEventType.RUN_SUSPENDED, data=common)
-    outcome = result.state.outcome()
-    if outcome is RunOutcome.COMPLETED:
-        common.update(
-            {
-                "status": WebRunStatus.COMPLETED.value,
-                "final_message": (
-                    None if result.final_message is None else result.final_message.to_dict()
-                ),
-                "has_streamed_response": result.has_streamed_response,
-            }
-        )
-        return SSEEvent(event=SSEEventType.RUN_COMPLETED, data=common)
-    if outcome is RunOutcome.CANCELLED:
-        common["status"] = WebRunStatus.CANCELLED.value
-        return SSEEvent(event=SSEEventType.RUN_CANCELLED, data=common)
-    if result.state.is_waiting_approval():
-        common.update(
-            {
-                "status": WebRunStatus.WAITING_APPROVAL.value,
-                "approval_id": result.approval_id,
-            }
-        )
-        return SSEEvent(event=SSEEventType.RUN_SUSPENDED, data=common)
-    if result.state.is_waiting_delegation():
-        common.update(
-            {
-                "status": WebRunStatus.WAITING_DELEGATION.value,
-                "child_run_id": result.child_run_id,
-            }
-        )
-        return SSEEvent(event=SSEEventType.RUN_SUSPENDED, data=common)
-
-    error = result.error or RunError(
-        RunErrorCode.INVALID_STATE,
-        "运行未返回可展示终态",
-    )
-    common.update({"status": WebRunStatus.FAILED.value, "error": error.to_dict()})
-    return SSEEvent(event=SSEEventType.RUN_FAILED, data=common)
 
 
 def _stream_error_event(session_id: str) -> SSEEvent:

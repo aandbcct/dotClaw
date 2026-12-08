@@ -6,7 +6,7 @@ import type { SessionSummary } from "./types";
 
 const session: SessionSummary = { id: "session-1", title: "本地测试会话", agent_id: "default", model: "chat-model", created_at: "2026-09-01T09:00:00Z", updated_at: "2026-09-01T10:00:00Z" };
 const options = { agents: [{ id: "default", name: "默认助手", description: "通用任务" }, { id: "writer", name: "写作助手", description: "内容写作" }], models: ["chat-model", "fast-model"], default_model: "chat-model", default_agent_id: "default" };
-afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); window.history.replaceState({}, "", "/"); });
+afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear(); window.history.replaceState({}, "", "/"); });
 function json(payload: unknown, status = 200): Response { return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } }); }
 function event(name: string, data: Record<string, unknown>): string { return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`; }
 function stream(blocks: string[]): Response { return new Response(blocks.join(""), { headers: { "Content-Type": "text/event-stream" } }); }
@@ -17,7 +17,7 @@ function setup(handler?: (url: string, init?: RequestInit) => Response | Promise
     if (result) return await result;
     if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
     if (url.includes("/assistant/followup-messages")) return json({ items: [], next_after_id: null, next_before_id: null });
-    if (url.endsWith("/assistant/session")) return json({ ...session, id: "personal-assistant", messages: [] });
+    if (url.endsWith("/assistant/state")) return json({ current_episode: null, active_turn: null, focus: null, model_id: "chat-model", organizing: { pending: 0, failed: 0, running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, blocked_batch_id: null, blocked_reason: null, failed_batch_ids: [] } });
     if (url.endsWith("/options")) return json(options);
     if (url.includes("/activity")) return json(null);
     if (url.endsWith("/sessions")) return json(sessions);
@@ -177,11 +177,8 @@ it("首次创建尚未完成时消息区立即显示发送提示，创建失败�
   expect((screen.getByRole("textbox", { name: "输入消息" }) as HTMLTextAreaElement).value).toBe("创建期间的原问题");
 });
 
-it("助理入口使用固定会话，返回普通聊天时保留原有消息", async () => {
-  const assistant = { ...session, id: "personal-assistant", title: "个人助理", messages: [] };
+it("助理入口独立于会话，返回普通聊天时保留原有消息", async () => {
   const mock = setup((url, init) => {
-    if (url.endsWith("/assistant/session") && init?.method === "POST") return json(assistant);
-    if (url.endsWith("/personal-assistant")) return json(assistant);
     if (url.endsWith("/session-1")) return json({ ...session, messages: [{ id: "chat-history", role: "user", content: "普通聊天历史", created_at: session.updated_at }] });
   });
   const user = userEvent.setup(); render(<App />);
@@ -194,19 +191,23 @@ it("助理入口使用固定会话，返回普通聊天时保留原有消息", a
   await user.click(screen.getByRole("button", { name: "个人助理" }));
   expect((await screen.findByRole("textbox", { name: "输入助理消息" }) as HTMLTextAreaElement).value).toBe("仅助理草稿");
   expect(mock.mock.calls.filter(([url, init]) => String(url).endsWith("/sessions") && init?.method === "POST")).toHaveLength(0);
-  expect(mock.mock.calls.some(([url, init]) => String(url).endsWith("/assistant/session") && init?.method === "POST")).toBe(true);
+  expect(mock.mock.calls.some(([url]) => String(url).endsWith("/assistant/state"))).toBe(true);
+  expect(mock.mock.calls.some(([url]) => String(url).endsWith("/assistant/session"))).toBe(false);
 });
 
 it("批量审批预览匹配后仍提交服务端原 approval_id", async () => {
-  const assistant = { ...session, id: "personal-assistant", title: "个人助理", messages: [{ id: "assistant-answer", role: "assistant", content: "", run_ids: ["run-batch"], created_at: session.updated_at }] };
+  const episode = { id: "episode-batch", title: "批量操作", title_kind: "fallback", started_at: session.updated_at, last_finished_at: null, closed_at: null, revision: 1, turn_count: 1 };
+  const turn = { id: "turn-batch", seq: 1, episode_id: episode.id, user_message_id: "user-batch", user_text: "批量修改", assistant_text: null, accepted_at: session.updated_at, finished_at: null, run_id: "run-batch", phase: "active", outcome: null, error_code: null, error_message: null, reply_to_notification: null, work_refs: [], fragment_state: "pending" };
+  const assistant = { current_episode: episode, active_turn: turn, focus: null, model_id: "chat-model", organizing: { pending: 0, failed: 0, failed_batch_ids: [], index_failed_turn_ids: [], index_failed_count: 0, running_batch_id: null, blocked_batch_id: null, blocked_reason: null } };
   const activity = { run_id: "run-batch", status: "waiting_approval", approval_id: "approval-original", approval_call_id: "batch-call", child_run_id: null,
     tools: [{ call_id: "batch-call", name: "builtin.assistant.batch.apply", status: "waiting_approval", started_at: "", completed_at: "", arguments: { request_id: "request-1", expected_version: 2, proposal_hash: "hash-1" }, result: "", error: "" }], steps: [] };
   const results = { schema_version: 1, run_id: "run-batch", result_sets: [], operations: [] };
   const preview = { request_id: "request-1", version: 2, hash: "hash-1", items: [] };
   const mock = setup((url, init) => {
-    if (url.endsWith("/assistant/session") && init?.method === "POST") return json(assistant);
-    if (url.endsWith("/personal-assistant")) return json(assistant);
-    if (url.includes("/personal-assistant/activity")) return json(activity);
+    if (url.endsWith("/assistant/state")) return json(assistant);
+    if (url.includes("/assistant/episodes/episode-batch/turns")) return json({ items: [turn], next_cursor: null });
+    if (url.endsWith("/runs/run-batch/activity")) return json(activity);
+    if (url.endsWith("/runs/run-batch/events")) return stream([]);
     if (url.includes("/assistant/results")) return json(results);
     if (url.includes("/proposal?")) return json(preview);
     if (url.endsWith("/approvals/approval-original") && init?.method === "POST") return stream([event("run.cancelled", { run_id: "run-batch" })]);
@@ -221,17 +222,14 @@ it("批量审批预览匹配后仍提交服务端原 approval_id", async () => {
 
 it.each(["accepted", "rejected"])("深链接定位跟进并在 %s 后按回执保留或清除回复引用", async (outcome) => {
   const followup = { id: 42, kind: "followup", created_at: "2026-11-27T08:00:00Z", body: "请告知准备进度", task_refs: [{ id: "task-42", title: "准备验收" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
-  const assistant = { ...session, id: "personal-assistant", title: "个人助理", messages: [] };
   let requestBody: Record<string, unknown> | null = null;
   const mock = setup((url, init) => {
-    if (url.endsWith("/assistant/session") && init?.method === "POST") return json(assistant);
-    if (url.endsWith("/personal-assistant")) return json(assistant);
     if (url.endsWith("/assistant/followup-messages/42")) return json(followup);
     if (url.includes("/assistant/followup-messages?")) return json({ items: [followup], next_after_id: null, next_before_id: null });
-    if (url.endsWith("/sessions/personal-assistant/messages") && init?.method === "POST") {
+    if (url.endsWith("/assistant/messages") && init?.method === "POST") {
       requestBody = JSON.parse(String(init.body));
       return outcome === "accepted"
-        ? stream([event("run.accepted", { session_id: "personal-assistant", run_id: "reply-run" }), event("run.cancelled", { run_id: "reply-run" })])
+        ? stream([event("run.accepted", { episode_id: "reply-episode", turn_id: "reply-turn", user_message_id: "reply-input", run_id: "reply-run", duplicate: false, phase: "active" }), event("run.cancelled", { run_id: "reply-run" })])
         : json({ error: { code: "rejected", message: "发送被拒绝", retryable: false } }, 409);
     }
   });

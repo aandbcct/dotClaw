@@ -70,3 +70,20 @@ async def test_pending_success_commit_finishes_without_model(history):
     await case.entry.reconcile(accepted.run_id)
     assert (await history.find_turn("personal", run_id=accepted.run_id)).outcome == "completed"
     assert case.runtime.starts == []
+
+
+@pytest.mark.asyncio
+async def test_ended_run_summary_with_unfinished_commit_keeps_turn_active(history, monkeypatch):
+    case = entry_case(history)
+    accepted = await case.entry.accept("等待真正提交", "commit-barrier")
+    case.runtime.finish(accepted.run_id)
+    original = case.runtime.get_run_result
+    async def committing(run_id):
+        result = await original(run_id)
+        return replace(result, state=AgentRunState(Running(RunStage.CALLING_LLM)), final_message=None)
+    monkeypatch.setattr(case.runtime, "get_run_result", committing)
+    await case.entry.reconcile(accepted.run_id)
+    assert (await history.find_turn("personal", run_id=accepted.run_id)).phase == "active"
+    monkeypatch.setattr(case.runtime, "get_run_result", original)
+    await case.entry.reconcile(accepted.run_id)
+    assert (await history.find_turn("personal", run_id=accepted.run_id)).phase == "ended"

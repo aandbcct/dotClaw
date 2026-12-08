@@ -240,6 +240,9 @@ class AssistantEntryService:
             result = await self._coordinator.get_run_result(turn.run_id)
             if result is None:
                 raise HistoryNotFound(turn.run_id)
+            if not result.state.is_ended():
+                # 运行摘要已写终态但提交意图尚未完成时，沿用Runtime的事实屏障。
+                continue
             refs = await self._work_refs.extract(turn, run)
             projected = await self._history.project_result(
                 self._assistant_id, turn.run_id,
@@ -312,6 +315,11 @@ class AssistantEntryService:
     def admission_lock(self) -> asyncio.Lock:
         """仅供宿主与整理登记共用的短锁，不跨实际模型执行。"""
         return self._lock
+
+    @property
+    def foreground_scope(self) -> RunScope:
+        """受信Web适配器发送accepted时使用的真实前台归属。"""
+        return self._scope
 
 
 def _stamp(value: datetime) -> str:

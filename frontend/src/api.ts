@@ -1,3 +1,4 @@
+import type { AssistantTurnPage, AssistantState, AssistantEpisode, AssistantPage, AssistantMessageRequest, AssistantTopic, AssistantTopicDetail, AssistantReadRecord, AssistantHistoryRead, AssistantHistorySearch, AssistantHistoryTarget, AssistantBatchStatus } from "./types";
 import type {
   ErrorEnvelope,
   SessionDetail,
@@ -126,10 +127,6 @@ export function listSessions(): Promise<SessionSummary[]> {
 
 export function getSession(sessionId: string): Promise<SessionDetail> {
   return requestJson<SessionDetail>(`${API_ROOT}/sessions/${sessionId}`);
-}
-
-export function ensureAssistantSession(): Promise<SessionDetail> {
-  return requestJson<SessionDetail>(`${API_ROOT}/assistant/session`, { method: "POST" });
 }
 
 export function getAssistantResults(runId: string): Promise<AssistantRunResults> {
@@ -400,3 +397,26 @@ function parseEventBlock(block: string): StreamEvent | null {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+
+export function getAssistantState(): Promise<AssistantState> { return requestJson(`${API_ROOT}/assistant/state`); }
+export function getAssistantEpisodes(before?: string): Promise<AssistantPage<AssistantEpisode>> { return requestJson(`${API_ROOT}/assistant/episodes?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`); }
+export function getAssistantTurns(id: string, beforeSeq?: number): Promise<AssistantTurnPage> { return requestJson(`${API_ROOT}/assistant/episodes/${encodeURIComponent(id)}/turns?${new URLSearchParams({ limit: "30", ...(beforeSeq ? { before_seq: String(beforeSeq) } : {}) })}`); }
+export function getAssistantTopics(query = "", cursor?: string): Promise<AssistantPage<AssistantTopic>> { return requestJson(`${API_ROOT}/assistant/topics?${new URLSearchParams({ query, limit: "20", ...(cursor ? { cursor } : {}) })}`); }
+export function getAssistantTopic(id: string): Promise<AssistantTopicDetail> { return requestJson(`${API_ROOT}/assistant/topics/${encodeURIComponent(id)}`); }
+export function getAssistantTopicSources(id: string, cursor?: string): Promise<AssistantPage<AssistantReadRecord>> { return requestJson(`${API_ROOT}/assistant/topics/${encodeURIComponent(id)}/sources?${new URLSearchParams({ limit: "30", ...(cursor ? { cursor } : {}) })}`); }
+export function readAssistantHistory(target: AssistantHistoryTarget, cursor: string | null = null): Promise<AssistantHistoryRead> { return requestJson(`${API_ROOT}/assistant/history/read`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target, cursor, max_tokens: 4096 }) }); }
+export function searchAssistantHistory(query: string, after: string | null = null, before: string | null = null): Promise<AssistantHistorySearch> { return requestJson(`${API_ROOT}/assistant/history/search`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query, after, before, limit: 8 }) }); }
+export function updateAssistantModel(model_id: string): Promise<{ model_id: string }> { return requestJson(`${API_ROOT}/assistant/settings`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model_id }) }); }
+export function submitAssistantMessage(request: AssistantMessageRequest, onEvent: (event: StreamEvent) => void, signal: AbortSignal): Promise<void> { return streamRequest(`${API_ROOT}/assistant/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, onEvent, signal); }
+export async function getAssistantRunActivity(runId: string): Promise<RunActivity> {
+  const activity = validateRunActivity(await requestJson<RunActivity>(`${API_ROOT}/runs/${encodeURIComponent(runId)}/activity`));
+  if (activity.run_id !== runId) throw new ApiError("运行状态与目标不一致", "invalid_activity", 200);
+  return activity;
+}
+export function cancelAssistantRun(runId: string): Promise<CancelReceipt> { return requestJson(`${API_ROOT}/assistant/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "用户点击停止" }) }); }
+export async function abandonAssistantRun(runId: string): Promise<RunActivity> { return validateRunActivity(await requestJson<RunActivity>(`${API_ROOT}/assistant/runs/${encodeURIComponent(runId)}/abandon`, { method: "POST" })); }
+export function getAssistantBatch(id: string): Promise<AssistantBatchStatus> { return requestJson(`${API_ROOT}/assistant/history/batches/${encodeURIComponent(id)}`); }
+export function retryAssistantBatch(id: string): Promise<AssistantBatchStatus> { return requestJson(`${API_ROOT}/assistant/history/batches/${encodeURIComponent(id)}/retry`, { method: "POST" }); }
+export function retryAssistantTurnIndex(id: string): Promise<{ id: string; fragment_state: string }> { return requestJson(`${API_ROOT}/assistant/history/turns/${encodeURIComponent(id)}/retry-index`, { method: "POST" }); }
+export function retryAssistantTopicIndex(id: string): Promise<{ topic_id: string; pending: boolean }> { return requestJson(`${API_ROOT}/assistant/history/topics/${encodeURIComponent(id)}/retry-index`, { method: "POST" }); }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getRunActivity } from "./api";
+import { getAssistantRunActivity, getRunActivity } from "./api";
 import type { RunActivity, ToolExecution } from "./types";
 
 export interface SearchSource { title: string; url: string; snippet: string; domain: string }
@@ -38,14 +38,14 @@ export function SearchSourceList({ sources }: { sources: SearchSource[] }) {
   </div>;
 }
 
-export function SearchSources({ sessionId, runIds }: { sessionId: string; runIds: string[] }) {
+export function SearchSources({ sessionId, runIds }: { sessionId: string | null; runIds: string[] }) {
   const [activities, setActivities] = useState<RunActivity[]>([]);
   const [error, setError] = useState(false);
   const key = runIds.join("|");
   useEffect(() => {
     let active = true;
     setActivities([]); setError(false);
-    void Promise.all(runIds.map((id) => getRunActivity(sessionId, id))).then((items) => {
+    void Promise.all(runIds.map((id) => sessionId === null ? getAssistantRunActivity(id) : getRunActivity(sessionId, id))).then((items) => {
       if (active) setActivities(items.filter((item): item is RunActivity => item !== null));
     }).catch(() => { if (active) setError(true); });
     return () => { active = false; };

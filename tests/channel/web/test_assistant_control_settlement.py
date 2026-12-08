@@ -23,7 +23,7 @@ async def test_response_send_failure_before_body_releases_registered_producer():
 
     async def operation(adapter):
         for index in range(128):
-            await adapter.emit(LLMOutputEvent(owner, "run", LLMOutputKind.RESPONSE, str(index)))
+            await adapter.emit(LLMOutputEvent(owner, "run", LLMOutputKind.RESPONSE_DELTA, str(index)))
         finished.set()
         return RunResult("run", owner, AgentRunState(Ended(RunOutcome.COMPLETED)))
 

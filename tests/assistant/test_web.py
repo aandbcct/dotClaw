@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,7 +20,7 @@ async def test_real_result_api_reads_saved_run_and_rejects_foreign_run(tmp_path)
 
     app = FastAPI()
     app.include_router(router)
-    app.state.host = SimpleNamespace(assistant_service=service)
+    app.state.host = SimpleNamespace(assistant_service=service, assistant_entry_service=SimpleNamespace(reconcile=AsyncMock()))
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/api/v1/assistant/results", params={"run_id": "run-1"})
@@ -32,7 +33,7 @@ async def test_real_result_api_reads_saved_run_and_rejects_foreign_run(tmp_path)
 
         foreign = await client.get("/api/v1/assistant/results", params={"run_id": "foreign-run"})
         assert foreign.status_code == 404
-        assert foreign.json()["error"]["code"] == "run_not_found"
+        assert foreign.json()["error"]["code"] == "not_found"
 
         invalid = await client.get("/api/v1/assistant/results", params={"run_id": ""})
         assert invalid.status_code == 422

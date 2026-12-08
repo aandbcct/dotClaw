@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ...runtime.domain.facts import JSONMap, MessageRole, RunError
 from ...runtime.domain.cancellation import CancellationPhase, CancellationEffect
+from ...assistant.history.models import HistoryTarget
 
 
 class SSEEventType(StrEnum):
@@ -67,6 +68,31 @@ class WebErrorCode(StrEnum):
     REMINDER_INVALID_TRANSITION = "reminder_invalid_transition"
     NOTIFICATION_NOT_FOUND = "notification_not_found"
     NOTIFICATION_DELIVERY_CONFLICT = "notification_delivery_conflict"
+
+
+class AssistantMessageRequest(BaseModel):
+    """独立助理输入与稳定客户端幂等标识。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    client_request_id: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1)
+    reply_to_notification_id: int | None = Field(default=None, gt=0)
+    continue_ref: HistoryTarget | None = None
+
+    @field_validator("client_request_id", "content")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        """拒绝空白但保持原文与幂等哈希一致，不在边界悄悄裁剪。"""
+        if not value.strip():
+            raise ValueError("输入不能为空白")
+        return value
+
+
+class AssistantSettingsRequest(BaseModel):
+    """只改变后续助理运行的模型选择。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    model_id: str = Field(min_length=1, max_length=200)
 
 
 class CreateSessionRequest(BaseModel):

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { deleteSession, getRuntimeSettings, getSession, reconnectMcp, toggleSkill, toggleTool, updateSession } from "./api";
-import { AssistantWorkspace, ASSISTANT_PREFERENCE_KEY } from "./AssistantWorkspace";
+import { AssistantWorkspace } from "./AssistantWorkspace";
 import { BackgroundTasks } from "./BackgroundTasks";
 import { ChatWorkspace } from "./ChatWorkspace";
 import { Dialog } from "./Dialog";
@@ -29,7 +29,6 @@ function backgroundLocation() {
 
 export function App() {
   const workspace = useSessionWorkspace();
-  const assistantWorkspace = useSessionWorkspace({ preferenceKey: ASSISTANT_PREFERENCE_KEY, autoLoad: false });
   const { selected, selectedId } = workspace;
   const { draft, setDraft, storageFailed } = useDraft(selectedId || undefined);
   const [theme, setTheme] = useState<"light" | "dark">(() => { try { return localStorage.getItem("dotclaw.theme") === "dark" ? "dark" : "light"; } catch { return "light"; } });
@@ -214,8 +213,9 @@ export function App() {
           onTargetMessageHandled={handleTargetMessageHandled} onHighlighted={handleHighlighted} />
       </div>
       <div className="workspace-panel" hidden={activeWorkspace !== "assistant"}>
-        <AssistantWorkspace workspace={assistantWorkspace} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
+        <AssistantWorkspace active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onFocusTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }}
+          onOpenWork={(ref) => { if (ref.kind === "personal_task") openTask(ref.entity_id); else if (ref.kind === "reminder") { if (ref.task_id) openTask(ref.task_id); else setActiveWorkspace("tasks"); } else if (ref.kind === "background_job") selectBackground(ref.entity_id, null); else if (ref.kind === "background_execution") selectBackground(null, ref.entity_id); }}
           onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} notificationRevision={notifications.revision} targetNotificationId={followupTargetId} onTargetNotificationHandled={() => setFollowupTargetId(null)} />
       </div>
     </main>

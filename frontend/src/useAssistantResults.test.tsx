@@ -7,12 +7,12 @@ import type { AssistantOperationName, AssistantRunResults } from "./types";
 vi.mock("./api", () => ({ getAssistantResults: vi.fn(), getAssistantProposal: vi.fn() }));
 
 function result(id: string): AssistantRunResults {
-  return { schema_version: 1, run_id: "run-1", result_sets: [{ id, session_id: "personal-assistant", run_id: "run-1", call_id: "call", items: [], created_at: "" }], operations: [] };
+  return { schema_version: 1, run_id: "run-1", result_sets: [{ id, assistant_id: "personal", run_id: "run-1", call_id: "call", items: [], created_at: "" }], operations: [] };
 }
 
 function completedPlanOperation(operation: Extract<AssistantOperationName, "plans.apply" | "plans.save">): AssistantRunResults {
   return { schema_version: 1, run_id: "run-1", result_sets: [], operations: [{
-    operation_key: operation, session_id: "personal-assistant", run_id: "run-1", call_id: operation, tool_name: operation, arguments_hash: "", request_id: "request-1", created_at: "",
+    operation_key: operation, assistant_id: "personal", run_id: "run-1", call_id: operation, tool_name: operation, arguments_hash: "", request_id: "request-1", created_at: "",
     result: { schema_version: 1, operation, outcome: "succeeded", data: null, task_refs: [], reminder_refs: [], changes: [], error: null, result_set_id: null, request_id: "request-1", items: [] },
   }] };
 }

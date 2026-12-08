@@ -109,10 +109,14 @@ async def wait_execution(client, job_id, *, terminal=True):
 @pytest.mark.parametrize("entry", ["workbench", "assistant"])
 async def test_chat_entry_to_background_artifact_and_notification(live_client, entry):
     client, host = live_client
-    response = await client.post("/api/v1/assistant/session" if entry == "assistant" else "/api/v1/sessions", json={})
-    assert response.status_code in (200, 201), response.text
-    session_id = response.json()["id"]
-    response = await client.post(f"/api/v1/sessions/{session_id}/messages", json={"content": "请后台生成报告"})
+    if entry == "assistant":
+        session_id = None
+        response = await client.post("/api/v1/assistant/messages", json={"client_request_id": "background-report", "content": "请后台生成报告"})
+    else:
+        response = await client.post("/api/v1/sessions", json={})
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+        response = await client.post(f"/api/v1/sessions/{session_id}/messages", json={"content": "请后台生成报告"})
     assert response.status_code == 200, response.text
     assert "已登记后台任务" in response.text, response.text
     jobs = (await client.get("/api/v1/background/jobs")).json()["items"]

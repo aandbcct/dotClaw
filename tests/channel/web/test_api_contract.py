@@ -690,65 +690,19 @@ async def test_history_runs_are_per_round_and_cannot_cross_session_boundaries() 
 
 
 @pytest.mark.asyncio
-async def test_assistant_history_restores_reply_reference_from_exact_run_input() -> None:
-    """两条助理历史入口按root run真实输入ID恢复引用，普通会话不查通知。"""
-    from dotclaw.assistant.service import ASSISTANT_SESSION_ID
-
-    assistant_session = _session(
-        ASSISTANT_SESSION_ID,
-        agent_id="personal-assistant",
-        conversations=[Conversation(
-            "我会处理这个事务",
-            conversation_id="conversation-not-the-input-id",
-            final_answer="好的",
-            agent_run_ids=["root-run", "child-run"],
-        )],
-    )
+async def test_legacy_assistant_session_http_is_disabled_and_ordinary_detail_kept() -> None:
+    """固定会话入口退出后不再读取通知或原会话，普通会话明细保持。"""
+    assistant_session = _session("personal-assistant", agent_id="personal-assistant")
     ordinary_session = _session("ordinary")
     host, _ = _host(assistant_session, ordinary_session)
-    run = AgentRun(
-        run_id="root-run",
-        scope=runtime_scope(ASSISTANT_SESSION_ID),
-        agent_id="personal-assistant",
-        state=AgentRunState(mode=Ended(RunOutcome.COMPLETED)),
-        started_at="2026-09-01T09:00:00+08:00",
-        policy=AgentPolicySnapshot("personal-assistant", "v1", "chat-model", 10),
-        input_message_id="actual-user-input-id",
-        projection_session_id=ASSISTANT_SESSION_ID,
-    )
-
-    interaction = host.session_interaction
-    interaction.activity_run = run
-    host.notification_service = SimpleNamespace(
-        list_reply_notifications=AsyncMock(return_value={
-            "actual-user-input-id": (17, "跟进事务", "当前进度如何？"),
-        }),
-    )
-    host.assistant_entry_service = SimpleNamespace(ensure_session=AsyncMock(return_value=assistant_session))
-    host.assistant_service = SimpleNamespace(reconcile_controls=AsyncMock())
-
     async with _client(host) as client:
-        detail = await client.get(f"/api/v1/sessions/{ASSISTANT_SESSION_ID}")
+        detail = await client.get("/api/v1/sessions/personal-assistant")
         ensured = await client.post("/api/v1/assistant/session")
+        submitted = await client.post("/api/v1/sessions/personal-assistant/messages", json={"content": "旧入口"})
         ordinary = await client.get("/api/v1/sessions/ordinary")
-        host.notification_service.list_reply_notifications.return_value = {}
-        unlinked = await client.get(f"/api/v1/sessions/{ASSISTANT_SESSION_ID}")
-
-    expected_reference = {"notification_id": 17, "title": "跟进事务", "body": "当前进度如何？"}
-    assert detail.status_code == ensured.status_code == 200
-    assert detail.json()["messages"][0]["reply_to_notification"] == expected_reference
-    assert ensured.json()["messages"][0]["reply_to_notification"] == expected_reference
-    assert detail.json()["messages"][1]["reply_to_notification"] is None
-    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
-    assert host.notification_service.list_reply_notifications.await_args_list == [
-        ((ASSISTANT_SESSION_ID,), {}),
-        ((ASSISTANT_SESSION_ID,), {}),
-        ((ASSISTANT_SESSION_ID,), {}),
-    ]
+    assert detail.status_code == ensured.status_code == 404
+    assert submitted.status_code == 409
     assert ordinary.status_code == 200
-    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
-    assert unlinked.json()["messages"][0]["reply_to_notification"] is None
-    assert interaction.run_lookup_calls == [(ASSISTANT_SESSION_ID, "root-run")] * 2
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,183 @@
+"""助理Web的只读投影与稳定列表分页，不持有运行或业务状态副本。"""
+
+import base64
+import json
+import sqlite3
+
+from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary
+from .repository import HistoryConflict, HistoryNotFound
+from .service import AssistantHistoryService, decode_cursor, encode_cursor
+
+
+class AssistantHistoryViews:
+    """在同一SQLite快照中投影页面所需字段，禁止泄露冻结请求和提示词。"""
+
+    def __init__(self, history: AssistantHistoryService) -> None:
+        self._history = history
+        self._repository = history.repository
+        self._assistant_id = history.assistant_id
+
+    async def state(self, default_model: str) -> dict:
+        return await self._repository._run(self._state, default_model)
+
+    async def failed_batch_ids(self) -> list[str]:
+        """刷新后仍能定位最近失败批次；总数仍由整理服务提供。"""
+        rows = await self._repository._run(self._repository._read_rows,
+            "SELECT id FROM assistant_history_batches WHERE assistant_id=? AND state='failed' ORDER BY created_at DESC,id DESC LIMIT 20", (self._assistant_id,))
+        return [row[0] for row in rows]
+
+    def _state(self, default_model: str) -> dict:
+        with self._repository.connection_scope() as connection:
+            state = connection.execute("SELECT * FROM assistant_history_state WHERE assistant_id=?", (self._assistant_id,)).fetchone()
+            if state is None:
+                raise HistoryNotFound(self._assistant_id)
+            current = self._episode(connection, state["current_episode_id"]) if state["current_episode_id"] else None
+            turn = connection.execute("SELECT * FROM assistant_turns WHERE assistant_id=? AND phase!='ended'", (self._assistant_id,)).fetchone()
+            focus = None
+            if state["focus_topic_id"]:
+                topic = self._repository._owned(connection, "topics", state["focus_topic_id"], self._assistant_id)
+                focus = {"topic_id": topic["id"], "focus_version": state["focus_version"], "title": topic["title"],
+                         "summary_state": topic["summary_state"], "read_target": {"kind": "topic", "id": topic["id"]}}
+            return {"current_episode": current,
+                    "active_turn": self._active_turn(turn) if turn else None,
+                    "focus": focus, "model_id": state["model_id"] or default_model}
+
+    @staticmethod
+    def _active_turn(row: sqlite3.Row) -> dict:
+        return {key: row[key] for key in ("id", "seq", "episode_id", "user_message_id", "run_id", "phase", "outcome", "accepted_at", "finished_at", "error_code", "error_message", "fragment_state")}
+
+    def _episode(self, connection: sqlite3.Connection, episode_id: str) -> dict:
+        row = self._repository._owned(connection, "episodes", episode_id, self._assistant_id)
+        result = {key: row[key] for key in ("id", "title", "title_kind", "started_at", "last_finished_at", "closed_at", "revision")}
+        result["turn_count"] = connection.execute("SELECT COUNT(*) FROM assistant_turns WHERE episode_id=? AND assistant_id=?", (episode_id, self._assistant_id)).fetchone()[0]
+        return result
+
+    async def episodes(self, before: str | None, limit: int) -> dict:
+        return await self._repository._run(self._episodes, before, limit)
+
+    def _episodes(self, before: str | None, limit: int) -> dict:
+        with self._repository.connection_scope() as connection:
+            sql = "SELECT id FROM assistant_episodes WHERE assistant_id=?"
+            args = [self._assistant_id]
+            if before is not None:
+                cursor = self._repository._owned(connection, "episodes", before, self._assistant_id)
+                sql += " AND (started_at,id)<(?,?)"
+                args.extend((cursor["started_at"], cursor["id"]))
+            rows = connection.execute(sql + " ORDER BY started_at DESC,id DESC LIMIT ?", (*args, limit + 1)).fetchall()
+            items = [self._episode(connection, row["id"]) for row in rows[:limit]]
+            return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
+
+    async def turns(self, episode_id: str, before_seq: int | None, limit: int) -> dict:
+        return await self._repository._run(self._turns, episode_id, before_seq, limit)
+
+    def _turns(self, episode_id: str, before_seq: int | None, limit: int) -> dict:
+        with self._repository.connection_scope() as connection:
+            self._repository._owned(connection, "episodes", episode_id, self._assistant_id)
+            sql = "SELECT * FROM assistant_turns WHERE assistant_id=? AND episode_id=?"
+            args = [self._assistant_id, episode_id]
+            if before_seq is not None:
+                sql += " AND seq<?"
+                args.append(before_seq)
+            rows = connection.execute(sql + " ORDER BY seq DESC LIMIT ?", (*args, limit + 1)).fetchall()
+            items = [self._turn(connection, row) for row in reversed(rows[:limit])]
+            return {"items": items, "next_cursor": rows[limit - 1]["seq"] if len(rows) > limit else None}
+
+    def _turn(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        result = {key: row[key] for key in ("id", "seq", "episode_id", "user_message_id", "user_text", "assistant_text", "accepted_at", "finished_at", "run_id", "phase", "outcome", "error_code", "error_message", "fragment_state")}
+        notification = connection.execute(
+            "SELECT n.id,n.title,n.body FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id WHERE l.assistant_id=? AND l.input_message_id=?",
+            (self._assistant_id, row["user_message_id"]),
+        ).fetchone()
+        result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
+        result["work_refs"] = self._work_links(connection, [dict(item) for item in connection.execute("SELECT DISTINCT kind,entity_id FROM assistant_turn_work_refs WHERE turn_id=? ORDER BY kind,entity_id", (row["id"],))])
+        return result
+
+    @staticmethod
+    def _work_links(connection: sqlite3.Connection, refs: list[dict]) -> list[dict]:
+        """仅在Web投影补提醒到原事务的跳转，不扩展模型核心工作引用。"""
+        for ref in refs:
+            if ref["kind"] == "reminder":
+                reminder = connection.execute("SELECT task_id FROM task_reminders WHERE id=?", (ref["entity_id"],)).fetchone()
+                ref["task_id"] = reminder[0] if reminder else None
+        return refs
+
+    async def topics(self, query: str, cursor: str | None, limit: int) -> dict:
+        return await self._repository._run(self._topics, query, cursor, limit)
+
+    def _topics(self, query: str, cursor: str | None, limit: int) -> dict:
+        with self._repository.connection_scope() as connection:
+            sql = "SELECT * FROM assistant_topics WHERE assistant_id=?"
+            args = [self._assistant_id]
+            if query:
+                keyword = self._history._like(query)
+                sql += " AND (title LIKE ? ESCAPE '\\' OR scope_text LIKE ? ESCAPE '\\')"
+                args.extend((keyword, keyword))
+            if cursor:
+                if len(cursor) > 2048:
+                    raise HistoryConflict("话题列表游标无效")
+                try:
+                    item = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
+                except (ValueError, UnicodeError) as error:
+                    raise HistoryConflict("话题列表游标无效") from error
+                if not isinstance(item, dict) or set(item) != {"query", "id", "updated_at", "revision"} or item["query"] != query or not isinstance(item["id"], str) or not isinstance(item["updated_at"], str) or type(item["revision"]) is not int:
+                    raise HistoryConflict("话题列表游标与查询不匹配")
+                topic = self._repository._owned(connection, "topics", item["id"], self._assistant_id)
+                if (topic["updated_at"], topic["revision"]) != (item["updated_at"], item["revision"]):
+                    raise HistoryConflict("话题列表已变化，请重新读取")
+                sql += " AND (updated_at,id)<(?,?)"
+                args.extend((item["updated_at"], item["id"]))
+            rows = connection.execute(sql + " ORDER BY updated_at DESC,id DESC LIMIT ?", (*args, limit + 1)).fetchall()
+            items = [{key: row[key] for key in ("id", "title", "scope_text", "revision", "summary_version", "summary_state", "created_at", "updated_at")} for row in rows[:limit]]
+            next_cursor = None
+            if len(rows) > limit:
+                last = rows[limit - 1]
+                next_cursor = base64.urlsafe_b64encode(json.dumps({"query": query, "id": last["id"], "updated_at": last["updated_at"], "revision": last["revision"]}, ensure_ascii=False, separators=(",", ":")).encode()).decode().rstrip("=")
+            return {"items": items, "next_cursor": next_cursor}
+
+    async def topic(self, topic_id: str) -> dict:
+        return await self._repository._run(self._topic, topic_id)
+
+    def _topic(self, topic_id: str) -> dict:
+        with self._repository.connection_scope() as connection:
+            row = self._repository._owned(connection, "topics", topic_id, self._assistant_id)
+            summary = None
+            if row["summary_state"] == "ready":
+                summary_row = connection.execute("SELECT content_json FROM assistant_topic_summaries WHERE topic_id=? AND version=?", (topic_id, row["summary_version"])).fetchone()
+                summary = TopicSummary.model_validate_json(summary_row[0]).model_dump()
+            target = HistoryTarget(kind="topic", id=topic_id)
+            result = {key: row[key] for key in ("id", "title", "scope_text", "revision", "summary_version", "summary_state")}
+            result["summary_version"] = row["summary_version"] if summary else None
+            result.update(summary=summary, read_target=target.model_dump(),
+                          coverage=self._history._coverage(connection, target, row["summary_version"] if summary else None).model_dump(),
+                          work_refs=self._work_links(connection, [ref.model_dump() for ref in self._history._work_refs(connection, target)]))
+            return result
+
+    async def sources(self, topic_id: str, cursor: str | None, limit: int) -> dict:
+        return await self._repository._run(self._sources, topic_id, cursor, limit)
+
+    def _sources(self, topic_id: str, cursor: str | None, limit: int) -> dict:
+        target = HistoryTarget(kind="topic", id=topic_id)
+        with self._repository.connection_scope() as connection:
+            topic = self._repository._owned(connection, "topics", topic_id, self._assistant_id)
+            sql = "SELECT f.*,t.seq,t.episode_id,t.accepted_at,t.outcome,t.user_text,t.assistant_text FROM assistant_topic_sources s JOIN assistant_history_fragments f ON f.id=s.fragment_id JOIN assistant_turns t ON t.id=f.turn_id WHERE s.topic_id=? AND t.assistant_id=?"
+            args = [topic_id, self._assistant_id]
+            if cursor:
+                position = decode_cursor(cursor, TopicCursor)
+                if position.target != target or position.topic_revision != topic["revision"]:
+                    raise HistoryConflict("话题来源游标或版本已变化")
+                source = connection.execute("SELECT f.*,t.seq FROM assistant_topic_sources s JOIN assistant_history_fragments f ON f.id=s.fragment_id JOIN assistant_turns t ON t.id=f.turn_id WHERE s.topic_id=? AND f.id=?", (topic_id, position.fragment_id)).fetchone()
+                if source is None or (source["seq"], source["role"], source["start_char"]) != (position.turn_seq, position.role, position.start_char):
+                    raise HistoryConflict("话题来源游标位置失效")
+                sql += " AND (t.seq,CASE f.role WHEN 'user' THEN 0 ELSE 1 END,f.start_char,f.id)>(?,?,?,?)"
+                args.extend((position.turn_seq, 0 if position.role == "user" else 1, position.start_char, position.fragment_id))
+            rows = connection.execute(sql + " ORDER BY t.seq,CASE f.role WHEN 'user' THEN 0 ELSE 1 END,f.start_char,f.id LIMIT ?", (*args, limit + 1)).fetchall()
+            items = []
+            for row in rows[:limit]:
+                ref = HistorySourceRef(turn_id=row["turn_id"], raw_revision=row["raw_revision"], role=row["role"], start_char=row["start_char"], end_char=row["end_char"], fragment_id=row["id"])
+                text = row["user_text"] if row["role"] == "user" else row["assistant_text"]
+                items.append({"ref": ref.model_dump(), "episode_id": row["episode_id"], "turn_seq": row["seq"], "accepted_at": row["accepted_at"], "outcome": row["outcome"], "text": text[ref.start_char:ref.end_char]})
+            next_cursor = None
+            if len(rows) > limit:
+                last = rows[limit - 1]
+                next_cursor = encode_cursor(TopicCursor(target=target, topic_revision=topic["revision"], turn_seq=last["seq"], role=last["role"], start_char=last["start_char"], fragment_id=last["id"]))
+            return {"items": items, "next_cursor": next_cursor}

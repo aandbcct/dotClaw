@@ -1,186 +1,241 @@
-"""自然语言助理固定会话与只读结果路由。"""
+"""独立助理工作区HTTP接入、只读历史与明确重试动作。"""
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 import logging
+import sqlite3
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...bootstrap.application_host import ApplicationHost
-from ...assistant.entry_service import AssistantSessionInvalidError, AssistantSessionMissingError
-from ...assistant.models import AssistantProposalPreview, AssistantRunResults
-from ...assistant.service import (
-    ASSISTANT_SESSION_ID,
-    AssistantConfigurationError,
-    AssistantRequestNotFound,
-    AssistantRequestSourceError,
-)
+from ...assistant.entry_service import AssistantPrepareError
+from ...assistant.history.models import HistoryReadQuery, HistorySearchQuery
+from ...assistant.history.repository import HistoryConflict, HistoryNotFound, HistoryValidationError
+from ...assistant.history.service import HistoryBudgetTooSmall
+from ...assistant.history.views import AssistantHistoryViews
+from ...assistant.service import AssistantConfigurationError, AssistantRequestNotFound, AssistantRequestSourceError
 from ...assistant.sqlite_repository import AssistantRequestConflict
-from ...assistant.history.repository import HistoryConflict, HistoryNotFound
-from ...personal_tasks.repository import PersonalTaskStorageError
-from ...runtime.domain.facts import MessageRole
-from ...runtime.domain.cancellation import CancellationDisposition
-from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
+from ...personal_tasks.repository import NotificationNotFound, PersonalTaskStorageError
+from ...runtime.application.dto import RunAcceptedEvent
 from ...runtime.application.ports import RunPersistenceError
-from ...session.session import Session
-from .schemas import ReplyToNotificationResponse, SessionDetailResponse, SessionMessageResponse, WebErrorCode
+from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
+from ...runtime.domain.cancellation import CancellationDisposition
+from .activity import _observation_activity
+from .schemas import AssistantMessageRequest, AssistantSettingsRequest, SSEEvent, SSEEventType
+from .sse import SSEOutputAdapter, SSEStreamingResponse, result_event
 
 logger = logging.getLogger("dotclaw.channel.web.assistant")
-router = APIRouter()
+router = APIRouter(prefix="/api/v1/assistant")
+
+_HTTP_ERRORS = (HistoryBudgetTooSmall, HistoryNotFound, HistoryConflict, HistoryValidationError,
+                AssistantRequestNotFound, AssistantRequestSourceError, AssistantRequestConflict,
+                AssistantPrepareError, AssistantConfigurationError, SessionBusyError,
+                RunNotRecoverableError, NotificationNotFound, PersonalTaskStorageError,
+                RunPersistenceError, OSError, sqlite3.Error, ValueError)
 
 
 class AssistantCancelInput(BaseModel):
     """独立助理当前运行的停止原因。"""
-
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     reason: str = Field(default="用户从助理入口停止运行", min_length=1, max_length=500)
 
+    @field_validator("reason")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("停止原因不能为空白")
+        return value
 
-@router.post("/api/v1/assistant/runs/{run_id}/cancel")
+
+def _error(error: Exception) -> JSONResponse:
+    """按业务边界映射错误；不把存储故障伪装成无历史或请求未执行。"""
+    if isinstance(error, HistoryBudgetTooSmall):
+        return JSONResponse({"error": {"code": error.code, "message": str(error), "min_tokens": error.min_tokens}}, status_code=400)
+    if isinstance(error, (HistoryNotFound, AssistantRequestNotFound, AssistantRequestSourceError, NotificationNotFound)):
+        code, message, status = "not_found", "引用的历史、通知或运行不存在", 404
+    elif isinstance(error, (HistoryConflict, AssistantRequestConflict, SessionBusyError, RunNotRecoverableError)):
+        code, message, status = "request_conflict", str(error), 409
+    elif isinstance(error, HistoryValidationError):
+        code, message, status = "invalid_request", str(error), 400
+    elif isinstance(error, (PersonalTaskStorageError, RunPersistenceError, OSError, sqlite3.Error, AssistantPrepareError, AssistantConfigurationError, ValueError)):
+        logger.error("助理接口暂时不可用", exc_info=error)
+        code, message, status = "unavailable", "资料保存或运行接入暂时不可用；已提交的输入请保留原请求标识重试", 503
+    else:
+        code, message, status = "invalid_request", str(error), 400
+    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+
+
+async def _respond(operation: Awaitable[dict | BaseModel]) -> JSONResponse:
+    try:
+        return JSONResponse(jsonable_encoder(await operation))
+    except _HTTP_ERRORS as error:
+        return _error(error)
+
+
+async def _state(host: ApplicationHost) -> dict:
+    await host.assistant_entry_service.reconcile()
+    state = await AssistantHistoryViews(host.assistant_history_service).state(host.preferred_chat_model)
+    state["organizing"] = await _organizing(host)
+    return state
+
+
+async def _organizing(host: ApplicationHost) -> dict:
+    status = await host.assistant_history_organizer.status()
+    status["failed_batch_ids"] = await AssistantHistoryViews(host.assistant_history_service).failed_batch_ids()
+    return status
+
+
+@router.get("/state")
+async def get_state(request: Request) -> JSONResponse:
+    """以SQLite原文和真实运行结算恢复工作区，不创建会话或启动整理。"""
+    return await _respond(_state(request.app.state.host))
+
+
+@router.post("/messages", response_model=None)
+async def post_message(payload: AssistantMessageRequest, request: Request) -> StreamingResponse | JSONResponse:
+    """响应建立前接受并prepare，生产者先accepted，重复请求只观察旧运行。"""
+    host = request.app.state.host
+    try:
+        accepted = await host.assistant_entry_service.accept(payload.content, payload.client_request_id,
+                                                            payload.reply_to_notification_id, payload.continue_ref)
+    except _HTTP_ERRORS as error:
+        return _error(error)
+    adapter = SSEOutputAdapter(assistant_accepted=accepted)
+
+    async def produce() -> None:
+        try:
+            await adapter.on_run_accepted(RunAcceptedEvent(host.assistant_entry_service.foreground_scope, accepted.run_id))
+            if accepted.duplicate:
+                # 不抢占旧端口、不重放token、不为重接启动第二个用户驱动。
+                async for observation in host.session_interaction.watch_run_by_id(accepted.run_id):
+                    await host.assistant_entry_service.reconcile(accepted.run_id)
+                    event = SSEEvent(SSEEventType.RUN_SNAPSHOT, _observation_activity(observation).model_dump(mode="json"), str(observation.cursor))
+                    if observation.terminal:
+                        await adapter.finish(event)
+                        return
+                    await adapter.publish(event)
+                return
+            result = await host.assistant_entry_service.drive(accepted.run_id, adapter)
+            await adapter.finish(result_event(None, result, observing=True))
+        except Exception:
+            # SSE已开始后不能改HTTP状态；保留服务端诊断并明确通知同步失败。
+            logger.exception("助理消息流失败 run_id=%s", accepted.run_id)
+            await adapter.finish(SSEEvent(SSEEventType.STREAM_ERROR, {
+                "run_id": accepted.run_id, "status": "failed",
+                "error": {"code": "unavailable", "message": "运行或原文同步暂时不可用，请查询原运行状态", "retryable": True},
+            }))
+
+    return SSEStreamingResponse(adapter, produce, request.app.state.submission_tasks, observer_only=accepted.duplicate)
+
+
+@router.patch("/settings")
+async def patch_settings(payload: AssistantSettingsRequest, request: Request) -> JSONResponse:
+    async def update() -> dict:
+        try:
+            await request.app.state.host.assistant_entry_service.set_model(payload.model_id)
+        except ValueError as error:
+            raise HistoryValidationError(str(error)) from error
+        return {"model_id": payload.model_id}
+    return await _respond(update())
+
+
+@router.get("/episodes")
+async def get_episodes(request: Request, before: str | None = Query(default=None, min_length=1, max_length=200), limit: int = Query(default=20, ge=1, le=50)) -> JSONResponse:
+    return await _respond(AssistantHistoryViews(request.app.state.host.assistant_history_service).episodes(before, limit))
+
+
+@router.get("/episodes/{episode_id}/turns")
+async def get_turns(episode_id: str, request: Request, before_seq: int | None = Query(default=None, ge=1), limit: int = Query(default=30, ge=1, le=100)) -> JSONResponse:
+    async def read() -> dict:
+        await request.app.state.host.assistant_entry_service.reconcile()
+        return await AssistantHistoryViews(request.app.state.host.assistant_history_service).turns(episode_id, before_seq, limit)
+    return await _respond(read())
+
+
+@router.get("/topics")
+async def get_topics(request: Request, query: str = Query(default="", max_length=500), cursor: str | None = Query(default=None, min_length=1, max_length=2048), limit: int = Query(default=20, ge=1, le=50)) -> JSONResponse:
+    return await _respond(AssistantHistoryViews(request.app.state.host.assistant_history_service).topics(query, cursor, limit))
+
+
+@router.get("/topics/{topic_id}")
+async def get_topic(topic_id: str, request: Request) -> JSONResponse:
+    return await _respond(AssistantHistoryViews(request.app.state.host.assistant_history_service).topic(topic_id))
+
+
+@router.get("/topics/{topic_id}/sources")
+async def get_sources(topic_id: str, request: Request, cursor: str | None = Query(default=None, min_length=1, max_length=8192), limit: int = Query(default=30, ge=1, le=50)) -> JSONResponse:
+    return await _respond(AssistantHistoryViews(request.app.state.host.assistant_history_service).sources(topic_id, cursor, limit))
+
+
+@router.post("/history/search")
+async def search_history(payload: HistorySearchQuery, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_service.search(payload))
+
+
+@router.post("/history/read")
+async def read_history(payload: HistoryReadQuery, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_service.read(payload))
+
+
+@router.get("/history/status")
+async def get_history_status(request: Request) -> JSONResponse:
+    """只读整理与索引积压，工作区可独立刷新简短状态。"""
+    return await _respond(_organizing(request.app.state.host))
+
+
+@router.get("/history/batches/{batch_id}")
+async def get_batch(batch_id: str, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_organizer.get_status(batch_id))
+
+
+@router.post("/history/batches/{batch_id}/retry")
+async def retry_batch(batch_id: str, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_organizer.retry(batch_id))
+
+
+@router.post("/history/turns/{turn_id}/retry-index")
+async def retry_turn_index(turn_id: str, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_organizer.retry_turn_index(turn_id))
+
+
+@router.post("/history/topics/{topic_id}/retry-index")
+async def retry_topic_index(topic_id: str, request: Request) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_history_organizer.retry_topic_index(topic_id))
+
+
+@router.post("/runs/{run_id}/cancel")
 async def cancel_assistant_run(run_id: str, payload: AssistantCancelInput, request: Request) -> JSONResponse:
-    """只控制有真实助理轮次关联的当前前台运行。"""
     try:
         receipt = await request.app.state.host.assistant_entry_service.cancel(run_id, payload.reason)
-    except HistoryNotFound:
-        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行不存在")
-    except HistoryConflict:
-        return _error(409, WebErrorCode.SESSION_BUSY, "该运行不是当前前台轮次")
-    except (PersonalTaskStorageError, RunPersistenceError, OSError) as error:
-        logger.error("助理停止状态同步失败: %s", error)
-        return _error(503, WebErrorCode.INTERNAL_ERROR, "停止请求或原文同步暂时不可用，请查询原运行状态")
+    except _HTTP_ERRORS as error:
+        return _error(error)
     if receipt.disposition is CancellationDisposition.NOT_FOUND:
-        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行尚未准备成功")
+        return _error(HistoryNotFound(run_id))
     if receipt.disposition is CancellationDisposition.COMMITTING_SUCCESS:
-        return _error(409, WebErrorCode.COMMITTING_SUCCESS, "运行正在提交结果，无法取消")
+        return _error(HistoryConflict("运行正在提交结果，无法取消"))
     return JSONResponse(receipt.to_dict(), status_code=200 if receipt.disposition is CancellationDisposition.ALREADY_ENDED else 202)
 
 
-@router.post("/api/v1/assistant/runs/{run_id}/abandon")
+@router.post("/runs/{run_id}/abandon")
 async def abandon_assistant_run(run_id: str, request: Request) -> JSONResponse:
-    """复用运行协调器的放弃条件，并在响应前补历史结算。"""
-    try:
-        result = await request.app.state.host.assistant_entry_service.abandon(run_id)
-    except HistoryNotFound:
-        return _error(404, WebErrorCode.RUN_NOT_FOUND, "助理运行不存在")
-    except (HistoryConflict, SessionBusyError):
-        return _error(409, WebErrorCode.SESSION_BUSY, "当前运行不能放弃")
-    except RunNotRecoverableError:
-        return _error(409, WebErrorCode.RUN_NOT_RECOVERABLE, "只能放弃当前可恢复运行")
-    except (PersonalTaskStorageError, RunPersistenceError, OSError) as error:
-        logger.error("助理放弃状态同步失败: %s", error)
-        return _error(503, WebErrorCode.INTERNAL_ERROR, "放弃请求或原文同步暂时不可用，请查询原运行状态")
-    return JSONResponse(result.to_dict())
+    async def abandon() -> BaseModel:
+        await request.app.state.host.assistant_entry_service.abandon(run_id)
+        return _observation_activity(await request.app.state.host.session_interaction.snapshot_run_by_id(run_id))
+    return await _respond(abandon())
 
 
-async def assistant_session_detail(host: ApplicationHost, session: Session) -> SessionDetailResponse:
-    """用已保存的root运行输入关联恢复助理历史引用。"""
-    links = await host.notification_service.list_reply_notifications(session.id)
-    references: dict[str, ReplyToNotificationResponse] = {}
-    if links:
-        for conversation in session.conversations:
-            if not conversation.agent_run_ids:
-                continue
-            run = await host.session_interaction.get_run(session.id, conversation.agent_run_ids[0])
-            if run is None:
-                continue
-            notification = links.get(run.input_message_id)
-            if notification is not None:
-                notification_id, title, body = notification
-                references[conversation.conversation_id] = ReplyToNotificationResponse(
-                    notification_id=notification_id,
-                    title=title,
-                    body=body,
-                )
-
-    messages: list[SessionMessageResponse] = []
-    for conversation in session.conversations:
-        messages.extend((
-            SessionMessageResponse(
-                id=conversation.conversation_id,
-                role=MessageRole.USER,
-                content=conversation.user_query,
-                created_at=conversation.created_at,
-                reply_to_notification=references.get(conversation.conversation_id),
-            ),
-            SessionMessageResponse(
-                id=f"{conversation.conversation_id}:assistant",
-                role=MessageRole.ASSISTANT,
-                content=conversation.final_answer,
-                created_at=conversation.created_at,
-                run_ids=list(conversation.agent_run_ids),
-            ),
-        ))
-    return SessionDetailResponse(
-        id=session.id,
-        title=session.title,
-        archived=session.archived,
-        agent_id=session.agent_id,
-        model=session.model,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-        messages=messages,
-    )
+@router.get("/results")
+async def get_assistant_results(request: Request, run_id: str = Query(min_length=1, max_length=200)) -> JSONResponse:
+    async def read() -> BaseModel:
+        await request.app.state.host.assistant_entry_service.reconcile(run_id)
+        return await request.app.state.host.assistant_service.get_run_results("personal", run_id)
+    return await _respond(read())
 
 
-def _error(status_code: int, code: WebErrorCode, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"error": {"code": code.value, "message": message}})
-
-
-@router.post("/api/v1/assistant/session", response_model=SessionDetailResponse)
-async def ensure_assistant_session(request: Request) -> SessionDetailResponse | JSONResponse:
-    """确保助理固定会话存在并同步已结束控制。"""
-    host = request.app.state.host
-    try:
-        session = await host.assistant_entry_service.ensure_session()
-        await host.assistant_service.reconcile_controls(ASSISTANT_SESSION_ID)
-    except AssistantSessionMissingError as error:
-        logger.error("助理业务数据缺少固定会话: %s", error)
-        return _error(409, WebErrorCode.ASSISTANT_SESSION_MISSING, "助理会话记录缺失，请检查存储")
-    except AssistantSessionInvalidError as error:
-        logger.error("固定助理会话不可用: %s", error)
-        return _error(500, WebErrorCode.INTERNAL_ERROR, "助理会话暂时无法打开")
-    except (AssistantConfigurationError, PersonalTaskStorageError, OSError, ValueError) as error:
-        logger.error("助理入口读取失败: %s", error)
-        return _error(500, WebErrorCode.INTERNAL_ERROR, "助理会话暂时无法读取")
-    return await assistant_session_detail(host, session)
-
-
-@router.get("/api/v1/assistant/results", response_model=AssistantRunResults)
-async def get_assistant_results(
-    request: Request,
-    run_id: str = Query(min_length=1, max_length=200),
-) -> AssistantRunResults | JSONResponse:
-    """按真实助理轮次补结算并返回已持久化回执与结果快照。"""
-    host = request.app.state.host
-    try:
-        await host.assistant_entry_service.reconcile(run_id)
-        return await host.assistant_service.get_run_results("personal", run_id)
-    except (AssistantRequestSourceError, HistoryNotFound):
-        return _error(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在或不属于助理会话")
-    except (AssistantConfigurationError, PersonalTaskStorageError, OSError, ValueError) as error:
-        logger.error("助理运行结果读取失败: %s", error)
-        return _error(500, WebErrorCode.INTERNAL_ERROR, "助理运行结果暂时无法读取")
-
-
-@router.get("/api/v1/assistant/requests/{request_id}/proposal", response_model=AssistantProposalPreview)
-async def get_assistant_proposal(
-    request_id: str,
-    request: Request,
-    version: int = Query(ge=1),
-    hash: str = Query(pattern=r"^[0-9a-f]{64}$"),
-) -> AssistantProposalPreview | JSONResponse:
-    """仅返回版本与哈希匹配的已保存提案快照。"""
-    host = request.app.state.host
-    try:
-        return await host.assistant_service.get_proposal("personal", request_id, version, hash)
-    except AssistantRequestNotFound:
-        return _error(404, WebErrorCode.INVALID_REQUEST, "助理请求不存在")
-    except AssistantRequestConflict:
-        return _error(409, WebErrorCode.REQUEST_CONFLICT, "提案已变化，请刷新后重试")
-    except AssistantRequestSourceError:
-        return _error(404, WebErrorCode.RUN_NOT_FOUND, "提案来源运行不存在")
-    except (AssistantConfigurationError, PersonalTaskStorageError, OSError, ValueError) as error:
-        logger.error("助理提案读取失败: %s", error)
-        return _error(500, WebErrorCode.INTERNAL_ERROR, "助理提案暂时无法读取")
+@router.get("/requests/{request_id}/proposal")
+async def get_assistant_proposal(request_id: str, request: Request, version: int = Query(ge=1), hash: str = Query(pattern=r"^[0-9a-f]{64}$")) -> JSONResponse:
+    return await _respond(request.app.state.host.assistant_service.get_proposal("personal", request_id, version, hash))
