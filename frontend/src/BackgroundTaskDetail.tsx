@@ -116,7 +116,8 @@ export function BackgroundTaskDetail({ jobId, executionId, onBack, onSelectExecu
     return () => window.clearInterval(timer);
   }, [pollingInterval, refresh]);
 
-  useEffect(() => { setExecution(null); setExecutionMismatch(false); setStopRequested(false); }, [executionId, jobId]);
+  useEffect(() => { setExecution(null); setExecutionMismatch(false); }, [executionId, jobId]);
+  useEffect(() => { setStopRequested(false); }, [execution?.id, jobId]);
 
   async function loadOlder() {
     if (!historyCursor || loadingMoreHistoryRef.current) return;
@@ -179,7 +180,7 @@ export function BackgroundTaskDetail({ jobId, executionId, onBack, onSelectExecu
       {job.input_refs.length > 0 && <div><h3>资料</h3><ul>{job.input_refs.map((item, index) => <li key={`${item.kind}:${item.value}:${index}`}>{item.label || item.value} <small>({item.kind})</small></li>)}</ul></div>}
     </section>
     <section><h2>来源与关联</h2><p>来源：{sourceLabel}{job.source.session_id ? ` · 会话 ${job.source.session_id}` : ""}{job.source.run_id ? ` · 运行 ${job.source.run_id}` : ""}{job.source.call_id ? ` · 调用 ${job.source.call_id}` : ""}</p>{job.source.session_id && <SourceSessionStatus sessionId={job.source.session_id} onOpen={() => onOpenSourceSession(job.source.session_id!)} />}{job.task_id ? detail.task_title ? <p>关联事务：<button type="button" onClick={() => onOpenTask(job.task_id!)}>{detail.task_title}</button></p> : <p>关联事务已删除</p> : <p>未关联事务</p>}</section>
-    <section><h2>执行历史</h2>{history.map((item) => <button className="background-detail__history-item" type="button" key={item.id} aria-current={(executionId || detail.latest_execution?.id) === item.id} onClick={() => onSelectExecution(item.id)}><span>{item.created_at ? new Date(item.created_at).toLocaleString("zh-CN") : item.id}</span><span>{item.state === "settled" ? outcomeLabels[item.outcome || "failed"] : item.state === "queued" ? "排队中" : item.state === "preparing" ? "准备中" : "运行中"}</span></button>)}{historyCursor && <button type="button" disabled={loadingMoreHistory} onClick={() => void loadOlder()}>{loadingMoreHistory ? "正在加载…" : "加载更早执行"}</button>}{!history.length && <p>暂无执行记录</p>}</section>
+    <section><h2>执行历史</h2>{history.map((item) => <button className="background-detail__history-item" type="button" key={item.id} aria-current={(executionId || detail.latest_execution?.id) === item.id} onClick={() => onSelectExecution(item.id)}><span>{item.created_at ? new Date(item.created_at).toLocaleString("zh-CN") : item.id}</span><span>{executionStatus(item)}</span></button>)}{historyCursor && <button type="button" disabled={loadingMoreHistory} onClick={() => void loadOlder()}>{loadingMoreHistory ? "正在加载…" : "加载更早执行"}</button>}{!history.length && <p>暂无执行记录</p>}</section>
     {currentExecution && <ExecutionView execution={currentExecution} />}
   </section>;
 }
@@ -200,8 +201,20 @@ function SourceSessionStatus({ sessionId, onOpen }: { sessionId: string; onOpen:
   return state === "deleted" ? <p>来源已删除</p> : state === "error" ? <p>暂时无法确认来源会话</p> : state === "available" ? <p><button type="button" onClick={onOpen}>打开来源会话</button></p> : <p role="status">正在检查来源会话…</p>;
 }
 
+function executionStatus(execution: BackgroundExecution): string {
+  if (execution.state === "settled") return outcomeLabels[execution.outcome || "failed"];
+  if (execution.state === "queued") return "排队中";
+  if (execution.state === "preparing") return "准备中";
+  if (execution.control_status === "cancelling" || execution.cancel_requested_at) return "正在停止";
+  if (execution.approval_id) return "等待审批";
+  const state = execution.run_state as { mode?: { type: string; reason?: string } } | null | undefined;
+  if (state?.mode?.type === "suspended") return state.mode.reason === "delegation" ? "等待子任务" : "等待处理";
+  if (execution.control_status === "recoverable") return "执行已中断，等待处理";
+  return "运行中";
+}
+
 function ExecutionView({ execution }: { execution: BackgroundExecution }) {
-  const status = execution.state === "settled" ? outcomeLabels[execution.outcome || "failed"] : execution.state === "queued" ? "排队中" : execution.state === "preparing" ? "准备中" : execution.control_status === "cancelling" || execution.cancel_requested_at ? "正在停止" : execution.approval_id ? "等待审批" : "运行中";
+  const status = executionStatus(execution);
   const completionLabel = execution.result?.completion === "completed" ? "执行者报告已完成" : execution.result?.completion === "partial" ? "执行者报告部分完成" : execution.result?.completion === "blocked" ? "执行者报告受阻" : null;
   return <section className="background-execution"><h2>本次执行 · {status}</h2><p>触发：{execution.trigger_kind} · 创建于 {new Date(execution.created_at).toLocaleString("zh-CN")}</p>{execution.started_at && <p>开始：{new Date(execution.started_at).toLocaleString("zh-CN")}</p>}{execution.settled_at && <p>结束：{new Date(execution.settled_at).toLocaleString("zh-CN")}</p>}{execution.effective_deadline && <p>有效截止：{new Date(execution.effective_deadline).toLocaleString("zh-CN")}</p>}{execution.stop_reason && <p>停止原因：{execution.stop_reason}</p>}{execution.run_id && <p>运行 ID：{execution.run_id}</p>}{execution.child_run_ids.length > 0 && <p>子运行：{execution.child_run_ids.join("、")}</p>}{execution.previous_execution_id && <p>延续上次执行：{execution.previous_execution_id}</p>}{execution.approval_id && <p role="status">需要审批。本期可停止此执行，审批与续跑能力后续提供。</p>}{completionLabel && <p>{completionLabel}{execution.result?.made_progress ? " · 已记录进展" : ""}</p>}{execution.error_message && <p className="background-detail__error">{execution.error_code ? `${execution.error_code}：` : ""}{execution.error_message}</p>}
     {execution.result && <div className="background-execution__result"><h3>结果</h3><MessageContent content={execution.result.answer} />{execution.result.completed_items.length > 0 && <ListSection title="已完成" items={execution.result.completed_items} />}{execution.result.remaining_items.length > 0 && <ListSection title="待完成" items={execution.result.remaining_items} />}{execution.result.conclusions.length > 0 && <ListSection title="结论" items={execution.result.conclusions} />}</div>}

@@ -1,6 +1,6 @@
 # 运行归属与后台执行技术规格
 
-更新：2026-12-08。状态：实现与静态契约验收完成；动态运行未验证。产品边界以 [scope.md](scope.md) 为准，实施顺序见 [plan.md](plan.md)。本文中的“必须”约束后续维护；静态验收不表示动态场景已经运行通过。常规工程选择依据用户授权在本文定案；开发者不得自行替换状态模型、隔离单位或恢复语义。
+更新：2026-12-08。状态：实现完成，追加动态复验结果见 [plan.md](plan.md) §14。产品边界以 [scope.md](scope.md) 为准。本文中的“必须”约束后续维护；测试结果按实际范围记录。常规工程选择依据用户授权在本文定案；开发者不得自行替换状态模型、隔离单位或恢复语义。
 
 ## 1. 目标、证据与分层
 
@@ -52,7 +52,7 @@ flowchart TD
 
 - InputSnapshot（冻结输入）：`messages: tuple[ConversationMessage,...], version: int, compressed_history: HistoryCompressionSnapshot | None`，不含会话标识。后台 version 为委托版本；跟进使用其检查版本；聊天继续使用会话版本。
 - RunProfile（执行上下文策略）：`context_slots: tuple[str,...], system_instructions: str, max_iterations: int, allow_model_fallback: bool`。由受信上层适配器构造，不能直接接受模型或网页传入的任意 profile。复用身份策略解析，不能根据 origin 决定跟进提示词或工具禁用。
-- ExecutionBinding（工具执行绑定）：`workspace_root, artifact_root, allowed_tool_names, credential_refs, file_guard_required`。后台在准备阶段固定，子运行继承范围且只可收窄。allowed_tool_names 空元组表示不允许任何工具，只有 binding=None 表示没有额外绑定限制，不能套用旧身份空白名单代表全部允许的语义。权限仍须通过全局/身份策略；这里不是授权提升通道。
+- ExecutionBinding（工具执行绑定）：`workspace_root, artifact_root, allowed_tool_names, credential_refs, file_guard_required, policy_ceiling`。后台在准备阶段固定，子运行继承范围且只可收窄。allowed_tool_names 空元组表示不允许任何工具，只有 binding=None 表示没有额外绑定限制，不能套用旧身份空白名单代表全部允许的语义。policy_ceiling 保存按策略档案唯一的 allow/ask/deny 上限对，缺省为空以兼容旧绑定。委派时将父身份规则与已继承上限取更严格决策，预检和实际调用共同再与全局及子身份策略取交集；这里不是授权提升通道。
 - RunOrigin（运行来源）：`kind=user|assistant_followup|scheduled|delegation, reference_id: str | None`；后台根运行统一为 scheduled/reference_id=execution_id（含立即委托，实际触发方式查询执行记录），delegation 引用父工具调用标识；保留既有 user 无引用、assistant_followup 引用 check_id 的约束。来源不承担归属或权限判断。
 - projection_session_id 仅为真实聊天投影目标，非会话运行必须为空。禁止后台成功提交依赖业务 SQLite 写入成功。
 
@@ -119,7 +119,7 @@ BackgroundJob（后台任务）：以下字段全部持久化；“?” 表示�
 | next_fire_at | UTC datetime?，唯一业务调度游标，不使用 APScheduler job store 代替 |
 | blocked_execution_id | str?，指向存在未决工具效果/清理残留的本任务执行；非空禁止领取新轮次，可继续合并 queued |
 
-InputRef（资料引用）：`kind=url|file|artifact, value:str, label:str?`。url 只允许 HTTP(S) 且不含用户名密码；网络许可仍由现有工具网络策略执行。file 是已授权工作区内规范路径；artifact 为已保存产物 ID，读取仍经权限检查。不得从 source 会话 ID 自动读取聊天。来源引用可失效，执行时报告具体不可用资料，不扫描整个原会话。
+InputRef（资料引用）：`kind=url|file|artifact, value:str, label:str?`。url 只允许 HTTP(S) 且不含用户名密码；网络许可仍由现有工具网络策略执行。file 是已授权工作区内规范路径；artifact 为已保存产物 ID，读取仍经权限检查。不得从 source 会话 ID 自动读取聊天。首次冻结请求时，按显式 artifact 引用和本轮选定的 previous_execution_id 解析产物 ID、来源执行 ID 与工作区内可读规范路径，写入冻结提示词；不注入整份文件，independent 不带入上轮产物。产物缺失或哈希变化以 artifact_unavailable 结算失败，不让 preparing 永久占用；其它存储故障仍显式失败。来源引用可失效，执行时报告具体不可用资料，不扫描整个原会话。
 
 SourceRef（交代来源）：`entry=workbench|assistant|web, session_id?, run_id?, call_id?`。工具来源必须包含实际 run_id/call_id；session_id 仅在真实会话或父链可定位真实会话时填写，跟进与无会话子运行不得伪造。entry 从受信 scope 派生；网页来源由服务固定为 web，三项引用为空。来源只是可追溯链接，删除原会话后保留文本标识并显示“来源已删除”。本期不提供自动继承全会话的参数。
 
@@ -258,7 +258,7 @@ CancellationOrigin（取消来源枚举）新增 `EXPIRATION=expiration`，通�
 
 运行权限取现有全局上限、后台默认身份、执行绑定与子身份的交集。workspace_root 必须位于全局工具策略允许根内，否则启动失败并指出配置项；AgentIdentity（身份配置）的 workspace 提示词字段不能当作安全边界。
 
-默认身份显式允许 `builtin.files.read_text`、`builtin.files.write_text`、`builtin.files.list_directory`、已启用的 `builtin.web.search`、后台结果工具及既有 `delegate` 委派能力；委派仅在存在可用受限目标时暴露。不使用空工具名单代表“全部工具”。默认不开放 shell/process、系统工具、助理修改工具、自动 memory 工具或后台任务创建工具；后台任务及其子运行都不能递归登记任务。管理员可配置附加的已注册只读工具，外部写工具仍不在本期受支持范围。
+默认身份显式允许 `builtin.files.read_text`、`builtin.files.write_text`、`builtin.files.list_directory`、已启用的 `builtin.web.search`、后台结果工具及既有 `delegate` 委派能力；委派仅在存在可用受限目标时暴露。不使用空工具名单代表“全部工具”。默认不开放 shell/process、系统工具、助理修改工具、自动 memory 工具或后台任务创建工具；后台任务及其子运行都不能递归登记任务。管理员可配置附加的已注册只读工具，外部写工具仍不在本期受支持范围。附加工具在 MCP 首次发现完成后核验：未知/未注册及副作用 unknown 的工具拒绝；delegate 是已知运行时虚拟能力，不按普通 handler 查找。
 
 默认身份路径沿用 `.dotclaw/agentConfig/background-default.yaml`；发布示例包含明确 tools/slots/迭代上限 20。不存在用户配置时使用代码内同样的受限默认身份；用户已配置但语法/类型错误时失败，不能复用现有宽泛 YAML 异常回退成空白名单身份。已有内置网络工具确认可用的是 `builtin.web.search`（Tavily 搜索摘要），并非任意 URL 正文抓取；若任务必须读取指定网页全文而未接入获准读取工具，返回能力不足或要求提供材料，不把搜索摘要当作完整网页。首版不新增通用浏览器。
 
@@ -383,7 +383,7 @@ v6→v7 同一事务创建表、通知约束迁移和索引校验；版本 0..5 
 
 ## 10. 完成条件与已知边界
 
-实施与验收方式遵从 plan §1/§11 的最新用户约束：当前只进行必要静态验收，不运行动态测试。下述行为与前述测试要求仍是实现契约，但不得将静态审查写成实际运行已通过；相关日志只存已忽略的 `.agent-work/pa5-background/`。
+实施与验收方式遵从 plan §1 的最新用户授权：执行动态回归和隔离端到端验证。下述行为与前述测试要求均为验收契约；实际结果与未验证项分别记录，相关日志只存已忽略的 `.agent-work/pa5-background/`。
 
 必须覆盖：两入口、三归属、三时间模式、两进展模式、可空事务、原会话删除、关闭网页、失败/过期/停止、子运行权限、文件冲突与产物、跨存储故障注入、旧运行迁移和已有工作台恢复。具体用例编号与阶段门槛在 plan。
 
@@ -406,11 +406,11 @@ RunResult（运行结果）始终表示一个具备确定 scope 的运行，不�
 - `request_execution_cancel(execution_id, reason:StopReason, now)->BackgroundExecution` 供tick持久化首因，复用用户取消相同事务规则但不伪造用户operation回执；既有record_cancel用户入口仍保留幂等回执。
 - `settle_execution(execution_id, outcome, result:ResultEnvelope|None, error_code:str|None, error_message:str|None, now, blocked:bool)->BackgroundExecution` 同事务保存结果、校验当前执行产物ID、更新job生命周期/阻塞引用及执行通知。通知在该仓储连接中直接写既有表，不调用另开事务的NotificationService。重复同一终态仅返回，不覆盖已有结果；不同结算拒绝。等待审批以 `record_execution_attention(execution_id, title, body, now)->None` 创建/更新同execution唯一通知，终态沿用同条。
 - 每job短锁由既有 `BackgroundService.job_lock(job_id)->asyncio.Lock` 持有缓存，服务的create/update/stop/archive/cancel和协调器共同使用；协调器注入同一service，不另建锁管理器。调用关系禁止重入：持锁协调器只调用仓储/Runtime适配器，不调用会再次取锁的公开service写方法。create已生成ID后在写入前取得该锁。取消先从持久执行取得job_id，再持对应锁重读操作。
-- 复用既有 `BackgroundRuntimeAdapter`，不再增加RecoveryPort或恢复服务。适配器的 `inspect(run_id)` 返回单运行事实，`children(run_id)` 读取持久子运行；后台协调器的 `_inspect_tree` 组合根及持久子树，根不存在返回空。`RunInspection`（单运行事实快照）字段固定为 `run:AgentRun, messages:tuple[RunMessage,...], cancellation:CancellationRecord|None, events:tuple[RunEvent,...], ledger:ToolCallLedger|None, has_driver:bool, pending_operation_count:int, pending_success:bool, pending_cancel:bool`。这是只读观测，不是第二份可写运行状态。
+- 复用既有 `BackgroundRuntimeAdapter`，不再增加RecoveryPort或恢复服务。适配器的 `inspect(run_id)` 返回单运行事实，`children(run_id)` 读取持久子运行；后台协调器的 `_inspect_tree` 组合根及持久子树，根不存在返回空。`RunInspection`（单运行事实快照）字段固定为 `run:AgentRun, messages:tuple[RunMessage,...], cancellation:CancellationRecord|None, events:tuple[RunEvent,...], ledger:ToolCallLedger|None, has_driver:bool, pending_operation_count:int, pending_success:bool, pending_cancel:bool, active_operation_count:int`。这是只读观测，不是第二份可写运行状态。
 - Runtime适配器从组合根注入现有RunRepository、RunCoordinator、CancellationService和ToolRecoveryService；必要时在RuntimeServices公开后两项，禁止取协调器私有_engine。每个单运行观察持该run既有取消gate；不跨树持多把gate，也不在gate内等待模型。`recover_commits(run_id)->None` 仅按原协议恢复已保存工具投影/成功/取消提交意图；无持久意图不做恢复，禁止调用resume或发工具。恢复后重新inspect再决定，不凭调用成功推断清理完成。
 
 - 后台根运行来源使用 RunOriginKind.SCHEDULED='scheduled'，reference_id必填且等于execution_id；immediate/scheduled/catchup/coalesced仍由后台执行trigger_kind区分，不强塞进Runtime枚举。旧user/assistant_followup序列化语义保持，旧文件不补scheduled。
-- RunCoordinator新增is_run_driving(run_id)->bool纯读查询，统一驱动登记以真实run_id为键（包括submit/start_prepared/resume），仅返回存在且未done的Task。RunInspection.has_driver取该查询与CancellationService.has_driver的或，覆盖已经登记调度但尚未进入引擎的窗口；取消清理句柄由pending_operation_count/cancellation独立反映，不用业务数据库猜运行中。
+- RunCoordinator新增is_run_driving(run_id)->bool纯读查询，统一驱动登记以真实run_id为键（包括submit/start_prepared/resume），仅返回存在且未done的Task。RunInspection.has_driver取该查询与CancellationService.has_driver的或，覆盖已经登记调度但尚未进入引擎的窗口；active_operation_count 只计未结束的操作任务，用于并发槽与等待；pending_operation_count 保留已退出但清理失败的句柄证据，结算 needs_attention 并只阻塞本安排，不永久占全局槽。
 
 - 新增只读latest_failure_execution(job_id, context_epoch)->ExecutionDetail|None，按settled_at,id倒序选同job/epoch已settled且outcome为failed/interrupted/needs_attention的最近记录；只把该记录ID、状态、安全error_code/error_message加入请求，不带历史正文。单job唯一活动执行使preparing期间不会新增其它活动轮次的失败；查询在构造首次冻结请求前、同job锁内进行，request保存后禁止重查替换该输入。无需增加快照字段或分页遍历。
 
