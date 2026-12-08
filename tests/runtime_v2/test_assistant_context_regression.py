@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from tests.runtime_v2.pa5_test_support import runtime_scope
-from dotclaw.runtime.domain.scope import RunProfile
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import replace
 
 import pytest
 
@@ -34,18 +32,6 @@ from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMe
 from dotclaw.runtime.domain.state import AgentRunState, RunStage, Running
 
 
-@dataclass
-class AssistantSummaryReader:
-    """返回本轮助理业务摘要并记录读取参数。"""
-
-    summary: str = '{"version":1,"summary":"助理摘要"}'
-    reads: list[tuple[str, str, str, datetime]] | None = None
-
-    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
-        if self.reads is None:
-            self.reads = []
-        self.reads.append((assistant_id, run_id, message_id, created_at))
-        return self.summary
 
 
 class FailedSummarySlot:
@@ -60,7 +46,7 @@ def _execution() -> RunExecution:
     user = ConversationMessage("input-1", MessageRole.USER, "现在查一下", "2026-11-23T09:30:00+08:00")
     history = ConversationMessage("history-1", MessageRole.ASSISTANT, "之前的回答", "2026-11-23T09:00:00+08:00")
     request = RunRequest(
-        runtime_scope("personal-assistant"),
+        RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"),
         "lease-1",
         "personal-assistant",
         user,
@@ -104,8 +90,7 @@ def _execution() -> RunExecution:
 @pytest.mark.asyncio
 async def test_assistant_context_includes_current_input_history_summary_and_tool_result() -> None:
     """助理本轮摘要注入后，所有必要运行事实都进入实际模型上下文。"""
-    reader = AssistantSummaryReader()
-    provider = build_context_provider(ContextDependencies(assistant_context_reader=reader))
+    provider = build_context_provider(ContextDependencies())
     execution = _execution()
 
     bundle = await provider.build(execution.request, execution.view())
@@ -116,7 +101,6 @@ async def test_assistant_context_includes_current_input_history_summary_and_tool
     assert any("助理摘要" in content for content in contents)
     assert "查询结果" in contents
     assert bundle.tools[0].name == "lookup"
-    assert reader.reads is None
 
 
 @pytest.mark.asyncio
@@ -130,7 +114,6 @@ async def test_assistant_context_fails_when_required_summary_slot_is_not_enabled
         for item in defaults.default_configurations
     )
     provider = build_context_provider(ContextDependencies(
-        assistant_context_reader=AssistantSummaryReader(),
         plan_configuration=replace(defaults, default_configurations=configurations),
     ))
     execution = _execution()
@@ -142,8 +125,7 @@ async def test_assistant_context_fails_when_required_summary_slot_is_not_enabled
 @pytest.mark.asyncio
 async def test_assistant_context_rejects_missing_frozen_material_without_reading_live_state() -> None:
     """未冻结资料时快速失败，不能靠运行期间读取业务资料补足。"""
-    reader = AssistantSummaryReader()
-    provider = build_context_provider(ContextDependencies(assistant_context_reader=reader))
+    provider = build_context_provider(ContextDependencies())
     execution = _execution()
     execution.request = replace(
         execution.request,
@@ -151,7 +133,6 @@ async def test_assistant_context_rejects_missing_frozen_material_without_reading
     )
     with pytest.raises(ValueError, match="assistant_context"):
         await provider.build(execution.request, execution.view())
-    assert reader.reads is None
 
 
 @pytest.mark.asyncio
@@ -170,7 +151,7 @@ async def test_assistant_context_fails_when_required_summary_slot_load_fails() -
     provider = ContextProvider(
         ContextPlanResolver(registry, configuration),
         ContextSlotManager(registry, ContextSignalBus()),
-        ContextDependencies(assistant_context_reader=AssistantSummaryReader()),
+        ContextDependencies(),
     )
     execution = _execution()
 
@@ -194,7 +175,7 @@ async def test_assistant_context_fails_when_current_input_slot_is_missing() -> N
     provider = ContextProvider(
         ContextPlanResolver(registry, configuration),
         ContextSlotManager(registry, ContextSignalBus()),
-        ContextDependencies(assistant_context_reader=AssistantSummaryReader()),
+        ContextDependencies(),
     )
     execution = _execution()
 
@@ -205,8 +186,7 @@ async def test_assistant_context_fails_when_current_input_slot_is_missing() -> N
 @pytest.mark.asyncio
 async def test_assistant_frozen_context_replay_keeps_summary_and_current_tool_evidence() -> None:
     """审批或恢复重放沿用已冻结摘要，并重新接回当前 Run 消息事实。"""
-    reader = AssistantSummaryReader()
-    provider = build_context_provider(ContextDependencies(assistant_context_reader=reader))
+    provider = build_context_provider(ContextDependencies())
     execution = _execution()
     original = await provider.build(execution.request, execution.view())
     replay_view = replace(
@@ -222,4 +202,3 @@ async def test_assistant_frozen_context_replay_keeps_summary_and_current_tool_ev
     assert "现在查一下" in contents
     assert "查询结果" in contents
     assert replayed.tools[0].name == "lookup"
-    assert reader.reads is None

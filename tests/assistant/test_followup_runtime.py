@@ -36,12 +36,12 @@ from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMe
 from dotclaw.runtime.adapters.agent_policy_resolver import AgentPolicyResolver
 from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from tests.runtime_v2.test_e4_runtime_safety import ScriptedCompactor, ScriptedCounter, _engine
-from tests.runtime_v2.pa5_test_support import assistant_chat_scope, followup_scope
-from dotclaw.runtime.domain.scope import ExecutionBinding, RunProfile
+from tests.runtime_v2.pa5_test_support import followup_scope
+from dotclaw.runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
 
 
 class _SessionModelPolicy(RunPolicyPort):
-    """按固定助理 Session 模型构造 Runtime 冻结策略。"""
+    """按本轮模型构造 Runtime 冻结策略。"""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -116,13 +116,13 @@ async def test_followup_policy_disables_model_fallback_without_changing_user_pol
         origin=RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, "check-id"),
     )
     regular = RunRequest(
-        assistant_chat_scope(ASSISTANT_SESSION_ID),
+        RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"),
         "lease-user",
         ASSISTANT_AGENT_ID,
         ConversationMessage("user-input", MessageRole.USER, "hello", "2030-01-02T10:00:00Z"),
         InputSnapshot((), 0),
         RunProfile((), "", 4, True),
-        ASSISTANT_SESSION_ID,
+        None,
         None,
         run_id="user-run",
         model_id="test-model",
@@ -191,13 +191,13 @@ async def test_followup_and_assistant_chat_run_in_isolated_scopes():
         origin=RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, "check-id"),
     )
     foreground_request = RunRequest(
-        assistant_chat_scope(ASSISTANT_SESSION_ID),
+        RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"),
         "foreground-lease",
         ASSISTANT_AGENT_ID,
         ConversationMessage("user-input", MessageRole.USER, "hello", "2030-01-02T10:00:00Z"),
         InputSnapshot((), 0),
         RunProfile((), "", 4, True),
-        ASSISTANT_SESSION_ID,
+        None,
         None,
         run_id="foreground-run",
         model_id="test-model",

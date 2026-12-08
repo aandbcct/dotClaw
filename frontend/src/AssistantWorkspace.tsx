@@ -37,6 +37,7 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
   const [followupLoading, setFollowupLoading] = useState(false);
   const [followupError, setFollowupError] = useState("");
   const [replyReference, setReplyReference] = useState<{ notificationId: number; title: string; body: string } | null>(null);
+  const followupTargetRequest = useRef(0);
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
   const [targetMessageRevision, setTargetMessageRevision] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
@@ -91,12 +92,13 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
     if (!targetNotificationId) return;
     let current = true;
     const id = targetNotificationId;
+    const version = ++followupTargetRequest.current;
     setReplyReference(null);
     setTargetMessage(`followup-message-${id}`);
     setTargetMessageRevision((revision) => revision + 1);
     const loaded = followupMessagesRef.current.find((item) => item.id === id);
     void (loaded ? Promise.resolve(loaded) : getAssistantFollowupMessage(id)).then((item) => {
-      if (!current) return;
+      if (!current || version !== followupTargetRequest.current) return;
       setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
       if (item.task_refs.length) {
         setReplyReference({ notificationId: item.id, title: item.task_refs[0].title, body: item.body });
@@ -105,7 +107,7 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
         setReplyReference(null);
         setFollowupError("这条跟进关联的事务已删除或不可用。");
       }
-    }).catch((error) => { if (current) { setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进"); setTargetMessage(null); } })
+    }).catch((error) => { if (current && version === followupTargetRequest.current) { setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进"); setTargetMessage(null); } })
       .finally(() => { if (current) onTargetNotificationHandled?.(); });
     return () => { current = false; };
   }, [targetNotificationId]);
@@ -125,6 +127,7 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
   }
 
   async function jumpToFollowup(notificationId: number) {
+    const version = ++followupTargetRequest.current;
     setTargetMessage(`followup-message-${notificationId}`);
     setTargetMessageRevision((revision) => revision + 1);
     setFollowupError("");
@@ -133,8 +136,10 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
     try {
       const item = await getAssistantFollowupMessage(notificationId);
       setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
+      if (version !== followupTargetRequest.current) return;
       setFollowupError(item.task_refs.length ? "" : "这条跟进关联的事务已删除或不可用。");
     } catch (error) {
+      if (version !== followupTargetRequest.current) return;
       setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进");
       setTargetMessage(null);
     }

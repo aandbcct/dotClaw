@@ -74,3 +74,63 @@ it("观察终态后迟到的运行中快照不能撤回原文或解锁状态", a
   expect(result.current.phase).toBe("completed");
   expect(result.current.messages.some((message) => message.content === "已保存原文")).toBe(true);
 });
+
+
+it("接收后state读取失败仍由真实运行占用入口，不能用新ID再发", async () => {
+  api.submit.mockImplementationOnce(async (_request: AssistantMessageRequest, callback: (event: StreamEvent) => void) => {
+    api.state.mockRejectedValue(new Error("state暂时不可用"));
+    callback({ event: "run.accepted", data: { episode_id: "ep-1", turn_id: "t-1", user_message_id: "u-1", run_id: "run-1", duplicate: false, phase: "active" } });
+  });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  await act(() => result.current.send("已接受的工作"));
+  expect(result.current.pending).toBeNull(); expect(result.current.busy).toBe(true);
+  await act(() => result.current.send("另一条工作"));
+  expect(api.submit).toHaveBeenCalledTimes(1);
+});
+
+it("409忙状态保留原client ID和通知引用供显式重试", async () => {
+  api.submit.mockRejectedValue(new ApiError("已有前台运行", "request_conflict", 409));
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  await act(() => result.current.send("原文", 42));
+  const original = result.current.pending;
+  expect(original?.reply_to_notification_id).toBe(42);
+  expect(JSON.parse(sessionStorage.getItem("dotclaw.assistant.pending-request.v1")!)).toEqual(original);
+  await act(() => result.current.retry());
+  expect(api.submit.mock.calls[1][0]).toEqual(original);
+});
+
+it("本段更早原文只领取一次，刷新最新页不会把游标或已加载内容退回", async () => {
+  const current = { ...turn("current", "ep"), seq: 100 };
+  api.state.mockResolvedValue(state("ep")); api.turns.mockResolvedValue({ items: [current], next_cursor: 100 });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.before).toBe(100));
+  let finish!: (value: { items: AssistantTurn[]; next_cursor: number }) => void;
+  api.turns.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  let first!: Promise<void>, duplicate!: Promise<void>;
+  act(() => { first = result.current.older(); duplicate = result.current.older(); });
+  expect(api.turns).toHaveBeenCalledTimes(2);
+  await act(async () => { finish({ items: [{ ...turn("older", "ep"), seq: 50 }], next_cursor: 50 }); await first; await duplicate; });
+  api.turns.mockResolvedValue({ items: [{ ...turn("newest", "ep"), seq: 101 }], next_cursor: 72 });
+  await act(() => result.current.refresh());
+  expect(result.current.before).toBe(50);
+  expect(result.current.messages.some((message) => message.content === "older")).toBe(true);
+});
+
+it("终态事件之后的晚到文本不能追加到已确认回答", async () => {
+  const active = { ...turn("terminal", "ep"), run_id: "run-1", phase: "active" as const, assistant_text: null, outcome: null, finished_at: null };
+  api.state.mockResolvedValue({ ...state("ep"), active_turn: active }); api.turns.mockResolvedValue({ items: [active], next_cursor: null });
+  // 该用例仅核对终态后的正文；先恢复空入口以允许发送。
+  api.state.mockResolvedValueOnce(state(null));
+  api.submit.mockImplementationOnce(async (_request: AssistantMessageRequest, callback: (event: StreamEvent) => void) => {
+    callback({ event: "run.accepted", data: { episode_id: "ep", turn_id: "terminal", user_message_id: active.user_message_id, run_id: "run-1", duplicate: false, phase: "active" } });
+    callback({ event: "run.snapshot", data: { run_id: "run-1", status: "completed", tools: [], approval_id: null, child_run_id: null } });
+    callback({ event: "run.completed", data: { run_id: "run-1", final_message: { content: "确认正文" } } });
+    callback({ event: "message.delta", data: { run_id: "run-1", content: "晚到片段" } });
+  });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  await act(() => result.current.send("工作"));
+  expect(result.current.messages.find((message) => message.role === "assistant")?.content).toBe("确认正文");
+});

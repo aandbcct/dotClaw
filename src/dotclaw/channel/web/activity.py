@@ -199,4 +199,3 @@ def _run_steps(run: AgentRun, events: tuple[RunEvent, ...], *, terminal_committe
             if step.status == "running":
                 step.status = "failed" if outcome is RunOutcome.FAILED else "cancelled" if outcome is RunOutcome.CANCELLED else "interrupted"
     return steps
-

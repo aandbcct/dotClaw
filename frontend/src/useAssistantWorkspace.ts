@@ -46,6 +46,8 @@ export function useAssistantWorkspace() {
   const alive = useRef(true);
   const refreshVersion = useRef(0);
   const runRef = useRef<string | null>(null);
+  const settledRuns = useRef(new Set<string>());
+  const olderRequest = useRef(false);
   const [detached, setDetached] = useState(false);
 
   function savePending(value: AssistantMessageRequest | null): void {
@@ -84,23 +86,25 @@ export function useAssistantWorkspace() {
   function applyActivity(activity: RunActivity): void {
     const previous = activitiesRef.current[activity.run_id];
     if (previous && previous.generation === activity.generation && ((previous.control_revision || 0) > (activity.control_revision || 0) || (previous.event_sequence || 0) > (activity.event_sequence || 0))) return;
-    if (previous && ended(previous) && !ended(activity)) return;
+    if ((settledRuns.current.has(activity.run_id) || (previous && ended(previous))) && !ended(activity)) return;
     activitiesRef.current = { ...activitiesRef.current, [activity.run_id]: activity };
     setActivities(activitiesRef.current);
     if (activity.run_id === runRef.current) { setDetached(false); setError(""); }
+    if (ended(activity)) settledRuns.current.add(activity.run_id);
     if (activity.run_id === runRef.current && ended(activity)) {
       setDetached(false); stopObservation(); void refresh();
     }
   }
   async function loadRun(runId: string): Promise<void> {
     const expectedGeneration = activitiesRef.current[runId]?.generation;
+    const ownerRun = runRef.current;
     try {
       const activity = await getAssistantRunActivity(runId);
       const currentGeneration = activitiesRef.current[runId]?.generation;
       if (currentGeneration !== expectedGeneration && activity.generation !== currentGeneration) return;
       if (alive.current) applyActivity(activity);
     }
-    catch (failure) { if (alive.current) setError("状态查询失败：" + textOf(failure)); }
+    catch (failure) { if (alive.current && runRef.current === ownerRun) setError("状态查询失败：" + textOf(failure)); }
   }
   function observe(runId: string): void {
     if (observation.current?.runId === runId || ended(activitiesRef.current[runId] || { status: "running" } as RunActivity)) return;
@@ -148,6 +152,8 @@ export function useAssistantWorkspace() {
     }
     const runId = typeof event.data.run_id === "string" ? event.data.run_id : runRef.current;
     if (!runId || runId !== runRef.current) return;
+    // 终态快照可能早于最终正文到达，仍接收completed正文，但不再追加token或退回等待。
+    if (settledRuns.current.has(runId) && event.event !== "run.completed") return;
     if (event.event === "message.delta") {
       const content = typeof event.data.content === "string" ? event.data.content : "";
       const reasoning = event.data.kind === "reasoning_delta";
@@ -156,9 +162,11 @@ export function useAssistantWorkspace() {
         return { ...current, [runId]: { content: prior.content + (reasoning ? "" : content), reasoning: prior.reasoning + (reasoning ? content : ""), stage: reasoning ? "thinking" : "responding" } };
       });
     } else if (["run.completed", "run.failed", "run.cancelled", "run.suspended"].includes(event.event)) {
+      const failure = event.data.error as { retryable?: boolean } | undefined;
+      if (event.event !== "run.suspended" && !failure?.retryable) settledRuns.current.add(runId);
       const final = event.data.final_message as { content?: string } | undefined;
-      const stage = event.event === "run.completed" ? "completed" : event.event === "run.cancelled" ? "cancelled" : event.event === "run.failed" ? "failed" : event.data.status === "recoverable" ? "recoverable" : event.data.status === "waiting_delegation" ? "waiting_delegation" : "waiting_approval";
-      setLive((current) => ({ ...current, [runId]: { content: final?.content || current[runId]?.content || "", reasoning: current[runId]?.reasoning || "", stage } }));
+      const stage = event.event === "run.completed" ? "completed" : event.event === "run.cancelled" ? "cancelled" : event.event === "run.failed" ? "failed" : event.data.status === "recoverable" ? "recoverable" : event.data.status === "waiting_delegation" ? "waiting_delegation" : event.data.status === "cancelling" ? "stopping" : event.data.status === "running" ? "processing" : "waiting_approval";
+      setLive((current) => ({ ...current, [runId]: { content: final?.content ?? current[runId]?.content ?? "", reasoning: current[runId]?.reasoning || "", stage } }));
       void loadRun(runId); void refresh();
     } else if (event.event === "stream.error") {
       setDetached(true); setError("消息连接异常，请查询运行状态或按原请求重试");
@@ -177,7 +185,8 @@ export function useAssistantWorkspace() {
     }
   }
   async function send(content: string, replyTo?: number, continueRef?: AssistantHistoryTarget, onAccepted?: () => void): Promise<void> {
-    if (streamingRef.current || stateRef.current?.active_turn || pendingRef.current) return;
+    const running = runRef.current ? activitiesRef.current[runRef.current] : null;
+    if (streamingRef.current || stateRef.current?.active_turn || pendingRef.current || (runRef.current && (!running || !ended(running)))) return;
     const request: AssistantMessageRequest = { client_request_id: crypto.randomUUID(), content, ...(replyTo === undefined ? {} : { reply_to_notification_id: replyTo }), ...(continueRef ? { continue_ref: continueRef } : {}) };
     savePending(request); runRef.current = null;
     await runStream((callback, signal) => submitAssistantMessage(request, callback, signal), request, () => { savePending(null); onAccepted?.(); });
@@ -210,12 +219,14 @@ export function useAssistantWorkspace() {
   }
   async function older(): Promise<void> {
     const id = stateRef.current?.current_episode?.id;
-    if (!id || !before) return;
+    if (!id || !before || olderRequest.current) return;
+    olderRequest.current = true;
     try {
       const page = await getAssistantTurns(id, before);
       if (stateRef.current?.current_episode?.id !== id) return;
       setTurns((current) => [...new Map([...page.items, ...current].map((turn) => [turn.id, turn])).values()].sort((a, b) => a.seq - b.seq)); setBefore(page.next_cursor);
-    } catch (failure) { setError(textOf(failure)); }
+    } catch (failure) { if (alive.current && stateRef.current?.current_episode?.id === id) setError(textOf(failure)); }
+    finally { olderRequest.current = false; }
   }
   async function setModel(model: string): Promise<void> {
     await updateAssistantModel(model); await refresh();
@@ -239,5 +250,5 @@ export function useAssistantWorkspace() {
   const activeRunId = state?.active_turn?.run_id || runRef.current;
   const activity = activeRunId ? activities[activeRunId] || null : null;
   const phase: RunPhase = streaming ? "running" : activity ? phaseFor(activity) : state?.active_turn ? "running" : "idle";
-  return { state, messages, activities, activity, phase, activeRunId, activeMessageId: state?.active_turn ? `answer:${state.active_turn.id}` : null, abandoningRunId, loading, error: error || requestStorageError, detached, streaming, pending, before, busy: streaming || Boolean(state?.active_turn) || pending !== null || abandoningRunId !== null, refresh: async () => { setError(""); await refresh(); }, send, retry, stop, abandon, control, loadRun, older, setModel };
+  return { state, messages, activities, activity, phase, activeRunId, activeMessageId: state?.active_turn ? `answer:${state.active_turn.id}` : null, abandoningRunId, loading, error: error || requestStorageError, detached, streaming, pending, before, busy: streaming || Boolean(state?.active_turn) || Boolean(activeRunId && (!activity || !ended(activity))) || pending !== null || abandoningRunId !== null, refresh: async () => { setError(""); await refresh(); }, send, retry, stop, abandon, control, loadRun, older, setModel };
 }

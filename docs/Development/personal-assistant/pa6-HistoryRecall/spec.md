@@ -1,6 +1,6 @@
 # PA6：统一助理入口与历史工作召回 — 实现规格
 
-状态：开发规格，尚未实现或验收。日期：2026-12-08。
+状态：源码已实施并静态核对，动态验收未执行；参见verification.md。日期：2026-12-08。
 
 代码核对基线：`feat/assistant2`，`30b41d3a9c4ee890524dc85c85628dc540a78b77`。`pa6` 是开发点编号，不表示产品路线图的第六大阶段；本开发点尚未绑定新的 issue。
 
@@ -78,7 +78,7 @@ flowchart LR
   Organizer --> Embed
 ```
 
-新增 `assistant/history/`：`models.py`、`repository.py`、`service.py`、`context.py`、`organizer.py`、`prompts.py`、`work_refs.py`；新增 `tools/assistant_history_tools.py`。不另设通用记忆管理器、任务平台、插件层或 topic Agent。
+新增 `assistant/history/`：`models.py`、`repository.py`、`service.py`、`context.py`、`organizer.py`、`prompts.py`、`work_refs.py`、`views.py`、`release.py`；新增 `tools/assistant_history_tools.py`。不另设通用记忆管理器、任务平台、插件层或 topic Agent。
 
 | 对象 | 职责、状态与禁止事项 |
 |---|---|
@@ -381,11 +381,11 @@ rebuild输出沿用HistoryBatchProposal，但只允许更新指定的一个exist
 
 路由前缀 `/api/v1/assistant`。统一沿用现有错误响应形状；400 输入非法，404 引用不存在，409 忙/版本/幂等冲突，503 存储/模型不可用。历史文本输出由服务分页控制，前端不一次下载全库。
 
-HTTP只投影业务读字段，不直接序列化数据库行：episode返回`id,title,title_kind,started_at,last_finished_at,closed_at,revision,turn_count`；turn返回`id,seq,episode_id,user_message_id,user_text,assistant_text,accepted_at,finished_at,run_id,phase,outcome,error_code,error_message,reply_to_notification,work_refs,fragment_state`；不返回frozen_request/context_manifest/模型提示词。state.active_turn只包含上述运行定位和状态字段，index_failed_turn_ids最多20项并另带失败总数。topic返回标题/范围/revision/summary_version/summary_state、有效summary、覆盖数量及分页来源入口，不一次返回完整覆盖ID集合。
+history/views.py集中负责只读Web投影；history/release.py在数据库升级前只读检查旧前台未收尾运行。HTTP只投影业务读字段，不直接序列化数据库行：episode返回`id,title,title_kind,started_at,last_finished_at,closed_at,revision,turn_count`；turn返回`id,seq,episode_id,user_message_id,user_text,assistant_text,accepted_at,finished_at,run_id,phase,outcome,error_code,error_message,reply_to_notification,work_refs,fragment_state`；不返回frozen_request/context_manifest/模型提示词。state.active_turn只包含上述运行定位和状态字段，index_failed_turn_ids最多20项并另带失败总数。organizing.failed_batch_ids最多20，failed保留总数；blocked字段报告部分prepare的整理阻塞。Web提醒工作引用可额外带task_id用于跳转，核心HistoryWorkRef不变。topic返回标题/范围/revision/summary_version/summary_state、有效summary、覆盖数量及分页来源入口，不一次返回完整覆盖ID集合。
 
 | 方法与路径 | 请求/响应 |
 |---|---|
-| `GET /state` | `{current_episode,active_turn,focus,model_id,organizing:{pending,failed,running_batch_id,index_failed_turn_ids}}`；无历史 current_episode=null；失败切片只展示简短状态/重试入口 |
+| `GET /state` | `{current_episode,active_turn,focus,model_id,organizing:{pending,failed,running_batch_id,index_failed_turn_ids,index_failed_count,failed_batch_ids,blocked_batch_id,blocked_reason}}`；无历史 current_episode=null；失败切片只展示简短状态/重试入口 |
 | `POST /messages` | `{client_request_id,content,reply_to_notification_id?,continue_ref?}`；复用 SSE 内容/状态事件，accepted 增加 `episode_id,turn_id,user_message_id,run_id`；相同请求只接回已有运行 |
 | `PATCH /settings` | `{model_id}`，限已配置聊天模型；有前台运行返回409，只改变后续运行 |
 | `GET /episodes?before=&limit=20` | 标题、开始/结束、轮次数、next_cursor；limit≤50，倒序稳定分页 |

@@ -18,10 +18,12 @@ from dotclaw.bootstrap import application_host as app_host_mod
 from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
+from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
+from dotclaw.config.settings import ModelConfig, RouterConfig
 from dotclaw.session.session import SessionManager
 
 
-_ASSISTANT_TOOL_NAMES = list(ASSISTANT_TOOL_OPERATIONS)
+_ASSISTANT_TOOL_NAMES = list(ASSISTANT_TOOL_OPERATIONS) + list(ASSISTANT_HISTORY_TOOL_NAMES)
 
 
 def _assistant_identity() -> AgentIdentity:
@@ -49,6 +51,12 @@ class _FakeRunRepository:
         """模拟启动意图恢复。"""
         self.cancel_recovered = True
 
+    async def list_active_runs(self, scope):
+        return ()
+
+    async def list_runs(self):
+        return ()
+
 
 class _FakeContextPort:
     def __init__(self) -> None:
@@ -59,6 +67,9 @@ class _FakeContextPort:
 
 
 class _FakeCoordinator:
+    def is_run_driving(self, run_id):
+        return False
+
     async def recover_cancellations(self) -> None:
         """模拟开放观察前登记取消作业。"""
         self.recovered = True
@@ -69,11 +80,16 @@ class _FakeCoordinator:
 
 
 class _FakeLLM:
+    router_config = RouterConfig(models={
+        "preferred-model": ModelConfig(model_id="preferred-model", tokenizer_encoding="cl100k_base"),
+        "fallback-model": ModelConfig(model_id="fallback-model", tokenizer_encoding="cl100k_base"),
+    })
+
     def preferred_model(self, purpose: str = "chat") -> str:
         return "preferred-model"
 
     def models_for_purpose(self, purpose: str = "chat") -> tuple[str, ...]:
-        return ("preferred-model", "fallback-model")
+        return ("preferred-model", "fallback-model") if purpose == "chat" else ()
 
 
 class _FakeMCP:
@@ -232,13 +248,12 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model,
-                                      assistant_context_reader):
+                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -266,13 +281,12 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model,
-                                      assistant_context_reader):
+                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -298,6 +312,9 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
         assert host._runtime_services.run_repository.recovered
         assert host._runtime_services.run_repository.cancel_recovered
         assert host._runtime_services.coordinator.recovered
+        assert host.assistant_history_service is not None
+        assert host.assistant_entry_service is not None
+        assert not (tmp_path / "sessions" / "personal-assistant").exists()
     finally:
         await host.shutdown()
 
@@ -311,7 +328,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, background_service=None, background_artifact_service=None: _FakeTools())
     monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
 
     fake_mcp = _FakeMCP()
@@ -322,8 +339,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _fake_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model,
-                                      assistant_context_reader):
+                                      session_manager, skill_registry, memory_manager, agent_registry, preferred_model):
         raise RuntimeError("注入 Runtime 装配故障")
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)

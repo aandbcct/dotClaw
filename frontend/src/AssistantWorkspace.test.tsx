@@ -102,3 +102,19 @@ it("历史引用精确补载未见跟进供查看，不选择composer引用", as
   expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
   expect(screen.getByTestId("reply-reference").textContent).toBe("");
 });
+
+
+it("旧跟进读取失败不会清除后来通知的定位与回复引用", async () => {
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], null));
+  let fail!: (reason: Error) => void;
+  mocks.getAssistantFollowupMessage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+  const props = { onOpenWork: vi.fn(), active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const { rerender } = render(<AssistantWorkspace {...props} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
+  fireEvent.click(screen.getByRole("button", { name: "查看历史跟进 7" }));
+  rerender(<AssistantWorkspace {...props} targetNotificationId={51} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("51"));
+  fail(new Error("旧请求失败"));
+  await waitFor(() => expect(screen.getByTestId("target-message").textContent).toBe("followup-message-51"));
+  expect(screen.queryByText("旧请求失败")).toBeNull();
+});

@@ -89,7 +89,6 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
       setDraft("", id);
       await workspace.send(id, content);
     } catch (error) {
-      setDraft(content, id || "new");
       if (id) workspace.patch(id, { error: errorText(error) }); else setNewError(errorText(error));
     } finally { submitting.current.delete(submissionKey); if (submissionKey === "new") setCreating(false); }
   }

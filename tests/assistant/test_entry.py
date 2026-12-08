@@ -2,7 +2,6 @@
 
 import pytest
 
-from dotclaw.assistant.entry_service import AssistantSessionInvalidError
 from dotclaw.assistant.history.repository import SqliteAssistantHistoryRepository
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from tests.assistant.history.entry_support import entry_case
@@ -17,5 +16,3 @@ async def test_assistant_entry_needs_no_session_files(tmp_path):
     result = await case.entry.drive(accepted.run_id)
     assert result.state.is_ended()
     assert not (tmp_path / "sessions").exists()
-    with pytest.raises(AssistantSessionInvalidError, match="独立入口"):
-        await case.entry.ensure_session()

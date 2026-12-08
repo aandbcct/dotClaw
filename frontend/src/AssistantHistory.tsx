@@ -45,6 +45,7 @@ export function AssistantHistory({ onClose, onContinue, onOpenWork, initialTopic
     finally { if (version === sequence.current) setBusy(false); }
   }
   async function openEpisode(id: string, turnId?: string, older?: number): Promise<void> {
+    if (older === undefined) { setTurns([]); setTurnCursor(null); }
     const version = ++sourceSequence.current; setEpisodeId(id); setTopicId(null); setRead(null); setTargetTurn(turnId || null); setError(""); setBusy(true);
     try {
       const page = await getAssistantTurns(id, older);
@@ -55,6 +56,7 @@ export function AssistantHistory({ onClose, onContinue, onOpenWork, initialTopic
   }
   useEffect(() => { if (targetTurn) document.getElementById(`history-turn-${targetTurn}`)?.scrollIntoView({ block: "center" }); }, [turns, targetTurn]);
   async function performSearch(): Promise<void> {
+    sourceSequence.current++;
     const version = ++sequence.current; setBusy(true); setError(""); setEpisodeId(null); setTopicId(null); setRead(null);
     try {
       const value = await searchAssistantHistory(query, after ? new Date(after).toISOString() : null, before ? new Date(before).toISOString() : null);
@@ -63,6 +65,7 @@ export function AssistantHistory({ onClose, onContinue, onOpenWork, initialTopic
     finally { if (version === sequence.current) setBusy(false); }
   }
   async function openRead(target: AssistantHistoryTarget, cursor: string | null = null, append = false): Promise<void> {
+    if (!append) setRead(null);
     const version = ++sourceSequence.current; setBusy(true); setError(""); setEpisodeId(null); setTopicId(null);
     try { const value = await readAssistantHistory(target, cursor); if (version === sourceSequence.current) setRead((current) => append && current ? { ...value, records: [...current.records, ...value.records] } : value); }
     catch (failure) { if (version === sourceSequence.current) setError(failure instanceof Error ? failure.message : "原文展开失败"); }
@@ -76,7 +79,7 @@ export function AssistantHistory({ onClose, onContinue, onOpenWork, initialTopic
     <div className="history-browser">
       <div className="history-list">
         {tab === "episodes" && episodes.map((episode) => <button type="button" key={episode.id} aria-pressed={episodeId === episode.id} onClick={() => void openEpisode(episode.id)}><strong>{episode.title}</strong><span>{new Date(episode.started_at).toLocaleString()} · {episode.turn_count} 轮</span></button>)}
-        {tab === "topics" && topics.map((topic) => <button type="button" key={topic.id} aria-pressed={topicId === topic.id} onClick={() => { sourceSequence.current++; setTopicId(topic.id); setEpisodeId(null); setRead(null); }}><strong>{topic.title}</strong><span>{topic.scope_text}</span><span>{topic.summary_state === "ready" ? "概要可用" : topic.summary_state === "dirty" ? "等待重新整理" : "尚无概要"}</span></button>)}
+        {tab === "topics" && topics.map((topic) => <button type="button" key={topic.id} aria-pressed={topicId === topic.id} onClick={() => { sourceSequence.current++; setBusy(false); setTopicId(topic.id); setEpisodeId(null); setRead(null); }}><strong>{topic.title}</strong><span>{topic.scope_text}</span><span>{topic.summary_state === "ready" ? "概要可用" : topic.summary_state === "dirty" ? "等待重新整理" : "尚无概要"}</span></button>)}
         {tab !== "search" && cursor && <button disabled={busy} type="button" onClick={() => void more()}>加载更多</button>}
         {tab === "search" && search && <>
           {search.retrieval_status.error_message && <p role="status">语义检索不可用：{search.retrieval_status.error_message}；以下为关键词结果。</p>}

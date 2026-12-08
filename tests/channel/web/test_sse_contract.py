@@ -113,13 +113,8 @@ class _FakeSessionInteraction:
         session: Session | str,
         user_message: str,
         output_port: LLMOutputPort | None = None,
-        *,
-        reply_to_notification_id: int | None = None,
-        input_link_binder=None,
     ) -> RunResult:
         """按顺序发送预设增量，并返回预设终态。"""
-        assert reply_to_notification_id is None
-        assert input_link_binder is None
         session_id = session if isinstance(session, str) else session.id
         del user_message
         self.active_submissions += 1
@@ -671,12 +666,7 @@ class _EngineInteraction(_FakeSessionInteraction):
         session,
         user_message,
         output_port=None,
-        *,
-        reply_to_notification_id=None,
-        input_link_binder=None,
     ) -> RunResult:
-        assert reply_to_notification_id is None
-        assert input_link_binder is None
         self.executing = True
         try:
             self.result = await self.coordinator.submit(_request(session), output_port)

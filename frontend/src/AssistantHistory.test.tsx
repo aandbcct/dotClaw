@@ -16,3 +16,19 @@ it("查看旧段只读，明确继续才交出引用", async () => {
   expect(onContinue).toHaveBeenCalledWith({ kind: "episode", id: "ep-old" }, "旧交谈");
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 });
+
+
+it("切换旧段时立即移除上一段正文，目标加载失败也不挂错原文", async () => {
+  api.episodes.mockResolvedValue({ items: [{ id: "first", title: "第一段", started_at: "2030-01-01T00:00:00Z", turn_count: 1 }, { id: "second", title: "第二段", started_at: "2030-01-02T00:00:00Z", turn_count: 1 }], next_cursor: null });
+  api.turns.mockResolvedValueOnce({ items: [{ id: "old-turn", user_text: "第一段独有原文", assistant_text: "回答", accepted_at: "2030-01-01T00:00:00Z", outcome: "completed", work_refs: [] }], next_cursor: null });
+  let fail!: (reason: Error) => void;
+  api.turns.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+  render(<AssistantHistory onClose={vi.fn()} onContinue={vi.fn()} onOpenWork={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /第一段/ }));
+  await screen.findByText("第一段独有原文");
+  fireEvent.click(screen.getByRole("button", { name: /第二段/ }));
+  expect(screen.queryByText("第一段独有原文")).toBeNull();
+  fail(new Error("目标段读取失败"));
+  await screen.findByText(/目标段读取失败/);
+  expect(screen.queryByText("第一段独有原文")).toBeNull();
+});

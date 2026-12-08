@@ -14,3 +14,21 @@ it("普通工作台保留首条消息的创建及默认模型选择", async () =
   expect(api.create).toHaveBeenCalledExactlyOnceWith({ agent_id: "default", model: "chat" });
   expect(open).toHaveBeenCalledOnce(); expect(upsert).toHaveBeenCalledOnce();
 });
+
+
+it("创建尚未完成时继续编辑草稿，创建失败不能回写旧输入", async () => {
+  api.options.mockResolvedValue({ models: ["chat"], agents: [], default_model: "chat", default_agent_id: "default" });
+  let fail!: (reason: Error) => void;
+  api.create.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+  const setDraft = vi.fn();
+  const workspace = { selected: null, selectedId: null, loading: false, loadError: "", view: { messages: [], phase: "idle", activity: null, activitiesByRunId: {}, activeMessageId: null, abandoningRunId: null, loading: false, error: "", detached: false }, isStreaming: () => false } as never;
+  const props = { workspace, setDraft, storageFailed: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn() };
+  const { rerender } = render(<ChatWorkspace {...props} draft="原问题" />);
+  fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(fail).toBeDefined());
+  rerender(<ChatWorkspace {...props} draft="用户后来修改的草稿" />);
+  fail(new Error("创建失败"));
+  await screen.findByText("创建失败");
+  expect(setDraft).not.toHaveBeenCalled();
+  expect((screen.getByRole("textbox", { name: "输入消息" }) as HTMLTextAreaElement).value).toBe("用户后来修改的草稿");
+});

@@ -29,14 +29,6 @@ from .history.work_refs import AssistantHistoryWorkRefs
 from .service import AssistantService
 
 
-class AssistantSessionMissingError(RuntimeError):
-    """旧会话入口已停用；保留异常名称供待切换的路由导入。"""
-
-
-class AssistantSessionInvalidError(RuntimeError):
-    """旧会话入口已停用；保留异常名称供待切换的路由导入。"""
-
-
 class AssistantPrepareError(RuntimeError):
     """输入已接受但准备运行失败，应使用同一客户端请求重试。"""
 
@@ -88,14 +80,6 @@ class AssistantEntryService:
         self._binding = execution_binding
         self._lock = asyncio.Lock()
         self._accepting = True
-
-    async def ensure_session(self):
-        """待阶段五删除旧路由；禁止重新创建固定会话。"""
-        raise AssistantSessionInvalidError("助理已改为独立入口，请使用新的助理工作区")
-
-    async def before_submit(self) -> None:
-        """兼容尚未切换的调用方，只补结算，不创建会话。"""
-        await self.reconcile()
 
     async def accept(
         self, content: str, client_request_id: str,

@@ -138,6 +138,7 @@ from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
 ASSISTANT_AGENT_ID = "personal-assistant"
 ASSISTANT_ID = "personal"
+# 仅用于旧事实解码、升级预检和拒绝保留的旧入口，不作为新运行的身份或归属。
 ASSISTANT_SESSION_ID = "personal-assistant"
 ASSISTANT_TOOL_OPERATIONS: dict[str, str] = {
     "builtin.assistant.tasks.query": "tasks.query",

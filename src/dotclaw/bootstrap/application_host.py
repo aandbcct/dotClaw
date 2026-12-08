@@ -42,6 +42,7 @@ from ..assistant.history.repository import SqliteAssistantHistoryRepository
 from ..assistant.history.service import AssistantHistoryService
 from ..tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from ..assistant.history.work_refs import AssistantHistoryWorkRefs
+from ..assistant.history.release import preflight_history_upgrade
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
 from ..eval.playback import PlaybackRunner
@@ -171,6 +172,11 @@ class ApplicationHost:
                     "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
                     ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
                 )
+        task_path = Path(config.personal_tasks.database_path)
+        if not task_path.is_absolute():
+            task_path = root / task_path
+        # 迁移/会话补写之前，只读核对旧前台已收尾；不能在升级后才发现仍有活动工作。
+        await preflight_history_upgrade(task_path, RunRepositoryAdapter(runtime_root))
         chat_models = self._llm_proxy.models_for_purpose("chat")
         if not chat_models:
             raise RuntimeError("chat 用途没有 active 模型")
@@ -180,7 +186,6 @@ class ApplicationHost:
         from ..assistant.entry_service import AssistantEntryService
         from ..assistant.service import (
             ASSISTANT_AGENT_ID,
-            ASSISTANT_SESSION_ID,
             ASSISTANT_TOOL_OPERATIONS,
             AssistantService,
         )
@@ -199,9 +204,6 @@ class ApplicationHost:
         if migrated_sessions:
             logger.info("已为 %d 个旧 Session 补齐模型绑定: %s", migrated_sessions, preferred_model)
 
-        task_path = Path(config.personal_tasks.database_path)
-        if not task_path.is_absolute():
-            task_path = root / task_path
         task_timezone = ZoneInfo(config.personal_tasks.timezone)
         task_repository = SqlitePersonalTaskRepository(task_path, task_timezone)
         await task_repository.initialize()
@@ -244,7 +246,7 @@ class ApplicationHost:
         self._assistant_service = assistant_service
         history_repository = SqliteAssistantHistoryRepository(task_path)
         history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
-            embedding_dimensions=config.memory.embedding_dimensions,
+            embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
         assistant_context_reader = AssistantContextReader(
@@ -378,7 +380,6 @@ class ApplicationHost:
             memory_manager=memory_mgr,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
-            assistant_context_reader=assistant_context_reader,
         )
         if self._runtime_services.cancellation_service is None or self._runtime_services.tool_recovery is None:
             raise RuntimeError("Runtime 后台恢复依赖未装配")
