@@ -1,9 +1,10 @@
-# 固定个人助理身份；仅注册助理业务工具和必要上下文槽。
+# 固定个人助理身份；显式绑定助理业务、后台管理和网页搜索工具。
 agent_id: personal-assistant
 agent_name: "个人助理"
 description: "通过对话管理个人事务、提醒和待澄清请求"
 workspace: "."
 allowed_tools:
+  - builtin.web.search
   - builtin.assistant.history_search
   - builtin.assistant.history_read
   - builtin.assistant.history_focus

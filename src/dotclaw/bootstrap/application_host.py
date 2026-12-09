@@ -282,9 +282,10 @@ class ApplicationHost:
             name for name in self._tool_executor.registry.all_names()
             if name.startswith(("builtin.background.jobs.", "builtin.background.executions."))
         }
+        # 必需业务工具不可缺失；其余工具仍按身份显式白名单与可用注册快照绑定。
         if (
             assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
-            or set(assistant_identity.allowed_tools) != assistant_tool_names | background_tool_names
+            or not (assistant_tool_names | background_tool_names) <= set(assistant_identity.allowed_tools)
         ):
             raise RuntimeError(
                 f"固定助理工具注册与白名单不匹配: {assistant_config_path}"

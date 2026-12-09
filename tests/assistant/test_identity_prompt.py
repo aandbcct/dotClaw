@@ -14,5 +14,5 @@ def test_personal_identity_prompt_renders_with_complete_existing_tool_allowlist(
     identity = load_agent_config("personal-assistant", path=path)
     prompt = identity.resolve_system_prompt()
     assert identity.agent_name in prompt and "{agent_name}" not in prompt
-    assert set(identity.allowed_tools) == set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES | set(register_background_tools(ToolRegistry(), None))
+    assert set(identity.allowed_tools) == set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES | set(register_background_tools(ToolRegistry(), None)) | {"builtin.web.search"}
     assert identity.context_slot_ids == ("identity", "tools")

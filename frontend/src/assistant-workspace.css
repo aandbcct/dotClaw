@@ -99,7 +99,7 @@
 .history-search label { display:flex; flex-direction:column; gap:6px; font-size:12px; }
 .history-search input { border:1px solid var(--line); background:var(--surface); border-radius:6px; padding:8px; color:var(--text); }
 .topic-summary h4 { margin-bottom:8px; }
-.assistant-pending-request { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px; border-bottom:1px solid var(--line); font-size:13px; }
+.assistant-pending-request { grid-column:1/-1; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px; border-bottom:1px solid var(--line); font-size:13px; }
 .assistant-pending-request span { flex:1 1 100%; max-height:80px; overflow:auto; white-space:pre-wrap; }
 .composer-hint:has(.history-organization-status) { flex-wrap:wrap; gap:8px 14px; }
 @media (max-width:640px) {
