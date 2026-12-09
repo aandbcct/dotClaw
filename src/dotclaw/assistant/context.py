@@ -84,7 +84,7 @@ class AssistantContextReader:
                 "agreement": arrangement.agreement if arrangement else None,
                 "followup_status": arrangement.status.value if arrangement else None,
                 "followup_version": arrangement.version if arrangement else None,
-                "followup_mode": arrangement.mode.value if hasattr(arrangement.mode, "value") else arrangement.mode if arrangement else None,
+                "followup_mode": (arrangement.mode.value if hasattr(arrangement.mode, "value") else arrangement.mode) if arrangement else None,
                 "waiting": arrangement.waiting.value if arrangement else None,
                 "next_check_at": _timestamp(arrangement.next_check_at) if arrangement and arrangement.next_check_at else None,
                 "recent_error": detail.recent_error,

@@ -1,4 +1,4 @@
-"""PA6工作区HTTP、只读分页和SSE契约；全部仅编写，未运行。"""
+"""PA6工作区HTTP、只读分页和SSE契约。"""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -245,3 +245,29 @@ async def test_single_capacity_queue_disconnect_releases_already_blocked_put():
     await asyncio.sleep(0)
     adapter.disconnect()
     await asyncio.wait_for(blocked, 1)
+
+
+@pytest.mark.asyncio
+async def test_accepted_assistant_keeps_registered_driver_when_response_cancelled_before_body(history):
+    """真实接入路由在响应体启动前登记驱动，ASGI取消只关闭订阅。"""
+    from dotclaw.channel.web.assistant_routes import post_message
+    from dotclaw.channel.web.schemas import AssistantMessageRequest
+
+    case = entry_case(history)
+    tasks = set()
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        host=SimpleNamespace(assistant_entry_service=case.entry), submission_tasks=tasks)))
+    response = await post_message(AssistantMessageRequest(content="响应前断连也执行", client_request_id="pre-body"), request)
+    producer = response._task
+    assert producer in tasks
+    async def receive():
+        return {"type": "http.disconnect"}
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        raise asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    await asyncio.wait_for(producer, 2)
+    turn = await history.find_turn("personal", client_request_id="pre-body")
+    assert turn.phase == "ended" and len(case.runtime.starts) == 1
+    assert response._adapter._disconnected

@@ -78,7 +78,7 @@
 .assistant-followup-empty { margin:18px auto; color:var(--muted); }
 
 /* 历史以列表和原文区域分工，沿用工作台的表面层级。 */
-.assistant-history-dialog { width:min(1160px,calc(100vw - 32px)); max-width:none; height:min(820px,calc(100dvh - 48px)); }
+.modal.assistant-history-dialog { width:min(1160px,calc(100vw - 32px)); max-width:none; height:min(820px,calc(100dvh - 48px)); max-height:calc(100dvh - 48px); }
 .history-tabs { display:flex; gap:6px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .history-tabs button { padding:8px 12px; border-radius:6px; }
 .history-tabs button[aria-pressed="true"] { background:var(--raised); color:var(--accent); }
@@ -103,7 +103,7 @@
 .assistant-pending-request span { flex:1 1 100%; max-height:80px; overflow:auto; white-space:pre-wrap; }
 .composer-hint:has(.history-organization-status) { flex-wrap:wrap; gap:8px 14px; }
 @media (max-width:640px) {
-  .assistant-history-dialog { width:calc(100vw - 12px); height:calc(100dvh - 20px); padding:12px; }
+  .modal.assistant-history-dialog { width:calc(100vw - 12px); height:calc(100dvh - 20px); max-height:calc(100dvh - 20px); padding:12px; }
   .history-browser { grid-template-columns:1fr; height:auto; }
   .history-list { max-height:220px; border-right:0; border-bottom:1px solid var(--line); }
   .history-detail { padding:18px 4px; }

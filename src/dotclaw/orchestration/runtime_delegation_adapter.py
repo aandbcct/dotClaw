@@ -23,6 +23,7 @@ from .task import TaskSpecification
 
 class DelegationSubmissionPort(Protocol):
     async def _prepare_child_run_locked(self, request: RunRequest) -> str: ...
+    async def is_prepared(self, run_id: str) -> bool: ...
     def schedule_prepared(self, run_id: str) -> None: ...
     def schedule_resume(self, run_id: str) -> None: ...
     async def wait_terminal(self, run_id: str) -> RunResult: ...
@@ -154,15 +155,19 @@ class RuntimeDelegationAdapter(DelegationPort):
                 await self._dispatcher.fail_v2_preparation(task.task_id, child_id, str(error))
                 raise
             await self._verify_child_fact(child, parent, request, child_id, child_scope, task.task_id, request.root_run_id)
+            complete = await self._require_coordinator().is_prepared(child_id)
             try:
                 await self._require_coordinator()._prepare_child_run_locked(child_request)
             except ValueError:
+                complete = False
                 child = await self._run_repository.find_run(child_id)
                 if child is None:
                     raise
                 await self._verify_child_fact(child, parent, request, child_id, child_scope, task.task_id, request.root_run_id)
                 if not isinstance(child.state.mode, Created) or child.state.is_ended():
                     raise
+            if not complete:
+                # 补齐持久事实仅为安全收尾；首次准备已失败，不能把补偿重试当作启动授权。
                 coordinator = self._require_coordinator()
                 await coordinator.cancel(child_id, "委派子运行准备不完整", origin=CancellationOrigin.PARENT)
                 await coordinator.wait_terminal(child_id)

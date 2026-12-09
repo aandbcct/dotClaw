@@ -700,7 +700,8 @@ async def test_legacy_assistant_session_http_is_disabled_and_ordinary_detail_kep
         ensured = await client.post("/api/v1/assistant/session")
         submitted = await client.post("/api/v1/sessions/personal-assistant/messages", json={"content": "旧入口"})
         ordinary = await client.get("/api/v1/sessions/ordinary")
-    assert detail.status_code == ensured.status_code == 404
+    assert detail.status_code == 404
+    assert ensured.status_code == 405
     assert submitted.status_code == 409
     assert ordinary.status_code == 200
 

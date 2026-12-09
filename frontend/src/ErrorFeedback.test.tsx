@@ -17,7 +17,7 @@ function setup(operation: (url: string, init?: RequestInit) => Response | Promis
     const url = String(input);
     const custom = operation(url, init); if (custom) return custom;
     if (url.includes("/assistant/followup-messages")) return json({ items: [], next_after_id: null, next_before_id: null });
-    if (url.endsWith("/assistant/session")) return json({ ...a, id: "personal-assistant", messages: [] });
+    if (url.endsWith("/assistant/state")) return json({ current_episode: null, active_turn: null, focus: null, model_id: "chat-model", organizing: { pending: 0, failed: 0, failed_batch_ids: [], running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, blocked_batch_id: null, blocked_reason: null } });
     if (url.endsWith("/sessions")) return json([a, b]);
     if (url.includes("/activity")) return json(null);
     return json({ ...(url.endsWith("/b") ? b : a), messages: [] });

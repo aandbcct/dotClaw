@@ -1,4 +1,4 @@
-"""隔离 v7 迁移与失败回滚契约；未运行，不使用真实数据库。"""
+"""隔离 v7 迁移、备份恢复与失败回滚契约，不使用真实数据库。"""
 
 import sqlite3
 
@@ -54,6 +54,9 @@ async def test_v8_only_cleans_fixed_assistant_projection(tmp_path, monkeypatch):
 async def test_v8_schema_failure_rolls_back_delete_rename_and_version(tmp_path, monkeypatch):
     path = tmp_path / "failed-v7.sqlite3"
     await create_v7(path, monkeypatch)
+    with sqlite3.connect(path) as connection:
+        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        original = {table: connection.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
     migrate = schema.migrate_history_v8
     def fail(connection):
         migrate(connection)
@@ -65,3 +68,31 @@ async def test_v8_schema_failure_rolls_back_delete_rename_and_version(tmp_path, 
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         assert len(connection.execute("SELECT session_id FROM assistant_input_links").fetchall()) == 2
         assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name='assistant_history_state'").fetchall()
+        assert [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")] == tables
+        for table, rows in original.items():
+            assert connection.execute(f'SELECT * FROM "{table}"').fetchall() == rows
+
+
+@pytest.mark.asyncio
+async def test_v7_backup_can_restore_original_database_after_v8_upgrade(tmp_path, monkeypatch):
+    """仅在临时目录演练发布备份与回退，恢复文件不能残留新版本投影。"""
+    path = tmp_path / "release-v7.sqlite3"
+    backup = tmp_path / "release-v7.backup.sqlite3"
+    await create_v7(path, monkeypatch)
+    with sqlite3.connect(path) as source, sqlite3.connect(backup) as target:
+        source.backup(target)
+        tables = [row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        original = {table: source.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
+    await SqlitePersonalTaskRepository(path).initialize()
+    with sqlite3.connect(path) as upgraded:
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert upgraded.execute("SELECT COUNT(*) FROM assistant_history_state").fetchone()[0] == 1
+    # 模拟停进程后从离线备份恢复；不调用新版初始化而再次升级回去。
+    path.write_bytes(backup.read_bytes())
+    with sqlite3.connect(path) as restored:
+        assert restored.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert [row[0] for row in restored.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")] == tables
+        for table, rows in original.items():
+            assert restored.execute(f'SELECT * FROM "{table}"').fetchall() == rows
+        assert {row[1] for row in restored.execute("PRAGMA table_info(assistant_requests)")} >= {"session_id"}
+        assert not restored.execute("PRAGMA foreign_key_check").fetchall()

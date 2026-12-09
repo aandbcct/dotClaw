@@ -139,3 +139,26 @@ async def test_current_input_notification_link_adds_only_its_followup_facts(tmp_
     assert previous["pending_contacts"][0]["notification_id"] == applied.notification_id
     assert previous["pending_contacts"][0]["members"][0]["task_version"] == task.task.version
     assert previous["pending_contacts"][0]["members"][0]["progress_sequence"] == 0
+
+
+@pytest.mark.asyncio
+async def test_notification_member_without_followup_arrangement_keeps_task_context(tmp_path):
+    """旧通知关联的事务仍存在但没有跟进安排时，回复上下文仍可接受。"""
+    now = datetime(2030, 1, 2, 10, tzinfo=UTC)
+    service, repository, _ = await make_service(tmp_path / "old-notification.sqlite3")
+    tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
+    created = await tasks.create(title="保留事务")
+    with repository._connection_scope() as connection:
+        cursor = connection.execute("INSERT INTO notifications(kind,created_at,title,body) VALUES('recovery_summary',?,'旧通知','只确认收到')", (now.isoformat(),))
+        notification_id = cursor.lastrowid
+        connection.execute("INSERT INTO notification_members VALUES(?,?,?,0,0)", (notification_id, created.task.id, created.task.title))
+        connection.commit()
+    notifications = NotificationService(repository, clock=lambda: now)
+    reader = AssistantContextReader(service._repository, ZoneInfo("UTC"), False, notification_service=notifications)
+    context = json.loads(await reader.read("personal", "reply-run", "reply-input", now,
+        reply_notification=await notifications.get(notification_id)))
+    assert context["input_notification"]["task_ids"] == [created.task.id]
+    item = context["followups"]["items"][0]
+    assert item["task_id"] == created.task.id and item["followup_mode"] is None
+    assert item["followup_status"] is None and item["agreement"] is None
+    assert (await tasks.get(created.task.id)).task.version == created.task.version

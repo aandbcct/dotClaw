@@ -26,7 +26,7 @@ from .models import (
     HistoryBatch, HistoryBatchProposal, HistorySearchQuery, HistorySourceRef, HistoryTarget,
     HistoryWorkRef, RebuildInput, TopicRebuild, TopicSummary,
 )
-from .prompts import ORGANIZER_PROMPT, PROMPT_VERSION
+from .prompts import PROMPT_VERSION, organizer_prompt
 from .repository import HistoryConflict, HistoryNotFound, HistoryValidationError, SqliteAssistantHistoryRepository
 from .service import AssistantHistoryService
 
@@ -235,12 +235,12 @@ class AssistantHistoryOrganizer:
     def _request(self, batch_id: str, run_id: str, frozen: FrozenBatchInput, now: datetime) -> RunRequest:
         return RunRequest(scope=self.scope, lease_id=str(uuid4()), agent_id=self._agent_id,
             user_message=ConversationMessage(str(uuid4()), MessageRole.SYSTEM, frozen.model_dump_json(), _stamp(now)),
-            input_snapshot=InputSnapshot((), 0), profile=RunProfile(("identity", "conversation", "run_messages"), ORGANIZER_PROMPT, 1, False),
+            input_snapshot=InputSnapshot((), 0), profile=RunProfile(("identity", "conversation", "run_messages"), organizer_prompt(frozen), 1, False),
             projection_session_id=None, execution_binding=ExecutionBinding(None, None, (), (), False),
             run_id=run_id, model_id=frozen.model_id, origin=RunOrigin(RunOriginKind.ASSISTANT_HISTORY, batch_id))
 
     def _input_budget(self, frozen: FrozenBatchInput, encoding: str, window: int) -> tuple[bool, int]:
-        tokens = count_tokens(ORGANIZER_PROMPT, encoding) + count_tokens(frozen.model_dump_json(), encoding)
+        tokens = count_tokens(organizer_prompt(frozen), encoding) + count_tokens(frozen.model_dump_json(), encoding)
         valid = tokens <= min(12000, window)
         valid &= sum(self._source_cost(s, encoding) for s in frozen.sources) <= 4096
         valid &= sum(self._source_cost(s, encoding) for s in frozen.overlap_sources) <= 1024
@@ -258,6 +258,7 @@ class AssistantHistoryOrganizer:
         sources, overlap, cutoff, rebuild = await self._repository._run(self._seed, encoding, now)
         if not sources:
             return None, None
+        selected_sources = list(sources)
         topic_ids, backfill = ([rebuild.topic_id], []) if rebuild else await self._retrieve(sources, overlap, cutoff, encoding)
         batch_id, run_id = str(uuid4()), str(uuid4())
         error = None
@@ -277,6 +278,10 @@ class AssistantHistoryOrganizer:
             else:
                 error = f"最小整理输入需要{tokens} token，可用上限{min(12000, window)}；不能丢弃来源或更正说明"
                 break
+        if error and count_tokens(organizer_prompt(frozen), encoding) >= min(12000, window):
+            # 仅系统说明已超窗口时，本次选中的所有来源都无法执行；合并记录一次配置失败。
+            sources = selected_sources
+            frozen = await self._repository._run(self._input, sources, overlap, backfill, topic_ids, cutoff, model, encoding, rebuild)
         request = self._request(batch_id, run_id, frozen, now)
         encoded = json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         run_request_from_dict(json.loads(encoded))

@@ -231,7 +231,7 @@ class AssistantEntryService:
             projected = await self._history.project_result(
                 self._assistant_id, turn.run_id,
                 assistant_text=result.final_message.content if result.final_message else None,
-                outcome=run.state.outcome().value, finished_at=run.ended_at, work_refs=refs,
+                outcome=run.state.outcome().value, finished_at=_stamp(datetime.fromisoformat(run.ended_at.replace("Z", "+00:00"))), work_refs=refs,
                 error_code=run.error.code.value if run.error else None,
                 error_message=run.error.message if run.error else None,
             )

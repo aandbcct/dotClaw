@@ -345,6 +345,15 @@ class RuntimeEngine:
         finally:
             await self._unregister_driver(run_id)
 
+    async def is_prepared(self, run_id: str) -> bool:
+        """只读确认完整的 Created 准备检查点，不把补偿当作启动授权。"""
+        async with self._cancellation_service.gate(run_id):
+            run = await self._run_repository.find_run(run_id)
+            if run is None or not isinstance(run.state.mode, Created):
+                return False
+            checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
+            return checkpoint is not None and "prepared_request" in checkpoint.pending
+
     async def get_run_result(self, run_id: str) -> RunResult | None:
         """目标 gate 下只投影完整事实，普通查询不补偿或写盘。"""
         async with self._cancellation_service.gate(run_id):
@@ -2022,6 +2031,13 @@ class RuntimeEngine:
             await self.refresh_cancellation_progress(run.run_id)
             return run, sequence, event_number, (), RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)))
         except InvalidLLMResponseError:
+            # 此异常只在模型实际返回空响应后抛出；上下文/预算拒绝不进入此分支。
+            run = replace(run, statistics=replace(run.statistics, llm_call_count=run.statistics.llm_call_count + 1))
+            await self._run_repository.save_run(run)
+            event_number = await self._event(run, event_number, RunEventType.LLM_COMPLETED, (), data={
+                "completion_kind": "empty_response", "input_tokens": None, "output_tokens": None,
+                "usage_complete": False, "context_version": context_version.version,
+            })
             if execution.cancellation.cancelled:
                 return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
             return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型未返回有效回答，请查看执行记录或稍后重新发送。", RunErrorCode.EMPTY_MODEL_RESPONSE)
@@ -2031,18 +2047,35 @@ class RuntimeEngine:
             return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, f"模型调用失败：{error}", RunErrorCode.LLM_FAILURE)
         if response.metadata.get("has_streamed_response") is True:
             execution.mark_response_streamed()
-        if not response.content.strip() and not response.tool_calls:
-            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型未返回有效回答，请查看执行记录或稍后重新发送。", RunErrorCode.EMPTY_MODEL_RESPONSE)
+        empty_response = not response.content.strip() and not response.tool_calls
         bound_tools = {tool.name for tool in context.tools}
-        if any(call.name not in bound_tools for call in response.tool_calls):
-            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型请求了冻结上下文未绑定的工具。", RunErrorCode.INVALID_STATE)
+        unbound_tools = any(call.name not in bound_tools for call in response.tool_calls)
+        completion_kind = "empty_response" if empty_response else "unbound_tools" if unbound_tools else "completed"
         sequence += 1
         run = _with_llm_statistics(run, response)
+        # 真实调用完成先落统计与审计，响应校验失败不能抹去已发生的调用。
+        await self._run_repository.save_run(run)
         final: bool = not response.tool_calls
-        response_message = replace(response, message_id=f"response-{execution.run_id}-{sequence}", sequence=sequence, kind=RunMessageKind.FINAL_RESPONSE if final else RunMessageKind.LLM_RESPONSE)
+        response_message = replace(response, message_id=f"response-{execution.run_id}-{sequence}", sequence=sequence,
+            kind=RunMessageKind.FINAL_RESPONSE if final and not empty_response else RunMessageKind.LLM_RESPONSE)
+        if unbound_tools:
+            # 被拒响应仅保留工具名和调用标识，诊断不复制可能敏感的参数与正文。
+            response_message = replace(response_message, content="", tool_calls=tuple(replace(call, arguments={}) for call in response.tool_calls),
+                metadata={key: response.metadata[key] for key in ("input_tokens", "output_tokens", "has_streamed_response") if key in response.metadata})
         messages.append(response_message)
         await self._save_messages(run, execution, messages)
-        event_number = await self._event(run, event_number, RunEventType.LLM_COMPLETED, (response_message.message_id,))
+        usage = {}
+        for key in ("input_tokens", "output_tokens"):
+            value = response.metadata.get(key)
+            usage[key] = value if isinstance(value, int) and not isinstance(value, bool) else None
+        event_number = await self._event(run, event_number, RunEventType.LLM_COMPLETED, (response_message.message_id,), data={
+            "completion_kind": completion_kind, **usage,
+            "usage_complete": all(value is not None for value in usage.values()), "context_version": context_version.version,
+        })
+        if empty_response:
+            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型未返回有效回答，请查看执行记录或稍后重新发送。", RunErrorCode.EMPTY_MODEL_RESPONSE)
+        if unbound_tools:
+            return run, sequence, event_number, (), await self._fail(execution, run, tuple(messages), event_number, "模型请求了冻结上下文未绑定的工具。", RunErrorCode.INVALID_STATE)
         if execution.cancellation.cancelled:
             return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
         response_transition = await self._apply_transition(execution, run, LLMResponseProduced(final, response_message.message_id, len(response.tool_calls)), event_number)

@@ -1,4 +1,4 @@
-"""阶段二接入幂等与事务契约；仅编写，未运行。"""
+"""阶段二接入幂等与事务契约。"""
 
 import asyncio
 import pytest
@@ -73,3 +73,43 @@ async def test_binding_failure_rolls_back_episode_and_input(history):
         await case.entry.accept("通知回复", "rollback", 7)
     assert await history.list_turns("personal") == []
     assert (await history.get_state()).current_episode_id is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_retry_and_request_driver_share_one_real_runtime_execution(history, tmp_path):
+    """真实文件运行仓储与协调器竞争补驱动时，只执行一次已接受用户输入。"""
+    from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
+    from dotclaw.runtime.application.run_coordinator import RunCoordinator
+    from dotclaw.runtime.domain.events import RunEventType
+    from tests.runtime_v2.test_runtime_engine import _engine, BlockedLLM
+
+    case = entry_case(history)
+    notifier = RunChangeNotifier()
+    engine = _engine(tmp_path / "isolated-runs", run_change_notifier=notifier)
+    model = BlockedLLM()
+    engine._llm_port = model
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
+    case.entry._coordinator = coordinator
+    case.entry._runs = engine._run_repository
+    accepted = await case.entry.accept("恢复与重试竞争", "race")
+    jobs = [asyncio.create_task(case.entry.recover()),
+            asyncio.create_task(case.entry.accept("恢复与重试竞争", "race")),
+            asyncio.create_task(case.entry.drive(accepted.run_id))]
+    try:
+        await asyncio.wait_for(model.started.wait(), 3)
+        events = await engine._run_repository.load_events(case.entry.foreground_scope, accepted.run_id)
+        assert sum(event.event_type is RunEventType.LLM_STARTED for event in events) == 1
+        model.release.set()
+        results = await asyncio.wait_for(asyncio.gather(*jobs), 3)
+        assert results[1].duplicate and results[1].run_id == accepted.run_id
+        await asyncio.wait_for(coordinator.wait_terminal(accepted.run_id), 3)
+        await case.entry.reconcile(accepted.run_id)
+        assert len(await history.list_turns("personal")) == 1
+        assert (await history.find_turn("personal", run_id=accepted.run_id)).phase == "ended"
+        events = await engine._run_repository.load_events(case.entry.foreground_scope, accepted.run_id)
+        assert sum(event.event_type is RunEventType.LLM_STARTED for event in events) == 1
+        assert len(await engine._run_repository.list_runs()) == 1
+    finally:
+        model.release.set()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await coordinator.shutdown()

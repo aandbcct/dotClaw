@@ -1,4 +1,4 @@
-"""落盘后补投影不重执行业务；仅编写，未运行。"""
+"""落盘后补投影不重执行业务。"""
 
 from dataclasses import replace
 import pytest
@@ -22,15 +22,18 @@ async def test_created_recovers_first_drive_but_started_run_is_not_replayed(hist
 
 
 @pytest.mark.asyncio
-async def test_final_result_projects_original_end_time_without_model(history):
+@pytest.mark.parametrize("timestamp", ["2026-12-08T01:00:00.000000Z", "2026-12-08T01:00:00+00:00"])
+async def test_final_result_projects_original_end_time_without_model(history, timestamp):
     case = entry_case(history)
     accepted = await case.entry.accept("输入", "one")
     case.runtime.finish(accepted.run_id)
+    case.runtime.runs[accepted.run_id] = replace(case.runtime.runs[accepted.run_id], ended_at=timestamp)
     await case.entry.reconcile(accepted.run_id)
     await case.entry.reconcile(accepted.run_id)
     turn = await history.find_turn("personal", run_id=accepted.run_id)
     assert turn.phase == "ended" and turn.raw_revision == 2
-    assert turn.finished_at == case.runtime.runs[accepted.run_id].ended_at
+    assert turn.finished_at == "2026-12-08T01:00:00.000000Z"
+    assert case.runtime.runs[accepted.run_id].ended_at == timestamp
     assert case.runtime.starts == []
 
 
