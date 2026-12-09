@@ -30,7 +30,7 @@
 
 | 范围 | 新增或改造文件 | 实施责任 |
 |---|---|---|
-| 历史模型/存储 | 新增 `src/dotclaw/assistant/history/{__init__,models,repository}.py`；修改 `personal_tasks/sqlite_repository.py` | schema v8、原文/关联/概要/批次权威边界、原子提交 |
+| 历史模型/存储 | 新增 `src/dotclaw/assistant/history/{__init__,models,repository}.py`；修改 `personal_tasks/sqlite_repository.py` | schema v8→v9、原文/关联/概要/批次权威边界、原子提交 |
 | 查询/上下文 | 新增 `assistant/history/{service,context,work_refs}.py` | 搜索与分页、精确来源、预算内历史、工作引用 |
 | 后台整理 | 新增 `assistant/history/{organizer,prompts}.py` | 有界模型输入、严格结果、分批重建、恢复与索引更新 |
 | 前台接入 | 改造 `assistant/entry_service.py`；修改 `assistant/{context,models,service,sqlite_repository}.py` | 独立入口、所有者语义、接入/结算与既有业务源校验 |
@@ -48,17 +48,17 @@
 
 ## 3. 阶段一：契约、数据模型与存储
 
-**目标**：在独立测试数据库中建立原文/话题/批次和v8迁移，验证唯一写入与事务边界。依赖：spec §2–4、§10；不切换生产入口。
+**目标**：在独立测试数据库中建立原文/话题/批次和v8→v9迁移，验证唯一写入与事务边界。依赖：spec §2–4、§10；不切换生产入口。
 
 实施任务：
 
 1. 定义 spec 中严格数据对象、来源/工作引用、分页结构、概要和整理输出。新类首次出现必须附中文职责说明，代码注释使用中文。先完成格式、边界、引用与状态的契约测试。
-2. 在既有 SQLite 迁移入口注册 v8，建表、外键、唯一约束及 FTS；编写同事务 `accept_turn/project_result/claim_batch/commit_batch/apply_correction` 仓储方法。历史focus/correct用独立history_operations回执，与变更同事务；不扩展既有业务结果枚举。
+2. 在既有 SQLite 迁移入口注册 v8 建表、外键、唯一约束及 FTS，再由 v9 增加可空 attempt_started_at；已有 v8 两种结构均可升级，保留存量数据和未知 NULL，失败回滚；编写同事务 `accept_turn/project_result/claim_batch/commit_batch/apply_correction` 仓储方法。历史focus/correct用独立history_operations回执，与变更同事务；不扩展既有业务结果枚举。
 3. 完成终态原文片段生成、角色/字符偏移与FTS同步。原文先保存、切片失败单独记状态，不能因索引故障丢最终回答。引入实际 tokenizer 的窄测试依赖；完整文本在 turns，片段不成为第二份正文权威来源。
 4. 为旧助理归属列改名准备迁移及新模型调用方改动；使用临时v7数据库验证限定清理，不在本地真实个人助理数据库运行迁移。
 5. 用事务故障注入覆盖接受/提交各写点；源版本冲突与幂等在仓储层可确定性验证。
 
-**新增测试**：`test_models.py`、`test_repository.py`、`test_migration_v8.py`、`test_fragments.py`、`test_atomic_commit.py`。
+**新增测试**：`test_models.py`、`test_repository.py`、`test_migration_v8.py`、`test_migration_v9.py`、`test_fragments.py`、`test_atomic_commit.py`。
 
 **门槛**：A02、A03存储部分、A08事务部分、A15迁移部分、A23回执部分通过；多话题来源不复制正文；事务失败没有半份概要/关联/进度；旧事务/通知/跟进/后台数据保持，v7失败升级仍是v7。此阶段没有模型准确率结论。
 

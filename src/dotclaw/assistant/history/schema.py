@@ -78,7 +78,7 @@ def migrate_history_v8(connection: sqlite3.Connection) -> None:
     CREATE TABLE assistant_history_batches (
         id TEXT PRIMARY KEY NOT NULL,assistant_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('incremental','rebuild')),
         state TEXT NOT NULL CHECK(state IN ('prepared','running','committed','failed','obsolete')),
-        attempt INTEGER NOT NULL CHECK(attempt>=1),run_id TEXT NOT NULL UNIQUE,attempt_started_at TEXT,attempts_json TEXT NOT NULL,
+        attempt INTEGER NOT NULL CHECK(attempt>=1),run_id TEXT NOT NULL UNIQUE,attempts_json TEXT NOT NULL,
         frozen_input_json TEXT NOT NULL,frozen_request_json TEXT NOT NULL,result_json TEXT,
         failure_stage TEXT CHECK(failure_stage IN ('prepare','model','validation','commit')),
         error_code TEXT,error_message TEXT,created_at TEXT NOT NULL,finished_at TEXT);
@@ -119,6 +119,13 @@ def migrate_history_v8(connection: sqlite3.Connection) -> None:
     for statement in schema.split(";"):
         if statement.strip():
             connection.execute(statement)
+
+
+def migrate_history_v9(connection: sqlite3.Connection) -> None:
+    """兼容已发布的两种 v8 结构，未知的尝试开始时间保留为空。"""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(assistant_history_batches)")}
+    if "attempt_started_at" not in columns:
+        connection.execute("ALTER TABLE assistant_history_batches ADD COLUMN attempt_started_at TEXT")
 
 
 def validate_history_schema(connection: sqlite3.Connection) -> None:

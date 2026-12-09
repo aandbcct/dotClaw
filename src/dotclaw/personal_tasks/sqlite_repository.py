@@ -327,7 +327,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version != 8:
+            elif version not in (8, 9):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -335,10 +335,15 @@ class SqlitePersonalTaskRepository:
                 connection.execute("PRAGMA user_version=8")
                 version = 8
             if version == 8:
+                from ..assistant.history.schema import migrate_history_v9
+                migrate_history_v9(connection)
+                connection.execute("PRAGMA user_version=9")
+                version = 9
+            if version == 9:
                 from ..assistant.history.schema import validate_history_schema
                 validate_history_schema(connection)
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
-                    raise PersonalTaskStorageError("版本 8 数据库存在外键错误")
+                    raise PersonalTaskStorageError("版本 9 数据库存在外键错误")
             connection.execute("COMMIT")
             if foreign_keys_disabled:
                 connection.execute("PRAGMA foreign_keys=ON")

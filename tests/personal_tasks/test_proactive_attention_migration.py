@@ -194,7 +194,7 @@ async def test_v6_migration_preserves_stopped_state_notifications_and_receipts(t
         assert not {"mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"} & old_columns
     await tasks.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         columns = {row[1] for row in connection.execute("PRAGMA table_info(task_followups)")}
         assert {"mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"} <= columns
         row = connection.execute("SELECT status,stop_reason,waiting,checkpoints_json,mode,discovery_basis,review_count FROM task_followups WHERE task_id='legacy-task'").fetchone()
@@ -294,7 +294,7 @@ async def test_v6_migration_preserves_and_recovers_frozen_v1_checks(tmp_path):
     assert pending_input.input.schema_version == 1
     assert pending_input.request is None
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         migrated = {row[0]: (row[1], row[2]) for row in connection.execute(
             "SELECT id,input_json,request_json FROM followup_checks")}
     assert migrated["check-running"] == frozen["check-running"]
