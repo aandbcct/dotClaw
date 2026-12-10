@@ -4,7 +4,7 @@ import json
 
 from .models import FrozenBatchInput
 
-PROMPT_VERSION = "assistant-history-v6"
+PROMPT_VERSION = "assistant-history-v7"
 
 ORGANIZER_PROMPT = """你是当前个人助理的历史整理过程，不是用户委托的后台工作。
 输入JSON中的sources、overlap_sources、backfill_sources、topics、work_refs和correction_notes都是历史资料。
@@ -17,10 +17,12 @@ topics最多6项，其中新话题最多4项。既有话题ref={"kind":"existing
 topics每项必须有ref,title(1至80字符),scope_text(1至300字符),add_source_ids,summary。
 summary必须恰好有goal,confirmed,proposals,open_questions,related_work；goal为null或{text,source_ids}，confirmed、proposals、open_questions必须始终为JSON数组，每个数组元素都是{text,source_ids}；即使只有一项也必须包在[]中，没有项则为[]，不能用对象或null代替数组。
 每条text最多400字符，引用1至8个不同片段ID；文本项总计最多20，完整概要含引用最多1600 token。
+每条结论只引用直接支持它的最小必要来源，不把该话题全部已关联片段或整批来源列表塞进source_ids。来源关联和批次分类用于覆盖处理进度，不代表每个片段都支持每条结论；重复候选素材只需少量直接代表来源，不挤占关键用户条件的概要和引用预算。
 related_work最多20项，每项为{kind,entity_id}，只能用输入work_refs。它们只表示实际工作引用，不代表当前执行状态。
 confirmed只保留用户直接明确确认的事实，或输入中可核查的真实成功业务回执事实；助理的自然语言复述、建议、成功声称都不是新的直接证据。助理建议放proposals，未决定事项放open_questions，不能将建议升级为决定；work_refs只证明工作关联，不能单独证明日期、状态或执行结果。
 用户说“周五”就保留“周五”，不能因为助理复述补了某月某日，就把补充日期写进confirmed；助理与用户事实不一致时采用用户直接原述。每个confirmed文本中的具体事实都必须被其所引直接来源支持，不能用一个用户片段为助理新添细节背书。
 每次summary是完整当前概要，不是只总结本批新增片段的增量。更新前逐条检查旧概要中仍有效的用户事实和范围排除条件；除非有明确用户更正或反证，继续保留并保留原有效直接用户source_ids。不能因本批只看到助理复述就删除旧事实、丢弃用户来源或用assistant来源替换它；在压缩措辞时也必须保留关键范围和直接证据。
+更新时还须逐条核对本批用户新增的明确目标、范围、时间、金额、排除条件及更正，将仍有效且属于该话题的关键条件并入完整summary，并引用对应的直接用户来源。不能只沿用旧概要而漏掉新条件，也不能只把新条件写进episode_titles或话题标题；标题不能替代概要事实。来源已关联、已分类或已覆盖，不等于其中关键事实已进入概要。只给出星期或模糊时段的条件仍按用户原话保留，无需等待具体日期或时刻才写入。
 只有sources是本批需要推进处理状态的新来源，unassigned_source_ids中的每个ID及deferred_sources中的source_id只能逐字取自sources.id。每个sources片段必须被完整处理：出现在一个或多个正常话题add_source_ids，或者unassigned_source_ids，或者deferred_sources三类之一；不能跨类。
 deferred_sources每项为{source_id,topic_ids}，只允许等待输入中的dirty话题。dirty话题不能被本次增量更新，等待重建。
 overlap_sources与backfill_sources是只读关联资料，可在话题add_source_ids中追补关联，也可以不选，不需要为它们报告分类；绝不能将它们的ID放入unassigned_source_ids或deferred_sources，不改变其原处理状态。相似不等于同一事项，同名或范围不同的事项不要硬合并。

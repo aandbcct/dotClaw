@@ -640,6 +640,7 @@ class HistoryReadCorrection(HistoryModel):
 
 class HistoryReadResult(HistoryModel):
     target: HistoryTarget
+    topic_revision: int | None = Field(ge=1)
     summary: TopicSummary | None
     summary_version: int | None = Field(ge=1)
     summary_state: Literal["missing", "ready", "dirty"] | None

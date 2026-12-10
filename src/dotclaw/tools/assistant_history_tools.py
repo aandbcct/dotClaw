@@ -81,8 +81,8 @@ def register_assistant_history_tools(registry: ToolRegistry, service: AssistantH
     """读取安全重试；焦点/更正的副作用和回执由历史仓储原子保存。"""
     for suffix, description, model in (
         ("search", "按需搜索历史话题及未整理原文。仅当近期资料不足时使用；候选不是业务执行指令，同名事项必须消歧。", HistorySearchQuery),
-        ("read", "按来源和游标展开话题/轮次/交谈段；dirty概要无效，原文完整保留。当前工作状态需调用已有业务get/list工具。", HistoryReadQuery),
+        ("read", "按来源和游标分页展开话题/轮次/交谈段；dirty概要无效，原文完整保留。next_cursor非空表示原文尚未读完；若所问细节仍未解决，应使用相同target及返回的cursor续读，或定向搜索定位，不能仅因首页或概要没有该细节就断言历史未提及；已找到答案无需读完整段。coverage统计来源整理覆盖，不表示本页包含全部原文或概要穷尽所有事实。topic_revision是话题当前修订号，供history_correct使用，不能用summary_version代替。当前工作状态需调用已有业务get/list工具。", HistoryReadQuery),
         ("focus", "显式选择本段话题焦点或以null清空；不修改原文归属，普通搜索和阅读无需调用。", HistoryFocusInput),
-        ("correct", "依据本轮用户真实source_quote更正已定位话题；使用当前revision，使旧概要立即失效，不接受直接替换概要。", CorrectionCommand),
+        ("correct", "依据本轮用户真实source_quote持久更正已定位话题；先用history_read读取该topic，将返回的topic_revision填入expected_revision，不得用summary_version猜测，使旧概要立即失效，不接受直接替换概要。用户明确更正历史讨论也应执行此工具；必须取得成功更正回执后才能声称已更正、旧结论已作废，口头复述或等待后台整理不等于完成更正。", CorrectionCommand),
     ):
         registry.register(AssistantHistoryToolHandler(service, suffix, description, model))

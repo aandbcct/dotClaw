@@ -292,7 +292,11 @@ kind过滤必须应用到所有检索路；时间过滤为用户交谈accepted_a
 
 一次搜索先解析并冻结实际embedding模型，显式传给嵌入接口；只比较同model_key/维度的有效向量，模型切换后旧向量待重建。个人助理首版在SQLite读取本所有者有效概要向量、分块计算top20，不引入ANN服务；记录耗时，不能宣称已具备大规模向量索引性能。未切片的原文通过turns上的转义LIKE补充候选，标记`organized=false`，索引缺失不能被当作无历史。
 
-read返回`{target,summary,summary_version,summary_state,corrections,records,work_refs,coverage,next_cursor}`；原文target的summary字段均为null。records每项固定为`{ref,episode_id,turn_seq,accepted_at,outcome,text}`，ref使用§4.3来源引用，text必须等于该范围原文。corrections为`{id,source_ref,note}`数组，仅dirty话题需要；更正轮次尚未切片时source_ref也可使用原文偏移定位。read(topic)先返回有效概要，再在剩余预算放来源；dirty/missing只给状态、更正及来源。预算连必需头部+完整概要都容不下时返回budget_too_small及min_tokens（≤4096），不能截断JSON或把半份概要叫完整概要。
+read返回`{target,topic_revision,summary,summary_version,summary_state,corrections,records,work_refs,coverage,next_cursor}`；topic_revision是该次只读快照的真实话题修订号，用于history_correct.expected_revision，不能拿summary_version替代。原文target的topic_revision和summary字段均为null。records每项固定为`{ref,episode_id,turn_seq,accepted_at,outcome,text}`，ref使用§4.3来源引用，text必须等于该范围原文。corrections为`{id,source_ref,note}`数组，仅dirty话题需要；更正轮次尚未切片时source_ref也可使用原文偏移定位。read(topic)先返回有效概要，再在剩余预算放来源；dirty/missing只给状态、更正及来源。预算连必需头部+完整概要都容不下时返回budget_too_small及min_tokens（≤4096），不能截断JSON或把半份概要叫完整概要。
+
+12-10 真实验收修复契约：工具描述明确next_cursor非空表示原文尚未读完，coverage不是本页完整性或事实完备性证明；用户所问细节未解决时可沿同target+cursor续读或定向search，不能只凭第一页未出现就断言历史没有记录。不要求每次无条件读完整段。用户明确更正已定位话题时，先read取得topic_revision并调用correct；没有成功回执不得声称已持久更正，口头确认不能替代旧概要失效。
+
+历史工作接续的状态与产物约束：jobs.create成功或job为active只表示任务已提交/计划已启用，不表示某次execution已开始；正在执行/已完成的声称须来自真实执行状态。jobs.get/executions.get提供真实产物引用和元数据，不能据此声称已读正文。基于产物续作可直接将真实artifact引用传入新job.input_refs，由既有后台读取机制加载正文；不得把内部job/execution/artifact ID当作网页搜索词或虚构前台不存在的产物读取工具。
 
 coverage固定为`{linked_fragments,covered_fragments,pending_fragments,failed_fragments,global_unorganized_turns,scope}`，scope为topic/turn/episode。topic的前四项只统计已知关联，covered为当前有效概要覆盖与当前关联的交集；dirty时covered=0。全局尚未归类的记录只能以global_unorganized_turns报告，不能声称它们都属于此话题，也不能把“关联已全部覆盖”说成“全部历史已整理”。turn/episode无概要，covered=0，其余按该范围真实片段统计。更正记录按最新顺序在预算内取，未装入的更正仍可通过其用户原文读取；records与work_refs也计入同一预算。focus成功返回`{receipt,topic}`，topic为有效概要、版本、状态与read_target的有界对象；清空时topic=null，失败仅返回错误receipt。
 
@@ -346,6 +350,8 @@ v2 模型输出格式（不包含系统负责的版本号）：
 存量兼容：旧 schema_version=1 批次仍按其旧冻结请求和旧输出协议解析，并核对模型版本与冻结值一致；已持久 result_json 继续按内部格式读取。v2 原始输出恢复时使用同一冻结输入补版本，不新增模型调用。协议版本不是 SQLite schema 版本，本次无须改表或清理用户历史。不得通过宽泛忽略额外字段兼容伪造版本。
 
 现有话题概要用旧有效概要 + 新来源更新；输出每项引用必须在输入旧概要实际给出的结论引用或本次片段内，并且仍属于该话题（新关联在本次提交内核对）。输出可保留旧项，不得把“助理建议”自动升级为“用户已决定”。工作引用必须来自输入清单。暂时插话可 unassigned，标记本批已处理；未来相关批次或明确更正仍可关联，不要求所有原文都有话题。
+
+12-10 实测修复：提示词 v7 同时强调吸收本批用户新明确的目标、范围、时间、金额和排除等关键条件，不能仅更新交谈段标题而漏写概要。逐条source_ids使用支持该项文字的必要证据，不把同义重复片段或整份覆盖集合累积到一条引用中；仍保持1–8、真实来源和完整关联约束，不程序截断或放宽校验。v2输出形状不变，v6/v7冻结请求均按原请求恢复。
 
 episode_titles必须恰好覆盖输入episodes（新增来源涉及的段，不含仅backfill涉及的旧段），每段一项；允许保留原生成标题，不能遗漏首次命名。标题只概括已覆盖内容，结合原标题与新片段更新。新输入导致episode revision变化时跳过该标题更新，下批补齐，不阻塞话题提交；标题不是话题标题的机械复制。
 
@@ -490,6 +496,8 @@ prepare本身抛错时返回503并保存接入错误，不能发送accepted；�
 固定模型/配置/提示词版本，以下12个剧本各在独立数据库重复2次。fixture保存固定输入，ID使用A/B/J/R/N等别名映射真实实体；时间由注入时钟推进，整理通过真实协调器驱动并等待持久状态，不用sleep猜测完成。真实模型负责前台和后台整理，真实仓储、检索及工具服务参与；业务数据、文件工作区与后台产物均隔离，外部发送/实际生产任务不作为测试动作。
 
 12-10 收尾补充：从当前模型路由配置解析实际选择，不固定旧验收的 Qwen。新旧配置成绩分开；提供缺失用量时记未知而非零。服务空输出/拒绝/超时保留首次失败，另记显式重试结果；在验证失败可见、恢复及业务幂等后，可作为已知外部可用性限制报告，不伪装首次通过。协议校验、事实混淆、错误业务目标等属于待修缺陷，不能统一归咎模型服务。追加版本责任验收：v2无模型版本可提交，旧v1可恢复，未知目标与伪造字段拒绝，话题冲突及标题过期行为保持，恢复已完成模型输出不重调模型。
+
+首选 terra 连续 HTTP502 后用户明确授权隔离固定 gpt-6-sol 补充验收，范围仍为上述12场景各2次。此授权仅更换补充验收模型，不改变产品后台禁止降级的契约；报告分别标明实际 provider/model 和当前配置故障，禁止合并成首选模型通过率。
 
 | ID | 前置与固定输入序列 | 必须观察到的结果 |
 |---|---|---|

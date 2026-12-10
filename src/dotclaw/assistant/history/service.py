@@ -376,7 +376,7 @@ class AssistantHistoryService:
                     version = owner["summary_version"]
                     raw = connection.execute("SELECT content_json FROM assistant_topic_summaries WHERE topic_id=? AND version=?", (target.id, version)).fetchone()
                     summary = TopicSummary.model_validate_json(raw[0])
-            result = HistoryReadResult(target=target, summary=summary, summary_version=version, summary_state=state, corrections=[], records=[], work_refs=[], coverage=self._coverage(connection, target, version), next_cursor=None)
+            result = HistoryReadResult(target=target, topic_revision=owner["revision"] if target.kind == "topic" else None, summary=summary, summary_version=version, summary_state=state, corrections=[], records=[], work_refs=[], coverage=self._coverage(connection, target, version), next_cursor=None)
             if self._tokens(result) > query.max_tokens:
                 raise HistoryBudgetTooSmall(self._tokens(result))
             cursor = None
