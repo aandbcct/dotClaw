@@ -26,7 +26,7 @@ from ...tools.base import ToolExecutionContext
 from .fragments import count_tokens
 from .models import (
     CorrectionCommand, HistoryCandidate, HistoryCoverage, HistoryFocusInput, HistoryModel, HistoryReadCorrection,
-    HistoryReadQuery, HistoryReadRecord, HistoryReadResult, HistorySearchQuery, HistorySearchResult,
+    HistoryReadQuery, HistoryReadRecord, HistoryReadResult, HistoryRawHint, HistorySearchQuery, HistorySearchResult,
     HistorySourceRef, HistoryTarget, HistoryWorkRef, RawCursor, RetrievalStatus, TopicCursor, TopicEmbedding, TopicSummary,
 )
 from .repository import HistoryConflict, HistoryNotFound, HistoryValidationError, SqliteAssistantHistoryRepository
@@ -396,6 +396,24 @@ class AssistantHistoryService:
                         if self._tokens(result) > max(0, query.max_tokens - 512):
                             result.corrections.pop()
                             break
+                if cursor is None:
+                    # 导航只在首屏占预算；续页仍按原游标推进，不重复挤占原文。
+                    turns = connection.execute("SELECT DISTINCT t.id,t.seq,t.raw_revision,length(t.user_text) AS chars,substr(t.user_text,1,80) AS first,substr(t.user_text,-80) AS last FROM assistant_topic_sources s JOIN assistant_history_fragments f ON f.id=s.fragment_id JOIN assistant_turns t ON t.id=f.turn_id WHERE s.topic_id=? AND f.role='user' ORDER BY t.seq DESC LIMIT 2", (target.id,))
+                    for turn in turns:
+                        size = 80
+                        while size:
+                            first = turn["first"][:size]
+                            last = turn["last"][-size:] if turn["chars"] > 80 else None
+                            read_target = HistoryTarget(kind="turn", id=turn["id"])
+                            first_ref = HistorySourceRef(turn_id=turn["id"], raw_revision=turn["raw_revision"], role="user", start_char=0, end_char=len(first))
+                            last_ref = HistorySourceRef(turn_id=turn["id"], raw_revision=turn["raw_revision"], role="user", start_char=turn["chars"] - len(last), end_char=turn["chars"]) if last else None
+                            tail_cursor = encode_cursor(RawCursor(target=read_target, through_seq=turn["seq"], next_seq=turn["seq"], role="user", char_offset=last_ref.start_char, raw_revision=turn["raw_revision"])) if last_ref else None
+                            result.raw_hints.append(HistoryRawHint(read_target=read_target, first=first, first_ref=first_ref, last=last, last_ref=last_ref, last_read_cursor=tail_cursor))
+                            navigation = json.dumps([hint.model_dump() for hint in result.raw_hints], ensure_ascii=False, separators=(",", ":"))
+                            if count_tokens(navigation, self._encoding.get()) <= 768 and self._tokens(result) <= query.max_tokens - 512:
+                                break
+                            result.raw_hints.pop()
+                            size //= 2
                 fragments = connection.execute("SELECT f.*,t.seq,t.episode_id,t.accepted_at,t.outcome,t.user_text,t.assistant_text FROM assistant_topic_sources s JOIN assistant_history_fragments f ON f.id=s.fragment_id JOIN assistant_turns t ON t.id=f.turn_id WHERE s.topic_id=? ORDER BY t.seq,CASE f.role WHEN 'user' THEN 0 ELSE 1 END,f.start_char,f.id", (target.id,))
                 found_cursor = cursor is None
                 row = fragments.fetchone()

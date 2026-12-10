@@ -305,7 +305,7 @@ class RebuildInput(HistoryModel):
 
 class FrozenBatchInput(HistoryModel):
     """后台模型的有界且可恢复的完整输入。"""
-    schema_version: Literal[1, 2] = 2
+    schema_version: Literal[1, 2, 3] = 3
     kind: Literal["incremental", "rebuild"]
     sources: list[BatchSource] = Field(min_length=1)
     overlap_sources: list[BatchSource]
@@ -386,7 +386,7 @@ def parse_batch_output(content: str, frozen: FrozenBatchInput) -> HistoryBatchPr
     data = json.loads(content)
     topics = {topic.id: topic.revision for topic in frozen.topics}
     episodes = {episode.id: episode.revision for episode in frozen.episodes}
-    if frozen.schema_version == 2 and isinstance(data, dict):
+    if frozen.schema_version >= 2 and isinstance(data, dict):
         for item in data.get("topics", []) if isinstance(data.get("topics"), list) else []:
             if isinstance(item, dict) and isinstance(item.get("ref"), dict):
                 ref = item["ref"]
@@ -638,9 +638,20 @@ class HistoryReadCorrection(HistoryModel):
     note: Annotated[Text, Field(max_length=2000)]
 
 
+class HistoryRawHint(HistoryModel):
+    """关联用户轮次首尾的原文导航，不代表整轮都属于话题。"""
+    read_target: HistoryTarget
+    first: Annotated[Text, Field(max_length=80)]
+    first_ref: HistorySourceRef
+    last: Annotated[Text, Field(max_length=80)] | None
+    last_ref: HistorySourceRef | None
+    last_read_cursor: Text | None
+
+
 class HistoryReadResult(HistoryModel):
     target: HistoryTarget
     topic_revision: int | None = Field(ge=1)
+    raw_hints: list[HistoryRawHint] = Field(default_factory=list, max_length=2)
     summary: TopicSummary | None
     summary_version: int | None = Field(ge=1)
     summary_state: Literal["missing", "ready", "dirty"] | None

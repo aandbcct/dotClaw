@@ -48,7 +48,7 @@ async def test_v2_injects_only_frozen_versions_and_rejects_unsafe_output(batch_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("schema", [1, 2])
+@pytest.mark.parametrize("schema", [1, 2, 3])
 async def test_saved_final_output_recovers_without_new_call(history, ended, schema):
     case = organizer_case(history)
     batch, error = await case.organizer._freeze(case.clock.now)
@@ -91,7 +91,8 @@ async def test_v2_stale_topic_obsoletes_whole_batch(history, ended):
 
 
 @pytest.mark.asyncio
-async def test_v1_retry_real_coordinator_preserves_model_request_and_uses_new_identity(tmp_path, make_turn):
+@pytest.mark.parametrize("schema", [1, 2])
+async def test_legacy_retry_real_coordinator_preserves_model_request_and_uses_new_identity(tmp_path, make_turn, schema):
     host = await boot(tmp_path / "legacy-retry")
     history = host.assistant_history_service.repository
     services = host._runtime_services
@@ -106,7 +107,7 @@ async def test_v1_retry_real_coordinator_preserves_model_request_and_uses_new_id
         now = datetime(2026, 12, 8, 1, 5, tzinfo=UTC)
         batch, error = await organizer._freeze(now)
         assert error is None
-        frozen = batch.frozen_input.model_copy(update={"schema_version": 1, "prompt_version": "old-version"})
+        frozen = batch.frozen_input.model_copy(update={"schema_version": schema, "prompt_version": "old-version"})
         original = organizer._request(batch.id, batch.run_id, frozen, now)
         original = replace(original, profile=replace(original.profile, system_instructions="旧批次冻结提示词，不得替换"))
         batch = batch.model_copy(update={"frozen_input": frozen, "frozen_request_json": json.dumps(original.to_dict())})
@@ -123,7 +124,7 @@ async def test_v1_retry_real_coordinator_preserves_model_request_and_uses_new_id
         await asyncio.wait_for(services.coordinator.wait_terminal(retried.run_id), 10)
         await organizer.recover()
         saved = await history.get_batch("personal", batch.id)
-        assert saved.state == "committed" and saved.attempt == 2 and saved.frozen_input.schema_version == 1
+        assert saved.state == "committed" and saved.attempt == 2 and saved.frozen_input.schema_version == schema
         assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
     finally:
         await host.shutdown()

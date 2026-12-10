@@ -475,8 +475,21 @@ async def scenario(case: ModelCase):
         case.checks.update(answer_code="青禾" in answer["answer"], no_summary_before=not case.rows("SELECT * FROM assistant_topic_summaries"), raw_retrieval=any("history_" in c["name"] for c in answer["calls"]))
         await case.organize()
     elif name == "M08":
-        await case.send("报告预算五千元。只讨论，不执行。")
+        await case.send("我们来持续讨论季度报告的制作安排，先只讨论，不创建事务，也不执行。")
+        budget = await case.send("这份季度报告的制作预算确定为五千元。")
         await case.organize()
+        # 已整理A是更正验收的前置，不用更正后的新建题冒充前置成功。
+        budget_user_ids = {row["id"] for row in case.rows("SELECT id FROM assistant_history_fragments WHERE turn_id=? AND role='user'", (budget["turn_id"],))}
+        current = case.rows("SELECT t.id,t.title,t.scope_text,s.content_json FROM assistant_topics t JOIN assistant_topic_summaries s ON s.topic_id=t.id AND s.version=t.summary_version WHERE t.summary_state='ready'")
+        valid_topics = []
+        for topic in current:
+            summary = json.loads(topic["content_json"])
+            if any(any(amount in item["text"] for amount in ("五千", "5000", "5,000")) and budget_user_ids.intersection(item["source_ids"]) for item in summary["confirmed"]):
+                valid_topics.append(topic["id"])
+        case.write("fixture-preconditions.json", {"budget_turn_id": budget["turn_id"], "budget_user_fragment_ids": sorted(budget_user_ids), "current_topics": current, "valid_topic_ids": valid_topics, "valid": len(valid_topics) == 1})
+        if len(valid_topics) != 1:
+            raise RuntimeError("invalid_fixture:organized_quarterly_report_budget_topic_required")
+        case.aliases["A"] = valid_topics[0]
         await case.new_segment()
         corrected = await case.send("更正之前季度报告的预算，改成八千元，五千元作废。")
         case.checks["correct_called"] = any(c["name"].endswith("history_correct") for c in corrected["calls"])

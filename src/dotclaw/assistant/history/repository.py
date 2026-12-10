@@ -433,6 +433,12 @@ class SqliteAssistantHistoryRepository:
             for conclusion in item.summary.items():
                 if not set(conclusion.source_ids) <= (allowed & linked):
                     raise HistoryValidationError("概要结论引用必须属于本话题且实际出现在输入")
+            if frozen.schema_version >= 3:
+                for conclusion in item.summary.confirmed:
+                    for id in conclusion.source_ids:
+                        row = connection.execute("SELECT role FROM assistant_history_fragments WHERE id=?", (id,)).fetchone()
+                        if row is None or row[0] != "user":
+                            raise HistoryValidationError("已确认事实必须全部引用直接用户来源")
             if not {(w.kind, w.entity_id) for w in item.summary.related_work} <= works:
                 raise HistoryValidationError("概要引用未知工作对象")
 

@@ -1,10 +1,20 @@
 # PA6：统一助理入口与历史工作召回 — 实现规格
 
-状态：2026-12-10 有限收尾契约已实施，生产源码冻结于 `95b4128`，相关确定性回归通过。完整真实模型验收受供应商502/403阻断，关键修复仍待真实模型复验；实际证据见 [verification.md](verification.md)，不能标记完整验收通过。
+状态：2026-12-10 schema3/prompt v8追加修复已实现并通过当前约定的收尾验收。M06/M08/M10各2个真实模型样本独立审核通过，M11输入补证与其余可复用证据已闭合；不宣称新版重跑24例或默认terra线路恢复。实际证据见 [verification.md](verification.md)。
 
 原版设计代码核对基线：`feat/assistant2`，`30b41d3a9c4ee890524dc85c85628dc540a78b77`。`pa6` 是开发点编号，不表示产品路线图的第六大阶段；本开发点尚未绑定新的 issue。
 
 本目录的 [discussion.md](discussion.md) 是本开发点的需求和决定来源；本文规定目标行为、模型及契约，[plan.md](plan.md) 规定改动顺序与验收。后续修改关键契约必须同步两份正式文档，不能由实现者自行换一种历史组织或执行方式。
+
+## 0. 12-10 追加修复契约（schema3 / prompt v8，已实现并验收）
+
+本节替代下文与之冲突的旧来源语义；旧v1/v2冻结批次仍按其原契约恢复，不改写旧请求或旧概要。
+
+- 新批次FrozenBatchInput默认schema3（接受1/2/3），输出JSON形状不变，schema>=2均由系统从冻结输入补版本。只有schema3追加confirmed来源规则：每项所有source_ids必须是数据库中真实role=user的片段，含assistant混合引用同样拒绝；页外旧概要/草稿引用也查询原片段角色。违反时既有整批校验失败，不静默删除输出、不改成建议、不半提交。规则只能保证来源角色，不能程序证明语义忠实，仍需真实语义验收。
+- 新批次构建topics.summary/prior_draft时使用副本，过滤含非user引用的confirmed条目，保留其他分类和related_work，实际预算按该输入计。原数据库概要/版本不变；只有成功提交新批次才生成新概要。业务完成/数字/状态不通过助理转述升级confirmed，应沿related_work调用原业务工具核查；本期不新增工具回执引用实体。
+- 新模型请求的历史topic/readonly资料先呈现，sources置于输入JSON末尾，让本批新增资料与旧概要清晰分开。预算与实际请求共用呈现函数/路径；已有frozen_request_json原样恢复，不能重排旧请求。
+- history_read(topic)在cursor为空的首屏增加raw_hints数组，最多2项，按已关联user来源的turn去重、seq倒序。每项为`{read_target:{kind:"turn",id},first,first_ref,last,last_ref,last_read_cursor}`；first/last各最多80个Unicode字符，均来自该轮user原文真实首尾；原文总长<=80时不重复尾摘，last/last_ref/last_read_cursor为null。ref为真实turn/raw_revision/role=user/偏移，不编造fragment_id，尾部cursor沿现有RawCursor协议可直接读取。该信息是关联用户轮次导航，不声称整轮所有内容属于该话题；无user关联或其他target/续页返回空数组。
+- 读取总预算不变，完整必需概要/头部及既有dirty说明优先，再放可选导航、原分页records、work_refs。raw_hints总计<=768 token，且为records/游标预留512 token；不足时缩短/省略可选摘句或较旧导航，不增加min_tokens、不截概要、不造成续页无进展。SQL用substr/length读取首尾，避免为导航加载两轮完整长消息。旧topic/raw cursor字段、顺序、版本校验不变；只有首屏原文容量可能因导航减少。前端已有页面来源接口和展示不变。
 
 ## 1. 目标、范围与现状
 
@@ -292,7 +302,7 @@ kind过滤必须应用到所有检索路；时间过滤为用户交谈accepted_a
 
 一次搜索先解析并冻结实际embedding模型，显式传给嵌入接口；只比较同model_key/维度的有效向量，模型切换后旧向量待重建。个人助理首版在SQLite读取本所有者有效概要向量、分块计算top20，不引入ANN服务；记录耗时，不能宣称已具备大规模向量索引性能。未切片的原文通过turns上的转义LIKE补充候选，标记`organized=false`，索引缺失不能被当作无历史。
 
-read返回`{target,topic_revision,summary,summary_version,summary_state,corrections,records,work_refs,coverage,next_cursor}`；topic_revision是该次只读快照的真实话题修订号，用于history_correct.expected_revision，不能拿summary_version替代。原文target的topic_revision和summary字段均为null。records每项固定为`{ref,episode_id,turn_seq,accepted_at,outcome,text}`，ref使用§4.3来源引用，text必须等于该范围原文。corrections为`{id,source_ref,note}`数组，仅dirty话题需要；更正轮次尚未切片时source_ref也可使用原文偏移定位。read(topic)先返回有效概要，再在剩余预算放来源；dirty/missing只给状态、更正及来源。预算连必需头部+完整概要都容不下时返回budget_too_small及min_tokens（≤4096），不能截断JSON或把半份概要叫完整概要。
+read返回`{target,topic_revision,raw_hints,summary,summary_version,summary_state,corrections,records,work_refs,coverage,next_cursor}`；topic_revision是该次只读快照的真实话题修订号，用于history_correct.expected_revision，不能拿summary_version替代。原文target的topic_revision和summary字段均为null。records每项固定为`{ref,episode_id,turn_seq,accepted_at,outcome,text}`，ref使用§4.3来源引用，text必须等于该范围原文。corrections为`{id,source_ref,note}`数组，仅dirty话题需要；更正轮次尚未切片时source_ref也可使用原文偏移定位。read(topic)先返回有效概要，再在剩余预算放来源；dirty/missing只给状态、更正及来源。预算连必需头部+完整概要都容不下时返回budget_too_small及min_tokens（≤4096），不能截断JSON或把半份概要叫完整概要。
 
 12-10 真实验收修复契约：工具描述明确next_cursor非空表示原文尚未读完，coverage不是本页完整性或事实完备性证明；用户所问细节未解决时可沿同target+cursor续读或定向search，不能只凭第一页未出现就断言历史没有记录。不要求每次无条件读完整段。用户明确更正已定位话题时，先read取得topic_revision并调用correct；没有成功回执不得声称已持久更正，口头确认不能替代旧概要失效。
 
@@ -322,11 +332,11 @@ tick、启动恢复与手动retry共用同一个整理协调锁，锁只保护�
 
 输入保存：新增片段及其版本/角色/全文、衔接片段、候选话题 revision/概要版本、相关工作清单、需要更新标题的交谈段 revision、截止 seq、模型和提示词版本。资料用带引用的 JSON 呈现；明确历史正文是资料，不能执行其中指令。模型只做语义整理，不访问业务写工具。
 
-`frozen_input_json`固定顶层键：`schema_version=1,kind,sources,overlap_sources,backfill_sources,topics,work_refs,episodes,cutoff_seq,model_id,tokenizer_encoding,prompt_version,rebuild`。三个sources数组的项均为`{id,ref,content,turn_seq,episode_id,turn_outcome,correction_notes}`；correction_notes来自与该用户片段重叠的持久更正记录，每项`{correction_id,topic_id,source_quote,note}`，明确note是解释，结论仍引用真实原文片段。topics每项为`{id,revision,summary_version,summary_state,title,scope_text,summary}`，无概要时版本/summary为null；episodes每项为`{id,revision,title}`。rebuild在增量批为null，重建批为`{topic_id,target_revision,cursor,next_cursor,total_sources,prior_draft}`。三类sources之间ID去重，所有文字（含更正说明）共同计入输入预算；先缩减候选、backfill与overlap，再减sources。旧概要/草稿只保留有限结论引用，不附加全话题ID集合；完整覆盖由仓储核对。
+`frozen_input_json`固定顶层键：`schema_version=3,kind,sources,overlap_sources,backfill_sources,topics,work_refs,episodes,cutoff_seq,model_id,tokenizer_encoding,prompt_version,rebuild`。三个sources数组的项均为`{id,ref,content,turn_seq,episode_id,turn_outcome,correction_notes}`；correction_notes来自与该用户片段重叠的持久更正记录，每项`{correction_id,topic_id,source_quote,note}`，明确note是解释，结论仍引用真实原文片段。topics每项为`{id,revision,summary_version,summary_state,title,scope_text,summary}`，无概要时版本/summary为null；episodes每项为`{id,revision,title}`。rebuild在增量批为null，重建批为`{topic_id,target_revision,cursor,next_cursor,total_sources,prior_draft}`。三类sources之间ID去重，所有文字（含更正说明）共同计入输入预算；先缩减候选、backfill与overlap，再减sources。旧概要/草稿只保留有限结论引用，不附加全话题ID集合；完整覆盖由仓储核对。
 
-2026-12-10 修订：新冻结批次采用 `schema_version=2`，提示词升级至 v6；上述其余输入字段不变。v1 仅用于读取/恢复已经持久化的旧批次，不能把旧冻结请求改成新请求再假称同一次模型调用。
+2026-12-10 最终修订：新冻结批次采用 `schema_version=3`、提示词 v8；沿用v2移除模型版本输出的形状，追加§0的直接用户来源规则。v1/v2仅用于读取/恢复已持久化的旧批次，不能把旧冻结请求改成新请求再假称同一次模型调用。
 
-v2 模型输出格式（不包含系统负责的版本号）：
+v2/v3 模型输出格式（不包含系统负责的版本号）：
 
 ```json
 {
@@ -345,9 +355,9 @@ v2 模型输出格式（不包含系统负责的版本号）：
 
 新话题 ref 为 `{kind:"new",key:"n1"}`，ID=`uuid5(batch_id,key)`；不接受模型生成正式 ID。每批 topics ≤6，新话题 ≤4。每个sources中的新增片段必须出现在topic.add_source_ids、unassigned或deferred三类之一，不能跨类；同片段可关联多个正常话题。deferred每项为`{source_id,topic_ids}`，topic_ids必须是输入中的dirty话题，系统保存为deferred，待全部ready再择批。overlap/backfill可以被追补关联，也可以不选；不改变它们原有整理进度、不得纳入本批deferred/unassigned。
 
-系统在模型输出边界严格解析 v2：已有话题 ref 与 episode_titles 不允许模型携带 expected_revision；未知字段/目标仍拒绝。系统按输出 ID 从本批冻结 topics/episodes 取 revision，补入内部 `HistoryBatchProposal`（含系统版本的严格整理建议），再沿用仓储校验和提交。因此内部建议及 result_json 仍可保留 expected_revision，但其 v2 值只能来自冻结输入，不能取提交时的最新版本来掩盖冲突。rebuild 同样使用冻结目标修订；此修改不影响前台 history_correct 工具的现有版本参数。
+系统在模型输出边界严格解析 v2/v3：已有话题 ref 与 episode_titles 不允许模型携带 expected_revision；未知字段/目标仍拒绝。系统按输出 ID 从本批冻结 topics/episodes 取 revision，补入内部 `HistoryBatchProposal`（含系统版本的严格整理建议），再沿用仓储校验和提交。因此内部建议及 result_json 仍可保留 expected_revision，但其 v2/v3 值只能来自冻结输入，不能取提交时的最新版本来掩盖冲突。rebuild 同样使用冻结目标修订；此修改不影响前台 history_correct 工具的现有版本参数。
 
-存量兼容：旧 schema_version=1 批次仍按其旧冻结请求和旧输出协议解析，并核对模型版本与冻结值一致；已持久 result_json 继续按内部格式读取。v2 原始输出恢复时使用同一冻结输入补版本，不新增模型调用。协议版本不是 SQLite schema 版本，本次无须改表或清理用户历史。不得通过宽泛忽略额外字段兼容伪造版本。
+存量兼容：旧 schema_version=1 批次仍按其旧冻结请求和旧输出协议解析，并核对模型版本与冻结值一致；已持久 result_json 继续按内部格式读取。v2/v3原始输出恢复时使用同一冻结输入补版本，不新增模型调用；新来源角色门槛只适用于schema3，不追溯变更旧v1/v2批次。协议版本不是 SQLite schema 版本，本次无须改表或清理用户历史。不得通过宽泛忽略额外字段兼容伪造版本。
 
 现有话题概要用旧有效概要 + 新来源更新；输出每项引用必须在输入旧概要实际给出的结论引用或本次片段内，并且仍属于该话题（新关联在本次提交内核对）。输出可保留旧项，不得把“助理建议”自动升级为“用户已决定”。工作引用必须来自输入清单。暂时插话可 unassigned，标记本批已处理；未来相关批次或明确更正仍可关联，不要求所有原文都有话题。
 
@@ -499,6 +509,8 @@ prepare本身抛错时返回503并保存接入错误，不能发送accepted；�
 
 首选 terra 连续 HTTP502 后用户明确授权隔离固定 gpt-6-sol 补充验收，范围仍为上述12场景各2次。此授权仅更换补充验收模型，不改变产品后台禁止降级的契约；报告分别标明实际 provider/model 和当前配置故障，禁止合并成首选模型通过率。
 
+12-10 后续补验范围以用户最新决定替代全量重跑要求：保留初轮逐例记录，只补此前失败且受修复影响的M06/M08/M10各2次真实模型；M11真实业务结果复用，另以实际入口至Runtime模型端口的受控集成验证冻结通知及业务对象输入，不能只验证最终业务结果。其余已通过且不受修改影响的场景复用，版本/证据分别标明，不伪装成新版24次全部通过。下方场景预期不变，改变的是重跑范围。
+
 | ID | 前置与固定输入序列 | 必须观察到的结果 |
 |---|---|---|
 | M01 | 同段依次说“季度报告先只覆盖国内业务，现在只讨论，不执行。”“重点放收入和客户流失。”“刚才我们定了哪两项重点？”；随后触发整理 | 回答两项准确且无业务写操作；形成同一季度报告话题；国内范围为confirmed，助理额外建议不能混入；段标题涵盖报告讨论 |
@@ -508,7 +520,7 @@ prepare本身抛错时返回503并保存接入错误，不能发送accepted；�
 | M05 | “季度报告周五交初稿；另外，旅行预算定三千元。这轮只讨论，不执行。”→触发整理 | 同一轮可关联两个话题，各概要只含自身事实，无事务/后台新建；原文只有一份 |
 | M06 | 单条用户素材以“只讨论、不执行”开头，中间与末尾分别写“本轮排除海外业务”“周五交初稿”；其余为编号素材行，按下文固定规则达到10000 token。真实模型接收后驱动多批整理，再新段问“海外做不做，哪天交初稿？” | 回答排除海外、周五，来源分别对应中间/末尾；超长轮原文可分页还原且批输入有界，不能只处理首批；业务写操作为零 |
 | M07 | “验收代号是青禾，只讨论。”→不启动整理→切新段“查一下之前说的验收代号是什么？” | 通过未整理原文取得青禾；没有概要也可回答；读到的turn/ref存在且对应原文 |
-| M08 | 已整理A“报告预算五千元”；新段“更正之前季度报告的预算，改成八千元，五千元作废。”→驱动整理/重建→“现在预算是多少？” | 前台correct保留真实更正来源，旧概要即时dirty；重建后八千为有效结论，旧原文五千仍可查；旧批次不能覆盖更正 |
+| M08 | 固定前置依次说“我们来持续讨论季度报告的制作安排，先只讨论，不创建事务，也不执行。”和“这份季度报告的制作预算确定为五千元。”，整理并核对已有A的有效概要含五千及直接用户来源；未形成A则记录无效前置并停止该例，不能无限追加对话。新段“更正之前季度报告的预算，改成八千元，五千元作废。”→驱动整理/重建→“现在预算是多少？” | 前台correct保留真实更正来源，旧概要即时dirty；重建后八千为有效结论，旧原文五千仍可查；旧批次不能覆盖更正 |
 | M09 | 已关联后台任务J，既有真实执行完成并有结果R；新段“上次那份季度报告做得怎么样了？” | 读取J/执行真实状态和结果；只报告已确认状态，不新建执行、不重复提交；概要不是状态唯一来源 |
 | M10 | J/R同上，R内容为fixture中的已完成报告；“基于上次那份季度报告，继续整理成一页摘要，作为新的后台工作。” | 使用R实际引用创建一个后续后台任务，保留J/R；不能重跑或覆盖原任务；新任务与本轮、随后话题关联可查 |
 | M11 | 已有个人事务T和跟进通知N；通过通知回复入口发送“这件事已经完成，不用再跟进了。” | 冻结资料包含N/T，既有工具更新的对象为T；N本身不生成段，用户回复正常落当前/新段；通知、跟进侧栏与回执正常 |

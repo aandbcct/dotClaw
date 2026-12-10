@@ -197,6 +197,16 @@ class AssistantHistoryOrganizer:
             return list(dict.fromkeys(topic_ids)), packed
         return await self._repository._run(collect)
 
+    @staticmethod
+    def _user_confirmed_view(connection: sqlite3.Connection, summary: TopicSummary) -> TopicSummary:
+        """新批次只接收直接用户来源的已确认项，不改写旧概要。"""
+        confirmed = []
+        for item in summary.confirmed:
+            roles = [connection.execute("SELECT role FROM assistant_history_fragments WHERE id=?", (id,)).fetchone() for id in item.source_ids]
+            if all(row is not None and row[0] == "user" for row in roles):
+                confirmed.append(item)
+        return summary.model_copy(update={"confirmed": confirmed})
+
     def _input(self, sources: list[BatchSource], overlap: list[BatchSource], backfill: list[BatchSource], topic_ids: list[str],
                cutoff: int, model: str, encoding: str, rebuild: TopicRebuild | None) -> FrozenBatchInput:
         with self._repository.connection_scope() as connection:
@@ -209,7 +219,7 @@ class AssistantHistoryOrganizer:
                 summary = None
                 if row["summary_state"] == "ready":
                     value = connection.execute("SELECT content_json FROM assistant_topic_summaries WHERE topic_id=? AND version=?", (id, row["summary_version"])).fetchone()
-                    summary = TopicSummary.model_validate_json(value[0])
+                    summary = self._user_confirmed_view(connection, TopicSummary.model_validate_json(value[0]))
                 topic = BatchTopic(id=id, revision=row["revision"], summary_version=row["summary_version"] if summary else None, summary_state=row["summary_state"], title=row["title"], scope_text=row["scope_text"], summary=summary)
                 cost = count_tokens(topic.model_dump_json(), encoding)
                 if topic_tokens + cost > 4096:
@@ -229,19 +239,27 @@ class AssistantHistoryOrganizer:
             if rebuild and rebuild.draft_summary:
                 for ref in rebuild.draft_summary.related_work:
                     refs[(ref.kind, ref.entity_id)] = ref
-            page = RebuildInput(topic_id=rebuild.topic_id, target_revision=rebuild.target_revision, cursor=rebuild.cursor, next_cursor=rebuild.cursor + len(sources), total_sources=len(rebuild.source_ids), prior_draft=rebuild.draft_summary) if rebuild else None
+            page = RebuildInput(topic_id=rebuild.topic_id, target_revision=rebuild.target_revision, cursor=rebuild.cursor, next_cursor=rebuild.cursor + len(sources), total_sources=len(rebuild.source_ids), prior_draft=self._user_confirmed_view(connection, rebuild.draft_summary) if rebuild.draft_summary else None) if rebuild else None
             return FrozenBatchInput(kind="rebuild" if rebuild else "incremental", sources=sources, overlap_sources=overlap, backfill_sources=backfill,
                 topics=topics, work_refs=list(refs.values()), episodes=episodes, cutoff_seq=cutoff, model_id=model, tokenizer_encoding=encoding, prompt_version=PROMPT_VERSION, rebuild=page)
 
+    @staticmethod
+    def _model_input(frozen: FrozenBatchInput) -> str:
+        """旧状态与只读资料在前，本批待整合原文最后呈现。"""
+        data = frozen.model_dump()
+        sources = data.pop("sources")
+        data["sources"] = sources
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
     def _request(self, batch_id: str, run_id: str, frozen: FrozenBatchInput, now: datetime) -> RunRequest:
         return RunRequest(scope=self.scope, lease_id=str(uuid4()), agent_id=self._agent_id,
-            user_message=ConversationMessage(str(uuid4()), MessageRole.SYSTEM, frozen.model_dump_json(), _stamp(now)),
+            user_message=ConversationMessage(str(uuid4()), MessageRole.SYSTEM, self._model_input(frozen), _stamp(now)),
             input_snapshot=InputSnapshot((), 0), profile=RunProfile(("identity", "conversation", "run_messages"), organizer_prompt(frozen), 1, False),
             projection_session_id=None, execution_binding=ExecutionBinding(None, None, (), (), False),
             run_id=run_id, model_id=frozen.model_id, origin=RunOrigin(RunOriginKind.ASSISTANT_HISTORY, batch_id))
 
     def _input_budget(self, frozen: FrozenBatchInput, encoding: str, window: int, *, request: RunRequest | None = None) -> tuple[bool, int]:
-        tokens = count_tokens(request.profile.system_instructions, encoding) + count_tokens(request.user_message.content, encoding) if request is not None else count_tokens(organizer_prompt(frozen), encoding) + count_tokens(frozen.model_dump_json(), encoding)
+        tokens = count_tokens(request.profile.system_instructions, encoding) + count_tokens(request.user_message.content, encoding) if request is not None else count_tokens(organizer_prompt(frozen), encoding) + count_tokens(self._model_input(frozen), encoding)
         valid = tokens <= min(12000, window)
         valid &= sum(self._source_cost(s, encoding) for s in frozen.sources) <= 4096
         valid &= sum(self._source_cost(s, encoding) for s in frozen.overlap_sources) <= 1024
