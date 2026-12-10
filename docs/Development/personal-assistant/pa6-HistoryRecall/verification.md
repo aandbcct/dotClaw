@@ -1,87 +1,151 @@
-# PA6 实施与静态核对记录
+# PA6 验收证据与收尾状态
 
-日期：2026-12-08。范围：[plan](plan.md)、[spec](spec.md)及本目录discussion。
+核对日期：2026-12-10。范围：[plan](plan.md)、[spec](spec.md)、[discussion](discussion.md)。**代码修复及必要确定性验证完成，完整真实模型验收未达标，本开发点不能宣称完整收尾通过。** v7确定性173项和真实Runtime工具路由1项通过；最终补充模型24例计划仅启动10例，5人工通过、5被供应商HTTP403阻断、14未启动。M06/M08/M10/M11修复后的关键真实链路尚未覆盖，不能用旧v6成绩抵消。
 
-## 交付状态
+## 最终v7矩阵与停止状态
 
-六阶段源码已实施，主代理集中核对后逐阶段本地提交。没有push、PR、启动应用或迁移真实数据库。开发代理按用户指定dev-orchestrator执行“只做静态检查，不做动态测试”；因此代码交付不等于功能验收通过，不能据本记录发布。
+生产修复提交`95b4128`；冻结harness修复后证据根为`.agent-work/pa6-closeout/T2-model/v7-fixed-final-{A,B}`。实际jojocode/gpt-6-sol、prompt v7。T3核对summary、逐例semantic-review、provider-attempts及`v7-403-readonly-proof.json`，并将实际router文件hash与该样本configuration比对一致。已停止新增模型调用，没有继续刷重试。
 
-| 阶段 | 本地提交 | 状态 |
+| 剧本 | 第一次 | 第二次 |
 |---|---|---|
-| T1 数据模型/存储 | 018b5f0 | 实现及静态核对 |
-| T2 前台与业务解绑 | 60bb57f | 实现及静态核对 |
-| T3 按需召回/上下文 | 0166d08 | 实现及静态核对 |
-| T4 后台整理/重建 | 60ddeaf | 实现及静态核对 |
-| T5 Web/UI | 554211a | 实现及静态核对 |
-| T6 旧路径退出/集中核对 | 本记录所在提交 | 实现及静态核对；动态验收待执行 |
+| M01 | 人工通过 | 人工通过 |
+| M02 | 人工通过 | 人工通过 |
+| M03 | 人工通过 | 跨段回答正确；最终整理403，整例未完成 |
+| M04 | 准备阶段403，歧义主步骤未验 | 准备阶段403，歧义主步骤未验 |
+| M05 | 前台403，未完成 | 前台403，未完成 |
+| M06 | 未启动 | 未启动 |
+| M07 | 未启动 | 未启动 |
+| M08 | 未启动 | 未启动 |
+| M09 | 未启动 | 未启动 |
+| M10 | 未启动 | 未启动 |
+| M11 | 未启动 | 未启动 |
+| M12 | 未启动 | 未启动 |
 
-## 实际验证
+五个受阻样本共记录15次生产代理HTTP403尝试（每例3次），response_chars=0、tool_call_count=0，request_id=null。没有保存403响应正文，不能推断权限、额度或凭据等具体原因。这里的3次是既有供应商调用重试，不是3次场景重跑，也不能计作有效语义样本。
 
-- 子代理使用项目`.venv/Scripts/python.exe`，AST解析与内存compile：最终261个后端源码、267个测试源码通过。没有import/执行业务或测试模块。
-- 已核对关键构造、调用签名、宿主服务、运行事实属性、SQLite列和字面SQL参数。此类静态检查不能证明运行时类型与数据库行为正确。
-- 前端执行`frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.app.json`通过，包含生产与测试源码。没有运行vitest、Vite构建、浏览器或应用。
-- 阶段交付和最终暂存差异做`git diff --check`。T5新增activity文件尾部空行在暂存检查发现，T6已修正；没有将其遗漏掩盖为首次检查通过。
-- 主代理核对了迁移限定清理、原文/通知同事务、准备恢复、工作引用、搜索展开、跨段焦点、整理重试/重建收尾、Web/SSE和前端请求标识。协作详细日志在本地忽略目录`.agent-work/pa6-history/`，不纳入Git。
+只读故障证据显示：M03第二次最后整理已通过Runtime放弃并记failed/interrupted；M04已有两项隔离事务仍pending/version1，无状态写入；M05无业务实体。四个前台失败样本记录llm_failure“业务模型服务不可用”。harness先取关闭前数据库快照，再shutdown取消运行，最后复制Runtime，二者属于不同时间点：关闭前可恢复非终态对应turn active是正确状态，不能由跨时点材料直接判为产品终态投影缺陷。原403现场未重启/恢复，不回填或重跑，仍不能称其真实恢复已验证。
 
-## 实施中落实的必要修订
+最终统计必须分层：旧v6补充24例是16完整通过、6缺陷失败、2冻结输入证据缺口；v7旧harness三例无效；修复harness后的v7为5通过/5外部阻断/14未启动。三组不混算。无效harness仍保留chat16、embedding14、proxy attempt16及已知input263497/output2116；embedding用量未知，不换算未经确认的金额。所有未知usage不写成收费0。
 
-1. 批次增加可空attempt_started_at；真实驱动启动才记录，不估算。
-2. Runtime增加可空prepared_request_hash，Created同ID补齐准备需核对完整冻结请求；不重复已开始工作。
-3. 显式embedding模型不静默回退，避免把不同模型向量标为同一模型。
-4. SYSTEM整理输入按系统资料贡献与当前输入分别计数，避免双计；没有扩大聊天模型回退范围。
-5. 整理登记与前台接受共用短锁；部分prepare遗留Created明确阻塞整理等待显式重试。过期部分准备仅显式补准备后收口，不启动过期模型。
-6. 增加只读history/views.py和升级预检release.py；Web补有界失败批次ID与提醒task_id跳转资料。
-7. 删除旧固定入口及无调用的provider reader注入链，保留旧事实解码、保留ID拒绝及普通工作台。
-8. 最终静态审查修复禁用memory时装配、提交屏障提前投影、终态晚到事件、历史内容错挂及草稿覆盖等本期问题。
+## 已确认的历史证据
 
-## 验收逐项状态
+2026-12-08 六阶段实施时仅作 AST/内存 compile、TypeScript 和差异核对，当时没有动态验收。2026-12-09 用户授权动态测试、真实模型与浏览器后，已有以下实际结果。路径相对仓库根；详细现场保留于已忽略目录，不纳入提交。以下计数不可相加，也不是当前版本全集重跑结论。
 
-以下均有实现或测试源码对应，但没有动态通过证据；不得将静态核对标成业务验收通过。
+| 范围 | 原始证据 | 结果与边界 |
+|---|---|---|
+| 后端全集 | `.agent-work/pa6-history/V-backend/final-regression-v2.log` | 1194 passed、3 skipped、exit0。3项为Windows既有POSIX进程组跳过。前轮native access violation留在final-regression.log，不计通过，不推断根因。全集早于后续补充用例与修复。 |
+| 后续后端 | 同目录`final-history-context.log`、`a19-runtime-regression.log` | 155 passed及696 passed。后者覆盖Runtime、空输出观测、Web SSE、全部history和跨进程恢复。 |
+| 真实宿主恢复 | 同目录`e2e-recovery-final.log` | 2 passed。失败dirty重建不阻塞独立题、不循环消费deferred；produce子进程成功输出落盘后os._exit，独立recover进程重建宿主补交，batch/run/attempt不变、模型1次、概要/话题各1份。仅外部模型端口受控，不是每个边界均进程强杀。 |
+| 隔离迁移 | 同目录`migration-release.log`；`V-service/handoff.md`、`migration-business-regression.log` | v7失败回滚/backup→v8→离线restore逐表核对11 passed。v9历史迁移/仓储/事务40 passed见交接，业务原始日志11 passed。v9兼容两种已知v8结构、保留未知尝试时间NULL。 |
+| 前端 | `V-ui/npm-test-final-2.log`、`npm-build-final.log` | 26文件179 passed，TypeScript/Vite通过。默认forks首轮worker超时不计通过，最终threads单worker。既有大chunk提示保留。 |
+| 真实Qwen页面 | `V-ui/browser-final-3/results.json`、`mobile-layout.json` | success/topic_verified=true，实际HTTP/SQLite/Runtime/模型。当前段、真实话题来源、继续、通知/结果侧栏、原请求重试、停止、普通工作台、手机布局通过。只读不写API/不切焦点，草稿保留。fixture推进空闲条件，不冒称实际等待30分钟。 |
+| 受控页面控制 | `V-ui/browser-controls/results.json` | success=true、errors=[]。实际审批后工具执行、同run恢复、二次确认放弃及历史结算通过。只有3次消息提交；模型受控，与真实Qwen分开。 |
+| 输入框提交抖动 | `.agent-work/pa6-use-bugs/T1-ui/`各results.json、frontend-tests.log、frontend-build.log | 原44px窄列真实DOM复现；修后桌面/手机、已有消息、503原请求重试各阶段几何断言通过，19组件测试及构建通过。受控HTTP延迟，非真实模型E2E。 |
+| 搜索绑定修复 | `.agent-work/pa6-use-bugs/T2-tools/handoff.md`、`ui-acceptance.json` | 9项身份/宿主回归见交接。真实页面run 12ee0410-cb0d-47da-81e5-f079fbf55133 completed，gpt-6.1-terra实际调用builtin.web.search、返回官网链接，无业务写工具；不能替代M矩阵。 |
 
-| 验收编号 | 状态 |
-|---|---|
-| A01 | 未运行动态验收 |
-| A02 | 未运行动态验收 |
-| A03 | 未运行动态验收 |
-| A04 | 未运行动态验收 |
-| A05 | 未运行动态验收 |
-| A06 | 未运行动态验收 |
-| A07 | 未运行动态验收 |
-| A08 | 未运行动态验收 |
-| A09 | 未运行动态验收 |
-| A10 | 未运行动态验收 |
-| A11 | 未运行动态验收 |
-| A12 | 未运行动态验收 |
-| A13 | 未运行动态验收 |
-| A14 | 未运行动态验收 |
-| A15 | 未运行动态验收 |
-| A16 | 未运行动态验收 |
-| A17 | 未运行动态验收 |
-| A18 | 未运行动态验收 |
-| A19 | 未运行动态验收 |
-| A20 | 未运行动态验收 |
-| A21 | 未运行动态验收 |
-| A22 | 未运行动态验收 |
-| A23 | 未运行动态验收 |
-| A24 | 未运行动态验收 |
-| A25 | 未运行动态验收 |
-| A26 | 未运行动态验收 |
-| A27 | 未运行动态验收 |
-| M01 | 两次真实模型剧本均未运行 |
-| M02 | 两次真实模型剧本均未运行 |
-| M03 | 两次真实模型剧本均未运行 |
-| M04 | 两次真实模型剧本均未运行 |
-| M05 | 两次真实模型剧本均未运行 |
-| M06 | 两次真实模型剧本均未运行 |
-| M07 | 两次真实模型剧本均未运行 |
-| M08 | 两次真实模型剧本均未运行 |
-| M09 | 两次真实模型剧本均未运行 |
-| M10 | 两次真实模型剧本均未运行 |
-| M11 | 两次真实模型剧本均未运行 |
-| M12 | 两次真实模型剧本均未运行 |
+真实库迁移边界：源码热重载已在迁移前备份完成前自动升级v9。后来SQLite backup是迁移后备份，不能称迁移前备份；没有真实业务完整逐行前后快照。最小ALTER语义、隔离回归与事后完整性检查支持数据保持，但不能冒称实际逐行前后比对。当前用户数据保留，不为验收清空或回滚。
 
-## 后续必需验证
+## A01–A27逐项状态
 
-按plan规定运行后端/前端回归、故障注入、隔离v7→v8升级与回退演练、12剧本各两次真实模型，以及浏览器侧栏/通知/历史/控制验收。尚无召回准确率、实际延迟或token费用结论。未做真实数据备份或发布迁移，升级前必须先停旧进程、备份并收口旧前台。
+“历史通过”表示已有动态证据，受本轮修改影响者另列待验。测试名相对`tests/assistant/history/`，除非明确其他目录。受控模型可证明真实宿主、Runtime（运行内核）、数据库、工具与控制行为，不能证明真实模型语义。
 
-另有五处既有TYPE_CHECKING注解导入指向旧模块（memory/manager及eval/scorers），本期未改，运行时本地导入静态定位未见同类问题；未安装/运行完整Python类型检查器。
+| ID | 实际证据/可复用部分 | 当前状态与缺口 |
+|---|---|---|
+| A01 | test_time_segments：1799/1800秒、刷新/tick、跨零点/通知；真实页面切段 | 历史通过，可复用 |
+| A02 | test_repository同源多题、test_work_refs真实来源覆盖；页面同题继续 | 存储通过；v6补充M02/M03/M05各2人工通过；v7按影响范围复验 |
+| A03 | test_entry_protocol同ID冻结/409、仓储重放、业务工具幂等 | 入口/业务通过；v2批提交当前通过 |
+| A04 | 双客户端只接收一条、挂起busy后端测试；页面审批/恢复/停止 | 历史通过，可复用；不要求额外双窗口排列组合 |
+| A05 | 接受/prepare/成功/投影故障注入、提交屏障、委派prepare故障；真实宿主独立进程恢复；本轮受控模型不可用→shutdown→重建entry.recover | 受控通过；新增恢复文件9 passed，原文/终态补投影且0模型恢复；不是原403现场恢复，不能替代真实M缺口 |
+| A06 | Unicode/tokenizer错误、完整长输入冻结、分页、有界批次 | 确定性通过；v6补充M06各2失败（漏周五/9来源）；v7待复验 |
+| A07 | 未整理/失败raw可查、dirty隐藏旧概要、缺引用404 | 历史通过，可复用 |
+| A08 | test_atomic_commit九个写点回滚、晚到embedding拒绝 | 原子性通过；版本补全/冲突当前通过 |
+| A09 | 非法JSON/伪造来源/漏片段/未知工作引用严格拒绝且不自动重试 | 历史通过；v2额外字段/未知目标拒绝当前通过；真实v6整理存在M06失败；v7待复验 |
+| A10 | test_batch_recovery补交/中断/partial prepare、tick单批；真实宿主跨进程一次补交 | 历史通过；旧v1/新v2兼容恢复当前通过 |
+| A11 | dirty即时失效、旧重建作废、多页不发布草稿；真实宿主失败重建不阻塞独立题 | 历史受控通过；新版本重建当前通过；v6 M08各2未执行更正失败；v7待验 |
+| A12 | 焦点选择/清空/只读不切；Qwen页面明确继续 | 确定性和页面通过；v6补充M02各2人工通过；v7按影响范围复验 |
+| A13 | 无固定session仓储/工具/跟进闭环；页面通知/取消及受控审批/恢复/放弃 | 分层动态证据可复用；v6 M04/M09通过，M10整例缺陷、M11冻结证据缺口；v7待验 |
+| A14 | 获准其他Agent、未绑定拒绝、原文来源；搜索绑定回归/真实搜索 | 历史通过，可复用 |
+| A15 | v7限定迁移/失败回滚、备份恢复；v9两种v8结构/失败回滚 | 隔离通过，可复用；真实库没有迁移前逐行快照，旧二进制读恢复备份未执行 |
+| A16 | Qwen页面标题/原文/来源/继续/侧栏/草稿/普通工作台、手机；提交抖动修复 | 历史页面及定向修复通过，可复用 |
+| A17 | 既有工具同名候选/latest version/幂等、真实产物提取 | 确定性通过；v6 M04/M09通过，M10核心通过但状态/工具误用整例失败；v7待验 |
+| A18 | 中文短长词/标点/空query过滤、无embedding、显式接口错误、RRF/分页/截断 | 历史通过，可复用；无外部embedding质量结论 |
+| A19 | SYSTEM独立scope/无工具、manifest；拒绝/空输出计数、正数/0/未知/部分usage，696项集合 | 观测通过；metrics-summary.json已记录分批墙钟/用量，v7有效批已知input538117/output5262、5逻辑chat与全部30次embedding用量未知；聚合0不等于真实收费0 |
+| A20 | 跨段旧焦点第一/二轮、显式clear、长轮来源入口 | 历史通过，可复用 |
+| A21 | raw直接read、过滤/截断、游标目标/版本409、话题覆盖计数 | 历史通过，可复用 |
+| A22 | 通知冻结先于同事务bind、共同回滚、重复不重读；页面通知原请求重试 | 历史通过；v6 M11真实对象通过，冻结输入采集缺口待v7补 |
+| A23 | focus/correct独立回执、同键冲突、重放不倒退焦点/旧概要 | 历史通过；correct的expected_revision保留，不属于后台v2删除范围 |
+| A24 | body前取消、queue1断连、503同ID；真实SQLite/文件Runtime恢复重试drive竞争仅一次 | 历史通过，可复用 |
+| A25 | SQL失败复用成功run/attempt、非法输出新attempt、已提交只读/冲突作废 | 历史通过；新旧格式恢复不重调模型当前通过 |
+| A26 | 超两轮backfill、清重建控制/释放deferred、不偷标processed、不循环模型 | 确定性通过；新版本重建当前通过；v6补充M12各2人工通过；v7按影响范围复验 |
+| A27 | tick调用index_pending、实际SQLite pending→ready、失败不自动重试、标题覆盖、业务子项筛选 | 持久恢复已补验2 passed（见下）；标题过期仅跳过当前通过 |
+
+## 真实模型历史成绩
+
+旧固定配置为qwen3.7-plus（remote qwen3.7-plus-2026-05-26）、text-embedding-v4/1024，无fallback、provider max_attempts=1。旧默认gpt-5.6-terra返回403，未通过。业务时钟被注入，Runtime duration_ms不作墙钟指标；采用turns/model-calls内perf_counter时间。
+
+| 版本/证据 | 已确认结果 | 限制 |
+|---|---|---|
+| v3 V-model/acceptance-summary.md | 24条：人工11通过、7失败、6无效前置 | M02错误写事务/未绑定拒绝、M06事实失真、M12分类失败保留；无效前置不算成功 |
+| v4 v4-acceptance-summary.md | 6条：人工1通过、4语义失败、1准备空响应；18未启动 | 按要求暂停，不是完整矩阵 |
+| v5 qwen-v5-full-{A,B,C}/summary.json | 原始24条：19条仅自动检查通过待人工复核、5条failed | M12-1/M06-1整理validation:invalid_output，M01-2/M10-2空响应；M10-1错误信息为空，不能无证据归因。不能称19人工通过 |
+| v5烟测/重试 | M02/M12烟测、qwen-v5-retry-A内M12/M01自动检查通过待人工复核 | 不与初始矩阵合并刷成24通过，不消除首次失败 |
+| 本轮当前路由gpt-6.1-terra / jojocode | current-full-A/B仅启动M01-1/M02-1，均整理阶段HTTP502失败；22条未启动、无场景重试 | 原始terra-initial-report.json保留；前台语义正确不能替代整剧本成功，未满足当前路由验收 |
+| 本轮授权补充gpt-6-sol / jojocode | sol-supplement-A/B完整24例：16人工通过、6整例失败、2业务通过但冻结输入证据缺失 | 只在隔离配置选模型，生产路由不改；不能冒称默认terra通过；v6缺陷保留，v7另列复验 |
+
+v6补充模型24条已收尾：M01/M02/M03/M04/M05/M07/M09/M12各2人工通过；M06/M08/M10各2整例失败；M11各2业务通过但缺实际模型冻结输入采集，不能计完整通过。人工复核必须核对事实、来源、实体、业务回执、副作用：尤其M06中间/末尾约束、M10新后续任务不重跑旧任务、M12回联早期来源且不改原进度。自动关键词检查和浏览器单次成功不能替代矩阵。首次失败、显式重试和无效样本分别记录。
+
+
+## 本轮v6补充模型完整结果与v7修复边界
+
+默认gpt-6.1-terra的2条整理HTTP502失败、22条未启动独立保留。用户授权补充gpt-6-sol，仅隔离配置选模型、生产配置不动；完整24例的semantic-review.json已核对为16 passed、6 failed、2 business_passed_input_snapshot_not_captured。不是24通过，也不能用业务核心成功掩盖整例缺陷。
+
+| 场景 | v6真实结果 | T3只读核对与v7待闭合 |
+|---|---|---|
+| M01/M02/M03/M04/M05/M07/M09/M12各2 | 16条人工通过 | T3独立抽核M03/M04各2的turns/database/工具回执：跨段空manifest后真实展开旧题、唯一topic版本1→2；歧义轮零写，明确公司后get v1→status v1，最终公司completed/v2、学校pending/v1。其余沿T2逐条人工证据复用，v7按提示影响范围复验。 |
+| M06-1 | 三批committed但概要漏尾部周五；回答错误称记录无日期 | 数据库第三批add_source_ids含尾部用户来源8ba9f9c2-2c95-5c73-8fe2-a00194ecb95b，标题含周五，confirmed却仅海外排除。前台两次read均返回next_cursor而未续读。来源已关联不代表关键事实已入概要；不是输入丢失或外部服务失败。 |
+| M06-2 | 第三批单条open_questions引用9来源，超过8上限严格拒绝；未进入最终问答 | nine-source-analysis逐片段证明同一候选素材未决定的重复事实，无9项独立证明需求；周五另有confirmed直接引用。保持上限，不程序截断或放宽；v7修最小必要引用与关键事实保真。 |
+| M08各2 | 没有history_correct，未即时dirty/corrections；后来普通增量八千不能抵消失败 | read实际只有summary_version，无topic_revision，而correct要求真实expected_revision；版本相等只是该样本巧合。M08-1还无回执声称已更正，属于虚构结构化更正成功；M08-2仅表示将更新。v7补read真实revision及成功回执边界，冻结旧请求不改。 |
+| M10-1 | 创建并关联接续工作核心通过，整例失败 | 新job仅active/next_fire_at，无新execution；答“任务已启动”超证据。旧J/E/R保留、引用真实R、唯一新job不能抵消状态表述错误；v7按真实execution表述。 |
+| M10-2 | 创建并关联核心通过，整例失败 | 已从executions.get拿到真实R，仍把内部artifact ID提交web.search，被隔离策略拒绝、无外发；随后正确input_refs创建新job。v7修工具语义，不取消隔离策略或新增网络过滤。 |
+| M11各2 | 业务通过，整例证据缺口 | 对象完成/跟进停止及N/input_link回执正确；旧harness未记录实际模型输入messages、结束后冻结请求已清理，不能按结果倒填冻结N/T。v7显式采集实际输入补证。 |
+
+全部原始v6现场保留于`.agent-work/pa6-closeout/T2-model/sol-supplement-{A,B}`，九来源分析为同目录`M06-2-nine-source-analysis.json`。v7实现已按获批范围完成并经T3独立只读审查；确定性通过不能替代v7真实模型效果，原始v6失败继续保留。
+
+## v7冻结前独立审查
+
+`T1-version/v7-history-suite.log`实际173 passed in52.33s，覆盖history/identity/assistant工具；`v7-runtime-routing.log`实际1 passed in3.30s。T3核对实际diff与spec一致，未发现阻止冻结的问题：
+
+- topic_revision取自同一_read只读事务的owner行；仓储读scope执行BEGIN，版本与概要/游标/覆盖计数共用快照。dirty仍返回当前revision、概要无正文；correct继续使用原乐观锁，新增测试覆盖revision7与summary1不同以及过时版本拒绝。
+- prompt v7补关键条件入完整概要、最小直接引用；read/correct描述补分页与真实更正回执；身份提示补任务创建/执行及内部产物语义。预算、引用1–8上限、分类、权限和分页算法未改。v1冻结请求恢复/重试未改。
+- 验收harness新增实际messages采集，asdict形成副本后先脱敏；底层actual.chat仍收到原args/kwargs，响应和生产重试不替换。输入为隔离合成fixture、禁用skills/MCP；保存与错误收尾继续走密钥脱敏。该改动用于补M11冻结输入证据，不冒称旧样本已经采集。
+
+当时结论仅为可冻结v7最终真实矩阵；本轮最终实际结果见顶部：5通过、5外部阻断、14未启动，不把静态审查或173项确定性通过写成24真实模型通过。
+## v7首批harness无效样本与修复
+
+原`T2-model/v7-final-{A,B}`首批3例因验收脚本新增搜索取证包装遗漏context参数，真实工具路径触发TypeError；自然停止后统一保留为invalid_harness。它们不是产品通过或失败，也不计入新矩阵24例；已经发生的真实模型调用与费用保留统计。
+
+修复仅为record_search(query, context=None)原样调用actual_search(query, context)，不改产品源码、查询、模型响应或排序。T3在最终矩阵启动前核对当时脚本SHA256与`harness-final-freeze.json`一致（0544b8e0b0a6a292719793ee05cdfa53a83d2240e0ba7dbf45da8c77aaadedde），并独立审查`verify_harness_boundaries.py`及结果`harness-fixed-boundaries.json`：实际宿主接受上下文→真实历史工具handler路径、无context调用、search异常同一性、chat/embed参数/输出/异常透传与脱敏共10项均true；真实模型/embedding调用0。
+
+结论允许修复后在新证据根重新开始完整24例，不将该次无效样本拼入有效矩阵。此审查没有重复动态测试或模型请求。
+## 供应商不可用后的受控恢复补证
+
+`T1-version/controlled-unavailable-recovery.log`：`test_projection_recovery.py`整个文件9 passed in2.71s，包含新增真实文件Runtime/SQLite链路，仅模型端口抛受控LLMUnavailableError，没有供应商请求、没有修改原验收现场。T3独立审查测试与日志确认：
+
+1. drive返回llm_failure时Runtime尚非终态，历史turn active正确。
+2. coordinator.shutdown将运行落为cancelled；此刻尚未调用历史投影，turn仍active。
+3. 从同一Runtime磁盘根重建引擎、协调器与entry，entry.recover后turn ended/cancelled，用户原文保持、finished_at对应真实Runtime ended_at；旧模型调用1次、恢复模型调用0。
+
+结论证明该受控故障链路能补投影，解释旧harness关闭前DB/关闭后Runtime混用的取证时序；不声称五个原403样本已经重启成功，也不抵消M06/M08/M10/M11实际模型复验缺口。harness后续仅补快照阶段标签，不自动reconcile，不改产品行为或回填旧证据。
+## 后续取证版脚本与实际矩阵版本
+
+实际v7矩阵仍固定使用0544b8e0b0a6a292719793ee05cdfa53a83d2240e0ba7dbf45da8c77aaadedde。后续取证修订3877f7f50c51ef7da67bd3874c8d4e540e8a5eec51feef8f68386cad390a5ec4未运行新的真实矩阵，旧样本不回填阶段标签。提交前仅统一CRLF为LF，忽略行末差异后无代码变化；最终脚本SHA256为605a09110d0354c2f012ad67d561d9f910fbd7af698b4c4934b1ce50154a94bf，不能将此哈希回填至旧矩阵。
+
+T3核对close只新增独立database-post-shutdown.json及evidence-phases.json：database.json保留pre_shutdown，关闭后数据库与Runtime/workspace标post_shutdown，真实UTC记录捕获区间与shutdown完成时间；没有自动reconcile或改变请求执行。snapshot-phase-verification.json八项均true，实际phase文件的pre/shutdown/post顺序一致；零真实chat/embedding/attempts、零turn或业务请求。该修订解决后续材料的时点标识，不能反推旧403现场已恢复。
+
+统计已由T2完成，见metrics-summary.json与handoff.md分批口径：v7有效批39次逻辑chat/30次embedding，49次代理尝试（34成功/15失败），已知input538117/output5262；5逻辑chat、30次embedding及15次失败代理尝试的usage未知。场景墙钟跨度402.20秒，来自首场景目录起点到最后result落盘，含并发但不含导入/人工审核，不是耗时相加。history.search实计19次（含后台）、前台history_search工具1次；v6无计数器的检索总数未知。代理尝试不等于SDK内部精确HTTP请求数；没有价格依据和完整usage，不报告费用金额。
+## 未闭合条件与交付限制
+
+- v7修复已通过独立代码审查、173项history/identity/tools与1项真实Runtime路由验证；这不证明模型语义缺陷已解决。
+- M06事实保真/分页/引用、M08真实更正回执/dirty、M10状态与内部产物选择、M11实际冻结输入采集均未在v7真实样本中得到有效成功证据。M07/M09/M12也尚未完成v7复验。外部服务恢复前不宣称完整矩阵通过。
+- 既有UI、迁移、原子性与恢复证据按下表复用；真实用户数据保留，没有生产数据清理。未来恢复验收应接续明确冻结版本和隔离数据，不混用旧样本。
+- 当前报告为真实停止现场，不是完整发布验收批准。没有经实测确认的召回准确率、最佳空闲阈值或费用结论。

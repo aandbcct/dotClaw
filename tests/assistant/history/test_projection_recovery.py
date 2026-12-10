@@ -90,3 +90,60 @@ async def test_ended_run_summary_with_unfinished_commit_keeps_turn_active(histor
     monkeypatch.setattr(case.runtime, "get_run_result", original)
     await case.entry.reconcile(accepted.run_id)
     assert (await history.find_turn("personal", run_id=accepted.run_id)).phase == "ended"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_run_shutdown_then_rebuilt_entry_projects_without_model(history, tmp_path):
+    """受控模拟供应商拒绝后的可恢复错误，不连接供应商、不改原验收现场。"""
+    from datetime import UTC, datetime
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from dotclaw.runtime.application.ports import LLMUnavailableError
+    from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
+    from dotclaw.runtime.application.run_coordinator import RunCoordinator
+    from tests.runtime_v2.test_runtime_engine import _engine
+
+    root = tmp_path / "controlled-unavailable-runtime"
+    notifier = RunChangeNotifier()
+    engine = _engine(root, run_change_notifier=notifier)
+    unavailable = AsyncMock(side_effect=LLMUnavailableError("受控模拟403重试耗尽后的LLMUnavailableError"))
+    engine._llm_port = SimpleNamespace(complete=unavailable)
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
+    case = entry_case(history)
+    case.entry._coordinator = coordinator
+    case.entry._runs = engine._run_repository
+    accepted = await case.entry.accept("保留这条失败输入", "controlled-unavailable")
+    result = await case.entry.drive(accepted.run_id)
+    before = await history.find_turn("personal", run_id=accepted.run_id)
+    assert not result.state.is_ended() and result.error.code.value == "llm_failure"
+    assert before.phase == "active" and before.outcome is None
+    stages = [{"stage": "before_shutdown", "observed_at": datetime.now(UTC).isoformat(), "turn_phase": before.phase, "run_ended": result.state.is_ended(), "error": result.error.code.value}]
+    await coordinator.shutdown()
+    cancelled = await engine._run_repository.find_run(accepted.run_id)
+    assert cancelled.state.outcome() is RunOutcome.CANCELLED
+    assert (await history.find_turn("personal", run_id=accepted.run_id)).phase == "active"
+    stages.append({"stage": "after_shutdown_before_projection", "observed_at": datetime.now(UTC).isoformat(), "turn_phase": "active", "run_outcome": cancelled.state.outcome().value})
+
+    rebuilt_notifier = RunChangeNotifier()
+    rebuilt = _engine(root, run_change_notifier=rebuilt_notifier)
+    forbidden = AsyncMock(side_effect=AssertionError("终态恢复不得再次调用模型"))
+    rebuilt._llm_port = SimpleNamespace(complete=forbidden)
+    rebuilt_coordinator = RunCoordinator(rebuilt, run_change_notifier=rebuilt_notifier)
+    recovered = entry_case(history)
+    recovered.entry._coordinator = rebuilt_coordinator
+    recovered.entry._runs = rebuilt._run_repository
+    try:
+        await recovered.entry.recover()
+        saved = await history.find_turn("personal", run_id=accepted.run_id)
+        assert saved.phase == "ended" and saved.outcome == "cancelled"
+        assert saved.user_text == before.user_text
+        assert datetime.fromisoformat(saved.finished_at.replace("Z", "+00:00")) == datetime.fromisoformat(cancelled.ended_at)
+        assert saved.error_code == "cancelled"
+        unavailable.assert_awaited_once()
+        forbidden.assert_not_awaited()
+        stages.append({"stage": "rebuilt_entry_recovered", "observed_at": datetime.now(UTC).isoformat(), "turn_phase": saved.phase, "turn_outcome": saved.outcome, "model_calls_during_recovery": forbidden.await_count})
+        print(json.dumps({"scenario": "controlled_unavailable_shutdown_projection", "real_provider_calls": 0, "original_vendor_sample_modified": False, "stages": stages}, ensure_ascii=False))
+    finally:
+        await rebuilt_coordinator.shutdown()
