@@ -78,7 +78,7 @@ async def test_organizer_prompt_copies_real_ids_versions_and_read_only_source_bo
         rebuild=RebuildInput(topic_id="topic-a", target_revision=1, cursor=0, next_cursor=1, total_sources=1, prior_draft=None).model_dump() if kind == "rebuild" else None)
     frozen = type(frozen).model_validate(data)
     constraints = json.loads(organizer_prompt(frozen).splitlines()[-1])
-    assert constraints["required_episode_titles"] == ([{"episode_id": "episode-a", "expected_revision": 2}, {"episode_id": "episode-b", "expected_revision": 7}] if kind == "incremental" else [])
+    assert constraints["required_episode_titles"] == ([{"episode_id": "episode-a"}, {"episode_id": "episode-b"}] if kind == "incremental" else [])
     assert constraints["source_classification"] == {
         "unassigned_or_deferred_source_ids": [source.id for source in frozen.sources] if kind == "incremental" else [],
         "read_only_overlap_source_ids": ["overlap-only"], "read_only_backfill_source_ids": ["backfill-only"],

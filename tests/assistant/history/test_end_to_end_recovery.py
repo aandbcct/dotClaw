@@ -91,7 +91,9 @@ async def test_process_exit_after_model_success_rebuilds_host_and_only_commits_s
     assert before["batch_state"] == "running" and after["state"] == "committed"
     assert (after["id"], after["run_id"], after["attempt"]) == (before["batch_id"], before["run_id"], before["attempt"])
     assert calls == [{"run_id": before["run_id"], "kind": "incremental"}]
-    assert after["result"] == json.loads(before["final_output"])
+    from dotclaw.assistant.history.models import parse_batch_output
+    batch = await history.get_batch("personal", before["batch_id"])
+    assert after["result"] == parse_batch_output(before["final_output"], batch.frozen_input).model_dump()
     with history.connection_scope() as connection:
         assert connection.execute("SELECT COUNT(*) FROM assistant_topics").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM assistant_topic_summaries").fetchone()[0] == 1

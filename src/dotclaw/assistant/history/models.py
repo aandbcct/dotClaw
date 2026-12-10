@@ -1,6 +1,7 @@
 """历史模型：严格区分原文事实、派生资料和恢复控制记录。"""
 
 from datetime import datetime
+import json
 import re
 from typing import Annotated, Literal
 
@@ -304,7 +305,7 @@ class RebuildInput(HistoryModel):
 
 class FrozenBatchInput(HistoryModel):
     """后台模型的有界且可恢复的完整输入。"""
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     kind: Literal["incremental", "rebuild"]
     sources: list[BatchSource] = Field(min_length=1)
     overlap_sources: list[BatchSource]
@@ -363,7 +364,7 @@ class EpisodeTitle(HistoryModel):
 
 
 class HistoryBatchProposal(HistoryModel):
-    """后台整理模型唯一可提交的严格结果。"""
+    """系统补齐冻结版本后用于校验和持久化的严格建议。"""
     topics: list[TopicProposal] = Field(max_length=6)
     unassigned_source_ids: list[Text]
     deferred_sources: list[DeferredSource]
@@ -378,6 +379,38 @@ class HistoryBatchProposal(HistoryModel):
             if len(ids) != len(set(ids)):
                 raise ValueError("输出引用不得重复")
         return self
+
+
+def parse_batch_output(content: str, frozen: FrozenBatchInput) -> HistoryBatchProposal:
+    """严格解析模型协议；v2的提交版本只能来自本批冻结输入。"""
+    data = json.loads(content)
+    topics = {topic.id: topic.revision for topic in frozen.topics}
+    episodes = {episode.id: episode.revision for episode in frozen.episodes}
+    if frozen.schema_version == 2 and isinstance(data, dict):
+        for item in data.get("topics", []) if isinstance(data.get("topics"), list) else []:
+            if isinstance(item, dict) and isinstance(item.get("ref"), dict):
+                ref = item["ref"]
+                if "expected_revision" in ref:
+                    raise ValueError("v2模型不得提供话题版本")
+                if ref.get("kind") == "existing":
+                    if not isinstance(ref.get("id"), str) or ref["id"] not in topics:
+                        raise ValueError("话题不在冻结输入")
+                    ref["expected_revision"] = topics[ref["id"]]
+        for item in data.get("episode_titles", []) if isinstance(data.get("episode_titles"), list) else []:
+            if isinstance(item, dict):
+                if "expected_revision" in item:
+                    raise ValueError("v2模型不得提供标题版本")
+                if not isinstance(item.get("episode_id"), str) or item["episode_id"] not in episodes:
+                    raise ValueError("交谈段不在冻结输入")
+                item["expected_revision"] = episodes[item["episode_id"]]
+    proposal = HistoryBatchProposal.model_validate(data)
+    for item in proposal.topics:
+        if isinstance(item.ref, ExistingTopicRef) and topics.get(item.ref.id) != item.ref.expected_revision:
+            raise ValueError("话题不在冻结输入或引用版本不一致")
+    for item in proposal.episode_titles:
+        if episodes.get(item.episode_id) != item.expected_revision:
+            raise ValueError("标题不在冻结输入或引用版本不一致")
+    return proposal
 
 
 class BatchAttempt(HistoryModel):

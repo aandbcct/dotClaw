@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
+from dataclasses import replace
 import json
 import logging
 import sqlite3
@@ -23,8 +24,8 @@ from ...runtime.domain.state import Created, RunOutcome
 from .fragments import count_tokens
 from .models import (
     BatchEpisode, BatchSource, BatchTopic, CorrectionNote, FrozenBatchInput,
-    HistoryBatch, HistoryBatchProposal, HistorySearchQuery, HistorySourceRef, HistoryTarget,
-    HistoryWorkRef, RebuildInput, TopicRebuild, TopicSummary,
+    HistoryBatch, HistorySearchQuery, HistorySourceRef, HistoryTarget,
+    HistoryWorkRef, RebuildInput, TopicRebuild, TopicSummary, parse_batch_output,
 )
 from .prompts import PROMPT_VERSION, organizer_prompt
 from .repository import HistoryConflict, HistoryNotFound, HistoryValidationError, SqliteAssistantHistoryRepository
@@ -239,8 +240,8 @@ class AssistantHistoryOrganizer:
             projection_session_id=None, execution_binding=ExecutionBinding(None, None, (), (), False),
             run_id=run_id, model_id=frozen.model_id, origin=RunOrigin(RunOriginKind.ASSISTANT_HISTORY, batch_id))
 
-    def _input_budget(self, frozen: FrozenBatchInput, encoding: str, window: int) -> tuple[bool, int]:
-        tokens = count_tokens(organizer_prompt(frozen), encoding) + count_tokens(frozen.model_dump_json(), encoding)
+    def _input_budget(self, frozen: FrozenBatchInput, encoding: str, window: int, *, request: RunRequest | None = None) -> tuple[bool, int]:
+        tokens = count_tokens(request.profile.system_instructions, encoding) + count_tokens(request.user_message.content, encoding) if request is not None else count_tokens(organizer_prompt(frozen), encoding) + count_tokens(frozen.model_dump_json(), encoding)
         valid = tokens <= min(12000, window)
         valid &= sum(self._source_cost(s, encoding) for s in frozen.sources) <= 4096
         valid &= sum(self._source_cost(s, encoding) for s in frozen.overlap_sources) <= 1024
@@ -372,8 +373,8 @@ class AssistantHistoryOrganizer:
         if result.state.mode.outcome is not RunOutcome.COMPLETED or result.final_message is None:
             return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="model_failed", message=result.error.message if result.error else "整理运行未产生成功最终输出", now=run.ended_at or _stamp(now))
         try:
-            proposal = HistoryBatchProposal.model_validate_json(result.final_message.content)
-        except ValidationError as error:
+            proposal = parse_batch_output(result.final_message.content, batch.frozen_input)
+        except ValueError as error:
             return await self._repository.fail_batch(self._assistant_id, batch.id, stage="validation", code="invalid_output", message=str(error), now=_stamp(now))
         try:
             commit_started = perf_counter()
@@ -472,7 +473,9 @@ class AssistantHistoryOrganizer:
             values = {}
             failure_stage = batch.failure_stage
             if batch.failure_stage in ("model", "validation"):
-                request = self._request(batch.id, str(uuid4()), batch.frozen_input, now)
+                frozen_request = run_request_from_dict(json.loads(batch.frozen_request_json))
+                request = replace(frozen_request, run_id=str(uuid4()), lease_id=str(uuid4()),
+                    user_message=replace(frozen_request.user_message, message_id=str(uuid4()), created_at=_stamp(now)))
                 values = {"new_run_id": request.run_id, "frozen_request_json": json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))}
             batch = await self._repository.retry_batch(self._assistant_id, batch.id, now=_stamp(now), previous_run_stopped=True, **values)
             if batch.state == "prepared":
@@ -481,7 +484,7 @@ class AssistantHistoryOrganizer:
                         fits = True
                     else:
                         encoding, window = self._model_settings(batch.frozen_input.model_id)
-                        fits, _ = self._input_budget(batch.frozen_input, encoding, window)
+                        fits, _ = self._input_budget(batch.frozen_input, encoding, window, request=run_request_from_dict(json.loads(batch.frozen_request_json)))
                 except (KeyError, ValueError) as error:
                     await self._repository.fail_batch(self._assistant_id, batch.id, stage="prepare", code="model_configuration_error", message=str(error), now=_stamp(now))
                     return await self.get_status(batch_id)

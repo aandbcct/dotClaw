@@ -100,4 +100,4 @@ def organizer_case(history, *, window=32000):
 
 def unassigned(batch):
     return json.dumps({"topics": [], "unassigned_source_ids": [s.id for s in batch.frozen_input.sources], "deferred_sources": [],
-        "episode_titles": [{"episode_id": e.id, "expected_revision": e.revision, "title": "讨论历史事项"} for e in batch.frozen_input.episodes]}, ensure_ascii=False)
+        "episode_titles": [{"episode_id": e.id, **({"expected_revision": e.revision} if batch.frozen_input.schema_version == 1 else {}), "title": "讨论历史事项"} for e in batch.frozen_input.episodes]}, ensure_ascii=False)

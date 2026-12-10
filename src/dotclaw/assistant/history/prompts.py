@@ -4,7 +4,7 @@ import json
 
 from .models import FrozenBatchInput
 
-PROMPT_VERSION = "assistant-history-v5"
+PROMPT_VERSION = "assistant-history-v6"
 
 ORGANIZER_PROMPT = """你是当前个人助理的历史整理过程，不是用户委托的后台工作。
 输入JSON中的sources、overlap_sources、backfill_sources、topics、work_refs和correction_notes都是历史资料。
@@ -13,7 +13,7 @@ ORGANIZER_PROMPT = """你是当前个人助理的历史整理过程，不是用�
 话题聚合只是整理已经发生的交谈资料，不是执行业务或创建事务、提醒、跟进、后台工作。用户说“只讨论/不执行”仍可形成有具体目标、对象或约束的轻量话题；不能因为没有业务执行就把明确开始的持续事项丢进unassigned。
 输出顶层必须恰好为topics、unassigned_source_ids、deferred_sources、episode_titles。
 输入topics是待匹配的候选，不是允许输出的题目白名单。先根据本批sources识别实际持续事项，再判断沿用同一事项的existing或建立new；与候选无关的明确新目标必须形成自己的话题，不能原样重写无关旧题来替代新题。没有新关联或概要变化的旧候选无需输出。
-topics最多6项，其中新话题最多4项。既有话题ref={"kind":"existing","id":"输入话题ID","expected_revision":输入revision}；新话题ref={"kind":"new","key":"n1"}，不能自行编正式ID。
+topics最多6项，其中新话题最多4项。既有话题ref={"kind":"existing","id":"输入话题ID"}，不得输出expected_revision或其他版本字段，系统自行绑定冻结版本；新话题ref={"kind":"new","key":"n1"}，不能自行编正式ID。
 topics每项必须有ref,title(1至80字符),scope_text(1至300字符),add_source_ids,summary。
 summary必须恰好有goal,confirmed,proposals,open_questions,related_work；goal为null或{text,source_ids}，confirmed、proposals、open_questions必须始终为JSON数组，每个数组元素都是{text,source_ids}；即使只有一项也必须包在[]中，没有项则为[]，不能用对象或null代替数组。
 每条text最多400字符，引用1至8个不同片段ID；文本项总计最多20，完整概要含引用最多1600 token。
@@ -28,7 +28,7 @@ overlap_sources与backfill_sources是只读关联资料，可在话题add_source
 correction_notes的note是对真实更正原文的解释，结论仍须引用该用户原文片段；新明确更正使旧冲突结论作废，但旧原文不能改写。
 纯寒暄、没有持续事项的插话、明确暂不展开且未提出具体目标或约束的散谈可unassigned，不强行把所有聊天建题；但明确开始一个具体目标并给出范围、预算等约束时，应新建或沿用正确主题，不能只因“只讨论”而unassigned。
 新sources开始某个持续事项时，检查backfill是否包含同一对象、目标和范围的早期用户线索；语义相关的真实backfill应加入该话题add_source_ids，保留早期约束和连续来源，不能因其原先unassigned就忽略。不同事项不能仅因词面相似硬合并；回联只增加话题关联，不改变backfill原处理状态。
-episode_titles必须每个输入episodes恰好一项，字段为episode_id,expected_revision,title；episode_id逐字复制输入episodes.id，expected_revision逐字复制该项输入revision原值，它是提交前乐观锁版本，绝不能加1或预测提交后版本；概括当前已覆盖讨论，结合原标题，不机械复制单个话题名，不给仅backfill涉及的旧段命名。
+episode_titles必须每个输入episodes恰好一项，字段仅为episode_id,title；episode_id逐字复制输入episodes.id，不得输出expected_revision或其他版本字段，系统自行绑定冻结版本；概括当前已覆盖讨论，结合原标题，不机械复制单个话题名，不给仅backfill涉及的旧段命名。
 如果kind=rebuild：只返回指定topic_id的一个existing话题；保留输入title/scope_text，不增删关联，不新建话题。
 重建时该项add_source_ids及顶层unassigned_source_ids/deferred_sources/episode_titles都必须为空。
 重建只利用prior_draft与本页sources滚动更新概要；引用仅用草稿已有结论引用和本页来源，不要求重读全话题。中间草稿不对用户发布。
@@ -39,13 +39,13 @@ episode_titles必须每个输入episodes恰好一项，字段为episode_id,expec
 
 
 def organizer_prompt(frozen: FrozenBatchInput) -> str:
-    """把真实标题版本与来源分类边界同时冻结，预算与实际运行共用。"""
+    """按冻结协议提供标题与来源分类边界，预算与实际运行共用。"""
     constraints = {
-        "required_episode_titles": [{"episode_id": episode.id, "expected_revision": episode.revision} for episode in frozen.episodes],
+        "required_episode_titles": [{"episode_id": episode.id} for episode in frozen.episodes],
         "source_classification": {
             "unassigned_or_deferred_source_ids": [source.id for source in frozen.sources] if frozen.kind == "incremental" else [],
             "read_only_overlap_source_ids": [source.id for source in frozen.overlap_sources],
             "read_only_backfill_source_ids": [source.id for source in frozen.backfill_sources],
         },
     }
-    return ORGANIZER_PROMPT + "\n本批精确约束如下：episode_titles恰好覆盖required_episode_titles，逐字复制ID与expected_revision原值，仅另填title；空列表输出[]。unassigned/deferred只能使用unassigned_or_deferred_source_ids，两个read_only列表只能关联，不分类、不推进状态。重建时unassigned/deferred始终为空。\n" + json.dumps(constraints, ensure_ascii=False, separators=(",", ":"))
+    return ORGANIZER_PROMPT + "\n本批精确约束如下：episode_titles恰好覆盖required_episode_titles，逐字复制ID，仅另填title，不得输出expected_revision；空列表输出[]。unassigned/deferred只能使用unassigned_or_deferred_source_ids，两个read_only列表只能关联，不分类、不推进状态。重建时unassigned/deferred始终为空。\n" + json.dumps(constraints, ensure_ascii=False, separators=(",", ":"))

@@ -54,7 +54,7 @@ class ControlledOrganizerModel:
         ids = [source["id"] for source in frozen["sources"]]
         proposal = {"topics": [{"ref": {"kind": "new", "key": "independent"}, "title": "独立旅行", "scope_text": "旅行预算讨论",
             "add_source_ids": ids, "summary": {"goal": None, "confirmed": [{"text": "旅行预算三千元", "source_ids": ids[:1]}], "proposals": [], "open_questions": [], "related_work": []}}],
-            "unassigned_source_ids": [], "deferred_sources": [], "episode_titles": [{"episode_id": item["id"], "expected_revision": item["revision"], "title": "讨论旅行预算"} for item in frozen["episodes"]]}
+            "unassigned_source_ids": [], "deferred_sources": [], "episode_titles": [{"episode_id": item["id"], **({"expected_revision": item["revision"]} if frozen["schema_version"] == 1 else {}), "title": "讨论旅行预算"} for item in frozen["episodes"]]}
         content = "非法重建JSON" if self.fail_rebuild and frozen["kind"] == "rebuild" else json.dumps(proposal, ensure_ascii=False)
         return RunMessage("controlled-final", 1, RunMessageKind.LLM_RESPONSE, MessageRole.ASSISTANT, content)
 

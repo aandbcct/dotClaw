@@ -32,7 +32,7 @@ async def test_multi_page_rebuild_does_not_publish_drafts_or_advance_incremental
             if pages:
                 assert batch.frozen_input.rebuild.prior_draft is not None
             assert sum(f.tokens for f in fragments if f.id in {s.id for s in batch.frozen_input.sources}) <= 4096
-            output = {"topics": [{"ref": {"kind": "existing", "id": "topic", "expected_revision": 1}, "title": "报告", "scope_text": "讨论预算和范围", "add_source_ids": [],
+            output = {"topics": [{"ref": {"kind": "existing", "id": "topic"}, "title": "报告", "scope_text": "讨论预算和范围", "add_source_ids": [],
                 "summary": {"goal": None, "confirmed": [{"text": "逐项讨论预算与范围", "source_ids": [batch.frozen_input.sources[0].id]}], "proposals": [], "open_questions": [], "related_work": []}}], "unassigned_source_ids": [], "deferred_sources": [], "episode_titles": []}
             case.runtime.finish(batch.run_id, json.dumps(output, ensure_ascii=False))
             await case.organizer.tick()
