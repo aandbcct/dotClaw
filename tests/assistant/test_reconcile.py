@@ -44,8 +44,8 @@ async def test_reconcile_keeps_unsettled_uncertainty_then_closes_rejected_approv
     run_repository.ledgers["approval-run"] = ToolCallLedger(
         scope=runtime_scope("personal-assistant"), run_id="approval-run", revision=1, calls=(uncertain,)
     )
-    await service.reconcile_controls("personal-assistant")
-    still_waiting = await service._repository.get_request("personal-assistant", request.id)
+    await service.reconcile_controls("personal")
+    still_waiting = await service._repository.get_request("personal", request.id)
     assert still_waiting.status == "awaiting_confirmation"
     assert still_waiting.proposal is not None
 
@@ -62,8 +62,8 @@ async def test_reconcile_keeps_unsettled_uncertainty_then_closes_rejected_approv
     run_repository.ledgers["approval-run"] = ToolCallLedger(
         scope=runtime_scope("personal-assistant"), run_id="approval-run", revision=2, calls=(rejected,)
     )
-    await service.reconcile_controls("personal-assistant")
-    closed = await service._repository.get_request("personal-assistant", request.id)
+    await service.reconcile_controls("personal")
+    closed = await service._repository.get_request("personal", request.id)
     assert closed.status == "awaiting_input"
     assert closed.proposal is None
     assert "审批被拒绝" in closed.payload.last_error

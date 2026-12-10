@@ -20,11 +20,11 @@ class FollowupRunStatus(StrEnum):
 
 @dataclass(frozen=True)
 class FollowupRunResult:
-    """与固定助理和检查关联的运行观察结果。"""
+    """与助理归属和检查关联的运行观察结果。"""
 
     status: FollowupRunStatus
     check_id: str
-    session_id: str
+    assistant_id: str
     agent_id: str
     run_id: str | None = None
     final_text: str | None = None
@@ -45,7 +45,7 @@ class FollowupRunResult:
 
 
 class FollowupRunPort(Protocol):
-    """在固定助理会话中执行、观察或放弃后台判断。"""
+    """在独立跟进运行中执行、观察或放弃后台判断。"""
 
     async def run(self, check: FollowupCheckContext, run_id: str) -> FollowupRunResult: ...
 

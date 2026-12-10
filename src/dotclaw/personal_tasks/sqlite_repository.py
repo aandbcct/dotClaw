@@ -327,8 +327,23 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            else:
+            elif version not in (8, 9):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
+            if version == 7:
+                from ..assistant.history.schema import migrate_history_v8
+                migrate_history_v8(connection)
+                connection.execute("PRAGMA user_version=8")
+                version = 8
+            if version == 8:
+                from ..assistant.history.schema import migrate_history_v9
+                migrate_history_v9(connection)
+                connection.execute("PRAGMA user_version=9")
+                version = 9
+            if version == 9:
+                from ..assistant.history.schema import validate_history_schema
+                validate_history_schema(connection)
+                if connection.execute("PRAGMA foreign_key_check").fetchall():
+                    raise PersonalTaskStorageError("版本 9 数据库存在外键错误")
             connection.execute("COMMIT")
             if foreign_keys_disabled:
                 connection.execute("PRAGMA foreign_keys=ON")
@@ -971,26 +986,14 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
-    async def bind_input_link(self, input_message_id: str, session_id: str, notification_id: int, *, now: datetime) -> NotificationInputLink:
-        return await asyncio.to_thread(self._bind_input_link_sync, input_message_id, session_id, notification_id, now)
+    async def bind_input_link(self, input_message_id: str, assistant_id: str, notification_id: int, *, now: datetime) -> NotificationInputLink:
+        return await asyncio.to_thread(self._bind_input_link_sync, input_message_id, assistant_id, notification_id, now)
 
-    def _bind_input_link_sync(self, input_message_id: str, session_id: str, notification_id: int, now: datetime) -> NotificationInputLink:
+    def _bind_input_link_sync(self, input_message_id: str, assistant_id: str, notification_id: int, now: datetime) -> NotificationInputLink:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            notification = connection.execute("SELECT n.* FROM notifications n WHERE n.id=? AND n.kind='followup' AND EXISTS(SELECT 1 FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id WHERE m.notification_id=n.id)", (notification_id,)).fetchone()
-            if notification is None:
-                raise NotificationNotFound(notification_id)
-            existing = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
-            if existing is not None:
-                if existing["session_id"] != session_id or existing["notification_id"] != notification_id:
-                    raise NotificationInputLinkConflict(input_message_id)
-                result = self._input_link_from_row(connection, existing)
-                connection.execute("COMMIT")
-                return result
-            connection.execute("INSERT INTO assistant_input_links(input_message_id,session_id,notification_id,created_at) VALUES(?,?,?,?)", (input_message_id, session_id, notification_id, self._stamp(now)))
-            row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
-            result = self._input_link_from_row(connection, row)
+            result = self.bind_input_link_in_connection(connection, input_message_id, assistant_id, notification_id, now=now)
             connection.execute("COMMIT")
             return result
         except Exception:
@@ -999,14 +1002,30 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
-    async def get_input_link(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
-        return await asyncio.to_thread(self._get_input_link_sync, input_message_id, session_id)
+    def bind_input_link_in_connection(self, connection: sqlite3.Connection, input_message_id: str, assistant_id: str, notification_id: int, *, now: datetime) -> NotificationInputLink:
+        """在接入方已有事务中绑定通知，不提交或开启嵌套事务。"""
+        notification = connection.execute("SELECT n.* FROM notifications n WHERE n.id=? AND n.kind='followup' AND EXISTS(SELECT 1 FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id WHERE m.notification_id=n.id)", (notification_id,)).fetchone()
+        if notification is None:
+            raise NotificationNotFound(notification_id)
+        existing = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
+        if existing is not None:
+            if existing["assistant_id"] != assistant_id or existing["notification_id"] != notification_id:
+                raise NotificationInputLinkConflict(input_message_id)
+            result = self._input_link_from_row(connection, existing)
+            return result
+        connection.execute("INSERT INTO assistant_input_links(input_message_id,assistant_id,notification_id,created_at) VALUES(?,?,?,?)", (input_message_id, assistant_id, notification_id, self._stamp(now)))
+        row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=?", (input_message_id,)).fetchone()
+        result = self._input_link_from_row(connection, row)
+        return result
 
-    def _get_input_link_sync(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
+    async def get_input_link(self, input_message_id: str, assistant_id: str) -> NotificationInputLink | None:
+        return await asyncio.to_thread(self._get_input_link_sync, input_message_id, assistant_id)
+
+    def _get_input_link_sync(self, input_message_id: str, assistant_id: str) -> NotificationInputLink | None:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
-            row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=? AND session_id=?", (input_message_id, session_id)).fetchone()
+            row = connection.execute("SELECT * FROM assistant_input_links WHERE input_message_id=? AND assistant_id=?", (input_message_id, assistant_id)).fetchone()
             result = self._input_link_from_row(connection, row) if row is not None else None
             connection.execute("COMMIT")
             return result
@@ -1016,17 +1035,17 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
-    async def list_reply_notifications(self, session_id: str) -> dict[str, tuple[int, str, str]]:
-        return await asyncio.to_thread(self._list_reply_notifications_sync, session_id)
+    async def list_reply_notifications(self, assistant_id: str) -> dict[str, tuple[int, str, str]]:
+        return await asyncio.to_thread(self._list_reply_notifications_sync, assistant_id)
 
-    def _list_reply_notifications_sync(self, session_id: str) -> dict[str, tuple[int, str, str]]:
+    def _list_reply_notifications_sync(self, assistant_id: str) -> dict[str, tuple[int, str, str]]:
         connection = self._connect()
         try:
             rows = connection.execute(
                 "SELECT l.input_message_id,n.id,n.title,n.body "
                 "FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id "
-                "WHERE l.session_id=? ORDER BY l.created_at,l.input_message_id",
-                (session_id,),
+                "WHERE l.assistant_id=? ORDER BY l.created_at,l.input_message_id",
+                (assistant_id,),
             ).fetchall()
             return {row["input_message_id"]: (row["id"], row["title"], row["body"]) for row in rows}
         finally:
@@ -1035,7 +1054,7 @@ class SqlitePersonalTaskRepository:
     def _input_link_from_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> NotificationInputLink:
         notification_row = connection.execute("SELECT * FROM notifications WHERE id=?", (row["notification_id"],)).fetchone() if row["notification_id"] is not None else None
         notification = self._row_to_notification(connection, notification_row) if notification_row is not None else None
-        return NotificationInputLink(row["input_message_id"], row["session_id"], row["notification_id"], self._date(row["created_at"]), notification)
+        return NotificationInputLink(row["input_message_id"], row["assistant_id"], row["notification_id"], self._date(row["created_at"]), notification)
 
     async def query_followup_messages(self, *, after_id: int | None, before_id: int | None, limit: int) -> FollowupNotificationPage:
         return await asyncio.to_thread(self._query_followup_messages_sync, after_id, before_id, limit)
@@ -1070,7 +1089,7 @@ class SqlitePersonalTaskRepository:
     async def get_followup_message(self, notification_id: int) -> Notification:
         return await asyncio.to_thread(self._get_followup_message_sync, notification_id)
 
-    async def list_pending_followup_contacts(self, *, session_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
+    async def list_pending_followup_contacts(self, *, assistant_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
         return await asyncio.to_thread(
             self._list_pending_followup_contacts_sync,
             created_after,

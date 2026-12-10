@@ -46,7 +46,7 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
     request = revised.data.request
 
     context_summary = json.loads(await AssistantContextReader(service._repository, service._timezone, False).read(
-        "personal-assistant", "plan-run", "plan-message", service._clock(),
+        "personal", "plan-run", "plan-message", service._clock(),
     ))
     progress = next(item for item in context_summary["requests"]["items"] if item["id"] == request.id)
     assert progress["planning_stage"] == "proposed"
@@ -71,7 +71,7 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
     assert applied.task_refs[0].planning.related_task_id == event.task_refs[0].id
     assert applied.task_refs[1].planning.scheduled_time is None
     assert applied.task_refs[1].planning.related_task_id == event.task_refs[0].id
-    resolved = await service._repository.get_request("personal-assistant", request.id)
+    resolved = await service._repository.get_request("personal", request.id)
     assert {(ref.run_id, ref.message_id) for ref in resolved.source_refs} >= {
         ("plan-run", "plan-message"), ("accept-run", "accept-message")
     }
@@ -142,7 +142,7 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
     assert changed.outcome == "failed"
     assert changed.error.code == "invalid_arguments"
     assert "不要传规划 request_id" in changed.error.message
-    current_request = await service._repository.get_request("personal-assistant", request.id)
+    current_request = await service._repository.get_request("personal", request.id)
     assert current_request.status == "awaiting_input"
     assert current_request.version == request.version
     current_event, _ = await task_repository.get_detail(event.task_refs[0].id)
@@ -210,7 +210,7 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
     assert create_planning.outcome == "failed"
     assert "plans.save" in overwrite.error.message
     assert "plans.save" in create_planning.error.message
-    persisted_request = await service._repository.get_request("personal-assistant", request.id)
+    persisted_request = await service._repository.get_request("personal", request.id)
     assert persisted_request.status == "awaiting_input"
     assert persisted_request.version == proposed.data.request.version
     assert persisted_request.payload.planning_stage == "proposed"
@@ -267,10 +267,10 @@ async def test_plan_tools_register_and_apply_through_real_handlers(tmp_path):
     assert len(await task_repository.list(None)) == 2
     rejected = await apply_handler.execute(
         {"request_id": request["id"], "expected_version": request["version"]},
-        make_context(session_id="ordinary-session", call_id="wrong-identity", key="wrong-identity"),
+        make_context(session_id="ordinary-session", call_id="ordinary-replay", key="plan-apply"),
     )
-    assert rejected.is_error
-    assert json.loads(rejected.output)["error"]["code"] == "configuration_error"
+    assert not rejected.is_error
+    assert json.loads(rejected.output)["task_refs"] == applied_refs
 
 
 @pytest.mark.asyncio

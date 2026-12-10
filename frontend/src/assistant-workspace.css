@@ -76,3 +76,37 @@
 .assistant-followups-content { overflow:auto; padding:14px; display:flex; flex-direction:column; gap:12px; }
 .assistant-followup-older { flex:none; min-height:38px; align-self:center; padding:5px 10px; color:var(--accent); }
 .assistant-followup-empty { margin:18px auto; color:var(--muted); }
+
+/* 历史以列表和原文区域分工，沿用工作台的表面层级。 */
+.modal.assistant-history-dialog { width:min(1160px,calc(100vw - 32px)); max-width:none; height:min(820px,calc(100dvh - 48px)); max-height:calc(100dvh - 48px); }
+.history-tabs { display:flex; gap:6px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+.history-tabs button { padding:8px 12px; border-radius:6px; }
+.history-tabs button[aria-pressed="true"] { background:var(--raised); color:var(--accent); }
+.history-browser { display:grid; grid-template-columns:minmax(220px,30%) minmax(0,1fr); min-height:0; height:calc(100% - 100px); }
+.history-list,.history-detail { overflow:auto; min-height:0; padding:16px 10px; }
+.history-list { border-right:1px solid var(--line); }
+.history-list > button { display:flex; flex-direction:column; gap:6px; width:100%; text-align:left; padding:14px 10px; border-bottom:1px solid var(--line); }
+.history-list > button[aria-pressed="true"] { background:var(--raised); }
+.history-list span,.history-source header,.history-turn header { color:var(--muted); font-size:12px; }
+.history-detail { padding:18px 24px; }
+.history-detail h3 { margin-top:0; }
+.history-detail header { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.history-turn,.history-source { padding:18px 0; border-bottom:1px solid var(--line); }
+.history-original { white-space:pre-wrap; overflow-wrap:anywhere; }
+.history-work-links { display:flex; gap:12px; flex-wrap:wrap; margin:12px 0; }
+.history-work-links button,.history-work-links a,.history-detail button { color:var(--accent); text-align:left; padding:6px 0; overflow-wrap:anywhere; }
+.history-search { display:flex; align-items:end; flex-wrap:wrap; gap:12px; margin-top:12px; }
+.history-search label { display:flex; flex-direction:column; gap:6px; font-size:12px; }
+.history-search input { border:1px solid var(--line); background:var(--surface); border-radius:6px; padding:8px; color:var(--text); }
+.topic-summary h4 { margin-bottom:8px; }
+.assistant-pending-request { grid-column:1/-1; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px; border-bottom:1px solid var(--line); font-size:13px; }
+.assistant-pending-request span { flex:1 1 100%; max-height:80px; overflow:auto; white-space:pre-wrap; }
+.composer-hint:has(.history-organization-status) { flex-wrap:wrap; gap:8px 14px; }
+@media (max-width:640px) {
+  .modal.assistant-history-dialog { width:calc(100vw - 12px); height:calc(100dvh - 20px); max-height:calc(100dvh - 20px); padding:12px; }
+  .history-browser { grid-template-columns:1fr; height:auto; }
+  .history-list { max-height:220px; border-right:0; border-bottom:1px solid var(--line); }
+  .history-detail { padding:18px 4px; }
+  .workspace-header:has(.assistant-followups-toggle) { flex-wrap:wrap; gap:6px; }
+  .workspace-header:has(.assistant-followups-toggle) .header-title { min-width:0; flex:1; }
+}

@@ -358,13 +358,14 @@ async def test_isolated_business_closure_survives_restart_and_matches_tool_and_p
         ),
     )
     await reopened_notifications.bind_input_link(
-        feedback_message_id, "personal-assistant", applied.notification_id
+        feedback_message_id, "personal", applied.notification_id
     )
     input_context = json.loads(await AssistantContextReader(
         assistant._repository, zone, False, notification_service=reopened_notifications
     ).read(
-        "personal-assistant",
+        "personal",
         feedback_run_id, feedback_message_id, clock[0],
+        reply_notification=await reopened_notifications.get(applied.notification_id),
     ))
     assert input_context["input_notification"]["id"] == applied.notification_id
 

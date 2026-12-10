@@ -7,7 +7,8 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .models import AssistantInputRef, RequestFollowupIntent
-from .service import ASSISTANT_SESSION_ID
+from .service import ASSISTANT_ID
+from ..personal_tasks.notification_models import Notification
 from .sqlite_repository import SqliteAssistantRepository
 from ..personal_tasks.followup_repository import SqliteFollowupRepository
 from ..personal_tasks.repository import PersonalTaskNotFound
@@ -29,29 +30,24 @@ class AssistantContextReader:
         self._scheduler_enabled = scheduler_enabled
         self._notification_service = notification_service
 
-    async def read(self, session_id: str, run_id: str, message_id: str, created_at: datetime) -> str:
+    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime, *, reply_notification: Notification | None = None) -> str:
         """返回版本化 JSON；数量和页内顺序严格保持有界。"""
         input_ref = AssistantInputRef(run_id=run_id, message_id=message_id, created_at=created_at)
-        if session_id != ASSISTANT_SESSION_ID:
-            raise ValueError("助理上下文只允许读取固定助理会话")
+        if assistant_id != ASSISTANT_ID:
+            raise ValueError("助理上下文只允许读取个人助理归属")
         requests, request_total = await self._repository.list_requests(
-            session_id,
+            assistant_id,
             keyword="",
             offset=0,
             limit=10,
             statuses=("awaiting_input", "awaiting_confirmation"),
         )
-        result_sets = await self._repository.list_recent_result_sets(session_id, limit=3)
-        input_link = (
-            await self._notification_service.get_input_link(input_ref.message_id, session_id)
-            if self._notification_service is not None
-            else None
-        )
-        input_notification = input_link.notification if input_link is not None else None
+        result_sets = await self._repository.list_recent_result_sets(assistant_id, limit=3)
+        input_notification = reply_notification
         pending_contacts = ()
         if self._notification_service is not None:
             pending_contacts = await self._notification_service.list_pending_followup_contacts(
-                session_id=session_id,
+                assistant_id=assistant_id,
                 created_after=input_ref.created_at - timedelta(days=7),
                 limit=3,
             )
@@ -88,7 +84,7 @@ class AssistantContextReader:
                 "agreement": arrangement.agreement if arrangement else None,
                 "followup_status": arrangement.status.value if arrangement else None,
                 "followup_version": arrangement.version if arrangement else None,
-                "followup_mode": arrangement.mode.value if hasattr(arrangement.mode, "value") else arrangement.mode if arrangement else None,
+                "followup_mode": (arrangement.mode.value if hasattr(arrangement.mode, "value") else arrangement.mode) if arrangement else None,
                 "waiting": arrangement.waiting.value if arrangement else None,
                 "next_check_at": _timestamp(arrangement.next_check_at) if arrangement and arrangement.next_check_at else None,
                 "recent_error": detail.recent_error,

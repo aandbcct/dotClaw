@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from tests.runtime_v2.pa5_test_support import runtime_scope
-from dotclaw.runtime.domain.scope import RunProfile
+from dotclaw.runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 
 import json
 from datetime import UTC, datetime
@@ -179,7 +178,7 @@ class AssistantBatchToolPort(ToolPort):
         )
 
 
-def _runtime_engine(root: Path, registry: ToolRegistry, model: BatchApprovalModel, reader: RecordingAssistantContextReader) -> RuntimeEngine:
+def _runtime_engine(root: Path, registry: ToolRegistry, model: BatchApprovalModel) -> RuntimeEngine:
     approvals = ApprovalRepositoryAdapter(root / "runs")
     runs = RunRepositoryAdapter(root / "runs", approval_repository=approvals)
     checkpoints = CheckpointRepositoryAdapter(root / "runs")
@@ -187,7 +186,7 @@ def _runtime_engine(root: Path, registry: ToolRegistry, model: BatchApprovalMode
     return RuntimeEngine(
         runs,
         checkpoints,
-        build_context_provider(ContextDependencies(assistant_context_reader=reader)),
+        build_context_provider(ContextDependencies()),
         model,
         AssistantBatchToolPort(registry),
         AssistantBatchPolicy(registry),
@@ -220,17 +219,17 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     register_assistant_tools(registry, assistant_service)
     model = BatchApprovalModel(first.task.id, second.task.id)
     reader = RecordingAssistantContextReader(AssistantContextReader(assistant_repository, timezone, False))
-    engine = _runtime_engine(tmp_path, registry, model, reader)
+    engine = _runtime_engine(tmp_path, registry, model)
     assistant_service.bind_run_repository(engine._run_repository)
     message = ConversationMessage("assistant-user-input", MessageRole.USER, "把两项事务改名", _INPUT_CREATED_AT)
     request = RunRequest(
-        runtime_scope("personal-assistant"),
+        RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"),
         "assistant-lease",
         "personal-assistant",
         message,
-        InputSnapshot((), 0),
+        InputSnapshot((), 0, assistant_context_text=await reader.read("personal", "frozen-input", message.message_id, datetime.fromisoformat(_INPUT_CREATED_AT))),
         RunProfile(("tools", "assistant_context", "conversation", "run_messages"), "", 8, True),
-        "personal-assistant",
+        None,
         None,
     )
 
@@ -238,10 +237,11 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     assert result.approval_id is None
     assert result.state.outcome() is RunOutcome.COMPLETED
     assert model.call_inputs == [(message.message_id, _INPUT_CREATED_AT)] * 3
+    # 业务资料只在接受时冻结，Runtime的工具循环不重新查询。
     assert [(run_id, message_id, created_at.isoformat()) for run_id, message_id, created_at in reader.references] == [
-        (result.run_id, message.message_id, _INPUT_CREATED_AT),
-    ] * 3
-    stored_input = await engine._run_repository.load_messages(runtime_scope("personal-assistant"), result.run_id)
+        ("frozen-input", message.message_id, _INPUT_CREATED_AT),
+    ]
+    stored_input = await engine._run_repository.load_messages(RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"), result.run_id)
     assert stored_input[0].metadata["created_at"] == _INPUT_CREATED_AT
     saved_first, _ = await task_repository.get_detail(first.task.id)
     saved_second, _ = await task_repository.get_detail(second.task.id)

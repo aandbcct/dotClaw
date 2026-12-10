@@ -55,6 +55,7 @@ class InputSnapshot:
     messages: tuple[ConversationMessage, ...]
     version: int
     compressed_history: HistoryCompressionSnapshot | None = None
+    assistant_context_text: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 0:
@@ -63,16 +64,22 @@ class InputSnapshot:
             raise ValueError("input_snapshot.messages 必须是不可变 ConversationMessage 序列")
         if self.compressed_history is not None and not isinstance(self.compressed_history, HistoryCompressionSnapshot):
             raise ValueError("input_snapshot.compressed_history 类型无效")
+        if self.assistant_context_text is not None and not isinstance(self.assistant_context_text, str):
+            raise ValueError("input_snapshot.assistant_context_text 必须为字符串或 null")
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
-        return {
+        result: JSONMap = {
             "messages": [message.to_dict() for message in self.messages],
             "version": self.version,
             "compressed_history": (
                 None if self.compressed_history is None else self.compressed_history.to_dict()
             ),
         }
+        # 缺省字段不进入旧请求编码，保留既有冻结输入哈希。
+        if self.assistant_context_text is not None:
+            result["assistant_context_text"] = self.assistant_context_text
+        return result
 
 
 @dataclass(frozen=True)
@@ -160,7 +167,8 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
         )
 
     snapshot = require_json_map(data["input_snapshot"])
-    if set(snapshot) != {"messages", "version", "compressed_history"}:
+    if set(snapshot) not in ({"messages", "version", "compressed_history"},
+                            {"messages", "version", "compressed_history", "assistant_context_text"}):
         raise ValueError("冻结输入字段不匹配")
     raw_messages = snapshot["messages"]
     version = snapshot["version"]
@@ -195,6 +203,7 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
             tuple(message(item) for item in raw_messages),
             version,
             history,
+            optional_string(snapshot.get("assistant_context_text"), "assistant_context_text"),
         ),
         RunProfile.from_dict(require_json_map(data["profile"])),
         optional_string(data["projection_session_id"], "projection_session_id"),

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.http_client import HttpClient
     from dotclaw.assistant.service import AssistantService
+    from dotclaw.assistant.history.service import AssistantHistoryService
     from dotclaw.background.artifacts import BackgroundArtifactService
 
 logger = logging.getLogger("dotclaw.bootstrap.components")
@@ -155,6 +156,7 @@ def _build_tools(
     assistant_service: "AssistantService | None" = None,
     background_service: "BackgroundService | None" = None,
     background_artifact_service: "BackgroundArtifactService | None" = None,
+    assistant_history_service: "AssistantHistoryService | None" = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -190,6 +192,10 @@ def _build_tools(
         from dotclaw.tools.assistant_tools import register_assistant_tools
 
         register_assistant_tools(registry, assistant_service)
+
+    if assistant_history_service is not None:
+        from dotclaw.tools.assistant_history_tools import register_assistant_history_tools
+        register_assistant_history_tools(registry, assistant_history_service)
 
     if background_service is not None:
         from dotclaw.tools.background_tools import register_background_tools

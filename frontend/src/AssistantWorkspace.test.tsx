@@ -10,8 +10,8 @@ vi.mock("./api", async (importOriginal) => ({
   listAssistantFollowupMessages: mocks.listAssistantFollowupMessages,
   getAssistantFollowupMessage: mocks.getAssistantFollowupMessage,
 }));
-vi.mock("./ChatWorkspace", () => ({
-  ChatWorkspace: ({ followupMessages, onLoadOlderFollowups, onJumpToFollowup, externalError, targetMessage, replyReference }: {
+vi.mock("./ConversationPanel", () => ({
+  ConversationPanel: ({ followupMessages, onLoadOlderFollowups, onJumpToFollowup, externalError, targetMessage, replyReference }: {
     followupMessages: FollowupMessage[];
     onLoadOlderFollowups: () => void;
     onJumpToFollowup: (notificationId: number) => void;
@@ -27,6 +27,7 @@ vi.mock("./ChatWorkspace", () => ({
     {externalError && <p role="alert">{externalError}</p>}
   </div>,
 }));
+vi.mock("./useAssistantWorkspace", () => ({ useAssistantWorkspace: () => ({ state: null, messages: [], activities: {}, activeMessageId: null, activity: null, phase: "idle", loading: false, error: "", busy: false, streaming: false, detached: false, pending: null, abandoningRunId: null, before: null, refresh: vi.fn(), send: vi.fn(), loadRun: vi.fn(), stop: vi.fn(), abandon: vi.fn(), control: vi.fn() }) }));
 vi.mock("./useDraft", () => ({ useDraft: () => ({ draft: "", setDraft: vi.fn(), storageFailed: false }) }));
 vi.mock("./useAssistantResults", () => ({ useAssistantResults: () => ({ results: {}, errors: {}, loading: false, refreshRun: vi.fn(), previewFor: vi.fn(), retryPreview: vi.fn() }) }));
 
@@ -51,9 +52,8 @@ it("同步超过两页的新增跟进，失败重试仍从已消费游标继续�
     const start = after_id + 1;
     return page(Array.from({ length: Math.min(limit, 225 - start + 1) }, (_, index) => item(start + index)), null);
   });
-  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
   const props = {
-    workspace: workspace as never,
+    onOpenWork: vi.fn(),
     active: false,
     theme: "light" as const,
     onToggleTheme: vi.fn(),
@@ -78,8 +78,7 @@ it("同步超过两页的新增跟进，失败重试仍从已消费游标继续�
 it("深链接仅精确读取未加载跟进，且使用目标跟进作为回复引用", async () => {
   mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
   mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));
-  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
-  const props = { workspace: workspace as never, active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const props = { onOpenWork: vi.fn(), active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
   const { rerender } = render(<AssistantWorkspace {...props} />);
   await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
   rerender(<AssistantWorkspace {...props} targetNotificationId={51} />);
@@ -94,8 +93,7 @@ it("深链接仅精确读取未加载跟进，且使用目标跟进作为回复�
 it("历史引用精确补载未见跟进供查看，不选择composer引用", async () => {
   mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
   mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));
-  const workspace = { selectedId: null, views: {}, view: { messages: [], runId: null }, upsert: vi.fn(), open: vi.fn() };
-  const props = { workspace: workspace as never, active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const props = { onOpenWork: vi.fn(), active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
   render(<AssistantWorkspace {...props} />);
   await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
   fireEvent.click(screen.getByRole("button", { name: "查看历史跟进 7" }));
@@ -103,4 +101,20 @@ it("历史引用精确补载未见跟进供查看，不选择composer引用", as
   expect(mocks.getAssistantFollowupMessage).toHaveBeenCalledExactlyOnceWith(7);
   expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
   expect(screen.getByTestId("reply-reference").textContent).toBe("");
+});
+
+
+it("旧跟进读取失败不会清除后来通知的定位与回复引用", async () => {
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], null));
+  let fail!: (reason: Error) => void;
+  mocks.getAssistantFollowupMessage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+  const props = { onOpenWork: vi.fn(), active: false, theme: "light" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const { rerender } = render(<AssistantWorkspace {...props} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
+  fireEvent.click(screen.getByRole("button", { name: "查看历史跟进 7" }));
+  rerender(<AssistantWorkspace {...props} targetNotificationId={51} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("51"));
+  fail(new Error("旧请求失败"));
+  await waitFor(() => expect(screen.getByTestId("target-message").textContent).toBe("followup-message-51"));
+  expect(screen.queryByText("旧请求失败")).toBeNull();
 });

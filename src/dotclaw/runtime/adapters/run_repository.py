@@ -1232,8 +1232,14 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
                      "delegation_task_id", "origin", "state", "started_at", "ended_at", "resume_count", "input_message_id",
                      "final_message_id", "latest_checkpoint_id", "active_context_version", "staged_history_compressions",
                      "success_commit_intent", "profile", "execution_binding", "policy", "statistics", "error"}
-    if set(data) != expected_keys:
+    if set(data) not in (expected_keys, expected_keys | {"prepared_request_hash"}):
         raise ValueError("run.json 字段不符合 v5 结构")
+    prepared_request_hash = data.get("prepared_request_hash")
+    if "prepared_request_hash" in data and (
+        not isinstance(prepared_request_hash, str) or len(prepared_request_hash) != 64
+        or any(character not in "0123456789abcdef" for character in prepared_request_hash)
+    ):
+        raise ValueError("run.json prepared_request_hash 必须为 SHA-256 十六进制字符串")
     raw_policy: JSONValue | None = data.get("policy")
     raw_statistics: JSONValue | None = data.get("statistics")
     policy_data: JSONMap = require_json_map(raw_policy) if raw_policy is not None else {}
@@ -1285,6 +1291,7 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         ),
         error=error,
         origin=RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"]),
+        prepared_request_hash=_optional_string(prepared_request_hash),
     )
 
 

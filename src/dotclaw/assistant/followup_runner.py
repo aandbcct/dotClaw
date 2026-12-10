@@ -23,7 +23,7 @@ from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunSc
 from ..runtime.domain.state import Ended, RunOutcome
 from .followup_prompt import followup_system_prompt
 from .followup_ports import FollowupRunResult, FollowupRunStatus
-from .service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
+from .service import ASSISTANT_AGENT_ID, ASSISTANT_ID, ASSISTANT_SESSION_ID
 
 
 class RuntimeFollowupRunner:
@@ -253,7 +253,7 @@ class RuntimeFollowupRunner:
 
     @staticmethod
     def _busy(check_id: str) -> FollowupRunResult:
-        return FollowupRunResult(FollowupRunStatus.BUSY, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID)
+        return FollowupRunResult(FollowupRunStatus.BUSY, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID)
 
     @staticmethod
     def _result(check_id, run_id, result) -> FollowupRunResult:
@@ -261,12 +261,12 @@ class RuntimeFollowupRunner:
             outcome = result.state.mode.outcome
             if outcome is RunOutcome.COMPLETED:
                 if result.final_message is None:
-                    return FollowupRunResult(FollowupRunStatus.FAILED, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID, run_id, error_code="missing_final_message", error_message="Runtime 成功终态缺少最终消息")
-                return FollowupRunResult(FollowupRunStatus.COMPLETED, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID, run_id, result.final_message.content)
+                    return FollowupRunResult(FollowupRunStatus.FAILED, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID, run_id, error_code="missing_final_message", error_message="Runtime 成功终态缺少最终消息")
+                return FollowupRunResult(FollowupRunStatus.COMPLETED, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID, run_id, result.final_message.content)
             if outcome is RunOutcome.CANCELLED:
-                return FollowupRunResult(FollowupRunStatus.CANCELLED, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID, run_id, error_code="runtime_cancelled", error_message="后台 Runtime 检查已取消")
-            return FollowupRunResult(FollowupRunStatus.FAILED, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID, run_id, error_code=result.error.code.value if result.error else outcome.value, error_message=result.error.message if result.error else "Runtime 检查未成功")
-        return FollowupRunResult(FollowupRunStatus.RECOVERABLE, check_id, ASSISTANT_SESSION_ID, ASSISTANT_AGENT_ID, run_id, error_code=result.error.code.value if result.error else None, error_message=result.error.message if result.error else None)
+                return FollowupRunResult(FollowupRunStatus.CANCELLED, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID, run_id, error_code="runtime_cancelled", error_message="后台 Runtime 检查已取消")
+            return FollowupRunResult(FollowupRunStatus.FAILED, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID, run_id, error_code=result.error.code.value if result.error else outcome.value, error_message=result.error.message if result.error else "Runtime 检查未成功")
+        return FollowupRunResult(FollowupRunStatus.RECOVERABLE, check_id, ASSISTANT_ID, ASSISTANT_AGENT_ID, run_id, error_code=result.error.code.value if result.error else None, error_message=result.error.message if result.error else None)
 
     @staticmethod
     def _validate_runtime_run(run, check, run_id: str) -> None:

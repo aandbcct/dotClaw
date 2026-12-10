@@ -105,7 +105,7 @@ export interface AssistantResultItem extends Omit<AssistantTaskRef, "deadline"> 
 }
 export interface AssistantResultSet {
   id: string;
-  session_id: string;
+  assistant_id: string;
   run_id: string;
   call_id: string;
   items: AssistantResultItem[];
@@ -177,7 +177,7 @@ export interface AssistantOperationResult {
 }
 export interface AssistantOperation {
   operation_key: string;
-  session_id: string;
+  assistant_id: string;
   origin?: "tool" | "web";
   run_id: string | null;
   call_id: string | null;
@@ -371,3 +371,27 @@ export type RunPhase =
   | "cancelled"
   | "suspended"
   | "recoverable";
+
+
+export interface AssistantEpisode { id: string; title: string; title_kind: "fallback" | "generated"; started_at: string; last_finished_at: string | null; closed_at: string | null; revision: number; turn_count: number; }
+export type AssistantHistoryTarget = { kind: "episode" | "turn" | "topic"; id: string };
+export interface AssistantWorkRef { kind: "personal_task" | "reminder" | "background_job" | "background_execution" | "artifact"; entity_id: string; task_id?: string | null; }
+export interface AssistantTurn { id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
+export type AssistantActiveTurn = Omit<AssistantTurn, "user_text" | "assistant_text" | "reply_to_notification" | "work_refs">;
+export interface AssistantOrganizing { failed_batch_ids: string[]; pending: number; failed: number; running_batch_id: string | null; index_failed_turn_ids: string[]; index_failed_count: number; blocked_batch_id: string | null; blocked_reason: string | null; }
+export interface AssistantState { current_episode: AssistantEpisode | null; active_turn: AssistantActiveTurn | null; focus: { topic_id: string; focus_version: number; title: string; summary_state: "missing" | "ready" | "dirty"; read_target: AssistantHistoryTarget } | null; model_id: string; organizing: AssistantOrganizing; }
+export interface AssistantAccepted { episode_id: string; turn_id: string; user_message_id: string; run_id: string; duplicate: boolean; phase: AssistantTurn["phase"]; }
+export interface AssistantMessageRequest { client_request_id: string; content: string; reply_to_notification_id?: number; continue_ref?: AssistantHistoryTarget; }
+export interface AssistantPage<T> { items: T[]; next_cursor: string | null; }
+export interface AssistantTurnPage { items: AssistantTurn[]; next_cursor: number | null; }
+export interface AssistantTopic { id: string; title: string; scope_text: string; revision: number; summary_version: number | null; summary_state: "missing" | "ready" | "dirty"; created_at: string; updated_at: string; }
+export interface AssistantSummaryItem { text: string; source_ids: string[]; }
+export interface AssistantTopicSummary { goal: AssistantSummaryItem | null; confirmed: AssistantSummaryItem[]; proposals: AssistantSummaryItem[]; open_questions: AssistantSummaryItem[]; related_work: AssistantWorkRef[]; }
+export interface AssistantCoverage { linked_fragments: number; covered_fragments: number; pending_fragments: number; failed_fragments: number; global_unorganized_turns: number; scope: "topic" | "turn" | "episode"; }
+export interface AssistantSourceRef { turn_id: string; raw_revision: number; role: "user" | "assistant"; start_char: number; end_char: number; fragment_id?: string | null; }
+export interface AssistantReadRecord { ref: AssistantSourceRef; episode_id: string; turn_seq: number; accepted_at: string; outcome: AssistantTurn["outcome"]; text: string; }
+export interface AssistantTopicDetail extends Omit<AssistantTopic, "created_at" | "updated_at"> { summary: AssistantTopicSummary | null; coverage: AssistantCoverage; work_refs: AssistantWorkRef[]; read_target: AssistantHistoryTarget; }
+export interface AssistantHistoryRead { target: AssistantHistoryTarget; summary: AssistantTopicSummary | null; summary_version: number | null; summary_state: AssistantTopic["summary_state"] | null; corrections: { id: string; source_ref: AssistantSourceRef; note: string }[]; records: AssistantReadRecord[]; work_refs: AssistantWorkRef[]; coverage: AssistantCoverage; next_cursor: string | null; }
+export interface AssistantSearchCandidate { kind: "topic" | "raw"; id: string; read_target: AssistantHistoryTarget; read_cursor: string | null; title: string | null; excerpt: string; source_refs: AssistantSourceRef[]; summary_version: number | null; summary_state: AssistantTopic["summary_state"] | null; updated_at: string; work_refs: AssistantWorkRef[]; organized: boolean; }
+export interface AssistantHistorySearch { items: AssistantSearchCandidate[]; truncated: boolean; retrieval_status: { mode: "hybrid" | "keyword_only"; embedding: "ready" | "not_configured" | "failed" | "not_used"; error_code: string | null; error_message: string | null }; }
+export interface AssistantBatchStatus { id: string; kind: string; state: string; attempt: number; run_id: string; failure_stage: string | null; error_code: string | null; error_message: string | null; }

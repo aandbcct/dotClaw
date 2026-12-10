@@ -57,8 +57,8 @@ class LLMProxyAdapter(LLMPort):
         ]
         content_parts: list[str] = []
         tool_calls: list[ToolCall] = []
-        input_tokens: int = 0
-        output_tokens: int = 0
+        input_tokens: int | None = None
+        output_tokens: int | None = None
         has_streamed_response: bool = False
         proxy_options: dict[str, float | int] = {}
         if timeout_seconds is not None:

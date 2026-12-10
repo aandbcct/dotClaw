@@ -396,7 +396,9 @@ class LLMProxy:
         if not candidates:
             raise RuntimeError("无可用 embedding 模型")
 
-        model_name: str = candidates[0]
+        if model is not None and model not in candidates:
+            raise RuntimeError(f"指定 embedding 模型不可用：{model}")
+        model_name: str = model if model is not None else candidates[0]
         client: LLMClient = self._router.get_client(model_name)
         return await client.embed(texts, dimensions=dimensions)
 

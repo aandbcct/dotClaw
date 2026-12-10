@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -31,6 +32,17 @@ from ._host_components import (
 )
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
 from ..runtime.adapters import RunRepositoryAdapter
+from ..runtime.application.dto import ToolDefinition
+from ..runtime.domain.scope import RunProfile
+from ..runtime.domain.context import ContextOwner
+from ..context.plan_resolver import build_context_plan_from_registry
+from ..assistant.history.context import AssistantHistoryContext
+from ..assistant.history.organizer import AssistantHistoryOrganizer
+from ..assistant.history.repository import SqliteAssistantHistoryRepository
+from ..assistant.history.service import AssistantHistoryService
+from ..tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
+from ..assistant.history.work_refs import AssistantHistoryWorkRefs
+from ..assistant.history.release import preflight_history_upgrade
 from .session_interaction import SessionInteractionService
 from ..eval.draft_service import EvalCaseDraftService
 from ..eval.playback import PlaybackRunner
@@ -39,6 +51,7 @@ from ..orchestration.registry import AgentRegistry
 from ..session.session import SessionManager
 from ..trace.service import TraceService
 from ..personal_tasks.service import PersonalTaskService
+from ..personal_tasks.repository import PersonalTaskStorageError
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from ..personal_tasks.reminder_service import ReminderService
 from ..personal_tasks.notification_service import NotificationService
@@ -109,6 +122,10 @@ class ApplicationHost:
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
+        self._assistant_history_service: AssistantHistoryService | None = None
+        self._assistant_history_organizer: AssistantHistoryOrganizer | None = None
+        self._assistant_tick_task: asyncio.Task[None] | None = None
+        self._assistant_history_tick_task: asyncio.Task[None] | None = None
 
     # ── 构建 ──
 
@@ -155,6 +172,11 @@ class ApplicationHost:
                     "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
                     ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
                 )
+        task_path = Path(config.personal_tasks.database_path)
+        if not task_path.is_absolute():
+            task_path = root / task_path
+        # 迁移/会话补写之前，只读核对旧前台已收尾；不能在升级后才发现仍有活动工作。
+        await preflight_history_upgrade(task_path, RunRepositoryAdapter(runtime_root))
         chat_models = self._llm_proxy.models_for_purpose("chat")
         if not chat_models:
             raise RuntimeError("chat 用途没有 active 模型")
@@ -164,7 +186,6 @@ class ApplicationHost:
         from ..assistant.entry_service import AssistantEntryService
         from ..assistant.service import (
             ASSISTANT_AGENT_ID,
-            ASSISTANT_SESSION_ID,
             ASSISTANT_TOOL_OPERATIONS,
             AssistantService,
         )
@@ -183,9 +204,6 @@ class ApplicationHost:
         if migrated_sessions:
             logger.info("已为 %d 个旧 Session 补齐模型绑定: %s", migrated_sessions, preferred_model)
 
-        task_path = Path(config.personal_tasks.database_path)
-        if not task_path.is_absolute():
-            task_path = root / task_path
         task_timezone = ZoneInfo(config.personal_tasks.timezone)
         task_repository = SqlitePersonalTaskRepository(task_path, task_timezone)
         await task_repository.initialize()
@@ -226,6 +244,11 @@ class ApplicationHost:
             repository=assistant_repository,
         )
         self._assistant_service = assistant_service
+        history_repository = SqliteAssistantHistoryRepository(task_path)
+        history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
+            embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
+            tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
+        self._assistant_history_service = history_service
         assistant_context_reader = AssistantContextReader(
             assistant_repository,
             timezone=task_timezone,
@@ -245,6 +268,7 @@ class ApplicationHost:
                 self._skill_registry,
                 http_client=self._http_client,
                 assistant_service=assistant_service,
+                assistant_history_service=history_service,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
             ),
@@ -258,9 +282,10 @@ class ApplicationHost:
             name for name in self._tool_executor.registry.all_names()
             if name.startswith(("builtin.background.jobs.", "builtin.background.executions."))
         }
+        # 必需业务工具不可缺失；其余工具仍按身份显式白名单与可用注册快照绑定。
         if (
-            assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS)
-            or set(assistant_identity.allowed_tools) != assistant_tool_names | background_tool_names
+            assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
+            or not (assistant_tool_names | background_tool_names) <= set(assistant_identity.allowed_tools)
         ):
             raise RuntimeError(
                 f"固定助理工具注册与白名单不匹配: {assistant_config_path}"
@@ -356,7 +381,6 @@ class ApplicationHost:
             memory_manager=memory_mgr,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
-            assistant_context_reader=assistant_context_reader,
         )
         if self._runtime_services.cancellation_service is None or self._runtime_services.tool_recovery is None:
             raise RuntimeError("Runtime 后台恢复依赖未装配")
@@ -381,11 +405,12 @@ class ApplicationHost:
             enabled=config.background.enabled,
         )
         assistant_service.bind_run_repository(self._runtime_services.run_repository)
+        history_service.bind_run_repository(self._runtime_services.run_repository)
         # Host 启动时补偿未决成功提交（总体设计 §5.3）。
         await self._runtime_services.run_repository.recover_pending_success_commits()
         await self._runtime_services.run_repository.recover_pending_cancellation_commits()
         await self._runtime_services.coordinator.recover_cancellations()
-        await assistant_service.reconcile_controls(ASSISTANT_SESSION_ID)
+        await assistant_service.reconcile_controls("personal")
         self._context_port = self._runtime_services.context_port
 
         # ── 交互入口 ──
@@ -402,12 +427,50 @@ class ApplicationHost:
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
         )
+        def assistant_tools() -> tuple[ToolDefinition, ...]:
+            allowed = set(assistant_identity.allowed_tools)
+            return tuple(ToolDefinition(item.name, item.description, item.parameters)
+                         for item in self._tool_executor.snapshot_definitions() if item.name in allowed)
+
+        def assistant_model_settings(model_id: str) -> tuple[str, int]:
+            model = self.router_config.models[model_id]
+            return model.tokenizer_encoding, model.context_window
+
+        assistant_plan = build_context_plan_from_registry(self._agent_registry)
+        assistant_slots = tuple(dict.fromkeys(
+            slot for owner, key in ((ContextOwner.AGENT, assistant_identity.agent_id),
+                                   (ContextOwner.GLOBAL, "global"),
+                                   (ContextOwner.SCOPE, "pending-scope"),
+                                   (ContextOwner.RUN, "pending-run"))
+            for slot in assistant_plan.enabled_slot_ids(owner, key)
+        ))
+
         self._assistant_entry_service = AssistantEntryService(
-            session_interaction=self._session_interaction,
-            session_manager=self._session_manager,
+            history_repository=history_repository,
+            coordinator=self._runtime_services.coordinator,
+            run_repository=self._runtime_services.run_repository,
             assistant_service=assistant_service,
-            assistant_repository=assistant_repository,
+            history_context=AssistantHistoryContext(history_repository),
+            context_reader=assistant_context_reader,
+            work_refs=AssistantHistoryWorkRefs(assistant_repository, self._runtime_services.run_repository, background_repository),
+            notification_service=self._notification_service,
+            agent_id=assistant_identity.agent_id,
+            profile=RunProfile(assistant_slots,
+                               assistant_identity.resolve_system_prompt() or config.agent.system_prompt,
+                               assistant_identity.max_loop_steps, True),
+            model_ids=chat_models, preferred_model=preferred_model,
+            model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_tools,
         )
+        await self._assistant_entry_service.recover()
+        self._assistant_history_organizer = AssistantHistoryOrganizer(
+            history_repository, history_service, coordinator=self._runtime_services.coordinator,
+            run_repository=self._runtime_services.run_repository, agent_id=assistant_identity.agent_id,
+            preferred_model=preferred_model, model_settings=assistant_model_settings,
+            admission_lock=self._assistant_entry_service.admission_lock,
+        )
+        await self._assistant_history_organizer.recover()
+        self._assistant_tick_task = asyncio.create_task(self._run_assistant_ticks())
+        self._assistant_history_tick_task = asyncio.create_task(self._run_assistant_history_ticks())
         # ── 评测 Draft 服务（PR5：TraceToEvalCaseDraft 与目录 Dataset）──
         # 兼容测试以 SimpleNamespace 注入配置的场景：缺省回退到默认 Dataset 目录。
         eval_cfg = getattr(config, "eval", None)
@@ -563,6 +626,20 @@ class ApplicationHost:
         return self._assistant_entry_service
 
     @property
+    def assistant_history_service(self) -> AssistantHistoryService:
+        """提供统一历史查询服务，Web只读接口与工具共用同一实现。"""
+        if self._assistant_history_service is None:
+            raise RuntimeError("历史服务未初始化")
+        return self._assistant_history_service
+
+    @property
+    def assistant_history_organizer(self) -> AssistantHistoryOrganizer:
+        """提供持久整理状态及显式重试入口。"""
+        if self._assistant_history_organizer is None:
+            raise RuntimeError("历史整理尚未初始化")
+        return self._assistant_history_organizer
+
+    @property
     def reminder_service(self) -> ReminderService:
         if self._reminder_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
@@ -615,6 +692,24 @@ class ApplicationHost:
 
     # ── 关闭 ──
 
+    async def _run_assistant_ticks(self) -> None:
+        """独立接入补偿任务；异常留日志，下一次只补未完成的持久事实。"""
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await self.assistant_entry_service.tick()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
+                logger.exception("助理接入补偿失败")
+
+    async def _run_assistant_history_ticks(self) -> None:
+        """整理有独立唤醒，不挂在提醒锁或前台接入补偿等待链中。"""
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await self.assistant_history_organizer.tick()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
+                logger.exception("助理历史整理推进失败")
+
     async def shutdown(self) -> None:
         """按依赖逆序关闭资源（总体设计 §5.3，启动就绪语义）。
 
@@ -623,6 +718,24 @@ class ApplicationHost:
         Agent 不参与资源关闭。
         """
         shutdown_error: Exception | None = None
+        if self._assistant_entry_service is not None:
+            self._assistant_entry_service.stop_accepting()
+        if self._assistant_history_organizer is not None:
+            self._assistant_history_organizer.stop_accepting()
+        if self._assistant_history_tick_task is not None:
+            self._assistant_history_tick_task.cancel()
+            try:
+                await self._assistant_history_tick_task
+            except asyncio.CancelledError:
+                pass
+            self._assistant_history_tick_task = None
+        if self._assistant_tick_task is not None:
+            self._assistant_tick_task.cancel()
+            try:
+                await self._assistant_tick_task
+            except asyncio.CancelledError:
+                pass
+            self._assistant_tick_task = None
         if self._reminder_scheduler is not None:
             try:
                 await self._reminder_scheduler.stop()
@@ -636,6 +749,12 @@ class ApplicationHost:
                 await self._runtime_services.coordinator.shutdown(5.0)
             except Exception as error:
                 logger.error("运行关闭未完成: %s", error)
+        if self._assistant_history_organizer is not None:
+            try:
+                await self._assistant_history_organizer.shutdown()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError) as error:
+                shutdown_error = shutdown_error or error
+                logger.exception("历史整理持久收尾失败")
         if self._native_delivery is not None:
             try:
                 await asyncio.to_thread(self._native_delivery.close)

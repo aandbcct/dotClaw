@@ -311,3 +311,13 @@ async def test_cancellation_effect_uses_resource_scope_and_survives_settlement(t
     assert record.effect is expected
     await engine.request_cancel(run.run_id, "再次停止")
     assert (await engine._run_repository.load_cancellation(runtime_scope('scope'), run.run_id)).effect is expected
+
+
+async def test_no_provider_usage_stays_unknown_in_adapter_metadata() -> None:
+    """供应商没有usage时不能生成看似实际收费为零的元数据。"""
+    class NoUsageProxy:
+        async def chat(self, **kwargs):
+            yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, "收到"),))
+    message = await LLMProxyAdapter(NoUsageProxy()).complete(_make_context(), _make_execution("unknown-usage", runtime_scope("usage")))
+    assert message.metadata["input_tokens"] is None
+    assert message.metadata["output_tokens"] is None

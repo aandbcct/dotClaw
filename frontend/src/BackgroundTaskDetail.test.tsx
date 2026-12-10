@@ -75,7 +75,7 @@ describe("PA5 后台执行详情契约", () => {
     api.replace({ ...base, id: "execution-2", run_id: "run-2" });
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await screen.findByText("运行 ID：run-2");
-    expect(screen.getByRole("button", { name: "停止本次执行" })).toHaveProperty("disabled", false);
+    await waitFor(() => expect(screen.getByRole("button", { name: "停止本次执行" })).toHaveProperty("disabled", false));
   });
 
   it("等待子运行按运行事实展示等待状态", async () => {

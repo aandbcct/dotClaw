@@ -1,5 +1,6 @@
 """站内通知及浏览器投递认领服务。"""
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Awaitable, Callable, Literal
 from uuid import uuid4
@@ -89,14 +90,21 @@ class NotificationService:
     async def _retry_native_claim(self, notification_id: int) -> NotificationDelivery:
         return await self._repository.retry_native_delivery(notification_id, claim_id=str(uuid4()), now=self._clock().astimezone(UTC))
 
-    async def bind_input_link(self, input_message_id: str, session_id: str, notification_id: int) -> NotificationInputLink:
-        return await self._repository.bind_input_link(input_message_id, session_id, notification_id, now=self._clock().astimezone(UTC))
+    async def bind_input_link(self, input_message_id: str, assistant_id: str, notification_id: int) -> NotificationInputLink:
+        return await self._repository.bind_input_link(input_message_id, assistant_id, notification_id, now=self._clock().astimezone(UTC))
 
-    async def get_input_link(self, input_message_id: str, session_id: str) -> NotificationInputLink | None:
-        return await self._repository.get_input_link(input_message_id, session_id)
+    def bind_input_link_in_connection(self, connection: sqlite3.Connection, input_message_id: str, assistant_id: str, notification_id: int, *, now: datetime | None = None) -> NotificationInputLink:
+        """使用输入接受事务的连接，确保原文和通知引用原子保存。"""
+        return self._repository.bind_input_link_in_connection(
+            connection, input_message_id, assistant_id, notification_id,
+            now=now if now is not None else self._clock().astimezone(UTC),
+        )
 
-    async def list_reply_notifications(self, session_id: str) -> dict[str, tuple[int, str, str]]:
-        return await self._repository.list_reply_notifications(session_id)
+    async def get_input_link(self, input_message_id: str, assistant_id: str) -> NotificationInputLink | None:
+        return await self._repository.get_input_link(input_message_id, assistant_id)
+
+    async def list_reply_notifications(self, assistant_id: str) -> dict[str, tuple[int, str, str]]:
+        return await self._repository.list_reply_notifications(assistant_id)
 
     async def query_followup_messages(self, *, after_id: int | None = None, before_id: int | None = None, limit: int = 50) -> FollowupNotificationPage:
         if after_id is not None and before_id is not None:
@@ -108,9 +116,9 @@ class NotificationService:
     async def get_followup_message(self, notification_id: int) -> Notification:
         return await self._repository.get_followup_message(notification_id)
 
-    async def list_pending_followup_contacts(self, *, session_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
+    async def list_pending_followup_contacts(self, *, assistant_id: str, created_after: datetime, limit: int = 3) -> tuple[Notification, ...]:
         return await self._repository.list_pending_followup_contacts(
-            session_id=session_id,
+            assistant_id=assistant_id,
             created_after=created_after,
             limit=limit,
         )

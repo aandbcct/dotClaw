@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from ..runtime.domain.cancellation import CancellationReceipt, CancellationDisposition, CancellationOrigin
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 
 from ..agent.identity import AgentIdentity
 from ..orchestration.registry import AgentRegistry
@@ -119,22 +119,6 @@ class SessionInteractionService:
             model=selected_model,
         )
 
-    async def ensure_assistant_session(self) -> Session:
-        """由固定入口创建助理会话；调用方负责串行与既有记录核验。"""
-        if self._agent_registry.get(ASSISTANT_AGENT_ID) is None:
-            raise UnknownIdentityError(f"固定助理 Identity 未注册: {ASSISTANT_AGENT_ID}")
-        selected_model = self._preferred_model
-        if not selected_model:
-            raise ValueError("创建助理 Session 前必须配置 chat 用途的首选模型")
-        if selected_model not in self._chat_models:
-            raise ValueError(f"助理会话模型不存在或未启用: {selected_model}")
-        return await self._session_manager.create(
-            agent_id=ASSISTANT_AGENT_ID,
-            title="个人助理",
-            model=selected_model,
-            session_id=ASSISTANT_SESSION_ID,
-        )
-
     # ── 路由 ──
 
     async def update_session(
@@ -185,6 +169,8 @@ class SessionInteractionService:
         if model not in self._chat_models:
             raise ValueError(f"模型不存在或未启用: {model}")
         session_id = session if isinstance(session, str) else session.id
+        if session_id == ASSISTANT_SESSION_ID:
+            raise ReservedAssistantSessionError("旧助理会话入口已停用，不能修改模型")
         async with self._coordinator.edit_session(_scope_for_session(session_id)):
             loaded = await self._session_manager.load(session_id)
             if loaded is None:
@@ -202,9 +188,6 @@ class SessionInteractionService:
         session: Session | str,
         user_message: str,
         output_port: LLMOutputPort | None = None,
-        *,
-        reply_to_notification_id: int | None = None,
-        input_link_binder: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> RunResult:
         """提交一次普通消息，按 Session 路由到对应 Identity 并冻结 RunRequest。
 
@@ -213,17 +196,14 @@ class SessionInteractionService:
         （见 ``submit_prepared``），避免入口持有的旧对象遗漏上一轮成功投影。
         """
         session_id: str = session if isinstance(session, str) else session.id
+        if session_id == ASSISTANT_SESSION_ID:
+            raise ReservedAssistantSessionError("旧助理会话入口已停用，请使用独立助理入口")
         # 文件读取也属于会话租约，避免 Windows 上读取句柄与完整目录删除相撞。
         async def _make_request() -> RunRequest:
             latest_session: Session | None = await self._session_manager.load(session_id)
             if latest_session is None:
                 raise UnknownIdentityError(f"Session 不存在: {session_id}")
             identity: AgentIdentity = self._require_identity(latest_session)
-            if reply_to_notification_id is not None and (
-                latest_session.id != ASSISTANT_SESSION_ID
-                or identity.agent_id != ASSISTANT_AGENT_ID
-            ):
-                raise ValueError("通知引用仅适用于固定助理会话")
             if not latest_session.model:
                 if not self._preferred_model:
                     raise ValueError("Session 缺少模型绑定，且未配置 chat 用途的首选模型")
@@ -240,7 +220,7 @@ class SessionInteractionService:
                     (ContextOwner.RUN, "pending-run"),
                 )
                 for slot_id in plan.enabled_slot_ids(owner, owner_key)
-                if slot_id != "assistant_context" or latest_session.id == ASSISTANT_SESSION_ID
+                if slot_id != "assistant_context"
             ))
             profile = RunProfile(
                 slots,
@@ -249,10 +229,6 @@ class SessionInteractionService:
                 True,
             )
             request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
-            if reply_to_notification_id is not None:
-                if input_link_binder is None:
-                    raise ValueError("通知引用缺少受信输入绑定器")
-                await input_link_binder(request.user_message.message_id, reply_to_notification_id)
             return request
 
         scope = _scope_for_session(session_id)
@@ -410,7 +386,7 @@ class SessionInteractionService:
             await self._context_port.release_scope(ContextOwner.SCOPE, _scope_for_session(session_id).key)
 
 def _scope_for_session(session_id: str) -> RunScope:
-    """将旧会话 API 的真实标识映射到工作台或固定助理聊天 scope。"""
+    """普通工作台scope；旧助理分支仅供保留运行的读取/控制，新提交已明确禁止。"""
     if session_id == ASSISTANT_SESSION_ID:
         return RunScope(RunScopeKind.ASSISTANT, "personal", f"chat:{session_id}")
     return RunScope(RunScopeKind.SESSION, session_id, session_id)

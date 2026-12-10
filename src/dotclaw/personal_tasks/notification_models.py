@@ -74,7 +74,7 @@ class NotificationCapabilities:
 @dataclass(frozen=True)
 class NotificationInputLink:
     input_message_id: str
-    session_id: str
+    assistant_id: str
     notification_id: int | None
     created_at: datetime
     notification: Notification | None
