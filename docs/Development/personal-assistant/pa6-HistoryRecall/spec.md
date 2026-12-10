@@ -1,6 +1,6 @@
 # PA6：统一助理入口与历史工作召回 — 实现规格
 
-状态：源码已实施并静态核对，动态验收未执行；参见verification.md。日期：2026-12-08。
+状态：原版已实施并开展动态验收；2026-12-10 有限收尾契约已确认，待实现和验收。最终证据见 verification.md，不沿用早期静态阶段结论。
 
 代码核对基线：`feat/assistant2`，`30b41d3a9c4ee890524dc85c85628dc540a78b77`。`pa6` 是开发点编号，不表示产品路线图的第六大阶段；本开发点尚未绑定新的 issue。
 
@@ -320,12 +320,14 @@ tick、启动恢复与手动retry共用同一个整理协调锁，锁只保护�
 
 `frozen_input_json`固定顶层键：`schema_version=1,kind,sources,overlap_sources,backfill_sources,topics,work_refs,episodes,cutoff_seq,model_id,tokenizer_encoding,prompt_version,rebuild`。三个sources数组的项均为`{id,ref,content,turn_seq,episode_id,turn_outcome,correction_notes}`；correction_notes来自与该用户片段重叠的持久更正记录，每项`{correction_id,topic_id,source_quote,note}`，明确note是解释，结论仍引用真实原文片段。topics每项为`{id,revision,summary_version,summary_state,title,scope_text,summary}`，无概要时版本/summary为null；episodes每项为`{id,revision,title}`。rebuild在增量批为null，重建批为`{topic_id,target_revision,cursor,next_cursor,total_sources,prior_draft}`。三类sources之间ID去重，所有文字（含更正说明）共同计入输入预算；先缩减候选、backfill与overlap，再减sources。旧概要/草稿只保留有限结论引用，不附加全话题ID集合；完整覆盖由仓储核对。
 
-输出 `HistoryBatchProposal`（历史整理建议）格式：
+2026-12-10 修订：新冻结批次采用 `schema_version=2`，提示词升级至 v6；上述其余输入字段不变。v1 仅用于读取/恢复已经持久化的旧批次，不能把旧冻结请求改成新请求再假称同一次模型调用。
+
+v2 模型输出格式（不包含系统负责的版本号）：
 
 ```json
 {
   "topics": [{
-    "ref": {"kind":"existing","id":"topic-id","expected_revision":3},
+    "ref": {"kind":"existing","id":"topic-id"},
     "title":"季度报告",
     "scope_text":"季度报告的内容讨论与准备工作",
     "add_source_ids":["fragment-id"],
@@ -333,11 +335,15 @@ tick、启动恢复与手动retry共用同一个整理协调锁，锁只保护�
   }],
   "unassigned_source_ids":[],
   "deferred_sources":[],
-  "episode_titles":[{"episode_id":"episode-id","expected_revision":2,"title":"讨论季度报告范围并安排资料整理"}]
+  "episode_titles":[{"episode_id":"episode-id","title":"讨论季度报告范围并安排资料整理"}]
 }
 ```
 
 新话题 ref 为 `{kind:"new",key:"n1"}`，ID=`uuid5(batch_id,key)`；不接受模型生成正式 ID。每批 topics ≤6，新话题 ≤4。每个sources中的新增片段必须出现在topic.add_source_ids、unassigned或deferred三类之一，不能跨类；同片段可关联多个正常话题。deferred每项为`{source_id,topic_ids}`，topic_ids必须是输入中的dirty话题，系统保存为deferred，待全部ready再择批。overlap/backfill可以被追补关联，也可以不选；不改变它们原有整理进度、不得纳入本批deferred/unassigned。
+
+系统在模型输出边界严格解析 v2：已有话题 ref 与 episode_titles 不允许模型携带 expected_revision；未知字段/目标仍拒绝。系统按输出 ID 从本批冻结 topics/episodes 取 revision，补入内部 `HistoryBatchProposal`（含系统版本的严格整理建议），再沿用仓储校验和提交。因此内部建议及 result_json 仍可保留 expected_revision，但其 v2 值只能来自冻结输入，不能取提交时的最新版本来掩盖冲突。rebuild 同样使用冻结目标修订；此修改不影响前台 history_correct 工具的现有版本参数。
+
+存量兼容：旧 schema_version=1 批次仍按其旧冻结请求和旧输出协议解析，并核对模型版本与冻结值一致；已持久 result_json 继续按内部格式读取。v2 原始输出恢复时使用同一冻结输入补版本，不新增模型调用。协议版本不是 SQLite schema 版本，本次无须改表或清理用户历史。不得通过宽泛忽略额外字段兼容伪造版本。
 
 现有话题概要用旧有效概要 + 新来源更新；输出每项引用必须在输入旧概要实际给出的结论引用或本次片段内，并且仍属于该话题（新关联在本次提交内核对）。输出可保留旧项，不得把“助理建议”自动升级为“用户已决定”。工作引用必须来自输入清单。暂时插话可 unassigned，标记本批已处理；未来相关批次或明确更正仍可关联，不要求所有原文都有话题。
 
@@ -482,6 +488,8 @@ prepare本身抛错时返回503并保存接入错误，不能发送accepted；�
 ### 11.2 真实模型与体验验收
 
 固定模型/配置/提示词版本，以下12个剧本各在独立数据库重复2次。fixture保存固定输入，ID使用A/B/J/R/N等别名映射真实实体；时间由注入时钟推进，整理通过真实协调器驱动并等待持久状态，不用sleep猜测完成。真实模型负责前台和后台整理，真实仓储、检索及工具服务参与；业务数据、文件工作区与后台产物均隔离，外部发送/实际生产任务不作为测试动作。
+
+12-10 收尾补充：从当前模型路由配置解析实际选择，不固定旧验收的 Qwen。新旧配置成绩分开；提供缺失用量时记未知而非零。服务空输出/拒绝/超时保留首次失败，另记显式重试结果；在验证失败可见、恢复及业务幂等后，可作为已知外部可用性限制报告，不伪装首次通过。协议校验、事实混淆、错误业务目标等属于待修缺陷，不能统一归咎模型服务。追加版本责任验收：v2无模型版本可提交，旧v1可恢复，未知目标与伪造字段拒绝，话题冲突及标题过期行为保持，恢复已完成模型输出不重调模型。
 
 | ID | 前置与固定输入序列 | 必须观察到的结果 |
 |---|---|---|
