@@ -63,6 +63,50 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
 
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("during_preview", [False, True])
+async def test_deadline_crossing_during_control_inspection_cancels_instead_of_parking_or_interrupting(
+    tmp_path, monkeypatch, shutdown, during_preview,
+):
+    repo, _, coordinator, execution, runtime = await _dispatched(tmp_path)
+    runtime.tree = (_awaiting(runtime.tree[0]),)
+    instant = datetime.now(UTC)
+    deadline = instant + timedelta(seconds=1)
+    with sqlite3.connect(tmp_path / "tasks.sqlite3") as db:
+        db.execute("UPDATE background_executions SET effective_deadline=? WHERE id=?", (deadline.isoformat(), execution.id))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr("dotclaw.background.coordinator.datetime", Clock)
+    monkeypatch.setattr("dotclaw.background.runtime_adapter.datetime", Clock)
+    inspect = runtime.control_state
+
+    async def cross_deadline(current, tree):
+        # 两种真实竞态分别返回无控制卡和刚过期的控制卡。
+        nonlocal instant
+        if not during_preview:
+            instant = deadline
+        state = await inspect(current, tree)
+        instant = deadline
+        return state
+
+    runtime.control_state = cross_deadline
+    if shutdown:
+        assert await coordinator.stop() == frozenset()
+    else:
+        await coordinator.tick()
+        runtime.cancel.assert_awaited_once()
+    stored = await repo.load_execution_record(execution.id)
+    assert stored.stop_reason is StopReason.EXPIRED and stored.cancel_requested_at == deadline
+    assert stored.outcome is None
+    runtime._coordinator.resolve_approval.assert_not_awaited()
+
+
+
 class _Runtime:
     """只替换底层存储与实际模型驱动，保留运行树的控制判定。"""
 

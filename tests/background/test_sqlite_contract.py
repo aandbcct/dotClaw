@@ -10,7 +10,7 @@ from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepositor
 
 
 @pytest.mark.asyncio
-async def test_create_replay_returns_original_receipt_and_v8_schema(tmp_path):
+async def test_create_replay_returns_original_receipt_and_v10_schema(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
     await tasks.initialize()
@@ -24,9 +24,18 @@ async def test_create_replay_returns_original_receipt_and_v8_schema(tmp_path):
     replay = await service.create_job(command, source, "run-1:call-1")
     assert first == replay
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         assert connection.execute("SELECT version,context_epoch,lifecycle FROM background_jobs WHERE id=?", (first.id,)).fetchone() == (1, 1, "active")
-        assert {row[1] for row in connection.execute("PRAGMA table_info(notifications)")} >= {"background_execution_id", "deliver_after"}
+        assert {row[1] for row in connection.execute("PRAGMA table_info(notifications)")} >= {
+            "background_execution_id", "deliver_after", "background_event_key",
+        }
+        assert {row[1] for row in connection.execute("PRAGMA table_info(background_executions)")} >= {
+            "approval_wait_started_at", "auto_resume_version",
+        }
+        assert {row[1] for row in connection.execute("PRAGMA table_info(background_control_requests)")} >= {
+            "request_id", "execution_id", "run_id", "action", "approval_id", "target_version",
+            "approved", "payload_hash", "status", "reason", "created_at", "updated_at",
+        }
 
 
 @pytest.mark.asyncio

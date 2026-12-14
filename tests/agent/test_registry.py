@@ -78,11 +78,29 @@ output_modes:
 
             assert registry.list_all() == []
 
+    @pytest.mark.parametrize("content", [
+        "agent_name: 未提供身份", "{}", 'agent_id: ""', 'agent_id: "   "', "agent_id: null",
+        "agent_id: 42", "agent_id: false", "agent_id: ${DOTCLAW_TEST_EMPTY_ID}",
+    ])
+    def test_existing_card_requires_nonblank_string_identity(self, tmp_path, monkeypatch, content):
+        """合法映射也必须显式提供身份，不能借用默认角色的权限。"""
+        monkeypatch.setenv("DOTCLAW_TEST_EMPTY_ID", "  ")
+        (tmp_path / "worker.yaml").write_text(content, encoding="utf-8")
+        registry = AgentRegistry()
+        with pytest.raises(ValueError, match="agent_id"):
+            registry.load_all(tmp_path)
+        assert registry.list_all() == []
+
+    def test_empty_file_is_not_a_missing_card(self, tmp_path):
+        (tmp_path / "worker.yaml").write_text("", encoding="utf-8")
+        with pytest.raises(ValueError, match="YAML 映射"):
+            AgentRegistry().load_all(tmp_path)
+
     def test_invalid_yaml_stops_registration(self) -> None:
         """角色卡损坏不能降级成其他身份。"""
         with tempfile.TemporaryDirectory() as tmp:
             config_dir = Path(tmp)
-            (config_dir / "bad.yaml").write_text(":: invalid yaml ::][", encoding="utf-8")
+            (config_dir / "bad.yaml").write_text("agent_id: [unfinished", encoding="utf-8")
             (config_dir / "good.yaml").write_text("agent_id: good", encoding="utf-8")
 
             registry = AgentRegistry()

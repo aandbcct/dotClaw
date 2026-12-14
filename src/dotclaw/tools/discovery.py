@@ -39,12 +39,13 @@ DISCOVERY_TOOL_NAMES = ("builtin.tools.discover", "builtin.tools.load")
 
 async def _discover(query: str, *, context: ToolExecutionContext) -> str:
     """只在有效授权的非常驻项中检索，描述沿用本次运行冻结版本。"""
-    term = query.casefold()
+    terms = query.casefold().split()
     matches = []
     for name, description in sorted(context.granted_tool_descriptions.items()):
         if name in context.default_tool_names:
             continue
-        if term in name.casefold() or term in description.casefold():
+        folded_name, folded_description = name.casefold(), description.casefold()
+        if not terms or any(term in folded_name or term in folded_description for term in terms):
             matches.append({"name": name, "description": description, "loaded": name in context.available_tool_names})
             if len(matches) == 10:
                 break
@@ -68,7 +69,8 @@ def register_discovery_tools(registry: ToolRegistry) -> None:
     """宿主统一注册前后台共用的只读入口，不执行任何候选工具。"""
     discover, load = DISCOVERY_TOOL_NAMES
     for name, handler, description in (
-        (discover, _discover, "按名称或描述搜索已授权的非常驻工具，最多返回 10 项及其加载状态。"),
+        (discover, _discover, "按名称或描述搜索已授权的非常驻工具，最多返回 10 项及其加载状态。"
+         "建议用单个短关键词（如“目录”），多个关键词用空格分隔，匹配任一即可。未命中可传空串列出候选。"),
         (load, _load, "按准确名称加载已授权工具，可直接传入多个名称。仅下一轮起可调用，不执行目标工具。"),
     ):
         meta = ToolMeta(

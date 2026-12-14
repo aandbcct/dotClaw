@@ -228,7 +228,7 @@ async def _owner_samples(config: ContextRunConfig) -> list[BenchmarkSample]:
     session.append_history_compression(1, session.conversations[0].conversation_id, "SESSION:summary-one", hashlib.sha256(b"SESSION:summary-one").hexdigest(), "source-one")
     await manager.save(session)
     request = create_run_request(session, "alpha", "RUN:current", context_profile())
-    engine, repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider)
+    engine, repository = build_engine(root, manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider, allow_delegate=True)
     result = await engine.execute(request)
     version = (await repository.load_context_versions(_session_scope(session.id), result.run_id))[0]
     shared_source.value = "RUN:two"
@@ -236,7 +236,7 @@ async def _owner_samples(config: ContextRunConfig) -> list[BenchmarkSample]:
     other_session.append_history_compression(1, other_session.conversations[0].conversation_id, "SESSION:summary-two", hashlib.sha256(b"SESSION:summary-two").hexdigest(), "source-two")
     await other_manager.save(other_session)
     other_request = create_run_request(other_session, "beta", "RUN:current", context_profile())
-    other_engine, other_repository = build_engine(root, other_manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider)
+    other_engine, other_repository = build_engine(root, other_manager, FixedTokenizerCounter(config.tokenizer), BenchmarkCompactor(), CapturingLLM(), context_port=shared_provider, allow_delegate=True)
     other_result = await other_engine.execute(other_request)
     other_version = (await other_repository.load_context_versions(_session_scope(other_session.id), other_result.run_id))[0]
     visible_by_owner: dict[ContextOwner, str] = {}

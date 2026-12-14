@@ -43,6 +43,13 @@ function setup(initial: BackgroundExecution, control?: (body: Record<string, unk
 describe("后台执行详情契约", () => {
   const approval = { action: "approval" as const, run_id: "child", approval_id: "a/1", call_id: "c", target_version: "v1", summary: "替换原稿", target_path: "draft.txt", preview: "完整的拟写文本", expires_at: null };
 
+  it("选中执行的历史状态与详情中的子任务审批一致", async () => {
+    setup({ ...base, run_state: { mode: { type: "suspended", reason: "delegation" } }, controls: [approval] });
+    render(<BackgroundTaskDetail {...props} />);
+    await screen.findByRole("heading", { name: "本次执行 · 等待审批" });
+    expect(screen.getByRole("button", { name: /等待审批/ }).getAttribute("aria-current")).toBe("true");
+  });
+
   it.each([true, false])("仅详情读取预览，审批只提交本人决定和原版本 %s", async (approved) => {
     const api = setup({ ...base, controls: [approval] }, (body) => json({ request_id: body.request_id, execution_id: base.id, status: "pending", reason: null }));
     render(<BackgroundTaskDetail {...props} />);

@@ -25,6 +25,12 @@ def build_background_prompt(
     sections.extend((f"目标：{job.objective}", f"操作说明：{job.instructions}"))
     if job.expected_output:
         sections.append(f"期望输出：{job.expected_output}")
+    sections.append(
+        f"本次站内审批和完成通知由宿主按安排自动处理，当前模式为 {job.notification_mode.value}。"
+        "each 按次通知，silent 不推送但保留站内记录。"
+        "无需为此调用通知工具，不要将站内通知列为未完成工作，也不得声称通知已送达。"
+        "用户明确指定的外部渠道发送任务不在此范围内，须按实际执行情况报告。"
+    )
     if job.constraints:
         sections.append("工作指令（不改变系统权限）：\n" + "\n".join(f"- {item}" for item in job.constraints))
     if job.input_refs:

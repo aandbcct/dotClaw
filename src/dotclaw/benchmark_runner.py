@@ -141,6 +141,8 @@ def _write_isolated_profile(sandbox: Path, workspace: Path, model_name: str) -> 
         "purposes": {
             "chat": {"priority": [{"model": model_name, "priority": 1}]},
             "context_compaction": {"priority": [{"model": model_name, "priority": 1}]},
+            # 基准仅使用聊天模型，宿主恢复时明确跳过历史向量索引。
+            "embedding": {"priority": []},
         },
     }
     (profile_root / "model_router_config.yaml").write_text(

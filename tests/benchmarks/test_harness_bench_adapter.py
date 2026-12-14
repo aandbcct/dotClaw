@@ -13,6 +13,7 @@ from dotclaw.benchmark_runner import (
     _write_isolated_profile,
 )
 from dotclaw.bootstrap.application_host import ApplicationHost
+from dotclaw.config import load_router_config
 
 
 def test_require_inside_rejects_workspace_escape(tmp_path: Path) -> None:
@@ -44,6 +45,9 @@ def test_isolated_profile_uses_proxy_and_never_persists_api_key(
     routes = json.loads(routes_file.read_text(encoding="utf-8"))
     assert "${DOTCLAW_BENCHMARK_API_KEY}" in router_text
     assert "api_key:" in router_text
+    router = load_router_config(profile_root / "model_router_config.yaml")
+    assert router.purposes["embedding"].priority == []
+    assert [entry.model for entry in router.purposes["chat"].priority] == ["qwen3.7-plus"]
     assert routes["/dotclaw/qwen"]["framework"] == "dotclaw"
     assert config.session.directory.startswith(str(sandbox))
     assert config.memory.workspace.startswith(str(sandbox))

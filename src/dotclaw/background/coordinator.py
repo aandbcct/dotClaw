@@ -202,12 +202,7 @@ class BackgroundCoordinator:
                 }[current.stop_reason]
                 await self._runtime.cancel(execution.run_id, "后台任务已请求停止", origin)
             return False
-        deadline = deadline_for(current, current.approval_wait_started_at)
-        if deadline is not None and now >= deadline and not root.run.state.is_ended():
-            reason = StopReason.EXPIRED if current.effective_deadline is not None and current.effective_deadline == deadline else StopReason.TIMEOUT
-            await self._repository.request_execution_cancel(current.id, reason, now)
-            origin = CancellationOrigin.EXPIRATION if reason is StopReason.EXPIRED else CancellationOrigin.RUNTIME_TIMEOUT
-            await self._runtime.cancel(current.run_id, reason.value, origin)
+        if await self._cancel_if_due(current, now):
             return False
         if active:
             return False
@@ -255,6 +250,10 @@ class BackgroundCoordinator:
                 "dispatched_without_start", "已派发运行缺少启动证据，恢复时不会重新启动", now, self._tree_blocked(inspections))
             return False
         state = await self._runtime.control_state(current, inspections)
+        # 审批预检和运行树读取可能跨过截止点，过期要走取消路径，不能误报恢复证据缺失。
+        now = datetime.now(UTC)
+        if await self._cancel_if_due(current, now):
+            return False
         target = state.control
         if request is not None and (target is None or (
             request.action, request.run_id, request.approval_id, request.target_version
@@ -287,6 +286,16 @@ class BackgroundCoordinator:
         task = asyncio.create_task(self._drive(current, state, request))
         self._service.drivers[current.id] = task
         task.add_done_callback(lambda completed: self._driver_done(current.id, completed))
+        return True
+
+    async def _cancel_if_due(self, current: BackgroundExecution, now: datetime) -> bool:
+        deadline = deadline_for(current, current.approval_wait_started_at)
+        if deadline is None or now < deadline:
+            return False
+        reason = StopReason.EXPIRED if current.effective_deadline == deadline else StopReason.TIMEOUT
+        await self._repository.request_execution_cancel(current.id, reason, now)
+        origin = CancellationOrigin.EXPIRATION if reason is StopReason.EXPIRED else CancellationOrigin.RUNTIME_TIMEOUT
+        await self._runtime.cancel(current.run_id, reason.value, origin)
         return True
 
     async def _tree_active(self, run_id: str) -> bool:
@@ -413,22 +422,26 @@ class BackgroundCoordinator:
                 async with self._service.job_lock(execution.job_id):
                     current = await self._repository.load_execution_record(execution.id)
                     tree = await self._runtime.inspect_tree(current.run_id)
-                    now = datetime.now(UTC)
+                    parkable = False
                     if (tree and current.id not in self._service.drivers and current.cancel_requested_at is None
                             and not any(item.has_driver or item.pending_operation_count or item.cancellation
                                         or pending_commit(item) for item in tree) and not tree_blocked(tree)
                             and not any(call.state is ToolCallState.STARTED for item in tree if item.ledger
                                         for call in item.ledger.calls)):
-                        current = await self._sync_wait(current, tree, now)
+                        current = await self._sync_wait(current, tree, datetime.now(UTC))
                         state = await self._runtime.control_state(current, tree)
-                        if (state.control or state.completed_child or state.invalid_approval
-                                or all(item.run.state.is_ended() for item in tree)):
-                            parked.update(item.run.run_id for item in tree if not item.run.state.is_ended())
+                        if all(item.run.state.is_ended() for item in tree):
                             continue
+                        parkable = bool(state.control or state.completed_child or state.invalid_approval)
+                    now = datetime.now(UTC)
                     deadline = deadline_for(current, wait_start(tree))
-                    reason = StopReason.HOST_SHUTDOWN
                     if deadline is not None and now >= deadline:
                         reason = StopReason.EXPIRED if current.effective_deadline == deadline else StopReason.TIMEOUT
+                    elif parkable:
+                        parked.update(item.run.run_id for item in tree if not item.run.state.is_ended())
+                        continue
+                    else:
+                        reason = StopReason.HOST_SHUTDOWN
                     await self._repository.request_execution_cancel(execution.id, reason, now)
         self.parked_run_ids = frozenset(parked)
         return self.parked_run_ids

@@ -297,6 +297,22 @@ async def test_cleanup_failure_evidence_blocks_job_but_does_not_count_as_active(
     assert coordinator._tree_blocked((inspection,))
 
 
+@pytest.mark.parametrize("mode", ["each", "silent"])
+@pytest.mark.asyncio
+async def test_background_prompt_separates_host_notifications_from_external_delivery(tmp_path, mode):
+    _, _, execution = await _claim_immediate(tmp_path, notification_mode=mode)
+    job = replace(execution.job_snapshot.job, instructions="完成后通知我，并发邮件给客户")
+    prompt = build_background_prompt(job, None, None)
+    assert job.instructions in prompt
+    assert "站内审批和完成通知由宿主按安排自动处理" in prompt
+    assert f"当前模式为 {mode}。" in prompt
+    assert "each 按次通知，silent 不推送但保留站内记录" in prompt
+    assert "无需为此调用通知工具" in prompt
+    assert "不要将站内通知列为未完成工作" in prompt
+    assert "不得声称通知已送达" in prompt
+    assert "用户明确指定的外部渠道发送任务不在此范围内" in prompt
+
+
 @pytest.mark.asyncio
 async def test_background_prompt_lists_artifact_source_and_keeps_independent_context_clean(tmp_path):
     _, _, execution = await _claim_immediate(tmp_path)

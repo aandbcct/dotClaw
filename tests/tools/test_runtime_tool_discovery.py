@@ -72,14 +72,33 @@ def test_discovery_tools_are_registered_with_only_public_arguments():
 @pytest.mark.asyncio
 async def test_discover_uses_frozen_descriptions_and_filters_permissions(catalog):
     executor, context, _ = catalog
-    for query in ("sEArCH", "TOOLS.QUERY", "查询"):
+    for query in ("sEArCH", "TOOLS.QUERY", "查询", "hidden 禁止公开 disabled denied restricted 常驻查询 查询"):
         result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
         assert json.loads(result.output) == [{"name": TARGET, "description": "Search 查询", "loaded": False}]
-    result = await executor.execute_for_runtime(DISCOVER, {"query": ""}, context, approved=False)
-    assert [item["name"] for item in json.loads(result.output)] == ["delegate", TARGET]
+    for query in ("", " \t\n "):
+        result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
+        assert [item["name"] for item in json.loads(result.output)] == ["delegate", TARGET]
     result = await executor.execute_for_runtime(DISCOVER, {"query": "未冻结"}, context, approved=False)
     assert json.loads(result.output) == []
     executor.registry.get(TARGET).execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discover_matches_any_whitespace_separated_keyword():
+    registry = ToolRegistry()
+    register_discovery_tools(registry)
+    name = "builtin.files.list_directory"
+    registry.register(_StubHandler(name))
+    executor = ToolExecutor(registry)
+    context = ToolExecutionContext(
+        available_tool_names=(DISCOVER, LOAD), default_tool_names=(DISCOVER, LOAD),
+        granted_tool_descriptions={name: "列出目录内容。"},
+    )
+    for query in ("workspace filesystem list directory enumerate files", "附件\t目录\n报告"):
+        result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
+        assert [item["name"] for item in json.loads(result.output)] == [name]
+    result = await executor.execute_for_runtime(DISCOVER, {"query": "附件 报告"}, context, approved=False)
+    assert json.loads(result.output) == []
 
 
 @pytest.mark.asyncio
@@ -136,10 +155,11 @@ async def test_discovery_returns_ten_sorted_and_does_not_leak_across_runs():
         available_tool_names=(DISCOVER, LOAD, "item.00"), default_tool_names=(DISCOVER, LOAD),
         granted_tool_descriptions={name: "候选" for name in candidates},
     )
-    result = await executor.execute_for_runtime(DISCOVER, {"query": "item"}, context, approved=False)
-    items = json.loads(result.output)
-    assert [item["name"] for item in items] == sorted(candidates)[:10]
-    assert [item["name"] for item in items if item["loaded"]] == ["item.00"]
+    for query in ("item", "未命中 ITEM 候选", " \t"):
+        result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
+        items = json.loads(result.output)
+        assert [item["name"] for item in items] == sorted(candidates)[:10]
+        assert [item["name"] for item in items if item["loaded"]] == ["item.00"]
     new_run = replace(context, agentrun_id="new", available_tool_names=(DISCOVER, LOAD))
     receipt = await executor.execute_for_runtime(LOAD, {"names": ["item.00"]}, new_run, approved=False)
     assert json.loads(receipt.output)["loaded"] == ["item.00"]

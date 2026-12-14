@@ -134,7 +134,11 @@ def load_agent_config(
 
     # 环境变量展开
     from ..common.utils import expand_env_vars
-    raw = expand_env_vars(raw) if raw else {}
+    raw = expand_env_vars(raw)
+    # 显式角色卡必须声明自己的身份，缺失时不能沿用查找参数对应的权限。
+    configured_id = raw.get("agent_id")
+    if not isinstance(configured_id, str) or not configured_id.strip():
+        raise ValueError(f"角色卡 agent_id 必须是非空字符串: {config_path}")
 
     raw_context_slot_ids = raw.get("context_slot_ids")
     context_slot_ids: tuple[str, ...] | None = (
@@ -154,7 +158,7 @@ def load_agent_config(
         if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
             raise ValueError(f"{field_name} 必须是大于等于 {minimum} 的整数")
     return AgentIdentity(
-        agent_id=raw.get("agent_id", agent_id),
+        agent_id=configured_id,
         agent_name=str(raw.get("agent_name", "DotClaw")),
         workspace=str(raw.get("workspace", ".")),
         default_tools=default_tools,

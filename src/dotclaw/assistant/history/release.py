@@ -1,4 +1,4 @@
-"""v8历史升级前只读检查旧固定前台，不能靠迁移猜测或删除未收尾工作。"""
+"""v8 历史升级前检查旧固定前台，不能靠迁移猜测或删除未收尾工作。"""
 
 import asyncio
 from contextlib import closing
@@ -11,7 +11,8 @@ from ..service import ASSISTANT_SESSION_ID
 
 
 def _version(db_path: Path) -> int:
-    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+    # 预检只查询版本。允许 SQLite 回滚异常退出遗留的未提交事务，但不得创建新库。
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as connection:
         return connection.execute("PRAGMA user_version").fetchone()[0]
 
 
