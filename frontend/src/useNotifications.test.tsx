@@ -20,7 +20,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 function Harness({ delivery }: { delivery: NotificationDeliveryPort }) {
   const state = useNotifications(delivery, () => undefined);
-  return <div><span>{state.unreadCount}</span><p role="alert">{state.connectionError}</p></div>;
+  return <div data-revision={state.revision}><span>{state.unreadCount}</span><p role="alert">{state.connectionError}</p></div>;
 }
 
 async function settlePromises() {
@@ -33,6 +33,23 @@ async function settlePromises() {
 }
 
 describe("全局通知轮询", () => {
+  it("同一后台通知更新水位而无新 ID 时刷新站内列表，不重新投递", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
+      if (url.includes("/notifications?")) return json({ items: [], unread_count: 0, watermark: 1 });
+      if (url.includes("/notifications/changes?")) return json({ items: [], unread_count: 1, watermark: 2, next_after_id: 2, has_more: false });
+      throw new Error(url);
+    }));
+    const delivery: NotificationDeliveryPort = { permission: () => "default", requestPermission: async () => "default", deliver: vi.fn() };
+    render(<Harness delivery={delivery} />);
+    await settlePromises();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(screen.getByText("1").parentElement?.dataset.revision).toBe("1");
+    expect(delivery.deliver).not.toHaveBeenCalled();
+  });
+
   it("投递失败时回报 failed 和错误文本", async () => {
     vi.useFakeTimers();
     const reports: Record<string, unknown>[] = [];

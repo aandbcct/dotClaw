@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
-from ..background.models import BackgroundConflict, BackgroundInvalidTransition, BackgroundNotFound, JobLifecycle, SourceEntry, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, CancelExecutionReceipt, ExecutionPage, ExecutionDetail
+from ..background.models import BackgroundConflict, BackgroundInvalidTransition, BackgroundNotFound, JobLifecycle, SourceEntry, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, CancelExecutionReceipt, ControlReceipt, ExecutionPage, ExecutionDetail
 from ..background.schemas import CreateJobInput, UpdateJobInput, JobListInput, JobIdInput, VersionedJobInput, ExecutionIdInput, ExecutionListInput
 from ..background.service import BackgroundService
 from ..personal_tasks.repository import PersonalTaskStorageError
@@ -75,7 +75,7 @@ class _BackgroundToolHandler(ToolHandler):
             )
             operation_key = f"{context.agentrun_id}:{context.tool_call_id}"
             if self._operation == "create":
-                result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ExecutionPage | ExecutionDetail = await self._service.create_job(args, source, operation_key)
+                result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ControlReceipt | ExecutionPage | ExecutionDetail = await self._service.create_job(args, source, operation_key)
             elif self._operation == "update":
                 command = UpdateJobInput.model_validate(args.model_dump(mode="python", exclude={"job_id", "expected_version"}, exclude_unset=True))
                 result = await self._service.update_job(args.job_id, command, args.expected_version, operation_key)
@@ -94,6 +94,8 @@ class _BackgroundToolHandler(ToolHandler):
                 result = await self._service.list_executions(args.job_id, args.before_id, args.limit)
             elif self._operation == "get_execution":
                 result = await self._service.get_execution(args.execution_id)
+            elif self._operation == "resume":
+                result = await self._service.request_resume(args.execution_id, operation_key, args.target_version)
             else:
                 raise ValueError(f"未知后台工具操作：{self._operation}")
             output = json.dumps(_json_value(result), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -110,6 +112,10 @@ class _BackgroundToolHandler(ToolHandler):
             return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, error_type=ToolErrorType.NOT_FOUND, message=str(error))
         except PersonalTaskStorageError as error:
             return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
+
+
+class ResumeExecutionArgs(ExecutionIdInput):
+    target_version: str = Field(min_length=1, description="本次执行详情中继续操作的目标版本。")
 
 
 class UpdateJobArgs(UpdateJobInput):
@@ -129,6 +135,7 @@ def register_background_tools(registry: ToolRegistry, service: BackgroundService
         ("builtin.background.jobs.get", "读取指定后台任务的定义、状态和最近执行摘要。", JobIdInput, ToolPolicy.ASSISTANT_READ, "get", False),
         ("builtin.background.executions.list", "查询指定任务的历史执行记录。", ExecutionListInput, ToolPolicy.ASSISTANT_READ, "list_executions", False),
         ("builtin.background.executions.get", "读取指定后台执行的结果、状态或错误详情。", ExecutionIdInput, ToolPolicy.ASSISTANT_READ, "get_execution", False),
+        ("builtin.background.executions.resume", "仅在用户明确要求继续且执行详情含 resume 时，申请继续原执行。受理不代表完成，不能代替审批。", ResumeExecutionArgs, ToolPolicy.ASSISTANT_WRITE, "resume", True),
     )
     names = []
     for name, description, args_model, policy, operation, writes in tools:

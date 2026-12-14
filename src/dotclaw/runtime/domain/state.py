@@ -16,6 +16,7 @@ from .events import (
     AbandonRequested,
     AgentRunEvent,
     ApprovalGranted,
+    ApprovalInvalidated,
     ApprovalRejected,
     CancelRequested,
     DelegationCompleted,
@@ -412,7 +413,7 @@ def _on_suspended(state: AgentRunState, event: AgentRunEvent) -> StateTransition
                 ),
                 AgentAction.EXECUTE_TOOLS,
             )
-        if isinstance(event, ApprovalRejected):
+        if isinstance(event, (ApprovalRejected, ApprovalInvalidated)):
             if event.approval_id != suspended.control_id:
                 raise InvalidTransition(
                     "审批标识不匹配当前等待项",

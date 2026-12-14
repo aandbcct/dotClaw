@@ -392,6 +392,8 @@ class ToolInvocation:
     """恢复场景下该调用已获批准，适配器应直接执行而非再次请求审批。"""
     attempt: int = 1
     idempotency_key: str | None = None
+    approval_operation_keys: tuple[str, ...] | None = None
+    """待批调用的原操作键，空元组表示旧调用无证据，首次预检为 None。"""
 
 
 @dataclass(frozen=True)

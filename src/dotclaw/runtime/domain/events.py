@@ -201,6 +201,14 @@ class ApprovalGranted:
 
 
 @dataclass(frozen=True)
+class ApprovalInvalidated:
+    """资源或权限变化使待批调用失效，没有用户决定。"""
+
+    approval_id: str
+    occurred_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass(frozen=True)
 class ApprovalRejected:
     """审批交互层拒绝了等待中的审批；``approval_id`` 必须匹配挂起控制标识。"""
 
@@ -232,6 +240,7 @@ AgentRunEvent = (
     | ToolApprovalRequired
     | ToolBatchFailed
     | ApprovalGranted
+    | ApprovalInvalidated
     | ApprovalRejected
     | DelegationRequested
     | DelegationSubmitted

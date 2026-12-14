@@ -466,6 +466,24 @@ class ToolExecutor:
                 journal.tool_policy_resolved(name, "deny", outcome.matched_rule, summary)
             return self._finish(result, name, journal, handler)
 
+        if background and name == "builtin.files.write_text":
+            if self._file_access_guard is None:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.CONFIGURATION_ERROR, message="后台文件保护器未装配",
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            original = execution_context.approval_operation_keys
+            try:
+                approval_operation_keys = await asyncio.to_thread(
+                    self._file_access_guard.write_keys, execution_context.agentrun_id, Path(validated.path),
+                    validated.content.encode("utf-8"), () if pre_approved and original is None else original,
+                )
+            except (OSError, ValueError) as error:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message=str(error),
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+
         snapshots = [item for item in [frozen, *parents] if item and "global_rules" in item]
         explicit = name in self._approval_commands or any(name in item["approval_commands"] for item in snapshots)
         unattended = self._is_unattended_allow(definition.policy_profile, execution_context) and all(

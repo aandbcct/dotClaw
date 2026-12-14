@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 
 from ..domain.facts import ApprovalRecord, ApprovalStatus, utc_now_iso
 from ..domain.scope import RunScope
@@ -41,6 +42,16 @@ class ApprovalService:
 
     async def ensure_projection(self, record: ApprovalRecord) -> None:
         """幂等委托审批投影；不在服务层产生或改变决议。"""
+        if record.status is ApprovalStatus.CONSUMED and record.decision is None:
+            # 失效只消费原待批记录。断电后若已消费，重复投影只核对原事实。
+            current = await self._repository.load(record.approval_id)
+            if current == record:
+                return
+            if current != replace(record, status=ApprovalStatus.PENDING):
+                raise ValueError("失效审批与原待批记录不一致")
+            if await self._repository.consume(record.approval_id) != record:
+                raise ValueError("审批在失效提交期间已变化")
+            return
         await self._repository.ensure(record)
 
     async def consume(self, approval_id: str) -> ApprovalRecord | None:

@@ -547,7 +547,7 @@ def create_app(
         if owned_run is None:
             return _error_response(status.HTTP_404_NOT_FOUND, WebErrorCode.RUN_NOT_FOUND, "运行不存在或不属于此会话")
         if owned_run.scope.kind is RunScopeKind.BACKGROUND:
-            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "请在助理或后台执行详情的控制卡中处理")
         try:
             result = await host.session_interaction.abandon_run(run_id, only_recoverable=True)
         except SessionBusyError:
@@ -583,7 +583,7 @@ def create_app(
             return _run_storage_error(error)
 
         if approval_run.scope.kind is RunScopeKind.BACKGROUND:
-            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "请在助理或后台执行详情的控制卡中处理")
 
         async def resolve_and_reconcile(adapter: SSEOutputAdapter) -> RunResult:
             result = await host.session_interaction.resolve_approval(approval_id, payload.approved, adapter)
@@ -610,7 +610,7 @@ def create_app(
         if child_run is None:
             return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "委派子运行不存在")
         if child_run.scope.kind is RunScopeKind.BACKGROUND:
-            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "请在助理或后台执行详情的控制卡中处理")
         parent_run = await host.session_interaction.get_run_by_id(child_run.parent_run_id) if child_run.parent_run_id else None
         return _run_stream(
             request,
@@ -628,7 +628,7 @@ def create_app(
         if run is None:
             return _error_response(404, WebErrorCode.RUN_NOT_FOUND, "运行不存在")
         if run.scope.kind is RunScopeKind.BACKGROUND:
-            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "后台运行本期仅支持停止")
+            return _error_response(409, WebErrorCode.UNSUPPORTED_BACKGROUND_CONTROL, "请在助理或后台执行详情的控制卡中处理")
         return _run_stream(
             request,
             run.projection_session_id or "",

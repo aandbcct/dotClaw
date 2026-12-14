@@ -5,6 +5,7 @@ from __future__ import annotations
 from ...runtime.application.run_watch_service import RunObservation
 from ...runtime.domain.facts import AgentRun, RunMessage, RunMessageKind
 from ...runtime.domain.events import RunEvent, RunEventType
+from ...runtime.domain.scope import RunScopeKind
 from ...runtime.domain.state import RunOutcome, Suspended
 from ...runtime.domain.cancellation import CancellationPhase
 from .schemas import RunActivityResponse, ToolExecutionResponse, RunStepResponse, CancellationActivityResponse, WebRunStatus
@@ -18,6 +19,8 @@ def _run_activity(
     *, observation: RunObservation | None = None,
 ) -> RunActivityResponse:
     """把运行事实整理为前端可增量刷新的工具执行视图。"""
+    # 后台拟写内容仅在专用详情中展示，通用快照保留步骤状态。
+    background = run.scope.kind is RunScopeKind.BACKGROUND
     calls = {
         call.call_id: call
         for message in messages
@@ -49,7 +52,7 @@ def _run_activity(
                 name=str(event.data.get("tool_name") or (call.name if call is not None else "工具")),
                 status="running",
                 started_at=event.occurred_at if event.event_type is RunEventType.TOOL_STARTED else "",
-                arguments={} if call is None else call.arguments,
+                arguments={} if background or call is None else call.arguments,
             )
             steps[call_id] = current
         if event.event_type is RunEventType.TOOL_STARTED:
@@ -78,7 +81,7 @@ def _run_activity(
         else:
             current.completed_at = event.occurred_at
             current.status = str(event.data.get("status", "completed"))
-            current.result = results.get(call_id, "")
+            current.result = "" if background else results.get(call_id, "")
             current.error = str(event.data.get("error_summary", ""))
 
     approval_id: str | None = None

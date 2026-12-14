@@ -192,3 +192,45 @@ async def test_historical_artifact_digest_verified_again_when_reading(worker, tm
     path.write_bytes(b"tampered")
     result = await worker.executor.execute_for_runtime(READ, {"path": str(path)}, worker.context, approved=True)
     assert result.error_code == "POLICY_DENIED" and "tampered" not in result.output
+
+async def test_write_evidence_survives_restart_and_rechecks_the_actual_bytes(worker, tmp_path):
+    path = tmp_path / "draft.md"
+    path.write_bytes(b"before")
+    args = {"path": path.name, "content": "after"}
+    missing = await worker.executor.preflight_for_runtime(WRITE, args, worker.context)
+    assert missing.is_error and not missing.approval_required
+    await worker.executor.execute_for_runtime(READ, {"path": path.name}, worker.context, approved=False)
+    pending = await worker.executor.preflight_for_runtime(WRITE, args, worker.context)
+    assert pending.approval_required
+    kind, target, before, after = json.loads(pending.approval_operation_keys[0])
+    assert kind == "file.write" and Path(target) == path
+    assert before == hashlib.sha256(b"before").hexdigest() and after == hashlib.sha256(b"after").hexdigest()
+    restarted = ToolExecutor(worker.executor.registry, policy_engine=PolicyEngine(worker.scope), file_access_guard=FileAccessGuard())
+    approved = replace(worker.context, approved=True, approval_operation_keys=pending.approval_operation_keys)
+    changed_args = await restarted.execute_for_runtime(WRITE, {**args, "content": "different"}, approved, approved=True)
+    assert changed_args.is_error and path.read_bytes() == b"before"
+    path.write_bytes(b"external")
+    await restarted.execute_for_runtime(READ, {"path": path.name}, approved, approved=False)
+    changed_file = await restarted.execute_for_runtime(WRITE, args, approved, approved=True)
+    assert changed_file.is_error and path.read_bytes() == b"external"
+    path.write_bytes(b"before")
+    result = await restarted.execute_for_runtime(WRITE, args, approved, approved=True)
+    assert not result.is_error and path.read_bytes() == b"after"
+
+
+async def test_new_file_appearance_old_key_and_final_lock_check_block_writes(worker, tmp_path):
+    from dotclaw.tools.builtin.file_tool import write_text
+
+    path = tmp_path / "new.md"
+    args = {"path": path.name, "content": "after"}
+    pending = await worker.executor.preflight_for_runtime(WRITE, args, worker.context)
+    assert pending.approval_required and json.loads(pending.approval_operation_keys[0])[2] == "missing"
+    for keys in ((), (json.dumps(["file.write", str(path)]),)):
+        legacy = replace(worker.context, approval_operation_keys=keys)
+        result = await worker.executor.execute_for_runtime(WRITE, args, legacy, approved=True)
+        assert result.is_error and not path.exists()
+    approved = replace(worker.context, approved=True, approval_operation_keys=pending.approval_operation_keys, file_access_guard=worker.guard)
+    assert not (await worker.executor.preflight_for_runtime(WRITE, args, approved, approved=True)).is_error
+    path.write_bytes(b"external")
+    result = await write_text(str(path), "after", context=approved)
+    assert result.is_error and path.read_bytes() == b"external"

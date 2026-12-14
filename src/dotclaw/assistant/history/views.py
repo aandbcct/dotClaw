@@ -89,8 +89,32 @@ class AssistantHistoryViews:
             (self._assistant_id, row["user_message_id"]),
         ).fetchone()
         result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
-        result["work_refs"] = self._work_links(connection, [dict(item) for item in connection.execute("SELECT DISTINCT kind,entity_id FROM assistant_turn_work_refs WHERE turn_id=? ORDER BY kind,entity_id", (row["id"],))])
+        result["work_refs"] = self._work_links(connection, self._turn_refs(connection, row["id"]))
+        if execution_id := self._unique_execution(result["work_refs"]):
+            result["background_execution_id"] = execution_id
         return result
+
+    @staticmethod
+    def _turn_refs(connection: sqlite3.Connection, turn_id: str) -> list[dict]:
+        return [dict(item) for item in connection.execute(
+            "SELECT DISTINCT kind,entity_id FROM assistant_turn_work_refs WHERE turn_id=? ORDER BY kind,entity_id",
+            (turn_id,),
+        )]
+
+    @staticmethod
+    def _unique_execution(refs: list[dict]) -> str | None:
+        # 列表中可能只有一个安排已有执行，不能据此替用户选择。
+        executions = {ref["entity_id"] for ref in refs if ref["kind"] == "background_execution"}
+        jobs = {ref["entity_id"] for ref in refs if ref["kind"] == "background_job"}
+        return next(iter(executions)) if len(executions) == 1 and len(jobs) <= 1 else None
+
+    async def background_execution_id(self, turn_id: str) -> str | None:
+        """消息流和历史页面只使用已由真实业务回执投影的工作引用。"""
+        def read() -> str | None:
+            with self._repository.connection_scope() as connection:
+                self._repository._owned(connection, "turns", turn_id, self._assistant_id)
+                return self._unique_execution(self._turn_refs(connection, turn_id))
+        return await self._repository._run(read)
 
     @staticmethod
     def _work_links(connection: sqlite3.Connection, refs: list[dict]) -> list[dict]:

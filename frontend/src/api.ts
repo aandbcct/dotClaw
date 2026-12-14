@@ -15,7 +15,7 @@ import type {
   NotificationCapabilities, FollowupDetailResponse, FollowupContactPreferences, FollowupMessage, FollowupMessagesPage,
   FollowupSetRequest, FollowupFeedbackRequest, FollowupStopRequest, FollowupRetryRequest, FollowupPreferencesRequest,
   AssistantOperationResult,
-  BackgroundCancelReceipt, BackgroundExecution, BackgroundExecutionPage, BackgroundJobDetail, BackgroundJobPage, BackgroundJobReceipt, BackgroundLifecycle,
+  BackgroundCancelReceipt, BackgroundControlReceipt, BackgroundExecution, BackgroundExecutionPage, BackgroundJobDetail, BackgroundJobPage, BackgroundJobReceipt, BackgroundLifecycle,
 } from "./types";
 
 const API_ROOT = "/api/v1";
@@ -38,6 +38,18 @@ export function stopBackgroundJob(id: string, expectedVersion: number, requestId
 }
 export function archiveBackgroundJob(id: string, expectedVersion: number, requestId: string): Promise<BackgroundJobReceipt> {
   return requestJson(`${API_ROOT}/background/jobs/${encodeURIComponent(id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_version: expectedVersion, request_id: requestId }) });
+}
+export function decideBackgroundApproval(id: string, approvalId: string, requestId: string, approved: boolean, targetVersion: string): Promise<BackgroundControlReceipt> {
+  return requestJson(`${API_ROOT}/background/executions/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, approved, target_version: targetVersion }),
+  });
+}
+export function resumeBackgroundExecution(id: string, requestId: string, targetVersion: string): Promise<BackgroundControlReceipt> {
+  return requestJson(`${API_ROOT}/background/executions/${encodeURIComponent(id)}/resume`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, target_version: targetVersion }),
+  });
 }
 export function cancelBackgroundExecution(id: string, requestId: string): Promise<BackgroundCancelReceipt> {
   return requestJson(`${API_ROOT}/background/executions/${encodeURIComponent(id)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ request_id: requestId }) });

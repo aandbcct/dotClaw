@@ -187,7 +187,7 @@ async def test_native_attempt_is_retracted_when_contact_window_changes(tmp_path)
 @pytest.mark.asyncio
 async def test_waiting_approval_uses_frozen_notification_mode(tmp_path):
     _, repository, execution = await _claim_immediate(tmp_path, notification_mode="silent")
-    await repository.record_execution_attention(execution.id, "等待审批", "需要审批", datetime.now(UTC))
+    await repository.record_execution_attention(execution.id, "等待审批", "需要审批", datetime.now(UTC), event_key="approval:one")
     with sqlite3.connect(tmp_path / "tasks.sqlite3") as connection:
         row = connection.execute(
             "SELECT kind,deliver_after FROM notifications WHERE background_execution_id=?", (execution.id,),
@@ -226,6 +226,9 @@ def test_snapshot_decoder_uses_outer_task_title_and_result_parser_returns_enum()
 
 
 class _CoordinatorRuntime:
+    inspect_tree = BackgroundRuntimeAdapter.inspect_tree
+    control_state = BackgroundRuntimeAdapter.control_state
+
     def __init__(self, inspection=None):
         self.inspection = inspection
         self.scheduled = []

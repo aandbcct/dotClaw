@@ -86,6 +86,7 @@ class ToolExecutorAdapter(ToolPort):
             agent_id=execution.policy.agent_id, tool_call_id=invocation.call.call_id,
             attempt=invocation.attempt, idempotency_key=invocation.idempotency_key,
             approved=invocation.approved,
+            approval_operation_keys=invocation.approval_operation_keys,
             input_message_id=execution.input_message_id,
             input_created_at=execution.input_created_at,
             available_tool_names=tuple(sorted(granted)),

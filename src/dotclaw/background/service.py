@@ -1,17 +1,24 @@
 """后台任务业务规则与入口共用服务。"""
 
+from __future__ import annotations
+
 import hashlib
 import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ..scheduler.calendar_rules import next_after, validate_schedule
 from .models import BackgroundJob, BackgroundNotFound, BackgroundInvalidTransition, JobLifecycle, Continuity, NotificationMode, InputRefKind, InputRef, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, ExecutionSummary, ExecutionDetail, ExecutionPage, CancelExecutionReceipt, schedule_from_dict, schedule_to_dict
 from .schemas import CreateJobInput, UpdateJobInput, InputRefInput
 from .repository import BackgroundRepository
+from .models import BackgroundConflict, ControlReceipt, ControlRequest, ExecutionState
+
+if TYPE_CHECKING:
+    from .runtime_adapter import BackgroundRuntimeAdapter
 
 
 class BackgroundService:
@@ -20,6 +27,11 @@ class BackgroundService:
         self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self._enabled = enabled
         self._job_locks: dict[str, asyncio.Lock] = {}
+        self._runtime: BackgroundRuntimeAdapter | None = None
+        self.drivers: dict[str, asyncio.Task[None]] = {}
+
+    def bind_runtime(self, runtime: BackgroundRuntimeAdapter) -> None:
+        self._runtime = runtime
 
     def job_lock(self, job_id: str) -> asyncio.Lock:
         return self._job_locks.setdefault(job_id, asyncio.Lock())
@@ -108,11 +120,63 @@ class BackgroundService:
         await self._load_job(job_id)
         return await self._repository.list_executions(job_id, before_id, limit)
 
-    async def get_execution(self, execution_id: str) -> ExecutionDetail:
-        execution = await self._repository.get_execution(execution_id)
+    async def get_execution(self, execution_id: str, *, include_preview: bool = False) -> ExecutionDetail:
+        execution = await self._repository.load_execution_record(execution_id)
         if execution is None:
             raise BackgroundNotFound(execution_id)
-        return execution
+        async with self.job_lock(execution.job_id):
+            return await self._detail(execution_id, include_preview)
+
+    async def _detail(self, execution_id: str, include_preview: bool) -> ExecutionDetail:
+        detail = await self._repository.get_execution(execution_id)
+        if detail is None:
+            raise BackgroundNotFound(execution_id)
+        if detail.state is not ExecutionState.DISPATCHED:
+            return replace(detail, control_reason=detail.error_message or (
+                "执行已结束" if detail.state is ExecutionState.SETTLED else "等待派发"))
+        if not self._enabled or self._runtime is None:
+            return replace(detail, control_reason="后台控制未启用")
+        if execution_id in self.drivers or (detail.last_control and detail.last_control.status in {"pending", "claimed"}):
+            return replace(detail, control_reason="正在处理控制请求")
+        execution = await self._repository.load_execution_record(execution_id)
+        tree = await self._runtime.inspect_tree(execution.run_id)
+        state = await self._runtime.control_state(execution, tree, include_preview=include_preview)
+        reason = state.reason if include_preview or not state.invalid_approval else "原审批已失效，请查看执行详情"
+        return replace(detail, controls=(state.control,) if state.control else (), control_reason=reason)
+
+    async def request_approval(self, execution_id: str, approval_id: str, request_id: str,
+                               approved: bool, target_version: str) -> ControlReceipt:
+        return await self._request_control(execution_id, request_id, "approval", target_version, approval_id, approved)
+
+    async def request_resume(self, execution_id: str, request_id: str, target_version: str) -> ControlReceipt:
+        return await self._request_control(execution_id, request_id, "resume", target_version, None, None)
+
+    async def _request_control(self, execution_id: str, request_id: str, action: str, target_version: str,
+                               approval_id: str | None, approved: bool | None) -> ControlReceipt:
+        payload_hash = self._canonical_hash(action, execution_id, None, {
+            "approval_id": approval_id, "approved": approved, "target_version": target_version,
+        })
+        execution = await self._repository.load_execution_record(execution_id)
+        if execution is None:
+            raise BackgroundNotFound(execution_id)
+        async with self.job_lock(execution.job_id):
+            replay = await self._repository.replay_control(request_id, approval_id, payload_hash)
+            if replay is not None:
+                return replay
+            detail = await self._detail(execution_id, False)
+            target = next((item for item in detail.controls if (
+                item.action, item.approval_id, item.target_version
+            ) == (action, approval_id, target_version)), None)
+            if target is None:
+                if approval_id is not None and self._runtime is not None:
+                    tree = await self._runtime.inspect_tree(execution.run_id)
+                    if not any(call.approval_id == approval_id for item in tree if item.ledger for call in item.ledger.calls):
+                        raise BackgroundNotFound(approval_id)
+                raise BackgroundConflict(detail.control_reason or "控制目标或版本已变化，请刷新")
+            return await self._repository.submit_control(ControlRequest(
+                ControlReceipt(request_id, execution_id, "pending"), target.run_id, action, approval_id,
+                target_version, approved, payload_hash, datetime.now(UTC),
+            ))
 
     async def update_job(self, job_id: str, command: UpdateJobInput, expected_version: int, operation_key: str) -> JobReceipt:
         if not self._enabled:

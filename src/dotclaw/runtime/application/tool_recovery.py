@@ -11,6 +11,7 @@ from typing import Mapping
 from ..domain.control import AgentAction
 from ..domain.events import (
     ApprovalGranted,
+    ApprovalInvalidated,
     ApprovalRejected,
     DelegationCompleted,
     DelegationSubmitted,
@@ -381,6 +382,15 @@ class ToolRecoveryService:
         source = next((item for item in await self._runs.load_messages(run.scope, run.run_id) if item.message_id == batch_id), None)
         if source is None or tuple(record.call for record in batch) != source.tool_calls:
             raise ValueError("工具账本与原始助手消息不一致")
+        messages = await self._runs.load_messages(run.scope, run.run_id)
+        events = await self._runs.load_events(run.scope, run.run_id)
+        return ToolRecoveryPlan(run, messages, checkpoint, ledger, len(events) + 1, len(messages) + 1, self.recovery_decisions(batch, contracts))
+
+    @staticmethod
+    def recovery_decisions(
+        batch: tuple[ToolCallRecord, ...], contracts: Mapping[str, ToolRecoveryContract],
+    ) -> tuple[ToolRecoveryDecision, ...]:
+        """查询和实际恢复共用同一批次的安全重放判定，不写投影。"""
         decisions: list[ToolRecoveryDecision] = []
         for record in batch:
             if record.state is ToolCallState.UNCERTAIN and record.result is not None:
@@ -419,7 +429,11 @@ class ToolRecoveryService:
                 and record.replay_policy is ToolReplayPolicy.NO_AUTO_RETRY
                 and record.side_effect is ToolSideEffect.UNKNOWN
             )
-            if frozen_contract != current_contract and not legacy_unfrozen:
+            if (record.state is ToolCallState.WAITING_APPROVAL and record.approval_decision is True
+                    and frozen_contract != current_contract and not legacy_unfrozen):
+                # 已批准但未启动的调用只恢复到内核收口步骤，禁止调用变化后的工具。
+                action, reason = ToolRecoveryAction.EXECUTE, "approved_contract_changed"
+            elif frozen_contract != current_contract and not legacy_unfrozen:
                 action, reason = ToolRecoveryAction.BLOCK, "recovery_contract_changed"
             elif record.state is ToolCallState.PENDING:
                 action, reason = ToolRecoveryAction.EXECUTE, "pending_not_started"
@@ -453,9 +467,7 @@ class ToolRecoveryService:
             else:
                 action, reason = ToolRecoveryAction.BLOCK, record.uncertainty_reason or "uncertain_outcome"
             decisions.append(ToolRecoveryDecision(record.call.call_id, action, reason))
-        messages = await self._runs.load_messages(run.scope, run.run_id)
-        events = await self._runs.load_events(run.scope, run.run_id)
-        return ToolRecoveryPlan(run, messages, checkpoint, ledger, len(events) + 1, len(messages) + 1, tuple(decisions))
+        return tuple(decisions)
 
     async def plan_batch(
         self,
@@ -867,6 +879,31 @@ class ToolRecoveryService:
             (record.source_message_id,),
         )
         return await self._commit_fact(replace(ledger, calls=calls), base_run, target_run, base_checkpoint, target_checkpoint, events=(event,), approval=approval)
+
+    async def invalidate_approval(
+        self, run: AgentRun, approval: ApprovalRecord, reason: str, checkpoint: RunCheckpoint,
+    ) -> ToolCallLedger:
+        """只收口未裁定且未执行的调用，失效不产生批准或拒绝事件。"""
+        ledger = await self._required_ledger(run, checkpoint)
+        if approval.call_id is None:
+            raise ValueError("审批记录缺少原调用标识")
+        record = self._call(ledger, approval.call_id)
+        if (approval.status is not ApprovalStatus.PENDING or approval.decision is not None
+                or (approval.run_id, approval.scope) != (run.run_id, run.scope)
+                or record.approval_id != approval.approval_id or record.approval_decision is not None
+                or record.state is not ToolCallState.WAITING_APPROVAL):
+            raise ValueError("待批调用已经变化，不能失效")
+        target = transition(run.state, ApprovalInvalidated(approval.approval_id)).state
+        outcome = ToolOutcomeSnapshot(
+            ToolOutcomeStatus.FAILED, reason, RunError(RunErrorCode.TOOL_FAILURE, reason),
+            f"tool-result-{uuid.uuid5(uuid.NAMESPACE_URL, run.run_id + ':' + record.call.call_id).hex}",
+            utc_now_iso(), ToolEffectCertainty.KNOWN, tool_error_code="POLICY_DENIED",
+            origin=ToolOutcomeOrigin.PREFLIGHT, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+        )
+        return await self._commit_result(
+            run, ledger, record, outcome, checkpoint,
+            approval=replace(approval, status=ApprovalStatus.CONSUMED), target_state=target,
+        )
 
     async def decide_approval(self, run: AgentRun, approval_id: str, approved: bool, checkpoint: RunCheckpoint | None) -> ToolCallLedger:
         await self.recover_projection(run.scope, run.run_id)

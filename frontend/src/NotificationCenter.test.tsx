@@ -24,6 +24,21 @@ const page = (items: unknown[], next_before_id: number | null = null) => ({ item
 const props = { onOpenNavigation: () => undefined, onOpenTask: (_id: string) => undefined, onOpenSummary: (_id: number) => undefined, onRefresh: async () => undefined, revision: 0, unreadCount: 1, connectionError: "", permission: "default" as const, permissionPending: false, permissionError: "", onEnableSystemNotifications: () => undefined };
 
 describe("通知中心", () => {
+  it("同名后台通知按执行定位，保留详情入口，不触发跟进回复", async () => {
+    const first = { ...notification, kind: "background", members: [], read_at: notification.created_at, title: "汇总报告", background_job_id: "j1", background_execution_id: "e1" };
+    const second = { ...first, id: 11, background_job_id: "j2", background_execution_id: "e2" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => json(String(input).includes("?") ? page([first, second]) : second)));
+    const onHandleBackground = vi.fn(), onOpenBackground = vi.fn(), onReplyToFollowup = vi.fn();
+    const user = userEvent.setup();
+    render(<NotificationCenter {...props} onHandleBackground={onHandleBackground} onOpenBackground={onOpenBackground} onReplyToFollowup={onReplyToFollowup} />);
+    await user.click((await screen.findAllByRole("button", { name: /汇总报告/ }))[1]);
+    await user.click(screen.getByRole("button", { name: "查看后台执行" }));
+    expect(onOpenBackground).toHaveBeenCalledWith("j2", "e2");
+    await user.click(screen.getByRole("button", { name: "在助理中处理" }));
+    expect(onHandleBackground).toHaveBeenCalledWith("e2");
+    expect(onReplyToFollowup).not.toHaveBeenCalled();
+  });
+
   it("把普通提醒的时间格式化为浏览器当地时间，保留纯日期截止日和未知正文", () => {
     const readable = formatNotificationBody("reminder", "提醒时间：2026-11-20T01:01:00+00:00；事务截止：2026-11-20");
     expect(readable).toContain("浏览器当地时间");

@@ -110,6 +110,7 @@ rbac:
         - builtin.background.jobs.get
         - builtin.background.executions.list
         - builtin.background.executions.get
+        - builtin.background.executions.resume
       rules: {}
     worker:
       tools:

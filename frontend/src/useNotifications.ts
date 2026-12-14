@@ -63,7 +63,8 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
         let more = true;
         while (more && !disposed) {
           const page = await getNotificationChanges(cursor.current, controller.signal);
-          if (page.items.length) {
+          // 同一后台执行的新提示沿用通知 ID，更新水位时也要重读站内列表。
+          if (page.items.length || page.watermark !== cursor.current) {
             setRevision((value) => value + 1);
             for (const item of page.items) { if (item.id > cursor.current && item.kind !== "background") await deliverNew(item); }
           }

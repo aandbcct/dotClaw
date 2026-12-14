@@ -141,6 +141,37 @@ class ResultEnvelopeResponse(BaseModel):
     made_progress: bool
 
 
+class ResumeExecutionRequest(CancelExecutionRequest):
+    target_version: str = Field(min_length=1)
+
+
+class DecideApprovalRequest(ResumeExecutionRequest):
+    approved: bool
+
+
+class ControlReceiptResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    request_id: str
+    execution_id: str
+    status: Literal["pending", "claimed", "applied", "stale", "failed"]
+    reason: str | None
+
+
+class ExecutionControlResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    action: Literal["approval", "resume"]
+    run_id: str
+    target_version: str
+    summary: str
+    expires_at: datetime | None
+    approval_id: str | None
+    call_id: str | None
+    target_path: str | None
+    preview: str | None
+
+
 class ExecutionDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -172,6 +203,9 @@ class ExecutionDetailResponse(BaseModel):
     raw_final_text: str | None = None
     approval_id: str | None = None
     child_run_ids: list[str] = Field(default_factory=list)
+    controls: list[ExecutionControlResponse] = Field(default_factory=list)
+    control_reason: str | None = None
+    last_control: ControlReceiptResponse | None = None
 
 
 class ExecutionPageResponse(BaseModel):

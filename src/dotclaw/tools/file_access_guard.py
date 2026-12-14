@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import threading
@@ -51,6 +52,32 @@ class FileAccessGuard:
     def expected(self, run_id: str, path: Path) -> str | None:
         with self._mutex:
             return self._versions.get((run_id, self._key(path)))
+
+    def write_keys(
+        self, run_id: str, path: Path, raw: bytes, original: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """首次提审必须有当前原稿的读取依据，后续只比对持久化的原键。"""
+        with self.lock(path):
+            if path.resolve() != path:
+                raise ValueError("file_changed：文件路径已被重定向，请重新读取")
+            if original == ():
+                raise ValueError("原审批缺少文件版本依据，请重新读取并提出新调用")
+            try:
+                with path.open("rb") as stream:
+                    current = hashlib.file_digest(stream, "sha256").hexdigest()
+            except FileNotFoundError:
+                current = "missing"
+            if original is None:
+                expected = self.expected(run_id, path)
+                if current != (expected or "missing"):
+                    raise ValueError("file_changed：文件未读取或自读取后已变化，请重新读取")
+            keys = (json.dumps(
+                ["file.write", self._key(path), current, hashlib.sha256(raw).hexdigest()],
+                ensure_ascii=False, separators=(",", ":"),
+            ),)
+            if original is not None and keys != original:
+                raise ValueError("file_changed：原审批缺少版本依据或文件、拟写内容已变化，请重新读取并提出新调用")
+            return keys
 
     @staticmethod
     def atomic_write(path: Path, raw: bytes) -> None:

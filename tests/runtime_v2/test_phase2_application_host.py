@@ -74,7 +74,7 @@ class _FakeCoordinator:
         """模拟开放观察前登记取消作业。"""
         self.recovered = True
 
-    async def shutdown(self, grace_seconds: float = 5.0) -> None:
+    async def shutdown(self, grace_seconds: float = 5.0, *, parked_run_ids: frozenset[str] = frozenset()) -> None:
         """模拟关闭前拒绝提交并请求停止。"""
         self.stopped = True
 
@@ -360,8 +360,9 @@ async def test_host_requests_run_shutdown_before_shared_resources(tmp_path: Path
     """共享连接关闭前，运行协调器必须已收到停止和等待命令。"""
     host = ApplicationHost(_fake_config(str(tmp_path)), tmp_path)
     order: list[str] = []
-    async def stop(grace_seconds):
+    async def stop(grace_seconds, *, parked_run_ids=frozenset()):
         assert grace_seconds > 0
+        assert not parked_run_ids
         order.append("runs")
     async def mcp():
         order.append("mcp")

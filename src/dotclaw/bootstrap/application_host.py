@@ -388,6 +388,8 @@ class ApplicationHost:
             background_service,
             BackgroundRuntimeAdapter(
                 run_repository=self._runtime_services.run_repository,
+                checkpoint_repository=self._runtime_services.checkpoint_repository,
+                approval_repository=self._runtime_services.approval_repository,
                 coordinator=self._runtime_services.coordinator,
                 cancellation_service=self._runtime_services.cancellation_service,
                 tool_recovery=self._runtime_services.tool_recovery,
@@ -736,9 +738,10 @@ class ApplicationHost:
             except asyncio.CancelledError:
                 pass
             self._assistant_tick_task = None
+        parked = frozenset()
         if self._reminder_scheduler is not None:
             try:
-                await self._reminder_scheduler.stop()
+                parked = await self._reminder_scheduler.stop()
             except Exception as error:
                 shutdown_error = error
                 logger.exception("后台调度关闭失败，继续关闭其余资源")
@@ -746,7 +749,14 @@ class ApplicationHost:
         # 运行控制先于共享能力关闭；未知资源保持未终态，不因宿主关闭伪造停止成功。
         if self._runtime_services is not None:
             try:
-                await self._runtime_services.coordinator.shutdown(5.0)
+                if self._background_coordinator and not parked:
+                    parked = self._background_coordinator.parked_run_ids
+                if parked:
+                    await self._runtime_services.coordinator.shutdown(5.0, parked_run_ids=parked)
+                else:
+                    await self._runtime_services.coordinator.shutdown(5.0)
+                if self._background_coordinator:
+                    await self._background_coordinator.wait_drivers()
             except Exception as error:
                 logger.error("运行关闭未完成: %s", error)
         if self._assistant_history_organizer is not None:

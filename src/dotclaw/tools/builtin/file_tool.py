@@ -108,7 +108,10 @@ async def write_text(
                 lock.acquire()
             try:
                 binding = context.execution_binding
-                guarded = binding is not None and binding.file_guard_required
+                guarded = binding is not None and (binding.file_guard_required or (
+                    context.scope is not None and context.scope.kind is RunScopeKind.BACKGROUND
+                ))
+                raw = content.encode("utf-8")
                 if guarded:
                     if context.scope is None or context.scope.kind is not RunScopeKind.BACKGROUND:
                         return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="冻结文件保护绑定与运行归属不匹配", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
@@ -119,15 +122,10 @@ async def write_text(
                         resolved = file_path.resolve(strict=False)
                         if not resolved.is_relative_to(workspace) or is_managed_artifact(workspace, resolved):
                             return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="普通写工具不能越界或修改托管产物目录", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    expected = guard.expected(context.agentrun_id, file_path) if guard is not None else None
-                    exists = file_path.exists()
-                    if exists and expected is None:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：必须先在本次运行中读取该文件", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    if not exists and expected is not None:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：文件已被删除", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    if exists and expected is not None and hashlib.sha256(file_path.read_bytes()).hexdigest() != expected:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：文件内容已变化", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                raw = content.encode("utf-8")
+                    try:
+                        guard.write_keys(context.agentrun_id, file_path, raw, context.approval_operation_keys or ())
+                    except (OSError, ValueError) as error:
+                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=f"file_changed：{error}", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
                 if guard is not None:
                     guard.atomic_write(file_path, raw)
                     if guarded:

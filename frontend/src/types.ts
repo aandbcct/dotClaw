@@ -134,7 +134,14 @@ export type BackgroundSchedule =
   | { kind: "yearly"; month: number; day: number; local_time: string; timezone: string };
 export interface BackgroundJobDetail { job: BackgroundJob; latest_execution: BackgroundExecutionSummary | null; task_title: string | null; }
 export interface BackgroundJobPage { items: BackgroundJobListItem[]; next_before_id: string | null; }
+export interface BackgroundControlReceipt {
+  request_id: string; execution_id: string; status: "pending" | "claimed" | "applied" | "stale" | "failed"; reason: string | null;
+}
+export type BackgroundControl = {
+  run_id: string; target_version: string; summary: string; expires_at: string | null;
+} & ({ action: "approval"; approval_id: string; call_id: string; target_path: string | null; preview: string | null } | { action: "resume" });
 export interface BackgroundExecution {
+  controls?: BackgroundControl[]; control_reason?: string | null; last_control?: BackgroundControlReceipt | null;
   id: string; job_id: string; job_version: number; context_epoch: number; created_at: string; updated_at: string;
   trigger_kind: "immediate" | "scheduled" | "catchup" | "coalesced"; scheduled_first_at: string | null; scheduled_last_at: string | null;
   state: BackgroundExecutionState; run_id: string | null; previous_execution_id: string | null; effective_deadline: string | null; timeout_at: string | null;
@@ -217,6 +224,7 @@ export interface AssistantProposalPreview {
 }
 
 export interface DisplayMessage extends SessionMessage {
+  background_execution_id?: string;
   reasoning?: string;
   pending?: boolean;
   execution?: MessageExecution;
@@ -376,7 +384,7 @@ export type RunPhase =
 export interface AssistantEpisode { id: string; title: string; title_kind: "fallback" | "generated"; started_at: string; last_finished_at: string | null; closed_at: string | null; revision: number; turn_count: number; }
 export type AssistantHistoryTarget = { kind: "episode" | "turn" | "topic"; id: string };
 export interface AssistantWorkRef { kind: "personal_task" | "reminder" | "background_job" | "background_execution" | "artifact"; entity_id: string; task_id?: string | null; }
-export interface AssistantTurn { id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
+export interface AssistantTurn { background_execution_id?: string; id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
 export type AssistantActiveTurn = Omit<AssistantTurn, "user_text" | "assistant_text" | "reply_to_notification" | "work_refs">;
 export interface AssistantOrganizing { failed_batch_ids: string[]; pending: number; failed: number; running_batch_id: string | null; index_failed_turn_ids: string[]; index_failed_count: number; blocked_batch_id: string | null; blocked_reason: string | null; }
 export interface AssistantState { current_episode: AssistantEpisode | null; active_turn: AssistantActiveTurn | null; focus: { topic_id: string; focus_version: number; title: string; summary_state: "missing" | "ready" | "dirty"; read_target: AssistantHistoryTarget } | null; model_id: string; organizing: AssistantOrganizing; }

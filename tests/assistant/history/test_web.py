@@ -12,11 +12,13 @@ import pytest
 from dotclaw.assistant.history.repository import HistoryConflict, HistoryNotFound
 from dotclaw.assistant.history.service import AssistantHistoryService, HistoryBudgetTooSmall
 from dotclaw.assistant.history.views import AssistantHistoryViews
+from dotclaw.assistant.history.work_refs import AssistantHistoryWorkRefs
 from dotclaw.channel.web.app import create_app
 from dotclaw.channel.web.sse import SSEOutputAdapter
 from dotclaw.runtime.application.dto import LLMOutputEvent, LLMOutputKind
 from dotclaw.runtime.application.run_watch_service import RunObservation, RunWatchCursor
 from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
+from dotclaw.runtime.domain.tool_recovery import ToolOutcomeStatus
 from .entry_support import entry_case
 from .recall_support import publish
 
@@ -53,6 +55,43 @@ async def web_case(history):
 
 def events(body):
     return [(next(line for line in block.splitlines() if line.startswith("event: ")), json.loads(next(line[6:] for line in block.splitlines() if line.startswith("data: ")))) for block in body.strip().split("\n\n")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("targets, expected", [((), None), (("e",), "e"), (("e", "e"), "e"), (("e", "other"), None)])
+async def test_dialog_and_history_use_unique_completed_receipts(history, targets, expected, monkeypatch):
+    async with web_case(history) as (case, host, client):
+        records = [
+            SimpleNamespace(
+                call=SimpleNamespace(name="builtin.background.executions.resume", call_id=str(index)),
+                result=SimpleNamespace(status=ToolOutcomeStatus.COMPLETED,
+                    output=json.dumps({"execution_id": target, "request_id": str(index), "status": "pending"})),
+            ) for index, target in enumerate(targets)
+        ]
+        records.append(SimpleNamespace(call=SimpleNamespace(name="builtin.background.executions.resume", call_id="bad"),
+                                       result=SimpleNamespace(status=ToolOutcomeStatus.FAILED, output="forged")))
+        refs = AssistantHistoryWorkRefs(
+            SimpleNamespace(list_run_results=AsyncMock(return_value=(None, []))),
+            SimpleNamespace(load_tool_ledger=AsyncMock(return_value=SimpleNamespace(calls=records))), None,
+        )
+        monkeypatch.setattr(refs, "_created_jobs", lambda run_id: [])
+        monkeypatch.setattr(case.entry, "_work_refs", refs)
+        body = {"client_request_id": "locate", "content": "请看 execution_id=forged"}
+        first = events((await client.post("/api/v1/assistant/messages", json=body)).text)
+        assert first[-1][0] == "event: run.completed"
+        episode = first[0][1]["episode_id"]
+        repeated = events((await client.post("/api/v1/assistant/messages", json=body)).text)
+        turn = (await client.get(f"/api/v1/assistant/episodes/{episode}/turns")).json()["items"][0]
+        for item in (first[-1][1], repeated[-1][1], turn):
+            assert item.get("background_execution_id") == expected
+            assert ("background_execution_id" in item) == (expected is not None)
+
+
+def test_multiple_jobs_with_only_one_execution_still_require_clarification():
+    assert AssistantHistoryViews._unique_execution([
+        {"kind": "background_job", "entity_id": "a"}, {"kind": "background_job", "entity_id": "b"},
+        {"kind": "background_execution", "entity_id": "e"},
+    ]) is None
 
 
 @pytest.mark.asyncio

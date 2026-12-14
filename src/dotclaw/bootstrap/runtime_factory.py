@@ -65,6 +65,7 @@ class RuntimeServices:
     run_watch_service: RunWatchService | None = None
     cancellation_service: CancellationService | None = None
     tool_recovery: ToolRecoveryService | None = None
+    checkpoint_repository: CheckpointRepositoryAdapter | None = None
 
 
 def build_runtime_services(
@@ -147,6 +148,7 @@ def build_runtime_services(
         run_watch_service=watch_service,
         cancellation_service=cancellation_service,
         tool_recovery=tool_recovery,
+        checkpoint_repository=checkpoint_repository,
     )
 
 

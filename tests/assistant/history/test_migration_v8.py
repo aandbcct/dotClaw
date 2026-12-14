@@ -17,6 +17,10 @@ async def create_v7(path, monkeypatch):
         patch.setattr(schema, "validate_history_schema", lambda connection: None)
         await SqlitePersonalTaskRepository(path).initialize()
     with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE background_control_requests")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN approval_wait_started_at")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN auto_resume_version")
+        connection.execute("ALTER TABLE notifications DROP COLUMN background_event_key")
         connection.execute("PRAGMA user_version=7")
         for owner in ("personal-assistant", "other-owner"):
             connection.execute("INSERT INTO assistant_input_links VALUES(?,?,NULL,?)", (owner + "-input", owner, "2026-12-08T00:00:00Z"))
@@ -42,13 +46,14 @@ async def test_v8_only_cleans_fixed_assistant_projection(tmp_path, monkeypatch):
         protected = {name: connection.execute(f"SELECT * FROM {name}").fetchall() for name in ("personal_tasks", "task_reminders", "notifications", "task_followups", "followup_checks", "background_jobs", "background_executions", "background_artifacts", "background_operations")}
     await SqlitePersonalTaskRepository(path).initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         for table in ("assistant_requests", "assistant_operations", "assistant_result_sets", "assistant_input_links"):
             assert connection.execute(f"SELECT assistant_id FROM {table}").fetchall() == [("other-owner",)]
         assert connection.execute("SELECT assistant_id FROM assistant_history_state").fetchall() == [("personal",)]
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
         for name, rows in protected.items():
-            assert connection.execute(f"SELECT * FROM {name}").fetchall() == rows
+            after = connection.execute(f"SELECT * FROM {name}").fetchall()
+            assert [row[:len(original)] for row, original in zip(after, rows, strict=True)] == rows
 
 
 @pytest.mark.asyncio
@@ -86,7 +91,7 @@ async def test_v7_backup_can_restore_original_database_after_v8_upgrade(tmp_path
         original = {table: source.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
     await SqlitePersonalTaskRepository(path).initialize()
     with sqlite3.connect(path) as upgraded:
-        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 10
         assert upgraded.execute("SELECT COUNT(*) FROM assistant_history_state").fetchone()[0] == 1
     # 模拟停进程后从离线备份恢复；不调用新版初始化而再次升级回去。
     path.write_bytes(backup.read_bytes())

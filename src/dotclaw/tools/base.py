@@ -235,6 +235,9 @@ class ToolExecutionContext:
     entry_allowed: Callable[[Path], bool] | None = None
     """列举目录时按真实路径逐项核对工作区及禁令。"""
 
+    approval_operation_keys: tuple[str, ...] | None = None
+    """账本中的原审批操作键，不能由模型参数指定。"""
+
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。
 ToolContext = ToolExecutionContext  # type: ignore[assignment]
