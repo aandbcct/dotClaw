@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from dotclaw.bootstrap._host_components import _build_tools
-from dotclaw.config.settings import Config, NetworkServiceConfig, NetworkToolsConfig
+from dotclaw.config.settings import Config, NetworkServiceConfig, NetworkToolsConfig, PermissionRole
 from dotclaw.tools.base import ToolErrorCode, ToolExecutionContext
 from dotclaw.tools.discovery import ToolDiscovery
 from dotclaw.tools.http_client import (
@@ -440,9 +440,11 @@ async def test_executor_emits_desensitized_network_audit(monkeypatch) -> None:
         open_meteo=NetworkServiceConfig(enabled=False),
     )
     client = FakeHttpClient([_ok(json.dumps({"results": [{"title": "T", "url": "https://e.com", "content": "C"}]}))])
+    cfg.rbac.bindings["agent-1"] = "search"
+    cfg.rbac.roles["search"] = PermissionRole(("builtin.web.search",), {})
     executor = _build_tools(cfg, None, client)
     journal = FakeJournal()
-    ctx = ToolExecutionContext(agent_id="agent-1")
+    ctx = ToolExecutionContext(agent_id="agent-1", available_tool_names=executor.granted_tool_names("agent-1"))
 
     outcome = await executor.execute(
         "builtin.web.search", {"query": "python"}, journal=journal, execution_context=ctx

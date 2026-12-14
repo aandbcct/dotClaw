@@ -95,7 +95,8 @@ def _write_isolated_profile(sandbox: Path, workspace: Path, model_name: str) -> 
     data_root = sandbox / ".dotclaw-data"
     identity_dir = profile_root / ".dotclaw" / "agentConfig"
     identity_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source_root / ".dotclaw" / "agentConfig" / "default.yaml", identity_dir / "default.yaml")
+    for filename in ("default.yaml", "personal-assistant.yaml"):
+        shutil.copy2(source_root / ".dotclaw" / "agentConfig" / filename, identity_dir / filename)
 
     os.environ[_BENCHMARK_API_KEY_ENV] = provider.api_key
     router_payload = {
@@ -140,6 +141,8 @@ def _write_isolated_profile(sandbox: Path, workspace: Path, model_name: str) -> 
         "purposes": {
             "chat": {"priority": [{"model": model_name, "priority": 1}]},
             "context_compaction": {"priority": [{"model": model_name, "priority": 1}]},
+            # 基准仅使用聊天模型，宿主恢复时明确跳过历史向量索引。
+            "embedding": {"priority": []},
         },
     }
     (profile_root / "model_router_config.yaml").write_text(
@@ -147,6 +150,8 @@ def _write_isolated_profile(sandbox: Path, workspace: Path, model_name: str) -> 
     )
 
     config = deepcopy(load_config(source_root / "config.yaml"))
+    if not config.rbac.bindings:
+        config.rbac = load_config(source_root / "config.example.yaml").rbac
     config.session.directory = str(data_root / "sessions")
     config.memory.workspace = str(data_root)
     config.memory.long_term_file = str(data_root / "memory" / "MEMORY.md")

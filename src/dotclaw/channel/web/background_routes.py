@@ -34,12 +34,15 @@ from .background_schemas import (
     BackgroundJobResponse,
     CancelExecutionRequest,
     CancelExecutionResponse,
+    ControlReceiptResponse,
     CreateJobRequest,
+    DecideApprovalRequest,
     ExecutionDetailResponse,
     ExecutionPageResponse,
     JobDetailResponse,
     JobPageResponse,
     JobReceiptResponse,
+    ResumeExecutionRequest,
     UpdateJobRequest,
     VersionedJobRequest,
 )
@@ -267,13 +270,41 @@ async def list_executions(
 @router.get("/executions/{execution_id}", response_model=ExecutionDetailResponse)
 async def get_execution(request: Request, execution_id: str):
     try:
-        detail = await request.app.state.host.background_service.get_execution(execution_id)
+        detail = await request.app.state.host.background_service.get_execution(execution_id, include_preview=True)
         if detail is None:
             return _error(404, "not_found", "执行不存在")
         projection = await _runtime_projection(request, detail, include_raw=detail.error_code == "invalid_result")
         return ExecutionDetailResponse.model_validate({**detail.__dict__, **projection})
     except BackgroundNotFound as error:
         return _error(404, "not_found", str(error))
+    except (OSError, PersonalTaskStorageError, RunPersistenceError, ValueError) as error:
+        return _storage_error(error)
+
+
+@router.post("/executions/{execution_id}/approvals/{approval_id}", status_code=202, response_model=ControlReceiptResponse)
+async def decide_approval(request: Request, execution_id: str, approval_id: str, body: DecideApprovalRequest):
+    try:
+        return await request.app.state.host.background_service.request_approval(
+            execution_id, approval_id, body.request_id, body.approved, body.target_version,
+        )
+    except BackgroundNotFound as error:
+        return _error(404, "not_found", str(error))
+    except BackgroundConflict as error:
+        return _error(409, _conflict_code(error), str(error))
+    except (OSError, PersonalTaskStorageError, RunPersistenceError, ValueError) as error:
+        return _storage_error(error)
+
+
+@router.post("/executions/{execution_id}/resume", status_code=202, response_model=ControlReceiptResponse)
+async def resume_execution(request: Request, execution_id: str, body: ResumeExecutionRequest):
+    try:
+        return await request.app.state.host.background_service.request_resume(
+            execution_id, body.request_id, body.target_version,
+        )
+    except BackgroundNotFound as error:
+        return _error(404, "not_found", str(error))
+    except BackgroundConflict as error:
+        return _error(409, _conflict_code(error), str(error))
     except (OSError, PersonalTaskStorageError, RunPersistenceError, ValueError) as error:
         return _storage_error(error)
 

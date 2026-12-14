@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BackgroundTaskDetail } from "./BackgroundTaskDetail";
+import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
 import type { BackgroundExecution, BackgroundJobDetail } from "./types";
 
 const timestamp = "2026-12-08T01:00:00Z";
@@ -23,13 +24,14 @@ const props = { jobId: job.id, executionId: null, onBack: vi.fn(), onSelectExecu
 afterEach(() => vi.unstubAllGlobals());
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 
-function setup(initial: BackgroundExecution) {
+function setup(initial: BackgroundExecution, control?: (body: Record<string, unknown>) => Response) {
   let execution = initial;
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (init?.method === "POST" && control) return control(JSON.parse(String(init.body)));
     if (url.endsWith("/cancel")) return json({ execution_id: execution.id, run_id: execution.run_id, status: "requested" });
     if (url.endsWith("/stop")) return json({ ...job, lifecycle: "stopped", version: 2 });
-    if (url.includes("/executions?")) return json({ items: execution.job_id === job.id ? [execution] : [], next_before_id: null });
+    if (url.includes("/executions?")) return json({ items: execution.job_id === job.id ? [{ ...execution, controls: [] }] : [], next_before_id: null });
     if (url.includes("/background/executions/")) return json(execution);
     if (url.endsWith(`/jobs/${job.id}`)) return json({ job, latest_execution: { id: execution.id, state: execution.state, outcome: execution.outcome, created_at: timestamp }, task_title: null });
     throw new Error(`未预期的请求：${init?.method || "GET"} ${url}`);
@@ -38,7 +40,60 @@ function setup(initial: BackgroundExecution) {
   return { fetch, replace: (next: BackgroundExecution) => { execution = next; } };
 }
 
-describe("PA5 后台执行详情契约", () => {
+describe("后台执行详情契约", () => {
+  const approval = { action: "approval" as const, run_id: "child", approval_id: "a/1", call_id: "c", target_version: "v1", summary: "替换原稿", target_path: "draft.txt", preview: "完整的拟写文本", expires_at: null };
+
+  it("选中执行的历史状态与详情中的子任务审批一致", async () => {
+    setup({ ...base, run_state: { mode: { type: "suspended", reason: "delegation" } }, controls: [approval] });
+    render(<BackgroundTaskDetail {...props} />);
+    await screen.findByRole("heading", { name: "本次执行 · 等待审批" });
+    expect(screen.getByRole("button", { name: /等待审批/ }).getAttribute("aria-current")).toBe("true");
+  });
+
+  it.each([true, false])("仅详情读取预览，审批只提交本人决定和原版本 %s", async (approved) => {
+    const api = setup({ ...base, controls: [approval] }, (body) => json({ request_id: body.request_id, execution_id: base.id, status: "pending", reason: null }));
+    render(<BackgroundTaskDetail {...props} />);
+    expect(await screen.findByText("完整的拟写文本")).toBeTruthy();
+    expect(screen.getByText("目标文件：draft.txt")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "继续执行" })).toBeNull();
+    expect(api.fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: approved ? "批准本次" : "拒绝" }));
+    await screen.findByText("控制请求已受理，等待处理");
+    const posts = api.fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0][0]).toBe("/api/v1/background/executions/execution-1/approvals/a%2F1");
+    expect(JSON.parse(String(posts[0][1]?.body))).toEqual({ request_id: expect.any(String), approved, target_version: "v1" });
+    expect(screen.getByRole("button", { name: "批准本次" })).toHaveProperty("disabled", true);
+  });
+
+  it("助理按执行 ID 重读，旧卡冲突后只展示新目标，不发送对话或自动重试", async () => {
+    const api = setup({ ...base, controls: [approval] }, () => new Response(JSON.stringify({ error: { code: "version_conflict", message: "原稿变化" } }), { status: 409 }));
+    render(<BackgroundExecutionDialog executionId={base.id} onClose={vi.fn()} />);
+    await screen.findByText("完整的拟写文本");
+    api.replace({ ...base, controls: [{ ...approval, approval_id: "new", target_version: "v2", preview: "重新审阅" }] });
+    fireEvent.click(screen.getByRole("button", { name: "批准本次" }));
+    await screen.findByText("重新审阅");
+    expect(screen.getByRole("alert").textContent).toContain("原稿变化");
+    expect(screen.queryByText("完整的拟写文本")).toBeNull();
+    expect(api.fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      "/api/v1/background/executions/execution-1",
+      "/api/v1/background/executions/execution-1/approvals/a%2F1",
+      "/api/v1/background/executions/execution-1",
+    ]);
+  });
+
+  it("仅安全继续卡允许申请继续，原控制请求失效原因可见", async () => {
+    const api = setup({ ...base, controls: [{ action: "resume", run_id: "child", target_version: "checkpoint", expires_at: null, summary: "安全继续" }],
+      last_control: { request_id: "old", execution_id: base.id, status: "stale", reason: "版本变化" } },
+      (body) => json({ request_id: body.request_id, execution_id: base.id, status: "pending", reason: null }));
+    render(<BackgroundTaskDetail {...props} />);
+    await screen.findByText(/控制请求已失效.*版本变化/);
+    fireEvent.click(screen.getByRole("button", { name: "继续执行" }));
+    const post = api.fetch.mock.calls.find(([url]) => String(url).endsWith("/resume"));
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ request_id: expect.any(String), target_version: "checkpoint" });
+    expect(screen.queryByRole("button", { name: "批准本次" })).toBeNull();
+  });
+
   it("停止本次执行与停止未来安排分别调用，受理不冒充终态", async () => {
     const api = setup(base);
     render(<BackgroundTaskDetail {...props} />);

@@ -67,15 +67,16 @@ class ReminderScheduler:
         if not self._stopping and self._native_dispatcher is not None:
             await self._native_dispatcher.wake()
 
-    async def stop(self) -> None:
+    async def stop(self) -> frozenset[str]:
         self._stopping = True
+        parked = frozenset()
         shutdown_error: Exception | None = None
         try:
             if self._scheduler.running:
                 self._scheduler.pause()
             async with self._tick_lock:
                 if self._background_coordinator is not None:
-                    await self._background_coordinator.stop()
+                    parked = await self._background_coordinator.stop()
                 if self._scheduler.running:
                     self._scheduler.shutdown(wait=False)
         except Exception as error:
@@ -96,3 +97,4 @@ class ReminderScheduler:
         self._started = False
         if shutdown_error is not None:
             raise RuntimeError("后台调度组件未完整停止") from shutdown_error
+        return parked

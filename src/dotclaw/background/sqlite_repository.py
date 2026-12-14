@@ -19,7 +19,7 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.state import RunOutcome
 from ..runtime.domain.facts import RunOriginKind
 from ..scheduler.calendar_rules import due_range, next_after, validate_schedule
-from .models import BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
+from .models import ControlRequest, ControlReceipt, BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, BackgroundInvalidTransition, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
 
 
 class SqliteBackgroundRepository:
@@ -418,10 +418,22 @@ class SqliteBackgroundRepository:
     def _get_execution(self, execution_id: str) -> ExecutionDetail | None:
         with self._tasks._connection_scope(snapshot=True) as connection:
             row = connection.execute("SELECT * FROM background_executions WHERE id=?", (execution_id,)).fetchone()
-            return self._execution_detail(self._decode_execution(row), self._artifacts(connection, execution_id)) if row else None
+            if row is None:
+                return None
+            detail = self._execution_detail(self._decode_execution(row), self._artifacts(connection, execution_id))
+            latest = connection.execute(
+                "SELECT * FROM background_control_requests WHERE execution_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                (execution_id,),
+            ).fetchone()
+            return replace(detail, last_control=self._control(latest).receipt) if latest else detail
 
     @classmethod
-    def _upsert_execution_notification(cls, connection: sqlite3.Connection, execution_id: str, title: str, body: str, now: datetime, timezone: ZoneInfo, *, deliver: bool) -> None:
+    def _upsert_execution_notification(cls, connection: sqlite3.Connection, execution_id: str, title: str, body: str, now: datetime, timezone: ZoneInfo, *, deliver: bool, event_key: str) -> None:
+        previous = connection.execute(
+            "SELECT background_event_key FROM notifications WHERE background_execution_id=?", (execution_id,),
+        ).fetchone()
+        if previous is not None and previous[0] == event_key:
+            return
         stamp = cls._stamp(now)
         deliver_at = None
         if deliver:
@@ -432,9 +444,12 @@ class SqliteBackgroundRepository:
                 last_contact=None, min_contact_interval_minutes=None, explicit_user_time_due=False,
             ))
         connection.execute(
-            "INSERT INTO notifications(kind,background_execution_id,deliver_after,created_at,title,body) VALUES('background',?,?,?,?,?) "
-            "ON CONFLICT(background_execution_id) DO UPDATE SET deliver_after=excluded.deliver_after,title=excluded.title,body=excluded.body",
-            (execution_id, deliver_at, stamp, title, body),
+            "INSERT INTO notifications(kind,background_execution_id,deliver_after,created_at,title,body,background_event_key) "
+            "VALUES('background',?,?,?,?,?,?) ON CONFLICT(background_execution_id) DO UPDATE SET "
+            "deliver_after=excluded.deliver_after,title=excluded.title,body=excluded.body,created_at=excluded.created_at,"
+            "read_at=NULL,background_event_key=excluded.background_event_key "
+            "WHERE notifications.background_event_key IS NOT excluded.background_event_key",
+            (execution_id, deliver_at, stamp, title, body, event_key),
         )
 
     def _settle_in_transaction(
@@ -477,6 +492,10 @@ class SqliteBackgroundRepository:
             "UPDATE background_executions SET state='settled',outcome=?,stop_reason=coalesce(stop_reason,?),result_json=?,error_code=?,error_message=?,settled_at=?,updated_at=? WHERE id=? AND state!='settled'",
             (outcome.value, stop_reason.value if stop_reason else None, result_json, error_code, error_message, stamp, stamp, current.id),
         )
+        connection.execute(
+            "UPDATE background_control_requests SET status='stale',reason='执行已结算',updated_at=? "
+            "WHERE execution_id=? AND status IN ('pending','claimed')", (stamp, current.id),
+        )
         job_row = connection.execute("SELECT * FROM background_jobs WHERE id=?", (current.job_id,)).fetchone()
         job = self._decode_job(job_row)
         if blocked:
@@ -518,6 +537,7 @@ class SqliteBackgroundRepository:
         if outcome is not ExecutionOutcome.SUPERSEDED:
             mode = current.job_snapshot.job.notification_mode if current.job_snapshot is not None else final_job.notification_mode
             self._upsert_execution_notification(connection, current.id, notification_title, notification_body, now, self._tasks._timezone,
+                                               event_key=f"settled:{outcome.value}",
                                                deliver=(mode is not NotificationMode.SILENT
                                                         and not (outcome is ExecutionOutcome.CANCELLED
                                                                 and (stop_reason or current.stop_reason) is StopReason.USER)))
@@ -803,10 +823,10 @@ class SqliteBackgroundRepository:
                 raise BackgroundNotFound(execution_id)
             return self._settle_in_transaction(connection, row, outcome, result, error_code, error_message, now, blocked)
 
-    async def record_execution_attention(self, execution_id: str, title: str, body: str, now: datetime) -> None:
-        return await asyncio.to_thread(self._record_execution_attention, execution_id, title, body, now)
+    async def record_execution_attention(self, execution_id: str, title: str, body: str, now: datetime, *, event_key: str) -> None:
+        return await asyncio.to_thread(self._record_execution_attention, execution_id, title, body, now, event_key=event_key)
 
-    def _record_execution_attention(self, execution_id: str, title: str, body: str, now: datetime) -> None:
+    def _record_execution_attention(self, execution_id: str, title: str, body: str, now: datetime, *, event_key: str) -> None:
         with self._tasks._connection_scope(write=True) as connection:
             row = connection.execute("SELECT * FROM background_executions WHERE id=?", (execution_id,)).fetchone()
             if row is None:
@@ -816,7 +836,123 @@ class SqliteBackgroundRepository:
                 return
             self._upsert_execution_notification(connection, execution_id, title, body, now,
                                                 self._tasks._timezone,
-                                                deliver=current.job_snapshot.job.notification_mode is not NotificationMode.SILENT)
+                                                event_key=event_key, deliver=current.job_snapshot.job.notification_mode is not NotificationMode.SILENT)
+
+    @staticmethod
+    def _control(row: sqlite3.Row) -> ControlRequest:
+        receipt = ControlReceipt(row["request_id"], row["execution_id"], row["status"], row["reason"])
+        return ControlRequest(receipt, row["run_id"], row["action"], row["approval_id"], row["target_version"],
+                              None if row["approved"] is None else bool(row["approved"]), row["payload_hash"], SqliteBackgroundRepository._date(row["created_at"]))
+
+    @classmethod
+    def _existing_control(cls, connection, request_id, approval_id, payload_hash) -> ControlReceipt | None:
+        row = connection.execute("SELECT * FROM background_control_requests WHERE request_id=?", (request_id,)).fetchone()
+        if row is None and approval_id is not None:
+            row = connection.execute("SELECT * FROM background_control_requests WHERE approval_id=?", (approval_id,)).fetchone()
+        if row is None:
+            return None
+        if row["payload_hash"] != payload_hash:
+            raise BackgroundConflict("请求标识或审批已有不同决定或目标版本")
+        return cls._control(row).receipt
+
+    async def replay_control(self, request_id: str, approval_id: str | None, payload_hash: str) -> ControlReceipt | None:
+        def read():
+            with self._tasks._connection_scope(snapshot=True) as connection:
+                return self._existing_control(connection, request_id, approval_id, payload_hash)
+        return await asyncio.to_thread(read)
+
+    async def submit_control(self, request: ControlRequest) -> ControlReceipt:
+        def write():
+            receipt = request.receipt
+            with self._tasks._connection_scope(write=True) as connection:
+                existing = self._existing_control(connection, receipt.request_id, request.approval_id, request.payload_hash)
+                if existing is not None:
+                    return existing
+                row = connection.execute("SELECT state,cancel_requested_at FROM background_executions WHERE id=?",
+                                         (receipt.execution_id,)).fetchone()
+                if row is None:
+                    raise BackgroundNotFound(receipt.execution_id)
+                if row["state"] != "dispatched" or row["cancel_requested_at"] is not None:
+                    raise BackgroundConflict("执行已结束或正在停止")
+                if connection.execute(
+                    "SELECT 1 FROM background_control_requests WHERE execution_id=? AND status IN ('pending','claimed')",
+                    (receipt.execution_id,),
+                ).fetchone():
+                    raise BackgroundConflict("执行已有待处理请求")
+                stamp = self._stamp(request.created_at)
+                connection.execute(
+                    "INSERT INTO background_control_requests(request_id,execution_id,run_id,action,approval_id,target_version,"
+                    "approved,payload_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'pending',?,?)",
+                    (receipt.request_id, receipt.execution_id, request.run_id, request.action, request.approval_id,
+                     request.target_version, request.approved, request.payload_hash, stamp, stamp),
+                )
+                return receipt
+        return await asyncio.to_thread(write)
+
+    async def active_control(self, execution_id: str) -> ControlRequest | None:
+        def read():
+            with self._tasks._connection_scope() as connection:
+                row = connection.execute(
+                    "SELECT * FROM background_control_requests WHERE execution_id=? AND status IN ('pending','claimed')",
+                    (execution_id,),
+                ).fetchone()
+                return self._control(row) if row else None
+        return await asyncio.to_thread(read)
+
+    async def update_control(self, request: ControlRequest, status: str, reason: str | None = None) -> bool:
+        def write():
+            with self._tasks._connection_scope(write=True) as connection:
+                return connection.execute(
+                    "UPDATE background_control_requests SET status=?,reason=?,updated_at=? "
+                    "WHERE request_id=? AND execution_id=? AND target_version=? AND status=?",
+                    (status, reason, self._stamp(datetime.now(UTC)), request.receipt.request_id,
+                     request.receipt.execution_id, request.target_version, request.receipt.status),
+                ).rowcount == 1
+        return await asyncio.to_thread(write)
+
+    async def set_wait(self, execution_id: str, started: datetime | None, now: datetime) -> BackgroundExecution:
+        """只在等待区间切换时更新预算，硬截止不变。"""
+        def write():
+            with self._tasks._connection_scope(write=True) as connection:
+                row = connection.execute("SELECT * FROM background_executions WHERE id=?", (execution_id,)).fetchone()
+                current = self._decode_execution(row)
+                if current.state is ExecutionState.SETTLED or (current.approval_wait_started_at is None) == (started is None):
+                    return current
+                timeout = current.timeout_at
+                if started is None and timeout is not None:
+                    timeout += max(now - current.approval_wait_started_at, timedelta())
+                connection.execute(
+                    "UPDATE background_executions SET approval_wait_started_at=?,timeout_at=?,updated_at=? WHERE id=?",
+                    (self._stamp(started), self._stamp(timeout), self._stamp(now), execution_id),
+                )
+                return replace(current, approval_wait_started_at=started, timeout_at=timeout, updated_at=now)
+        return await asyncio.to_thread(write)
+
+    async def mark_auto_resume(self, execution_id: str, version: str) -> bool:
+        def write():
+            with self._tasks._connection_scope(write=True) as connection:
+                return connection.execute(
+                    "UPDATE background_executions SET auto_resume_version=? WHERE id=? AND state='dispatched' "
+                    "AND cancel_requested_at IS NULL AND auto_resume_version IS NOT ?", (version, execution_id, version),
+                ).rowcount == 1
+        return await asyncio.to_thread(write)
+
+    async def blocked_executions(self) -> tuple[BackgroundExecution, ...]:
+        def read():
+            with self._tasks._connection_scope() as connection:
+                return tuple(self._decode_execution(row) for row in connection.execute(
+                    "SELECT e.* FROM background_jobs j JOIN background_executions e ON j.blocked_execution_id=e.id "
+                    "AND e.job_id=j.id WHERE e.state='settled'"))
+        return await asyncio.to_thread(read)
+
+    async def clear_block(self, job_id: str, execution_id: str, now: datetime) -> None:
+        def write():
+            with self._tasks._connection_scope(write=True) as connection:
+                connection.execute(
+                    "UPDATE background_jobs SET blocked_execution_id=NULL,updated_at=? WHERE id=? AND blocked_execution_id=?",
+                    (self._stamp(now), job_id, execution_id),
+                )
+        await asyncio.to_thread(write)
 
     def _artifacts(self, connection: sqlite3.Connection, execution_id: str) -> tuple[BackgroundArtifact, ...]:
         rows = connection.execute("SELECT id,execution_id,relative_path,display_name,mime_type,size_bytes,sha256,created_at FROM background_artifacts WHERE execution_id=? ORDER BY relative_path", (execution_id,)).fetchall()
@@ -873,6 +1009,7 @@ class SqliteBackgroundRepository:
             cls._date(row["started_at"]), cls._date(row["settled_at"]), ExecutionOutcome(row["outcome"]) if row["outcome"] else None,
             StopReason(row["stop_reason"]) if row["stop_reason"] else None, result,
             row["error_code"], row["error_message"], cls._date(row["cancel_requested_at"]),
+            cls._date(row["approval_wait_started_at"]), row["auto_resume_version"],
         )
 
     @staticmethod

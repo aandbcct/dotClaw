@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
@@ -19,6 +19,7 @@ from .models import (
     HistoryEpisode, HistoryErrorReceipt, HistoryFragment, HistoryOperation,
     HistoryReceipt, HistorySourceRef, HistoryState, HistoryTarget, HistoryTopic,
     HistoryTurn, TopicEmbedding, TopicRebuild, TopicSummary, TurnWorkRef,
+    episode_idle_deadline,
 )
 
 
@@ -195,7 +196,10 @@ class SqliteAssistantHistoryRepository:
             if connection.execute("SELECT 1 FROM assistant_turns WHERE assistant_id=? AND phase!='ended'", (turn.assistant_id,)).fetchone():
                 raise HistoryConflict("已有未结束的前台轮次")
             current = connection.execute("SELECT * FROM assistant_episodes WHERE id=?", (state["current_episode_id"],)).fetchone()
-            new_episode = current is None or (current["last_finished_at"] is not None and datetime.fromisoformat(turn.accepted_at.replace("Z", "+00:00")) - datetime.fromisoformat(current["last_finished_at"].replace("Z", "+00:00")) >= timedelta(minutes=30))
+            new_episode = current is None or (
+                current["last_finished_at"] is not None
+                and datetime.fromisoformat(turn.accepted_at) >= episode_idle_deadline(current["last_finished_at"])
+            )
             if new_episode:
                 if current:
                     connection.execute("UPDATE assistant_episodes SET closed_at=?,revision=revision+1 WHERE id=?", (turn.accepted_at, current["id"]))

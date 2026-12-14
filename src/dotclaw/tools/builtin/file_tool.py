@@ -16,6 +16,7 @@ from pydantic import Field
 
 from dotclaw.tools.base import ToolContext, ToolErrorCode, ToolResult
 from dotclaw.tools.decorator import ToolPolicy, tool
+from dotclaw.tools.file_access_guard import is_managed_artifact
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 from dotclaw.runtime.domain.scope import RunScopeKind
 
@@ -35,6 +36,22 @@ WORKSPACE_PATH_DESCRIPTION = (
     side_effect=ToolSideEffect.NONE, recovery_max_retries=3,
 )
 async def read_text(path: Annotated[str, Field(description=WORKSPACE_PATH_DESCRIPTION)], *, context: ToolContext) -> str | ToolResult:
+    binding = context.execution_binding
+    registered = None
+    if binding and binding.workspace_root:
+        workspace = Path(binding.workspace_root).resolve()
+        target = Path(path).resolve()
+        if is_managed_artifact(workspace, target) and (
+            not binding.artifact_root or not target.is_relative_to(Path(binding.artifact_root).resolve())
+        ):
+            guard = context.file_access_guard
+            if guard is None or guard.artifacts is None:
+                return ToolResult.from_error(code=ToolErrorCode.CONFIGURATION_ERROR, message="后台产物索引未装配", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+            try:
+                registered = await guard.artifacts.registered_digest(target)
+            except ValueError as error:
+                return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message=str(error), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+
     def perform() -> str | ToolResult:
         """读取文件全部内容。"""
         try:
@@ -53,9 +70,10 @@ async def read_text(path: Annotated[str, Field(description=WORKSPACE_PATH_DESCRI
                 if file_path.stat().st_size > MAX_FILE_SIZE:
                     return f"错误：文件过大（{file_path.stat().st_size} bytes），超过限制 {MAX_FILE_SIZE} bytes"
                 raw = file_path.read_bytes()
+                if registered is not None and hashlib.sha256(raw).hexdigest() != registered:
+                    return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="历史产物内容与登记摘要不符", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
                 if guard is not None and context.scope is not None and context.scope.kind is RunScopeKind.BACKGROUND:
-                    digest = guard.observe(context.agentrun_id, file_path, raw)
-                    return f"{raw.decode('utf-8', errors='replace')}\n\n[本次读取版本 SHA256: {digest}]"
+                    guard.observe(context.agentrun_id, file_path, raw)
                 return raw.decode("utf-8", errors="replace")
             finally:
                 if lock is not None:
@@ -68,7 +86,7 @@ async def read_text(path: Annotated[str, Field(description=WORKSPACE_PATH_DESCRI
 
 @tool(
     name="builtin.files.write_text",
-    description="写入内容到文件（覆盖）。",
+    description="写入内容到文件（覆盖）。后台修改原稿时，调用本工具即提交审批，批准后才实际写入。",
     policy=ToolPolicy.WORKSPACE_WRITE,
     needs_approval=True,
     timeout=10.0,
@@ -89,28 +107,24 @@ async def write_text(
                 lock.acquire()
             try:
                 binding = context.execution_binding
-                guarded = binding is not None and binding.file_guard_required
+                guarded = binding is not None and (binding.file_guard_required or (
+                    context.scope is not None and context.scope.kind is RunScopeKind.BACKGROUND
+                ))
+                raw = content.encode("utf-8")
                 if guarded:
                     if context.scope is None or context.scope.kind is not RunScopeKind.BACKGROUND:
                         return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="冻结文件保护绑定与运行归属不匹配", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
                     if guard is None:
                         return ToolResult.from_error(code=ToolErrorCode.CONFIGURATION_ERROR, message="后台文件保护器未装配", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    if binding.artifact_root is not None and binding.workspace_root is not None:
+                    if binding.workspace_root is not None:
                         workspace = Path(binding.workspace_root).resolve()
                         resolved = file_path.resolve(strict=False)
-                        if resolved.is_relative_to(workspace):
-                            parts = resolved.relative_to(workspace).parts
-                            if len(parts) >= 5 and parts[0] == "jobs" and parts[2] == "executions" and parts[4] == "artifacts" and not resolved.is_relative_to(Path(binding.artifact_root).resolve()):
-                                return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="不能修改其他执行的产物目录", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    expected = guard.expected(context.agentrun_id, file_path) if guard is not None else None
-                    exists = file_path.exists()
-                    if exists and expected is None:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：必须先在本次运行中读取该文件", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    if not exists and expected is not None:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：文件已被删除", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                    if exists and expected is not None and hashlib.sha256(file_path.read_bytes()).hexdigest() != expected:
-                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message="file_changed：文件内容已变化", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-                raw = content.encode("utf-8")
+                        if not resolved.is_relative_to(workspace) or is_managed_artifact(workspace, resolved):
+                            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="普通写工具不能越界或修改托管产物目录", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+                    try:
+                        guard.write_keys(context.agentrun_id, file_path, raw, context.approval_operation_keys or ())
+                    except (OSError, ValueError) as error:
+                        return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=f"file_changed：{error}", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
                 if guard is not None:
                     guard.atomic_write(file_path, raw)
                     if guarded:
@@ -149,6 +163,8 @@ async def list_directory(path: Annotated[str, Field(description=WORKSPACE_PATH_D
 
             entries = []
             for entry in sorted(dir_path.iterdir()):
+                if context.entry_allowed is not None and not context.entry_allowed(entry):
+                    continue
                 mark = "/" if entry.is_dir() else ""
                 entries.append(f"  {entry.name}{mark}")
             return "\n".join(entries) if entries else "(空目录)"

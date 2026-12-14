@@ -45,15 +45,17 @@ async def test_background_artifact_tool_is_visible_only_with_frozen_artifact_roo
         LegacyToolDefinition("reader", "读取文件"),
     )
     resolver = AgentPolicyResolver(
-        AgentIdentity("background-default", allowed_tools=[artifact_name, "reader"]),
+        AgentIdentity("background-default", default_tools=[artifact_name, "reader"]),
         Config(),
-        SimpleNamespace(snapshot_definitions=lambda: definitions),
+        SimpleNamespace(snapshot_definitions=lambda: definitions,
+                        granted_tool_names=lambda _: (artifact_name, "reader"), policy_snapshot=lambda _: {}),
         tmp_path,
     )
     base_request = SimpleNamespace(
         agent_id="background-default",
         model_id="test-model",
-        profile=SimpleNamespace(system_instructions="", max_iterations=8, allow_model_fallback=True),
+        profile=SimpleNamespace(system_instructions="", max_iterations=8, allow_model_fallback=True, context_slots=("tools",)),
+        parent_run_id=None,
         execution_binding=None,
     )
     ordinary_snapshot = await resolver.resolve(base_request)

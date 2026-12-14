@@ -2,51 +2,26 @@
 
 ## 默认测试集
 
-`pytest` 默认只收集已迁移到当前 `RuntimeEngine + AgentState` 架构的测试：
-
-- `tests/agent/`
-- `tests/channel/`
-- `tests/context/`
-- `tests/journal/`
-- `tests/llm/`
-- `tests/orchestration/`
-- `tests/runtime/`
-- `tests/session/`
-
-这套测试是当前开发的阻断门槛，必须保持全绿。
-
-推荐在项目虚拟环境中执行默认测试：
+`pyproject.toml` 从整个 `tests/` 目录收集用例。根目录的日志、命令行、记忆和技能测试与各模块测试使用相同的默认命令，无需指定历史标记。Windows 下先确认解释器，再执行回归。
 
 ```powershell
+.\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-默认命令会排除带有 `legacy` 标记的历史测试。需要核对迁移前的旧行为时，显式指定历史路径并执行：
+## 接口迁移对照
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest -m legacy tests/metrics tests/test_phase4_acceptance.py tests/test_phase7_acceptance.py
-```
+| 原测试位置 | 当前覆盖 |
+| --- | --- |
+| `tests/test_phase1_acceptance.py` | `tests/runtime_v2/test_runtime_engine.py` 验证运行、工具调用与持久化。审批、取消、委派和恢复分别由运行时模块的相关测试覆盖。 |
+| `tests/test_phase2_acceptance.py` | `tests/llm/test_model_router_contract.py` 使用本地替身验证路由、流式响应、限流、熔断和降级。 |
+| `tests/test_phase3_acceptance.py` | `tests/agent/` 和 `tests/context/` 验证身份、上下文、槽位隔离与消息校验。 |
+| `tests/test_phase4_acceptance.py` | 原地迁移到异步记忆检索和上下文提供器，验证分块、无向量检索、空记忆与命中内容。 |
+| `tests/test_phase7_acceptance.py` | 原地验证技能注册表、技能依赖缺失或为空时的行为及实际注入的名称、说明、路径。 |
+| `tests/test_logging_setup.py`、`tests/test_main_cli_options.py` | 用运行归属和会话投影标识验证并发日志隔离，同时纳入已有的命令行参数测试。 |
+| `tests/metrics/` | 原地改用 `dotclaw.journal` 的事件和快照。覆盖跨会话隔离、输出失败告警、批量记录、指标汇总、序列化及旧数据读取。记忆写入失败使用当前的 `status`，旧事件仍可读取 `success`。 |
+| `frontend/scripts/` | 五份浏览器验收脚本共用启动接口夹具，覆盖助理、通知、运行观察流、审批后的状态复查与折叠工具结果。脚本单独运行，不计入 pytest 或 Vitest 的用例数。 |
 
-## 历史测试
+旧指标采集器已移除。事件清空、实例隔离等仍有效的行为由 `tests/journal/` 覆盖。独立采集开关、事件副本接口、旧的专用耗时阈值不再适用。技能说明随提示注入，脚本执行耗时计入工具指标。
 
-下列文件暂不进入默认收集，因为它们仍依赖已删除的 `AgentLoop`、`AgentContext`、`AgentResult`、`agent.prompt` 或 `metrics` 命名空间。它们保留在仓库中，仅作为行为迁移参考；禁止通过恢复旧生产模块来让它们通过。
-
-| 历史测试 | 旧依赖 | 迁移目标 |
-| --- | --- | --- |
-| `tests/test_phase1_acceptance.py` | `AgentLoop`、旧 Session store | 已迁移至 `tests/runtime_v2/test_runtime_engine.py` |
-| `tests/test_phase2_acceptance.py` | 裸 `async def` 和真实 API 依赖 | 已迁移至 `tests/llm/test_model_router_contract.py` |
-| `tests/test_phase3_acceptance.py` | `AgentResult`、`AgentContext`、`PromptBuilder` | 已迁移至 `tests/agent/` 与 `tests/context/` |
-| `tests/test_phase4_acceptance.py` | `AgentContext`、`MemoryProvider` | `MemoryManager` 与 `MemorySlot` 契约测试 |
-| `tests/test_phase7_acceptance.py` | `SkillsProvider`、`AgentContext` | `SkillRegistry` 与 `SkillsSlot` 契约测试 |
-| `tests/metrics/` | 已删除的 `dotclaw.metrics` | `dotclaw.journal` 的事件、快照与存储测试 |
-
-Phase 1–Phase 6 已完成迁移：普通运行、工具调用、审批恢复、取消、并发隔离、委派、运行记录持久化和数据迁移均由 `tests/runtime_v2/` 覆盖。
-
-Phase 2 已完成迁移：模型路由、OpenAI 兼容流、限流、熔断与 Proxy 降级均在本地替身下验证；已移除真实 API 与网络依赖。
-
-Phase 3 已完成迁移：身份声明、不可变上下文、Slot 失败隔离和消息校验/清理均由当前模块测试覆盖。旧 ContextAssembler 已删除，不保留兼容 API。
-
-迁移一个历史文件时，应先在当前模块目录新增等价测试并验证通过，再删除该历史文件。每次迁移后更新本表。
-
-Runtime 旧生产 API 的调用方、替代方向与删除条件见
-[Runtime 重构迁移清单](runtime/runtime重构迁移清单.md)。
+运行时旧接口的替代方向见[运行时重构迁移清单](runtime/runtime重构迁移清单.md)。

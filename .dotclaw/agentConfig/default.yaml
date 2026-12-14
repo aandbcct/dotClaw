@@ -18,8 +18,28 @@ model_params:
   max_tokens: 8192
   top_p: 0.95
 
-# ── 工具白名单 ──
-allowed_tools: []          # 空列表 = 所有已注册工具均可用
+# ── 常驻工具 ──
+default_tools:
+  - builtin.process.execute
+  - builtin.files.read_text
+  - builtin.files.write_text
+  - builtin.files.list_directory
+  - builtin.math.calculate
+  - builtin.memory.read
+  - builtin.memory.write
+  - builtin.system.get_info
+  - builtin.system.get_time
+  - builtin.weather.get_forecast
+  - builtin.web.search
+  - builtin.background.jobs.create
+  - builtin.background.jobs.update
+  - builtin.background.jobs.stop_schedule
+  - builtin.background.jobs.cancel_execution
+  - builtin.background.jobs.archive
+  - builtin.background.jobs.list
+  - builtin.background.jobs.get
+  - builtin.background.executions.list
+  - builtin.background.executions.get
 
 # ── Skill 白名单 ──
 registered_skills: []      # 空 = 跟随 config.skills.enabled 使用全局 skill 列表

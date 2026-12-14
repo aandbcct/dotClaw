@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import replace
-from typing import Protocol
+from typing import Callable, Protocol
 
 from ..runtime.application.dto import ConversationMessage, DelegationRequest, DelegationResult, DelegationSubmission, InputSnapshot, RunRequest, RunResult
 from ..runtime.application.ports import DelegationPort, RunRepository
@@ -13,7 +13,7 @@ from ..runtime.domain.cancellation import CancellationOrigin, CancellationReceip
 from ..runtime.domain.facts import AgentRun, MessageRole, RunOrigin, RunOriginKind
 from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope
 from ..runtime.domain.context import ContextOwner
-from ..tools.policy import PolicyDecision
+from ..runtime.application.tool_permissions import NON_BUSINESS_TOOLS, can_delegate_to, effective_tool_names
 from ..runtime.domain.state import Created, Running, Suspended
 from ..context.defaults import default_context_plan_configuration
 from .dispatcher import AgentDispatcher
@@ -34,7 +34,9 @@ class RuntimeDelegationAdapter(DelegationPort):
     """通过通用 Runtime 创建无会话投影的委派子运行。"""
 
     def __init__(self, agent_registry: AgentRegistry, dispatcher: AgentDispatcher,
-                 preferred_model: str, *, run_repository: RunRepository) -> None:
+                 preferred_model: str, *, run_repository: RunRepository,
+                 granted_tool_names: Callable[[str], tuple[str, ...]] | None = None) -> None:
+        self._granted_tool_names = granted_tool_names
         self._coordinator: DelegationSubmissionPort | None = None
         self._agent_registry = agent_registry
         self._dispatcher = dispatcher
@@ -60,16 +62,16 @@ class RuntimeDelegationAdapter(DelegationPort):
         identity = self._agent_registry.get(request.target_agent_id)
         if identity is None:
             raise ValueError("委派目标 Agent 不存在")
-        if parent.execution_binding is not None:
-            parent_tool_names = {
-                item.get("name") for item in parent.policy.policy_data.get("tools", [])
-                if isinstance(item, dict) and isinstance(item.get("name"), str)
-            }
-            parent_tool_names &= set(parent.execution_binding.allowed_tool_names)
-            target_tool_names = set(identity.allowed_tools) if identity.allowed_tools else parent_tool_names
-            child_tool_names = parent_tool_names & target_tool_names
-            if not (child_tool_names - {"delegate"}):
-                raise ValueError("委派目标与父运行没有可用工具交集")
+        parent_tool_names = effective_tool_names(parent.policy, parent.execution_binding, self._granted_tool_names)
+        child_tool_names = parent_tool_names
+        if self._granted_tool_names is not None:
+            if "delegate" not in parent_tool_names or not can_delegate_to(
+                parent_tool_names, parent.agent_id, identity.agent_id, identity.context_slot_ids, self._granted_tool_names,
+            ):
+                raise ValueError("父运行没有委派权限或目标与父运行没有可用工具交集")
+            child_tool_names = parent_tool_names.intersection(self._granted_tool_names(identity.agent_id))
+        elif parent.execution_binding is not None and not (child_tool_names - NON_BUSINESS_TOOLS):
+            raise ValueError("委派目标与父运行没有可用工具交集")
         key = json.dumps(["dotclaw-delegation-v1", request.parent_run_id,
                           request.source_tool_call_id or request.input_message.message_id], ensure_ascii=False)
         child_id = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
@@ -117,19 +119,7 @@ class RuntimeDelegationAdapter(DelegationPort):
         )
         binding: ExecutionBinding | None = parent.execution_binding
         if binding is not None:
-            ceiling = {policy_profile: PolicyDecision(value) for policy_profile, value in binding.policy_ceiling}
-            parent_identity = self._agent_registry.get(parent.agent_id)
-            if parent_identity is not None and parent_identity.policy_rules:
-                for policy_profile, value in parent_identity.policy_rules.items():
-                    decision = PolicyDecision(value)
-                    current = ceiling.get(policy_profile, PolicyDecision.ALLOW)
-                    if decision.severity > current.severity:
-                        ceiling[policy_profile] = decision
-            binding = replace(
-                binding,
-                allowed_tool_names=tuple(sorted(child_tool_names)),
-                policy_ceiling=tuple(sorted((profile, decision.value) for profile, decision in ceiling.items())),
-            )
+            binding = replace(binding, allowed_tool_names=tuple(sorted(child_tool_names)))
         child_request = RunRequest(
             scope=child_scope,
             lease_id=f"delegation-{child_id}",

@@ -1,4 +1,4 @@
-"""真实宿主启动时校验后台身份包含虚拟委派与受策略限制的搜索工具。"""
+"""真实宿主启动时分开校验角色授权、首轮常驻和预算。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from dotclaw.bootstrap import application_host
-from dotclaw.config.settings import Config, ModelConfig, RouterConfig
+from dotclaw.config.settings import Config, ModelConfig, RouterConfig, load_config
 from dotclaw.runtime.adapters.agent_policy_resolver import AgentPolicyResolver
 
 
@@ -23,24 +23,25 @@ class _HostModel:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_required", [False, True])
-async def test_host_accepts_explicit_assistant_tools_and_requires_business_tools(tmp_path: Path, monkeypatch, missing_required: bool) -> None:
+@pytest.mark.parametrize("omit_default", [False, True])
+async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, monkeypatch, omit_default: bool) -> None:
     project_root = Path(__file__).parents[2]
     identity_dir = tmp_path / ".dotclaw" / "agentConfig"
     identity_dir.mkdir(parents=True)
     for name in ("default.yaml", "personal-assistant.yaml", "background-default.yaml"):
         shutil.copyfile(project_root / ".dotclaw" / "agentConfig" / name, identity_dir / name)
 
-    # 普通工具由身份显式绑定，不应由宿主重复限定工具名单。
+    # 添加越权常驻项、移除有权常驻项都不改变角色授权。
     assistant_path = identity_dir / "personal-assistant.yaml"
     content = assistant_path.read_text(encoding="utf-8").replace(
-        "allowed_tools:\n", "allowed_tools:\n  - builtin.math.calculate\n"
+        "default_tools:\n", "default_tools:\n  - builtin.math.calculate\n"
     )
-    if missing_required:
+    if omit_default:
         content = content.replace("  - builtin.assistant.tasks.query\n", "")
     assistant_path.write_text(content, encoding="utf-8")
 
     config = Config()
+    config.rbac = load_config(Path(__file__).parents[2] / "config.example.yaml").rbac
     config.session.directory = str(tmp_path / "sessions")
     config.runtime.directory = str(tmp_path / "runtime")
     config.personal_tasks.database_path = str(tmp_path / "tasks.sqlite3")
@@ -56,29 +57,30 @@ async def test_host_accepts_explicit_assistant_tools_and_requires_business_tools
     monkeypatch.setattr(application_host, "_build_llm", lambda *_: _HostModel())
     host = application_host.ApplicationHost(config, tmp_path)
 
-    if missing_required:
-        try:
-            with pytest.raises(RuntimeError, match="固定助理工具注册与白名单不匹配"):
-                await host.initialize()
-        finally:
-            await host.shutdown()
-        return
-
     await host.initialize()
     try:
         identity = host._agent_registry.get("background-default")
-        assert "delegate" in identity.allowed_tools
-        assert "builtin.web.search" in identity.allowed_tools
+        assert set(identity.default_tools) == {
+            "builtin.tools.discover", "builtin.tools.load", "builtin.files.read_text", "builtin.background.save_artifact",
+        }
+        assert {"delegate", "builtin.files.list_directory", *identity.default_tools} <= set(host.tool_executor.granted_tool_names(identity.agent_id))
         assert host._tool_executor.registry.get("builtin.web.search") is not None
         assert "tavily" not in host._tool_executor.policy_engine.scope.network_services
         assistant = host._agent_registry.get("personal-assistant")
         resolver = AgentPolicyResolver(assistant, config, host._tool_executor, tmp_path)
         frozen = tuple(resolver._allowed_definitions(assistant))
         names = {item.name for item in frozen}
-        assert {"builtin.web.search", "builtin.math.calculate"} <= names
+        assert "builtin.assistant.tasks.query" in names
+        assert ("builtin.assistant.tasks.query" in assistant.default_tools) is not omit_default
+        assert not {"builtin.web.search", "builtin.math.calculate"} & names
         assert not {"builtin.files.read_text", "builtin.process.execute"} & names
-        host._tool_executor.registry.set_enabled("builtin.web.search", False)
-        assert "builtin.web.search" not in {item.name for item in resolver._allowed_definitions(assistant)}
-        assert "builtin.web.search" in {item.name for item in frozen}
+        budget = {item.name for item in host.assistant_entry_service._default_tools()}
+        assert budget == names.intersection(assistant.default_tools)
+        assert "builtin.assistant.reminders.create" in names - budget
+        assert {"builtin.tools.discover", "builtin.tools.load"} <= budget
+        host._tool_executor.registry.set_enabled("builtin.assistant.tasks.query", False)
+        assert "builtin.assistant.tasks.query" not in {item.name for item in host.assistant_entry_service._default_tools()}
+        assert "builtin.assistant.tasks.query" not in {item.name for item in resolver._allowed_definitions(assistant)}
+        assert "builtin.assistant.tasks.query" in {item.name for item in frozen}
     finally:
         await host.shutdown()

@@ -416,6 +416,45 @@ class BackgroundExecution:
     error_code: str | None
     error_message: str | None
     cancel_requested_at: datetime | None
+    approval_wait_started_at: datetime | None = None
+    auto_resume_version: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionControl:
+    """由当前运行事实生成，完整预览仅供用户详情。"""
+
+    action: str
+    run_id: str
+    target_version: str
+    summary: str
+    expires_at: datetime | None
+    approval_id: str | None = None
+    call_id: str | None = None
+    target_path: str | None = None
+    preview: str | None = None
+
+
+@dataclass(frozen=True)
+class ControlReceipt:
+    request_id: str
+    execution_id: str
+    status: str
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ControlRequest:
+    """持久控制记录，运行归属与版本均由服务端核验。"""
+
+    receipt: ControlReceipt
+    run_id: str
+    action: str
+    approval_id: str | None
+    target_version: str
+    approved: bool | None
+    payload_hash: str
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -443,6 +482,9 @@ class ExecutionDetail:
     error_message: str | None
     cancel_requested_at: datetime | None
     artifacts: tuple[BackgroundArtifact, ...] = ()
+    controls: tuple[ExecutionControl, ...] = ()
+    control_reason: str | None = None
+    last_control: ControlReceipt | None = None
 
 
 @dataclass(frozen=True)

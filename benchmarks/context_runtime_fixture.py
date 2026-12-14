@@ -67,11 +67,16 @@ class BenchmarkAgentDirectory:
 class BenchmarkPolicy(RunPolicyPort):
     """冻结真实 Engine 的上下文窗口与 Agent 身份 Slot。"""
 
-    def __init__(self, context_window: int = 200) -> None:
+    def __init__(self, context_window: int = 200, *, allow_delegate: bool = False) -> None:
         self._context_window: int = context_window
+        self._allow_delegate = allow_delegate
 
     async def resolve(self, request: RunRequest) -> AgentPolicySnapshot:
         """为每个真实 Run 写入可区分的 Agent 提示词。"""
+        tools = [{"name": "lookup", "description": "fixture lookup", "parameters": {"type": "object"}}]
+        if self._allow_delegate:
+            # 全局目录只对可委派的运行可见，其他场景仍沿用原工具预算。
+            tools.append({"name": "delegate", "description": "fixture delegate", "parameters": {"type": "object"}})
         return AgentPolicySnapshot(
             request.agent_id,
             "pr6",
@@ -81,7 +86,8 @@ class BenchmarkPolicy(RunPolicyPort):
                 "context_window": self._context_window,
                 "tokenizer_encoding": "cl100k_base",
                 "system_prompt": f"AGENT:{request.agent_id}",
-                "tools": [{"name": "lookup", "description": "fixture lookup", "parameters": {"type": "object"}}],
+                "tools": tools,
+                "default_tool_names": [tool["name"] for tool in tools],
             },
         )
 
@@ -237,7 +243,7 @@ class ForceRebuildContextPort(ContextPort):
         self._inner.request_refresh(slot_id, owner, owner_key)
 
 
-def build_engine(root: Path, manager: SessionManager, counter: FixedTokenizerCounter, compactor: BenchmarkCompactor, llm: LLMPort | None = None, knowledge: ObservedKnowledgeBase | None = None, force_rebuild: bool = False, context_window: int = 200, profile: str = "SESSION:default", tool: ToolPort | None = None, context_port: ContextPort | None = None) -> tuple[RuntimeEngine, RunRepositoryAdapter]:
+def build_engine(root: Path, manager: SessionManager, counter: FixedTokenizerCounter, compactor: BenchmarkCompactor, llm: LLMPort | None = None, knowledge: ObservedKnowledgeBase | None = None, force_rebuild: bool = False, context_window: int = 200, profile: str = "SESSION:default", tool: ToolPort | None = None, context_port: ContextPort | None = None, *, allow_delegate: bool = False) -> tuple[RuntimeEngine, RunRepositoryAdapter]:
     """构造生产 ContextProvider、文件仓储和 RuntimeEngine。"""
     provider: ContextPort = context_port or build_context_provider(ContextDependencies(knowledge_base=knowledge, user_profile=UserProfile(name=profile), agent_registry=BenchmarkAgentDirectory()))
     if force_rebuild:
@@ -245,7 +251,7 @@ def build_engine(root: Path, manager: SessionManager, counter: FixedTokenizerCou
     repository = RunRepositoryAdapter(root, SessionConversationProjector(manager))
     checkpoints = CheckpointRepositoryAdapter(root)
     approvals = ApprovalService(ApprovalRepositoryAdapter(root))
-    engine = RuntimeEngine(repository, checkpoints, provider, llm or CapturingLLM(), tool or NoTool(), BenchmarkPolicy(context_window), approvals, CancellationService(), tool_recovery=ToolRecoveryService(repository, checkpoints, approvals), token_counter=counter, history_compactor=compactor)
+    engine = RuntimeEngine(repository, checkpoints, provider, llm or CapturingLLM(), tool or NoTool(), BenchmarkPolicy(context_window, allow_delegate=allow_delegate), approvals, CancellationService(), tool_recovery=ToolRecoveryService(repository, checkpoints, approvals), token_counter=counter, history_compactor=compactor)
     return engine, repository
 
 

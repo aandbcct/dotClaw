@@ -86,6 +86,9 @@ class _FakeApprovalToolExecutor:
         """记录需要审批的工具名集合。"""
         self._requires: set[str] = requires_approval
 
+    def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
+        return tuple(self._requires)
+
     def requires_approval(
         self, name: str, execution_context: ToolExecutionContext | None = None
     ) -> bool:

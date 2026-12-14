@@ -2,13 +2,10 @@
 
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
-import pytest
-
-from dotclaw.metrics.builder import SnapshotBuilder
-from dotclaw.metrics.events import AgentEvent, EventType
-from dotclaw.metrics.snapshot import (
+from dotclaw.journal.metrics_types import (
     AgentGeneralMetrics,
     AgentRunSnapshot,
     MemoryMetrics,
@@ -17,7 +14,7 @@ from dotclaw.metrics.snapshot import (
     SkillMetrics,
     ToolCallMetrics,
 )
-from dotclaw.metrics.storage import (
+from dotclaw.journal.storage import (
     _build_config_hash,
     _get_git_commit,
     _is_improvement,
@@ -28,9 +25,6 @@ from dotclaw.metrics.storage import (
     snapshot_from_json,
     snapshot_to_json,
 )
-
-
-pytestmark = pytest.mark.legacy
 
 
 def make_snapshot(run_id: str = "test_roundtrip") -> AgentRunSnapshot:
@@ -97,12 +91,14 @@ def make_snapshot(run_id: str = "test_roundtrip") -> AgentRunSnapshot:
         context_overflow_count=0,
     )
     return AgentRunSnapshot(
-        run_id=run_id,
-        timestamp="2026-06-07T00:00:00+00:00",
-        git_commit="abc123",
-        config_hash="xyz789",
-        test_dataset="bench_v1",
-        test_dataset_size=50,
+        meta=RunMeta(
+            run_id=run_id,
+            timestamp="2026-06-07T00:00:00+00:00",
+            git_commit="abc123",
+            config_hash="xyz789",
+            test_dataset="bench_v1",
+            test_dataset_size=50,
+        ),
         react=react,
         tools=tools,
         skills=skills,
@@ -117,12 +113,12 @@ class TestJsonRoundTrip:
         json_str = snapshot_to_json(original)
         restored = snapshot_from_json(json_str)
 
-        assert restored.run_id == original.run_id
-        assert restored.timestamp == original.timestamp
-        assert restored.git_commit == original.git_commit
-        assert restored.config_hash == original.config_hash
-        assert restored.test_dataset == original.test_dataset
-        assert restored.test_dataset_size == original.test_dataset_size
+        assert restored.meta.run_id == original.meta.run_id
+        assert restored.meta.timestamp == original.meta.timestamp
+        assert restored.meta.git_commit == original.meta.git_commit
+        assert restored.meta.config_hash == original.meta.config_hash
+        assert restored.meta.test_dataset == original.meta.test_dataset
+        assert restored.meta.test_dataset_size == original.meta.test_dataset_size
 
         # React
         assert restored.react == original.react
@@ -139,7 +135,7 @@ class TestJsonRoundTrip:
         snapshot = make_snapshot()
         json_str = snapshot_to_json(snapshot)
         parsed = json.loads(json_str)
-        assert parsed["run_id"] == "test_roundtrip"
+        assert parsed["meta"]["run_id"] == "test_roundtrip"
         # verify indentation
         lines = json_str.split("\n")
         assert len(lines) > 1
@@ -156,16 +152,16 @@ class TestJsonRoundTrip:
         assert restored.general == original.general
 
     def test_empty_snapshot_round_trip(self):
-        snapshot = AgentRunSnapshot(run_id="empty")
+        snapshot = AgentRunSnapshot(meta=RunMeta("empty", "", "", "", "", 0))
         json_str = snapshot_to_json(snapshot)
         restored = snapshot_from_json(json_str)
-        assert restored.run_id == "empty"
+        assert restored.meta.run_id == "empty"
         assert restored.react.total_loops == 0
 
     def test_missing_fields_get_defaults(self):
         json_str = '{"run_id": "partial"}'
         snapshot = snapshot_from_json(json_str)
-        assert snapshot.run_id == "partial"
+        assert snapshot.meta.run_id == "partial"
         assert snapshot.react.total_loops == 0
         assert snapshot.tools.calls_by_tool == {}
 
@@ -184,7 +180,7 @@ class TestFileIO:
             nested = Path(tmpdir) / "nested" / "sub"
             save_snapshot(snapshot, nested)
             loaded = load_snapshot(nested / "dir_test.json")
-            assert loaded.run_id == "dir_test"
+            assert loaded.meta.run_id == "dir_test"
 
 
 class TestDiffSnapshots:
@@ -195,12 +191,7 @@ class TestDiffSnapshots:
         s = make_snapshot("candidate")
         # Improve: higher completion, lower latency
         return AgentRunSnapshot(
-            run_id="candidate",
-            timestamp=s.timestamp,
-            git_commit=s.git_commit,
-            config_hash=s.config_hash,
-            test_dataset=s.test_dataset,
-            test_dataset_size=s.test_dataset_size,
+            meta=s.meta,
             react=ReactLoopMetrics(
                 total_loops=8,
                 avg_loops_per_task=2.0,
@@ -245,12 +236,7 @@ class TestDiffSnapshots:
     def make_worse_candidate(self) -> AgentRunSnapshot:
         s = make_snapshot("candidate_worse")
         return AgentRunSnapshot(
-            run_id="candidate_worse",
-            timestamp=s.timestamp,
-            git_commit=s.git_commit,
-            config_hash=s.config_hash,
-            test_dataset=s.test_dataset,
-            test_dataset_size=s.test_dataset_size,
+            meta=s.meta,
             react=ReactLoopMetrics(
                 total_loops=15,
                 avg_loops_per_task=3.5,
@@ -329,12 +315,7 @@ class TestDiffSnapshots:
         baseline = self.make_baseline()
         # Make a candidate with very small changes (< 2%)
         candidate = AgentRunSnapshot(
-            run_id="small_delta",
-            timestamp=baseline.timestamp,
-            git_commit=baseline.git_commit,
-            config_hash=baseline.config_hash,
-            test_dataset=baseline.test_dataset,
-            test_dataset_size=baseline.test_dataset_size,
+            meta=replace(baseline.meta, run_id="small_delta"),
             react=ReactLoopMetrics(
                 total_loops=10,  # unchanged
                 avg_loops_per_task=2.51,  # +0.4% < 2%
@@ -373,7 +354,7 @@ class TestDiffSnapshots:
     def test_baseline_zero_shows_new(self):
         """Fields where baseline is 0 should output 'N/A → val (new)' instead of being skipped."""
         baseline = AgentRunSnapshot(
-            run_id="zero",
+            meta=RunMeta("zero", "", "", "", "", 0),
             react=ReactLoopMetrics(total_loops=0),
             tools=ToolCallMetrics(overall_success_rate=0.0),
             skills=SkillMetrics(),
@@ -381,7 +362,7 @@ class TestDiffSnapshots:
             general=AgentGeneralMetrics(),
         )
         candidate = AgentRunSnapshot(
-            run_id="non_zero",
+            meta=RunMeta("non_zero", "", "", "", "", 0),
             react=ReactLoopMetrics(total_loops=5),
             tools=ToolCallMetrics(overall_success_rate=0.5),
             skills=SkillMetrics(),
@@ -440,23 +421,23 @@ class TestRunMetaBuilder:
         assert isinstance(commit, str)
         assert len(commit) > 0
 
-    def test_config_hash_from_files(self):
-        with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False) as f1:
-            f1.write(b"model: deepseek\n")
-            f1.flush()
-            with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False) as f2:
-                f2.write(b"router: default\n")
-                f2.flush()
-                h = _build_config_hash(f1.name, f2.name)
-                assert isinstance(h, str)
-                assert len(h) == 16
+    def test_config_hash_from_files(self, tmp_path):
+        config = tmp_path / "config.yaml"
+        router = tmp_path / "router.yaml"
+        config.write_text("model: deepseek\n", encoding="utf-8")
+        router.write_text("router: default\n", encoding="utf-8")
+        h = _build_config_hash(config, router)
+        assert isinstance(h, str)
+        assert len(h) == 16
 
-    def test_config_hash_missing_file(self):
-        h = _build_config_hash("nonexistent.yaml", "also_nonexistent.yaml")
+    def test_config_hash_missing_file(self, tmp_path):
+        h = _build_config_hash(tmp_path / "missing.yaml", tmp_path / "also_missing.yaml")
         assert h == "unknown"
 
-    def test_build_run_meta(self):
+    def test_build_run_meta(self, tmp_path):
         meta = build_run_meta(
+            config_path=tmp_path / "config.yaml",
+            router_config_path=tmp_path / "router.yaml",
             run_id="test_001",
             test_dataset="bench_v1",
             test_dataset_size=50,

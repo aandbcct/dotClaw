@@ -25,6 +25,7 @@ class ToolPolicy(str, Enum):
 
     WORKSPACE_READ = "workspace.read"
     WORKSPACE_WRITE = "workspace.write"
+    ARTIFACT_CREATE = "background.artifact.create"
     PROCESS = "process.exec"
     NETWORK = "network.http"
     MCP = "mcp.call"

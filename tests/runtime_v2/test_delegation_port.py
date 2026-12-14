@@ -661,8 +661,8 @@ async def test_engine_resume_delegation_with_cancelled_child_writes_result_messa
 async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_root(tmp_path: Path) -> None:
     """真实准备保留父及根归属，启动前没有子能力调用。"""
     notifier = RunChangeNotifier()
-    parent_identity = AgentIdentity(agent_id="parent-agent", agent_name="父 Agent", policy_rules={"workspace.write": "deny"})
-    target = AgentIdentity(agent_id="target-agent", agent_name="目标 Agent", allowed_tools=["builtin.files.read_text", "delegate"])
+    parent_identity = AgentIdentity(agent_id="parent-agent", agent_name="父 Agent")
+    target = AgentIdentity(agent_id="target-agent", agent_name="目标 Agent", default_tools=["builtin.files.read_text", "delegate"])
     registry = AgentRegistry()
     registry.register(parent_identity)
     registry.register(target)
@@ -679,7 +679,8 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
     parent_request = replace(
         _request(), lease_id="lease", root_run_id="root-run", run_id="parent-run",
         profile=replace(_request().profile, context_slots=_request().profile.context_slots + ("assistant_context",)),
-        execution_binding=ExecutionBinding(None, None, ("builtin.files.read_text", "delegate"), (), False),
+        execution_binding=ExecutionBinding(None, None, ("builtin.files.read_text", "delegate"), (), False,
+                                           (("workspace.write", "deny"),)),
     )
     await engine.prepare_run(parent_request)
     request = DelegationRequest(parent_run_id="parent-run", root_run_id="root-run", target_agent_id=target.agent_id,

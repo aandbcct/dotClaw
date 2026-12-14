@@ -20,6 +20,7 @@ from enum import Enum
 from typing import Any
 
 from .capability import CapabilityRequest, ResourceKind
+from .decorator import ToolPolicy
 
 
 WORKSPACE_ESCAPE_REASON = "路径逃逸 workspace 根目录"
@@ -53,6 +54,22 @@ class PolicyScope:
     network_services: dict[str, list[str]] = field(default_factory=dict)
     # 已启用的网络服务 → 该服务允许调用的精确主机集合；空字典 = fail-closed
     # （任何网络请求均拒绝，除非显式启用服务）。仅供固定 Provider 使用（§2.2）。
+
+    def decision(self, profile: str) -> PolicyDecision:
+        """专用新建只有双开才能豁免全局普通写审批，所有拒绝继续生效。"""
+        global_rule = self.global_rules.get(profile)
+        agent_rule = self.agent_rules.get(profile)
+        if profile == ToolPolicy.ARTIFACT_CREATE.value:
+            write = ToolPolicy.WORKSPACE_WRITE.value
+            ordinary = self.decision(write)
+            if PolicyDecision.DENY in (ordinary, global_rule, agent_rule):
+                return PolicyDecision.DENY
+            if PolicyDecision.ASK in (global_rule, agent_rule):
+                return PolicyDecision.ASK
+            if global_rule is agent_rule is PolicyDecision.ALLOW:
+                return self.agent_rules.get(write, PolicyDecision.ALLOW)
+            return ordinary
+        return max(global_rule or PolicyDecision.ASK, agent_rule or PolicyDecision.ALLOW, key=lambda d: d.severity)
 
 
 @dataclass
@@ -131,14 +148,7 @@ class PolicyEngine:
 
     def _evaluate_one(self, request: CapabilityRequest, scope: PolicyScope) -> PolicyOutcome:
         """评估单个资源请求，依次应用档案规则与资源约束。"""
-        global_decision = scope.global_rules.get(request.profile, PolicyDecision.ASK)
-        agent_decision = scope.agent_rules.get(request.profile, global_decision)
-        # Agent 只能收窄：取更严格者（severity 大者为最终决策）。
-        effective = (
-            global_decision
-            if global_decision.severity >= agent_decision.severity
-            else agent_decision
-        )
+        effective = scope.decision(request.profile)
 
         if effective is PolicyDecision.DENY:
             return PolicyOutcome(PolicyDecision.DENY, request.profile, "全局或 Agent 策略拒绝")
@@ -198,7 +208,7 @@ def _match_denied_paths(patterns: list[str], path: str) -> bool:
     for pattern in patterns:
         pat = pattern.replace("\\", "/")
         # 直接匹配（** 当作跨段通配）。
-        if fnmatch.fnmatch(norm, pat.replace("**/", "*").replace("**", "*")):
+        if (pat.endswith("/**") and fnmatch.fnmatch(norm, pat[:-3])) or fnmatch.fnmatch(norm, pat.replace("**/", "*").replace("**", "*")):
             return True
         # 含 ** 时，额外按文件名匹配（覆盖根级 key 文件）。
         if "**" in pat:

@@ -19,15 +19,20 @@ from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
-from dotclaw.config.settings import ModelConfig, RouterConfig
+from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
+from dotclaw.config.settings import ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
 
-_ASSISTANT_TOOL_NAMES = list(ASSISTANT_TOOL_OPERATIONS) + list(ASSISTANT_HISTORY_TOOL_NAMES)
+_ASSISTANT_DEFAULTS = [
+    *DISCOVERY_TOOL_NAMES, *ASSISTANT_HISTORY_TOOL_NAMES, "builtin.assistant.tasks.query",
+    "builtin.background.jobs.create", "builtin.background.executions.get",
+]
+_ASSISTANT_TOOL_NAMES = list(dict.fromkeys([*ASSISTANT_TOOL_OPERATIONS, *_ASSISTANT_DEFAULTS]))
 
 
 def _assistant_identity() -> AgentIdentity:
-    return AgentIdentity(agent_id="personal-assistant", allowed_tools=list(_ASSISTANT_TOOL_NAMES))
+    return AgentIdentity(agent_id="personal-assistant", default_tools=list(_ASSISTANT_DEFAULTS))
 
 
 def _write_assistant_identity_config(project_root: Path) -> None:
@@ -74,7 +79,7 @@ class _FakeCoordinator:
         """模拟开放观察前登记取消作业。"""
         self.recovered = True
 
-    async def shutdown(self, grace_seconds: float = 5.0) -> None:
+    async def shutdown(self, grace_seconds: float = 5.0, *, parked_run_ids: frozenset[str] = frozenset()) -> None:
         """模拟关闭前拒绝提交并请求停止。"""
         self.stopped = True
 
@@ -101,6 +106,9 @@ class _FakeMCP:
 
 
 class _FakeTools:
+    def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
+        return tuple(_ASSISTANT_TOOL_NAMES) if agent_id == "personal-assistant" else ()
+
     class _Registry:
         def all_names(self) -> list[str]:
             return list(_ASSISTANT_TOOL_NAMES)
@@ -157,6 +165,7 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
         workspace_root=".", enabled=False, model_id=None, max_concurrent=1, max_run_seconds=30,
     )
     return types.SimpleNamespace(session=session, skills=skills, tools=tools, memory=memory, llm=llm, debug=debug,
+                                 rbac=load_config(Path(__file__).parents[2] / "config.example.yaml").rbac,
                                  eval=types.SimpleNamespace(dataset_directory="./data/datasets"), personal_tasks=personal_tasks,
                                  scheduler=scheduler, runtime=runtime, background=background, agent=agent)
 
@@ -356,8 +365,9 @@ async def test_host_requests_run_shutdown_before_shared_resources(tmp_path: Path
     """共享连接关闭前，运行协调器必须已收到停止和等待命令。"""
     host = ApplicationHost(_fake_config(str(tmp_path)), tmp_path)
     order: list[str] = []
-    async def stop(grace_seconds):
+    async def stop(grace_seconds, *, parked_run_ids=frozenset()):
         assert grace_seconds > 0
+        assert not parked_run_ids
         order.append("runs")
     async def mcp():
         order.append("mcp")

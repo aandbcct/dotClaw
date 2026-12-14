@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from hashlib import sha256
 
 from dotclaw.runtime.application.dto import ContextBundle, ContextMetadata, RunRequest, ToolDefinition
 from dotclaw.runtime.application.execution import RunExecutionView
+from dotclaw.runtime.application.tool_permissions import can_delegate_to, effective_tool_names
 from dotclaw.runtime.domain.context import (
     ContextContributionKind,
     ContextOwner,
@@ -16,6 +18,7 @@ from dotclaw.runtime.domain.context import (
     ConversationMessagesSlotContent,
     RunMessageReferencesSlotContent,
     TextSlotContent,
+    ToolDefinitionSlotContent,
     ToolDefinitionsSlotContent,
 )
 from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind
@@ -40,7 +43,7 @@ class ContextProvider:
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """加载当前有效 Slot，并把事实引用型消息直接还原到本次输入。"""
         if execution.replay_active_context and execution.active_context_version is not None:
-            return _bundle_from_active_version(execution)
+            return _bundle_from_active_version(execution, self._dependencies, request.profile.context_slots)
         owner_data: dict[ContextOwner, ContextOwnerSnapshot] = await self._owner_data(request, execution)
         plan = self._resolver.resolve(owner_data)
         plan = ContextPlan(tuple(
@@ -103,13 +106,14 @@ class ContextProvider:
     async def _owner_data(self, request: RunRequest, execution: RunExecutionView) -> dict[ContextOwner, ContextOwnerSnapshot]:
         """在 Provider 边界读取 Owner 数据；Manager 永不读取外部领域数据。"""
         slots = frozenset(request.profile.context_slots)
-        policy_tools: JSONValue | None = execution.policy.policy_data.get("tools")
+        visible = _visible_tool_names(self._dependencies, execution) if "tools" in slots else set()
+        policy_tools = [tool for tool in execution.policy.policy_data.get("tools", []) if tool["name"] in visible]
         history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
         return {
             ContextOwner.AGENT: ContextOwnerSnapshot(request.agent_id, {
                 "system_prompt": _string_value(execution.policy.policy_data, "system_prompt"),
                 "skills_text": _skills_text(self._dependencies) if "skills" in slots else "",
-                "tools": policy_tools if "tools" in slots and isinstance(policy_tools, list) else [],
+                "tools": policy_tools,
             }),
             ContextOwner.SCOPE: ContextOwnerSnapshot(request.scope.key, {
                 "history_compression": history_text if "history_compressions" in slots else "",
@@ -122,7 +126,8 @@ class ContextProvider:
                 "knowledge_text": await _knowledge_text(self._dependencies, request.user_message.content) if "knowledge" in slots else "",
             }),
             ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {
-                "available_agents_text": _available_agents_text(self._dependencies, execution) if "available_agents" in slots else "",
+                "available_agents_text": _available_agents_text(self._dependencies, execution)
+                if "available_agents" in slots and "delegate" in visible else "",
             }),
         }
 
@@ -172,12 +177,38 @@ def _fact_reference_ids(contributions: tuple[ContextContribution, ...]) -> tuple
     return ()
 
 
-def _bundle_from_active_version(execution: RunExecutionView) -> ContextBundle:
+def _visible_tool_names(dependencies: ContextDependencies, execution: RunExecutionView) -> set[str]:
+    """旧运行沿用冻结的工具列表作为原常驻项。"""
+    granted = effective_tool_names(execution.policy, execution.execution_binding, dependencies.granted_tool_names)
+    defaults = execution.policy.policy_data.get("default_tool_names", granted)
+    visible = granted.intersection(set(defaults).union(execution.loaded_tool_names))
+    if "delegate" in visible and not _available_agents_text(dependencies, execution):
+        visible.remove("delegate")
+    return visible
+
+
+def _bundle_from_active_version(
+    execution: RunExecutionView, dependencies: ContextDependencies, slots: tuple[str, ...],
+) -> ContextBundle:
     """审批或中断恢复时以活动快照加当前事实重新构造输入。"""
     active: tuple[ContextSlotSnapshot, ...] = execution.active_context_version.slots if execution.active_context_version is not None else ()
     contributions: list[ContextContribution] = []
+    filtered: list[ContextSlotSnapshot] = []
+    visible = _visible_tool_names(dependencies, execution) if "tools" in slots else set()
     for slot in active:
-        contributions.append(ContextContribution(slot.contribution_kind, slot.status, slot.content, slot.error_code))
+        content, status = slot.content, slot.status
+        if slot.slot_id == "tools":
+            # 重放允许加入此前尚不可见的定义，来源仍是本次运行冻结的完整授权。
+            content = ToolDefinitionsSlotContent(tuple(
+                ToolDefinitionSlotContent(tool["name"], tool["description"], tool["parameters"])
+                for tool in execution.policy.policy_data.get("tools", []) if tool["name"] in visible
+            ))
+            status = ContextSlotStatus.INCLUDED if content.tools else ContextSlotStatus.EMPTY
+        contribution = ContextContribution(slot.contribution_kind, status, content, slot.error_code)
+        contributions.append(contribution)
+        filtered.append(replace(slot, content=content, status=status, content_hash=_content_hash(contribution))
+                        if content != slot.content or status != slot.status else slot)
+    active = tuple(filtered)
     context_run_messages = _filter_legacy_approval_results(execution.run_messages, execution.run_events)
     fact_content: RunMessageReferencesSlotContent = RunMessageReferencesSlotContent(tuple(message.message_id for message in context_run_messages))
     contributions.append(ContextContribution(ContextContributionKind.RUN_MESSAGE_REFERENCES, ContextSlotStatus.INCLUDED if fact_content.message_ids else ContextSlotStatus.EMPTY, fact_content))
@@ -353,22 +384,15 @@ def _available_agents_text(dependencies: ContextDependencies, execution: RunExec
     if registry is None:
         return ""
     lines: list[str] = []
-    restricted = execution.execution_binding is not None
-    parent_tools = {
-        tool.get("name") for tool in execution.policy.policy_data.get("tools", [])
-        if isinstance(tool, dict) and isinstance(tool.get("name"), str)
-    }
-    if restricted:
-        parent_tools &= set(execution.execution_binding.allowed_tool_names)
-        parent_tools.discard("delegate")
+    grants = dependencies.granted_tool_names
+    parent_tools = effective_tool_names(execution.policy, execution.execution_binding, grants)
+    if grants is not None and "delegate" not in parent_tools:
+        return ""
     for agent in registry.list_all():
-        if restricted:
-            if agent.agent_id == execution.policy.agent_id:
-                continue
-            if agent.allowed_tools and not (set(agent.allowed_tools) & parent_tools):
-                continue
-            if not agent.allowed_tools and not parent_tools:
-                continue
+        if grants is not None and not can_delegate_to(
+            parent_tools, execution.policy.agent_id, agent.agent_id, agent.context_slot_ids, grants
+        ):
+            continue
         lines.append(f"- **{agent.agent_id}** ({agent.agent_name}): {agent.description or agent.agent_name}。能力：{', '.join(agent.capabilities) if agent.capabilities else '通用'}")
     return "## 可用子 Agent\n" + "\n".join(lines) if lines else ""
 

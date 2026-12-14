@@ -31,6 +31,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .base import (
+    ToolSource,
     ToolErrorCode,
     ToolErrorType,
     ToolExecutionContext,
@@ -39,6 +40,8 @@ from .base import (
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy
 from .capability import CapabilityBroker, CapabilityRequest, ResourceKind
 from .decorator import ToolPolicy
+from .discovery import DISCOVERY_TOOL_NAMES
+from .file_access_guard import is_managed_artifact
 from .handler import ToolHandler
 from .policy import (
     WORKSPACE_ESCAPE_REASON,
@@ -76,6 +79,7 @@ class ToolExecutor:
         agent_policy_resolver: "Callable[[str], dict[str, str] | None] | None" = None,
         http_client: "HttpClient | None" = None,
         file_access_guard: Any | None = None,
+        agent_tools_resolver: Callable[[str], tuple[str, ...]] | None = None,
     ):
         self._registry = registry
         self._approval = approval_manager or ApprovalManager()
@@ -92,10 +96,9 @@ class ToolExecutor:
         self._approval_commands = set(approval_commands or [])
         # 仅供显式无人值守入口使用；Policy 为 ASK/DENY 时绝不跳过审批或拒绝。
         self._unattended_allow_profiles = set(unattended_allow_profiles or [])
-        # Agent 级策略解析器：按 agent_id 解析其 policy_rules，供每次调用冻结
-        # 独立的策略作用域（P1 修复：Agent 级策略不再保存在全局 Executor，避免
-        # delegation 子 Agent 继承主 Agent 规则或主 Agent 规则污染所有 Agent）。
+        # 宿主按受信身份解析角色，隔离测试可直接提供策略作用域。
         self._agent_policy_resolver = agent_policy_resolver
+        self._agent_tools_resolver = agent_tools_resolver
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
         # 仅供网络 Tool 的固定 Provider 使用，Agent 不可见、不可覆盖。
         self._http_client = http_client
@@ -194,17 +197,7 @@ class ToolExecutor:
                 ToolPolicy(profile)
             except ValueError:
                 return False
-            scope = self._effective_scope(execution_context)
-            global_decision = scope.global_rules.get(profile, PolicyDecision.ASK)
-            agent_decision = scope.agent_rules.get(profile, global_decision)
-            # Agent 只能收窄：取更严格者（severity 大者为最终决策）。
-            effective = (
-                global_decision
-                if global_decision.severity >= agent_decision.severity
-                else agent_decision
-            )
-            if effective is PolicyDecision.ASK:
-                return True
+            return any(scope.decision(profile) is PolicyDecision.ASK for scope in self._resource_scopes(execution_context))
         return False
 
     def _is_unattended_allow(
@@ -366,47 +359,60 @@ class ToolExecutor:
         else:
             validated = arguments
 
+        from ..runtime.domain.scope import RunScopeKind
+
         # ② 固定执行绑定后翻译资源请求，确保预检与执行检查同一目标。
-        scope = self._effective_scope(execution_context)
-        binding = execution_context.execution_binding if execution_context is not None else None
-        if binding is not None:
-            available_tool_names = execution_context.available_tool_names if execution_context is not None else ()
-            if name not in available_tool_names or name not in binding.allowed_tool_names:
-                return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.POLICY_DENIED, message="工具不在当前身份与冻结执行许可交集中",
-                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
-                ), name, journal, handler)
+        binding = execution_context.execution_binding if execution_context else None
+        frozen = execution_context.frozen_policy if execution_context else None
+        parents = (frozen or {}).get("parents", [])
+        background = bool(execution_context and execution_context.scope and execution_context.scope.kind is RunScopeKind.BACKGROUND)
+        check_visible = (
+            binding is not None or frozen is not None or self._agent_tools_resolver is not None
+            or name in DISCOVERY_TOOL_NAMES or bool(execution_context and execution_context.granted_tool_descriptions)
+        )
+        if (
+            (self._agent_tools_resolver is not None and (
+                not execution_context or not execution_context.agent_id
+                or name not in self.granted_tool_names(execution_context.agent_id)
+                or any(name not in self.granted_tool_names(parent["agent_id"]) for parent in parents)
+            ))
+            or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
+            or (binding and name not in binding.allowed_tool_names)
+            or (background and (not binding or name.startswith(("builtin.background.jobs.", "builtin.background.executions."))))
+            or (definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact")
+        ):
+            return self._finish(ToolResult.from_error(
+                code=ToolErrorCode.POLICY_DENIED, message="工具未在本轮绑定或不在当前身份与冻结执行许可交集中",
+                error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+            ), name, journal, handler)
+        scopes = self._resource_scopes(execution_context)
+        scope = scopes[0]
         if binding is not None and binding.workspace_root is not None:
             binding_root = Path(binding.workspace_root).expanduser().resolve()
             global_root = Path(self._policy_scope.workspace_root).expanduser().resolve()
-            if not binding_root.is_relative_to(global_root):
+            if not binding_root.is_relative_to(global_root) or binding_root != Path(binding.workspace_root).expanduser().absolute():
                 return self._finish(ToolResult.from_error(
                     code=ToolErrorCode.POLICY_DENIED, message="冻结工作区超出全局工作区范围",
                     error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
-        if binding is not None and binding.artifact_root is not None and name == "builtin.background.save_artifact":
-            relative_path = validated.get("relative_path") if isinstance(validated, dict) else getattr(validated, "relative_path")
-            if not isinstance(relative_path, str) or Path(relative_path).is_absolute():
+        if name == "builtin.background.save_artifact":
+            from .background_artifact_tool import _SaveArtifactHandler
+
+            if not isinstance(handler, _SaveArtifactHandler) or Path(validated.relative_path).anchor:
                 return self._finish(ToolResult.from_error(
                     code=ToolErrorCode.INVALID_ARGUMENTS, message="产物路径必须是相对路径",
                     error_type=ToolErrorType.VALIDATION, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
-            artifact_root = Path(binding.artifact_root).expanduser().resolve()
-            if binding.workspace_root is None or not artifact_root.is_relative_to(Path(binding.workspace_root).expanduser().resolve()):
+            try:
+                _, _, resolved = await handler.resolve_target(execution_context, Path(validated.relative_path))
+            except (ValueError, FileExistsError) as error:
+                conflict = isinstance(error, FileExistsError)
                 return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.POLICY_DENIED, message="冻结产物目录超出执行工作区",
-                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                    code=ToolErrorCode.EXECUTION_ERROR if conflict else ToolErrorCode.POLICY_DENIED,
+                    message=str(error), error_type=ToolErrorType.EXECUTION if conflict else ToolErrorType.POLICY,
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
-            resolved = (artifact_root / relative_path).resolve()
-            if resolved == artifact_root or not resolved.is_relative_to(artifact_root):
-                return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.POLICY_DENIED, message="产物路径超出冻结产物目录",
-                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
-                ), name, journal, handler)
-            if isinstance(validated, dict):
-                validated = {**validated, "relative_path": str(resolved)}
-            else:
-                validated = validated.model_copy(update={"relative_path": str(resolved)})
+            validated = validated.model_copy(update={"relative_path": str(resolved)})
         elif binding is not None and binding.workspace_root is not None and definition.policy_profile in {
             ToolPolicy.WORKSPACE_READ.value, ToolPolicy.WORKSPACE_WRITE.value,
         }:
@@ -424,12 +430,30 @@ class ToolExecutor:
                 validated = {**validated, field: str(resolved)}
             else:
                 validated = validated.model_copy(update={field: str(resolved)})
-        requests = self._broker.resolve(definition, validated, scope.workspace_root)
+        # 相对路径以冻结根为准，再以同一个绝对目标分别匹配当时和当前的禁令。
+        root = frozen["workspace_root"] if frozen and "workspace_root" in frozen else scope.workspace_root
+        requests = self._broker.resolve(definition, validated, root)
+        validated = _apply_resolved_paths(validated, requests)
         summary = _summarize_requests(requests)
         approval_operation_keys = self._approval_operation_keys(requests)
+        if definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value:
+            target = Path(requests[0].absolute_path)
+            artifacts = self._file_access_guard.artifacts if self._file_access_guard else None
+            if ((binding and binding.workspace_root and is_managed_artifact(Path(binding.workspace_root).resolve(), target))
+                    or (artifacts and is_managed_artifact(artifacts.workspace_root, target))):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="普通写工具不能修改托管产物目录",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
 
-        # ③ Policy Engine：全局、身份与冻结运行范围取交集。
-        outcome = self._policy_engine.evaluate(requests, scope)
+        # ③ 父子身份与历次策略独立裁定，任何一次拒绝均不能被批准覆盖。
+        outcomes = []
+        for resource_scope in scopes:
+            checked = requests if resource_scope.workspace_root == root else self._broker.resolve(
+                definition, validated, resource_scope.workspace_root
+            )
+            outcomes.append(self._policy_engine.evaluate(checked, resource_scope))
+        outcome = max(outcomes, key=lambda item: item.decision.severity)
         if outcome.decision is PolicyDecision.DENY:
             result = ToolResult.from_error(
                 code=ToolErrorCode.POLICY_DENIED,
@@ -445,30 +469,41 @@ class ToolExecutor:
                 journal.tool_policy_resolved(name, "deny", outcome.matched_rule, summary)
             return self._finish(result, name, journal, handler)
 
-        if preflight_only:
-            if (outcome.decision is PolicyDecision.ASK and not pre_approved) or (
-                (definition.needs_approval or definition.name in self._approval_commands)
-                and not self._is_unattended_allow(definition.policy_profile, execution_context)
-                and not pre_approved
-            ):
-                return ToolResult(approval_required=True, execution_evidence=ToolExecutionEvidence.NOT_STARTED, approval_operation_keys=approval_operation_keys)
-            return ToolResult(execution_evidence=ToolExecutionEvidence.NOT_STARTED, approval_operation_keys=approval_operation_keys)
-
-        # ④ 审批：ask 或声明式 needs_approval（且未预先批准）时，经 Approval Port 询问。
-        # needs_approval 用于没有资源档案、仍需显式审批的工具（如配置 approval_commands
-        # 指定的工具）；无交互通道时一律拒绝（设计不变量 §10.1.3）。
-        needs_explicit_approval = (
-            (definition.needs_approval or definition.name in self._approval_commands)
-            and not self._is_unattended_allow(definition.policy_profile, execution_context)
-            and not pre_approved
-        )
-        if (outcome.decision is PolicyDecision.ASK or needs_explicit_approval) and not pre_approved:
-            if runtime_approval:
-                return ToolResult(
-                    approval_required=True,
+        if background and name == "builtin.files.write_text":
+            if self._file_access_guard is None:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.CONFIGURATION_ERROR, message="后台文件保护器未装配",
                     execution_evidence=ToolExecutionEvidence.NOT_STARTED,
-                    approval_operation_keys=approval_operation_keys,
+                ), name, journal, handler)
+            original = execution_context.approval_operation_keys
+            try:
+                approval_operation_keys = await asyncio.to_thread(
+                    self._file_access_guard.write_keys, execution_context.agentrun_id, Path(validated.path),
+                    validated.content.encode("utf-8"), () if pre_approved and original is None else original,
                 )
+            except (OSError, ValueError) as error:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message=str(error),
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+
+        snapshots = [item for item in [frozen, *parents] if item and "global_rules" in item]
+        explicit = name in self._approval_commands or any(name in item["approval_commands"] for item in snapshots)
+        unattended = self._is_unattended_allow(definition.policy_profile, execution_context) and all(
+            definition.policy_profile in item["unattended_allow_profiles"] for item in snapshots
+        )
+        needs_approval = not pre_approved and (
+            outcome.decision is PolicyDecision.ASK
+            or (background and definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value)
+            or (explicit and definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value)
+            or ((definition.needs_approval or explicit) and not unattended)
+        )
+        if preflight_only or (needs_approval and runtime_approval):
+            return ToolResult(
+                approval_required=needs_approval, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                approval_operation_keys=approval_operation_keys,
+            )
+        if needs_approval:
             approved = await self._approval.request(summary, channel)
             if journal:
                 journal.tool_approval_outcome(
@@ -485,10 +520,6 @@ class ToolExecutor:
                 return self._finish(result, name, journal, handler)
 
         # ⑤ Handler 执行（超时控制）。
-        # ⑤½ 路径回填：将 Broker 校验过的绝对路径写回参数，确保 handler 实际操作目标
-        # 与策略检查目标完全一致（P0 修复：自定义 workspace_root 时，若 handler 自行用
-        # CWD 解析相对路径，安全边界会在 Broker 批准但实际落到错误位置时失效）。
-        validated = _apply_resolved_paths(validated, requests)
         try:
             result = await self._execute_handler(
                 name, validated, handler, execution_context, journal
@@ -543,51 +574,90 @@ class ToolExecutor:
                 execution_evidence=ToolExecutionEvidence.UNKNOWN,
             )
 
-    def _effective_scope(
-        self, execution_context: ToolExecutionContext | None
-    ) -> "PolicyScope":
-        """按当前 Run 的 Agent 冻结策略作用域（P1 修复）。
+    def _agent_scope(self, agent_id: str) -> PolicyScope:
+        if self._agent_policy_resolver is None or not agent_id:
+            return self._policy_scope
+        rules = self._agent_policy_resolver(agent_id) or {}
+        return dataclasses.replace(
+            self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()}
+        )
 
-        Agent 级策略不再保存在全局 Executor，而是每次调用依据
-        execution_context.agent_id 解析该 Agent 的 policy_rules 并构造独立作用域，
-        避免 delegation 子 Agent 继承主 Agent 规则、或主 Agent 规则污染所有 Agent。
-        无解析器或 agent_id 时回退全局作用域（兼容测试/直接调用）。
-        """
-        if self._agent_policy_resolver and execution_context is not None and execution_context.agent_id:
-            try:
-                rules = self._agent_policy_resolver(execution_context.agent_id)
-            except Exception:  # 解析失败不阻断执行，回退全局作用域
-                logger.warning("解析 Agent 策略失败: %s", execution_context.agent_id)
-                rules = None
-            agent_rules: dict[str, PolicyDecision] = {}
-            if rules:
-                for profile, decision in rules.items():
-                    try:
-                        agent_rules[profile] = PolicyDecision(decision)
-                    except ValueError:
-                        logger.warning("忽略非法 Agent 策略规则: %s=%s", profile, decision)
-            # 冻结绑定中的策略上限继续收窄当前 Agent，供预检与执行共用。
-            binding = execution_context.execution_binding
-            if binding is not None:
-                for profile, value in binding.policy_ceiling:
-                    decision = PolicyDecision(value)
-                    current = agent_rules.get(profile, self._policy_scope.global_rules.get(profile, PolicyDecision.ASK))
-                    if decision.severity > current.severity:
-                        agent_rules[profile] = decision
-            # 无论该 Agent 是否有规则，都返回独立 scope：有规则用其收窄规则，
-            # 无规则则 agent_rules 为空（仅全局上限生效），绝不回退已被污染的共享
-            # scope，避免 delegation 子 Agent 继承主 Agent 的收窄规则（四次审计修复）。
-            return dataclasses.replace(self._policy_scope, agent_rules=agent_rules)
-        binding = execution_context.execution_binding if execution_context is not None else None
-        if binding is not None and binding.policy_ceiling:
-            agent_rules = dict(self._policy_scope.agent_rules)
-            for profile, value in binding.policy_ceiling:
-                decision = PolicyDecision(value)
-                current = agent_rules.get(profile, self._policy_scope.global_rules.get(profile, PolicyDecision.ASK))
-                if decision.severity > current.severity:
-                    agent_rules[profile] = decision
-            return dataclasses.replace(self._policy_scope, agent_rules=agent_rules)
-        return self._policy_scope
+    def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
+        """身份只能获得已启用且未被静态资源策略禁止的工具。委派由运行内核处理。"""
+        scope = self._agent_scope(agent_id)
+        names = (self._agent_tools_resolver(agent_id) if self._agent_tools_resolver is not None
+                 else tuple(item.name for item in self.get_definitions()))
+        return tuple(name for name in names if self._static_allowed(name, [scope]))
+
+    def _static_allowed(self, name: str, scopes: list[PolicyScope]) -> bool:
+        """只评估无需调用参数即可判断的禁令，保留需要审批的候选。"""
+        if name == "delegate":
+            return True
+        handler = self._registry.get(name)
+        if handler is None:
+            return False
+        definition = handler.definition()
+        profile = definition.policy_profile
+        if profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact":
+            return False
+        if profile and any(scope.decision(profile) is PolicyDecision.DENY for scope in scopes):
+            return False
+        if definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value:
+            requests = self._broker.resolve(definition, {}, scopes[0].workspace_root)
+            return all(self._policy_engine.evaluate(requests, scope).decision is not PolicyDecision.DENY for scope in scopes)
+        return True
+
+    def policy_snapshot(self, agent_id: str) -> dict:
+        """保存可序列化的资源规则，恢复时与现行规则分别裁定。"""
+        scope = self._agent_scope(agent_id)
+        return {
+            "agent_id": agent_id,
+            "workspace_root": str(Path(scope.workspace_root).expanduser().resolve()),
+            "global_rules": {key: value.value for key, value in scope.global_rules.items()},
+            "agent_rules": {key: value.value for key, value in scope.agent_rules.items()},
+            "denied_paths": sorted(scope.denied_paths),
+            "allowed_mcp_servers": sorted(scope.allowed_mcp_servers),
+            "network_services": {key: sorted(value) for key, value in scope.network_services.items()},
+            "approval_commands": sorted(self._approval_commands),
+            "unattended_allow_profiles": sorted(self._unattended_allow_profiles),
+        }
+
+    def _effective_scope(self, execution_context: ToolExecutionContext | None) -> PolicyScope:
+        scope = self._agent_scope(execution_context.agent_id if execution_context else "")
+        binding = execution_context.execution_binding if execution_context else None
+        if binding is None or not binding.policy_ceiling:
+            return scope
+        rules = dict(scope.agent_rules)
+        for key, value in binding.policy_ceiling:
+            decision = PolicyDecision(value)
+            if decision.severity > rules.get(key, PolicyDecision.ALLOW).severity:
+                rules[key] = decision
+        return dataclasses.replace(scope, agent_rules=rules)
+
+    def _resource_scopes(self, context: ToolExecutionContext | None) -> list[PolicyScope]:
+        scopes = [self._effective_scope(context)]
+        frozen = context.frozen_policy if context else None
+        for index, snapshot in enumerate((frozen or {}, *(frozen or {}).get("parents", []))):
+            if index:
+                scopes.append(self._agent_scope(snapshot["agent_id"]))
+            if "global_rules" not in snapshot:
+                # 旧运行没有冻结新建许可，沿用普通写裁定并保留现行专用禁令。
+                current = scopes[-1]
+                if ToolPolicy.ARTIFACT_CREATE.value not in current.global_rules:
+                    continue
+                ordinary = dict(current.global_rules)
+                ordinary.pop(ToolPolicy.ARTIFACT_CREATE.value, None)
+                scopes.append(dataclasses.replace(current, global_rules=ordinary))
+                continue
+            scopes.append(PolicyScope(
+                global_rules={k: PolicyDecision(v) for k, v in snapshot["global_rules"].items()},
+                agent_rules={k: PolicyDecision(v) for k, v in snapshot["agent_rules"].items()},
+                workspace_root=snapshot["workspace_root"],
+                denied_paths=snapshot["denied_paths"],
+                network_services=snapshot["network_services"],
+                allowed_mcp_servers=snapshot["allowed_mcp_servers"],
+            ))
+        return scopes
 
     def _build_context(
         self,
@@ -604,26 +674,41 @@ class ToolExecutor:
         http_client = self._http_client
         if journal is not None and http_client is not None:
             http_client = _AuditHttpClient(http_client, journal, tool_name)
-        if execution_context is not None:
-            return ToolExecutionContext(
-                timeout=timeout,
-                agentrun_id=execution_context.agentrun_id,
-                session_id=execution_context.session_id,
-                agent_id=execution_context.agent_id,
-                tool_call_id=execution_context.tool_call_id,
-                attempt=execution_context.attempt,
-                idempotency_key=execution_context.idempotency_key,
-                approved=execution_context.approved,
-                input_message_id=execution_context.input_message_id,
-                input_created_at=execution_context.input_created_at,
-                scope=execution_context.scope,
-                execution_binding=execution_context.execution_binding,
-                root_run_id=execution_context.root_run_id,
-                file_access_guard=self._file_access_guard,
-                available_tool_names=execution_context.available_tool_names,
-                http_client=http_client,
-            )
-        return ToolExecutionContext(timeout=timeout, http_client=http_client, file_access_guard=self._file_access_guard)
+        context = execution_context or ToolExecutionContext()
+        if tool_name in DISCOVERY_TOOL_NAMES:
+            # 在实际调用时重查可变的注册表和角色权限，不能依靠加载回执自行扩权。
+            names = set(context.granted_tool_descriptions)
+            binding = context.execution_binding
+            if binding is not None:
+                names.intersection_update(binding.allowed_tool_names)
+            if binding is None or binding.artifact_root is None:
+                names.discard("builtin.background.save_artifact")
+            if context.scope and context.scope.kind.value == "background":
+                names = {name for name in names if not name.startswith(("builtin.background.jobs.", "builtin.background.executions."))}
+            if self._agent_tools_resolver is not None:
+                names.intersection_update(self._agent_tools_resolver(context.agent_id))
+                for parent in (context.frozen_policy or {}).get("parents", []):
+                    names.intersection_update(self._agent_tools_resolver(parent["agent_id"]))
+            scopes = self._resource_scopes(context)
+            context = dataclasses.replace(context, granted_tool_descriptions={
+                name: context.granted_tool_descriptions[name] for name in names if self._static_allowed(name, scopes)
+            })
+        if tool_name == "builtin.files.list_directory":
+            scopes = self._resource_scopes(context)
+            binding = context.execution_binding
+
+            def entry_allowed(path: Path) -> bool:
+                target = path.resolve()
+                if binding and binding.workspace_root and not target.is_relative_to(Path(binding.workspace_root).resolve()):
+                    return False
+                for scope in scopes:
+                    request = self._broker._file_request(ToolPolicy.WORKSPACE_READ, str(target), scope.workspace_root, "path")
+                    if self._policy_engine.evaluate([request], scope).decision is PolicyDecision.DENY:
+                        return False
+                return True
+
+            context = dataclasses.replace(context, entry_allowed=entry_allowed)
+        return dataclasses.replace(context, timeout=timeout, http_client=http_client, file_access_guard=self._file_access_guard)
 
     def _finish(
         self,

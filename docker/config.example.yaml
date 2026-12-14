@@ -33,3 +33,98 @@ debug:
   log_file: /app/data/dotclaw.log
 background:
   workspace_root: /workspace
+
+
+# 权限由身份绑定决定，角色卡只选择常驻工具。
+rbac:
+  bindings:
+    default: workbench
+    personal-assistant: assistant
+    background-default: worker
+    code-engineer: inactive
+    content-creator: inactive
+    customer-service: inactive
+    data-analyst: inactive
+    domain-expert: inactive
+    planner-coordinator: inactive
+  roles:
+    workbench:
+      tools:
+        - builtin.process.execute
+        - builtin.files.read_text
+        - builtin.files.write_text
+        - builtin.files.list_directory
+        - builtin.math.calculate
+        - builtin.memory.read
+        - builtin.memory.write
+        - builtin.system.get_info
+        - builtin.system.get_time
+        - builtin.weather.get_forecast
+        - builtin.web.search
+        - builtin.background.jobs.create
+        - builtin.background.jobs.update
+        - builtin.background.jobs.stop_schedule
+        - builtin.background.jobs.cancel_execution
+        - builtin.background.jobs.archive
+        - builtin.background.jobs.list
+        - builtin.background.jobs.get
+        - builtin.background.executions.list
+        - builtin.background.executions.get
+      rules: {}
+    assistant:
+      tools:
+        - builtin.tools.discover
+        - builtin.tools.load
+        - builtin.web.search
+        - builtin.assistant.history_search
+        - builtin.assistant.history_read
+        - builtin.assistant.history_focus
+        - builtin.assistant.history_correct
+        - builtin.assistant.tasks.query
+        - builtin.assistant.tasks.get
+        - builtin.assistant.tasks.create
+        - builtin.assistant.tasks.update
+        - builtin.assistant.tasks.status
+        - builtin.assistant.reminders.create
+        - builtin.assistant.reminders.update
+        - builtin.assistant.reminders.status
+        - builtin.assistant.requests.list
+        - builtin.assistant.requests.get
+        - builtin.assistant.requests.save
+        - builtin.assistant.requests.abandon
+        - builtin.assistant.results.get
+        - builtin.assistant.batch.prepare
+        - builtin.assistant.batch.apply
+        - builtin.assistant.plans.save
+        - builtin.assistant.plans.apply
+        - builtin.assistant.followups.get
+        - builtin.assistant.followups.set
+        - builtin.assistant.followups.feedback
+        - builtin.assistant.followups.stop
+        - builtin.assistant.followups.preferences.get
+        - builtin.assistant.followups.preferences.update
+        - builtin.background.jobs.create
+        - builtin.background.jobs.update
+        - builtin.background.jobs.stop_schedule
+        - builtin.background.jobs.cancel_execution
+        - builtin.background.jobs.archive
+        - builtin.background.jobs.list
+        - builtin.background.jobs.get
+        - builtin.background.executions.list
+        - builtin.background.executions.get
+        - builtin.background.executions.resume
+      rules: {}
+    worker:
+      tools:
+        - builtin.tools.discover
+        - builtin.tools.load
+        - builtin.files.read_text
+        - builtin.files.write_text
+        - builtin.files.list_directory
+        - builtin.background.save_artifact
+        - builtin.web.search
+        - delegate
+      rules: {}
+    inactive:
+      tools: []
+      rules: {}

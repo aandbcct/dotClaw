@@ -8,6 +8,7 @@ import pytest
 
 from dotclaw.channel.web.app import _run_activity, _run_steps
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
+from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome, Suspended, SuspendReason, RunStage
 
@@ -93,6 +94,10 @@ def test_preflight_approval_without_start_uses_source_tool_call():
     assert (activity.tools[0].name, activity.tools[0].status, activity.tools[0].arguments, activity.tools[0].completed_at) == (
         "danger", "approval_required", {"path": "demo.txt"}, "",
     )
+    scope = RunScope(RunScopeKind.BACKGROUND, "job", "execution")
+    background = _run_activity(replace(_run(), scope=scope), (replace(waiting, scope=scope),), (source,), False)
+    assert background.tools[0].arguments == {}
+    assert "demo.txt" not in background.model_dump_json()
 
 
 def test_recovery_blocked_is_displayed_as_uncertain_with_external_effect_warning():

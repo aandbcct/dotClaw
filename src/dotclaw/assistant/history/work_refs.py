@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import TypeAdapter
 
-from ...background.models import BackgroundJob, CancelExecutionReceipt, ExecutionDetail, ExecutionPage, JobDetail, JobPage, JobReceipt
+from ...background.models import BackgroundJob, CancelExecutionReceipt, ControlReceipt, ExecutionDetail, ExecutionPage, JobDetail, JobPage, JobReceipt
 from ...background.sqlite_repository import SqliteBackgroundRepository
 from ...runtime.application.ports import RunRepository
 from ...runtime.domain.facts import AgentRun
@@ -69,8 +69,8 @@ class AssistantHistoryWorkRefs:
                         if execution.result:
                             for artifact_id in execution.result.artifact_ids:
                                 add("artifact", artifact_id)
-                elif name == "builtin.background.jobs.cancel_execution":
-                    result = TypeAdapter(CancelExecutionReceipt).validate_json(record.result.output)
+                elif name in {"builtin.background.jobs.cancel_execution", "builtin.background.executions.resume"}:
+                    result = TypeAdapter(ControlReceipt if name.endswith(".resume") else CancelExecutionReceipt).validate_json(record.result.output)
                     add("background_execution", result.execution_id, "updated")
         # 工具输出丢失前已提交的job.source仍是创建证据；只读当前运行的持久来源。
         for job in await asyncio.to_thread(self._created_jobs, run.run_id):

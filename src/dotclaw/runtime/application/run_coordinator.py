@@ -10,8 +10,8 @@ from typing import Protocol
 
 from ..domain.cancellation import CancellationReceipt, CancellationDisposition, CancellationOrigin, CancellationRecord
 from ..domain.facts import AgentRun, RunError, RunErrorCode
-from ..domain.scope import RunScope
-from .dto import RunRequest, RunResult
+from ..domain.scope import RunScope, RunScopeKind
+from .dto import RunRequest, RunResult, ToolRecoveryDecision
 from .ports import LLMOutputPort
 from .run_change_notifier import RunChangeNotifier
 
@@ -32,6 +32,12 @@ class RuntimeExecutionPort(Protocol):
 
 class RuntimeControlPort(RuntimeExecutionPort, Protocol):
     """由协调器串行化的审批恢复和取消控制接口。"""
+
+    async def inspect_approval(self, approval_id: str) -> tuple[str | None, str | None, str | None]: ...
+
+    async def inspect_tool_recovery(self, run_id: str) -> tuple[ToolRecoveryDecision, ...]: ...
+
+    async def invalidate_approval(self, approval_id: str, reason: str) -> None: ...
 
     async def get_approval_scope(self, approval_id: str) -> RunScope | None:
         """定位待处理审批所属的运行归属。"""
@@ -289,10 +295,12 @@ class RunCoordinator:
         async with lock:
             return await self._engine.confirm_cancellation_cleanup(run_id, reason)
 
-    async def shutdown(self, grace_seconds: float = 5.0) -> None:
+    async def shutdown(self, grace_seconds: float = 5.0, *, parked_run_ids: frozenset[str] = frozenset()) -> None:
         """先拒绝新提交，再请求停止；超时只保留阻塞证据，不杀驱动或伪造终态。"""
         self._accepting_submissions = False
         for run in await self._engine.list_runs():
+            if run.run_id in parked_run_ids and run.scope.kind is RunScopeKind.BACKGROUND:
+                continue
             if not run.state.is_ended():
                 await self.cancel(run.run_id, "宿主关闭", origin=CancellationOrigin.HOST_SHUTDOWN)
         tasks = tuple(set(self._driver_tasks.values()) | set(self._cancellation_jobs.values()))
@@ -302,8 +310,27 @@ class RunCoordinator:
             _, pending = await asyncio.wait(tasks, timeout=grace_seconds)
             if pending:
                 for run in await self._engine.list_runs():
+                    if run.run_id in parked_run_ids and run.scope.kind is RunScopeKind.BACKGROUND:
+                        continue
                     if not run.state.is_ended():
                         await self._engine.refresh_cancellation_progress(run.run_id)
+
+    async def inspect_approval(self, approval_id: str) -> tuple[str | None, str | None, str | None]:
+        """只读核验待批操作，不补提交也不恢复运行。"""
+        return await self._engine.inspect_approval(approval_id)
+
+    async def inspect_tool_recovery(self, run_id: str) -> tuple[ToolRecoveryDecision, ...]:
+        """只读核对当前批次的恢复依据。"""
+        return await self._engine.inspect_tool_recovery(run_id)
+
+    async def invalidate_approval(self, approval_id: str, reason: str) -> None:
+        """与审批、续跑共用归属锁，最终状态由运行短锁内重验。"""
+        scope = await self._engine.get_approval_scope(approval_id)
+        if scope is None or scope.kind is not RunScopeKind.BACKGROUND:
+            return
+        async with await self._get_lock(scope):
+            self._assert_accepting_business()
+            await self._engine.invalidate_approval(approval_id, reason)
 
     async def resolve_approval(self, approval_id: str, approved: bool, output_port: LLMOutputPort | None = None) -> RunResult:
         """在审批所属运行归属 的租约内恢复原运行；output_port 为本恢复运行级端口。"""

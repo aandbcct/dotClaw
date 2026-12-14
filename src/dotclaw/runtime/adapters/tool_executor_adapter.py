@@ -6,20 +6,24 @@ import uuid
 
 from ...common.tool_replay import ToolExecutionEvidence
 
+from ...orchestration.registry import AgentRegistry
 from ...tools.base import ToolExecutionContext
 from ...tools.executor import ToolExecutor
 from ..application.dto import ToolInvocation, ToolResult, ToolResultStatus, ToolRecoveryContract
 from ..application.ports import ToolPort
+from ..application.tool_permissions import can_delegate_to, effective_tool_names
 from dotclaw.runtime.application.execution import RunExecutionView
+from ..domain.context import ContextSlotStatus, ToolDefinitionsSlotContent
 from ..domain.facts import RunError, RunErrorCode, ToolCall
 
 
 class ToolExecutorAdapter(ToolPort):
     """以 run_id 与 call_id 隔离审批状态，并只执行获准工具一次的适配器。"""
 
-    def __init__(self, executor: ToolExecutor) -> None:
+    def __init__(self, executor: ToolExecutor, *, agent_registry: AgentRegistry | None = None) -> None:
         """绑定既有工具执行器。"""
         self._executor: ToolExecutor = executor
+        self._agent_registry = agent_registry
 
     async def execute(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolResult:
         """返回审批需求或执行已获准的调用，不向 Channel 提问。
@@ -78,15 +82,37 @@ class ToolExecutorAdapter(ToolPort):
 
     def _context(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolExecutionContext:
         """把账本身份与稳定幂等键注入底层处理上下文。"""
+        granted = effective_tool_names(execution.policy, execution.execution_binding, self._executor.granted_tool_names)
+        if "delegate" in granted and (self._agent_registry is None or not any(
+            can_delegate_to(granted, execution.policy.agent_id, target.agent_id,
+                            target.context_slot_ids, self._executor.granted_tool_names)
+            for target in self._agent_registry.list_all()
+        )):
+            granted.remove("delegate")
+        # 执行同一批调用时始终以原响应的工具槽为准，中途成功加载不改变它。
+        version = execution.active_context_version
+        bound = {
+            tool.name for slot in (version.slots if version is not None else ())
+            if slot.slot_id == "tools" and slot.status is ContextSlotStatus.INCLUDED
+            and isinstance(slot.content, ToolDefinitionsSlotContent)
+            for tool in slot.content.tools
+        }
+        policy = execution.policy.policy_data
         return ToolExecutionContext(
             agentrun_id=invocation.run_id, scope=execution.scope, session_id=execution.projection_session_id,
             execution_binding=execution.execution_binding, root_run_id=execution.root_run_id,
             agent_id=execution.policy.agent_id, tool_call_id=invocation.call.call_id,
             attempt=invocation.attempt, idempotency_key=invocation.idempotency_key,
             approved=invocation.approved,
+            approval_operation_keys=invocation.approval_operation_keys,
             input_message_id=execution.input_message_id,
             input_created_at=execution.input_created_at,
-            available_tool_names=tuple(item["name"] for item in execution.policy.policy_data.get("tools", [])),
+            available_tool_names=tuple(sorted(granted.intersection(bound))),
+            granted_tool_descriptions={
+                tool["name"]: tool["description"] for tool in policy.get("tools", []) if tool["name"] in granted
+            },
+            default_tool_names=tuple(sorted(granted.intersection(policy.get("default_tool_names", granted)))),
+            frozen_policy=execution.policy.policy_data.get("resource_policy"),
         )
 
     async def describe_recovery(self, call: ToolCall, execution: RunExecutionView) -> ToolRecoveryContract:

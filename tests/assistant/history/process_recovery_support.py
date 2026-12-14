@@ -4,16 +4,12 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
-import yaml
 from unittest.mock import patch
 
-from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
-from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
-from dotclaw.tools.background_tools import register_background_tools
-from dotclaw.tools.registry import ToolRegistry
 from dotclaw.bootstrap.application_host import ApplicationHost
-from dotclaw.config.settings import Config, ModelConfig, RouterConfig
+from dotclaw.config.settings import Config, ModelConfig, RouterConfig, load_config
 from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
 
 
@@ -64,10 +60,11 @@ async def boot(root):
     root.mkdir(parents=True, exist_ok=True)
     identity = root / ".dotclaw" / "agentConfig" / "personal-assistant.yaml"
     identity.parent.mkdir(parents=True, exist_ok=True)
-    identity.write_text(yaml.safe_dump({"agent_id": "personal-assistant", "allowed_tools": list(ASSISTANT_TOOL_OPERATIONS) + list(ASSISTANT_HISTORY_TOOL_NAMES) + list(register_background_tools(ToolRegistry(), None))}, allow_unicode=True), encoding="utf-8")
+    shutil.copyfile(Path(__file__).parents[3] / ".dotclaw/agentConfig/personal-assistant.yaml", identity)
     (identity.parent / "default.yaml").write_text("agent_id: default\n", encoding="utf-8")
     (root / "model_router_config.yaml").write_text("providers:\n  fixture:\n    driver: openai_chat_completions\nmodels:\n  fixture:\n    provider: fixture\n    model_id: fixture\n    tokenizer_encoding: cl100k_base\n    context_window: 32000\npurposes:\n  chat:\n    priority:\n      - model: fixture\n        priority: 1\n", encoding="utf-8")
     config = Config()
+    config.rbac = load_config(Path(__file__).parents[3] / "config.example.yaml").rbac
     config.session.directory = str(root / "sessions")
     config.runtime.directory = str(root / "runtime")
     config.personal_tasks.database_path = str(root / "assistant.sqlite3")

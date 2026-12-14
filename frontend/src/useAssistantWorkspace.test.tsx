@@ -7,14 +7,60 @@ import type { AssistantMessageRequest, AssistantState, AssistantTurn, StreamEven
 const api = vi.hoisted(() => ({ state: vi.fn(), turns: vi.fn(), submit: vi.fn(), watch: vi.fn(), activity: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), getAssistantState: api.state, getAssistantTurns: api.turns, submitAssistantMessage: api.submit, watchRunActivity: api.watch, getAssistantRunActivity: api.activity }));
 const episode = (id: string) => ({ id, title: id, title_kind: "fallback" as const, started_at: "2030-01-01T00:00:00Z", last_finished_at: null, closed_at: null, revision: 1, turn_count: 1 });
-const state = (id: string | null): AssistantState => ({ current_episode: id ? episode(id) : null, active_turn: null, focus: null, model_id: "chat", organizing: { pending: 0, failed: 0, failed_batch_ids: [], running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, blocked_batch_id: null, blocked_reason: null } });
+const state = (id: string | null): AssistantState => ({ current_episode: id ? episode(id) : null, episode_idle_remaining_ms: null, active_turn: null, focus: null, model_id: "chat", organizing: { pending: 0, failed: 0, failed_batch_ids: [], running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, blocked_batch_id: null, blocked_reason: null } });
 const turn = (id: string, episodeId: string): AssistantTurn => ({ id, seq: 1, episode_id: episodeId, user_message_id: `u-${id}`, user_text: id, assistant_text: "已保存原文", accepted_at: "2030-01-01T00:00:00Z", finished_at: "2030-01-01T00:00:01Z", run_id: `r-${id}`, phase: "ended", outcome: "completed", error_code: null, error_message: null, fragment_state: "ready", reply_to_notification: null, work_refs: [] });
 beforeEach(() => {
   sessionStorage.clear(); api.state.mockResolvedValue(state(null)); api.turns.mockResolvedValue({ items: [], next_cursor: null });
   api.watch.mockImplementation((_session, _run, _callback, signal: AbortSignal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })));
   api.activity.mockResolvedValue({ run_id: "run-1", status: "running", tools: [], approval_id: null, child_run_id: null });
 });
-afterEach(() => { vi.clearAllMocks(); sessionStorage.clear(); });
+afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); sessionStorage.clear(); });
+
+it("停留页面到达空闲边界时自动回到空白入口，刷新不再读取旧原文", async () => {
+  vi.useFakeTimers();
+  api.state.mockResolvedValueOnce({ ...state("old"), episode_idle_remaining_ms: 1000 });
+  api.turns.mockResolvedValue({ items: [turn("old-turn", "old")], next_cursor: 10 });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  await act(() => vi.advanceTimersByTimeAsync(999));
+  expect(result.current.messages[0].content).toBe("old-turn");
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(result.current.state?.current_episode).toBeNull();
+  expect(result.current.messages).toEqual([]);
+  expect(result.current.before).toBeNull();
+  expect(result.current.busy).toBe(false);
+  expect(api.turns).toHaveBeenCalledTimes(1);
+  expect(api.submit).not.toHaveBeenCalled();
+});
+
+it("空闲到点时其他页面已接续并等待审批，保留当前会话和审批入口", async () => {
+  vi.useFakeTimers();
+  const active = { ...turn("pending", "old"), phase: "active" as const, finished_at: null, outcome: null, assistant_text: null };
+  api.state.mockResolvedValueOnce({ ...state("old"), episode_idle_remaining_ms: 1000 })
+    .mockResolvedValue({ ...state("old"), active_turn: active });
+  api.turns.mockResolvedValueOnce({ items: [turn("old-turn", "old")], next_cursor: null })
+    .mockResolvedValue({ items: [active], next_cursor: null });
+  api.activity.mockResolvedValue({ run_id: active.run_id, status: "waiting_approval", approval_id: "approve", tools: [] });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(result.current.state?.current_episode?.id).toBe("old");
+  expect(result.current.activity?.approval_id).toBe("approve");
+  expect(result.current.phase).toBe("suspended");
+  expect(result.current.busy).toBe(true);
+});
+
+it("切回助理页面时立即核对过期状态，无需等待轮询或发送消息", async () => {
+  api.state.mockResolvedValue(state("old"));
+  api.turns.mockResolvedValue({ items: [turn("old-turn", "old")], next_cursor: null });
+  const { result, rerender } = renderHook((active) => useAssistantWorkspace(active), { initialProps: true });
+  await waitFor(() => expect(result.current.messages).toHaveLength(2));
+  rerender(false);
+  api.state.mockResolvedValue(state(null));
+  await act(async () => rerender(true));
+  expect(result.current.messages).toEqual([]);
+  expect(result.current.state?.current_episode).toBeNull();
+});
 
 it("503后保留完整正文和client ID，显式重试只重发相同请求", async () => {
   api.submit.mockRejectedValueOnce(new ApiError("prepare失败", "prepare_failed", 503));
@@ -73,6 +119,11 @@ it("观察终态后迟到的运行中快照不能撤回原文或解锁状态", a
   act(() => snapshot!({ run_id: saved.run_id, status: "running", tools: [], approval_id: null, child_run_id: null, generation: "g1", event_sequence: 1, control_revision: 0 }));
   expect(result.current.phase).toBe("completed");
   expect(result.current.messages.some((message) => message.content === "已保存原文")).toBe(true);
+  api.state.mockResolvedValue(state(null));
+  await act(() => result.current.refresh());
+  expect(result.current.activity).toBeNull();
+  expect(result.current.phase).toBe("idle");
+  expect(result.current.messages).toEqual([]);
 });
 
 

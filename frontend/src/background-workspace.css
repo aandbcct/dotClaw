@@ -28,6 +28,11 @@
 .background-receipt-link { display:inline-block; margin:6px 0; padding:6px 10px; border:1px solid var(--line); border-radius:7px; background:var(--accent-soft); }
 .background-detail pre { max-height:480px; overflow:auto; padding:12px; border-radius:8px; background:var(--surface); white-space:pre-wrap; overflow-wrap:anywhere; }
 .background-execution__result { min-width:0; }
+.background-control-dialog { width:min(680px,94vw); max-height:90dvh; overflow:auto; }
+.background-control-dialog .background-execution button { padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--raised); color:var(--text); }
+.background-control-dialog pre { overflow:auto; max-height:42dvh; white-space:pre-wrap; overflow-wrap:anywhere; }
+.background-execution__control { min-width:0; padding:12px; border-left:3px solid var(--accent); background:var(--accent-soft); }
+.background-execution__control pre { white-space:pre-wrap; tab-size:4; }
 @media (max-width:640px) {
   .background-workspace__list > li { align-items:stretch; flex-direction:column; }
   .background-detail__header { align-items:flex-start; flex-wrap:wrap; }

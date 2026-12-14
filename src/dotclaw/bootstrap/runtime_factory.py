@@ -65,6 +65,7 @@ class RuntimeServices:
     run_watch_service: RunWatchService | None = None
     cancellation_service: CancellationService | None = None
     tool_recovery: ToolRecoveryService | None = None
+    checkpoint_repository: CheckpointRepositoryAdapter | None = None
 
 
 def build_runtime_services(
@@ -89,6 +90,7 @@ def build_runtime_services(
         memory_manager=memory_manager,
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
+        granted_tool_names=tool_executor.granted_tool_names,
     ))
     approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(storage_root)
     run_repository: RunRepositoryAdapter = RunRepositoryAdapter(
@@ -102,6 +104,7 @@ def build_runtime_services(
         dispatcher,
         preferred_model,
         run_repository=run_repository,
+        granted_tool_names=tool_executor.granted_tool_names,
     )
     notifier = RunChangeNotifier()
     cancellation_service = CancellationService()
@@ -114,7 +117,7 @@ def build_runtime_services(
         checkpoint_repository=checkpoint_repository,
         context_port=context_port,
         llm_port=LLMProxyAdapter(llm_proxy),
-        tool_port=ToolExecutorAdapter(tool_executor),
+        tool_port=ToolExecutorAdapter(tool_executor, agent_registry=agent_registry),
         policy_port=AgentPolicyResolver(
             identity,
             config,
@@ -122,6 +125,7 @@ def build_runtime_services(
             project_root,
             agent_registry,
             load_router_config(project_root / "model_router_config.yaml"),
+            run_repository=run_repository,
         ),
         approval_service=approval_service,
         cancellation_service=cancellation_service,
@@ -144,6 +148,7 @@ def build_runtime_services(
         run_watch_service=watch_service,
         cancellation_service=cancellation_service,
         tool_recovery=tool_recovery,
+        checkpoint_repository=checkpoint_repository,
     )
 
 

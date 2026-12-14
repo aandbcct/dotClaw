@@ -1,8 +1,11 @@
-"""发布预检只读、阻断旧活动前台；仅编写，未运行。"""
+"""发布预检只查询版本，允许 SQLite 自行恢复崩溃事务，并阻断旧活动前台。"""
 
 import ast
+from contextlib import closing
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -64,6 +67,41 @@ async def test_followup_background_and_workbench_do_not_block_history_upgrade(tm
         run_record("background", kind=RunScopeKind.BACKGROUND, context="execution", projection=None),
         run_record("workbench", kind=RunScopeKind.SESSION, context="workbench", projection="workbench")]
     await preflight_history_upgrade(path, repository(records))
+
+
+@pytest.mark.asyncio
+async def test_hot_journal_is_rolled_back_before_checking_old_frontend(tmp_path):
+    path = tmp_path / "interrupted.sqlite3"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA user_version=7")
+        connection.execute("CREATE TABLE sample(value BLOB)")
+        connection.executemany("INSERT INTO sample VALUES (?)", [(b"a" * 3000,)] * 48)
+        connection.commit()
+
+    # 限制页缓存，让未提交页实际写入主库，随后仅由隔离子进程自行退出。
+    child = subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=DELETE")
+db.execute("PRAGMA cache_size=2")
+db.execute("PRAGMA cache_spill=ON")
+db.execute("BEGIN IMMEDIATE")
+db.execute("PRAGMA user_version=10")
+db.execute("UPDATE sample SET value=?", (b"b" * 3000,))
+os._exit(73)
+""", str(path)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert child.returncode == 73
+    assert Path(str(path) + "-journal").is_file()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as readonly:
+        with pytest.raises(sqlite3.OperationalError) as failure:
+            readonly.execute("PRAGMA user_version")
+        assert failure.value.sqlite_errorcode & 0xFF == sqlite3.SQLITE_READONLY
+
+    with pytest.raises(RuntimeError, match="先用旧版本.*旧助理前台"):
+        await preflight_history_upgrade(path, repository([run_record()]))
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as restored:
+        assert restored.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert restored.execute("SELECT count(*) FROM sample WHERE value=?", (b"a" * 3000,)).fetchone()[0] == 48
 
 
 @pytest.mark.asyncio

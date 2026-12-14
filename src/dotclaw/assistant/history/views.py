@@ -2,9 +2,10 @@
 
 import base64
 import json
+import math
 import sqlite3
 
-from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary
+from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary, episode_idle_deadline
 from .repository import HistoryConflict, HistoryNotFound
 from .service import AssistantHistoryService, decode_cursor, encode_cursor
 
@@ -33,12 +34,20 @@ class AssistantHistoryViews:
                 raise HistoryNotFound(self._assistant_id)
             current = self._episode(connection, state["current_episode_id"]) if state["current_episode_id"] else None
             turn = connection.execute("SELECT * FROM assistant_turns WHERE assistant_id=? AND phase!='ended'", (self._assistant_id,)).fetchone()
+            # 过期只改变当前页投影，真正关闭旧段、创建新段仍在接收消息的事务中完成。
+            remaining_ms = None
+            if turn is None and current and current["last_finished_at"]:
+                remaining = episode_idle_deadline(current["last_finished_at"]) - self._history._clock()
+                if remaining.total_seconds() <= 0:
+                    current = None
+                else:
+                    remaining_ms = math.ceil(remaining.total_seconds() * 1000)
             focus = None
             if state["focus_topic_id"]:
                 topic = self._repository._owned(connection, "topics", state["focus_topic_id"], self._assistant_id)
                 focus = {"topic_id": topic["id"], "focus_version": state["focus_version"], "title": topic["title"],
                          "summary_state": topic["summary_state"], "read_target": {"kind": "topic", "id": topic["id"]}}
-            return {"current_episode": current,
+            return {"current_episode": current, "episode_idle_remaining_ms": remaining_ms,
                     "active_turn": self._active_turn(turn) if turn else None,
                     "focus": focus, "model_id": state["model_id"] or default_model}
 
@@ -89,8 +98,32 @@ class AssistantHistoryViews:
             (self._assistant_id, row["user_message_id"]),
         ).fetchone()
         result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
-        result["work_refs"] = self._work_links(connection, [dict(item) for item in connection.execute("SELECT DISTINCT kind,entity_id FROM assistant_turn_work_refs WHERE turn_id=? ORDER BY kind,entity_id", (row["id"],))])
+        result["work_refs"] = self._work_links(connection, self._turn_refs(connection, row["id"]))
+        if execution_id := self._unique_execution(result["work_refs"]):
+            result["background_execution_id"] = execution_id
         return result
+
+    @staticmethod
+    def _turn_refs(connection: sqlite3.Connection, turn_id: str) -> list[dict]:
+        return [dict(item) for item in connection.execute(
+            "SELECT DISTINCT kind,entity_id FROM assistant_turn_work_refs WHERE turn_id=? ORDER BY kind,entity_id",
+            (turn_id,),
+        )]
+
+    @staticmethod
+    def _unique_execution(refs: list[dict]) -> str | None:
+        # 列表中可能只有一个安排已有执行，不能据此替用户选择。
+        executions = {ref["entity_id"] for ref in refs if ref["kind"] == "background_execution"}
+        jobs = {ref["entity_id"] for ref in refs if ref["kind"] == "background_job"}
+        return next(iter(executions)) if len(executions) == 1 and len(jobs) <= 1 else None
+
+    async def background_execution_id(self, turn_id: str) -> str | None:
+        """消息流和历史页面只使用已由真实业务回执投影的工作引用。"""
+        def read() -> str | None:
+            with self._repository.connection_scope() as connection:
+                self._repository._owned(connection, "turns", turn_id, self._assistant_id)
+                return self._unique_execution(self._turn_refs(connection, turn_id))
+        return await self._repository._run(read)
 
     @staticmethod
     def _work_links(connection: sqlite3.Connection, refs: list[dict]) -> list[dict]:

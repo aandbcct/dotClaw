@@ -25,7 +25,7 @@ function phaseFor(activity: RunActivity | null): RunPhase {
 interface LiveAnswer { content: string; reasoning: string; stage: MessageExecution["stage"]; }
 
 /** 助理以轮次和真实运行定位，交谈段只决定当前原文范围。 */
-export function useAssistantWorkspace() {
+export function useAssistantWorkspace(active = true) {
   const [state, setState] = useState<AssistantState | null>(null);
   const stateRef = useRef(state); stateRef.current = state;
   const [turns, setTurns] = useState<AssistantTurn[]>([]);
@@ -77,6 +77,8 @@ export function useAssistantWorkspace() {
       if (next.active_turn) {
         runRef.current = next.active_turn.run_id;
         observe(next.active_turn.run_id);
+      } else if (!next.current_episode && !streamingRef.current) {
+        stopObservation(); runRef.current = null; setDetached(false);
       } else if (runRef.current && !streamingRef.current) {
         const activity = activitiesRef.current[runRef.current];
         if (activity && ended(activity)) { stopObservation(); setDetached(false); }
@@ -145,6 +147,10 @@ export function useAssistantWorkspace() {
   }
   function receive(event: StreamEvent, request?: AssistantMessageRequest, onAccepted?: () => void): void {
     if (!alive.current) return;
+    const executionId = event.data.background_execution_id;
+    if (typeof executionId === "string" && (event.event === "run.completed" || event.event === "run.snapshot")) {
+      setTurns((current) => current.map((turn) => turn.run_id === event.data.run_id ? { ...turn, background_execution_id: executionId } : turn));
+    }
     if (event.event === "run.snapshot") { applyActivity(event.data as unknown as RunActivity); return; }
     if (event.event === "run.accepted") {
       if (request) { accept(event.data as unknown as AssistantAccepted, request); onAccepted?.(); }
@@ -232,19 +238,29 @@ export function useAssistantWorkspace() {
     await updateAssistantModel(model); await refresh();
   }
   useEffect(() => {
-    alive.current = true; void refresh();
+    alive.current = true;
     const refreshOnFocus = () => { if (document.visibilityState === "visible") void refresh(); };
     const timer = window.setInterval(refreshOnFocus, 15000);
     window.addEventListener("focus", refreshOnFocus); window.addEventListener("online", refreshOnFocus); document.addEventListener("visibilitychange", refreshOnFocus);
     return () => { alive.current = false; window.clearInterval(timer); stopObservation(); stream.current?.abort(); window.removeEventListener("focus", refreshOnFocus); window.removeEventListener("online", refreshOnFocus); document.removeEventListener("visibilitychange", refreshOnFocus); };
   }, []);
+  useEffect(() => {
+    if (active || !stateRef.current) void refresh();
+  }, [active]);
+  useEffect(() => {
+    const remaining = state?.episode_idle_remaining_ms;
+    if (remaining == null) return;
+    // 到点重新核对服务端状态，其他页面可能已接续本段或有运行正在等审批。
+    const timer = window.setTimeout(() => void refresh(), remaining);
+    return () => window.clearTimeout(timer);
+  }, [state]);
   const messages = useMemo<DisplayMessage[]>(() => turns.flatMap((turn) => {
     const answer = live[turn.run_id];
     const activity = activities[turn.run_id];
     const stage = turn.phase === "ended" ? turn.outcome || "completed" : activity ? activity.status === "abandoned" ? "abandoned" : activity.status === "waiting_delegation" ? "waiting_delegation" : activity.status === "waiting_approval" ? "waiting_approval" : activity.status === "recoverable" ? "recoverable" : activity.status === "cancelling" ? "stopping" : answer?.stage || "processing" : answer?.stage || "processing";
     return [
       { id: turn.user_message_id, role: "user", content: turn.user_text, created_at: turn.accepted_at, reply_to_notification: turn.reply_to_notification },
-      { id: `answer:${turn.id}`, role: "assistant", content: turn.assistant_text ?? answer?.content ?? "", reasoning: answer?.reasoning || "", created_at: turn.finished_at || turn.accepted_at, run_ids: [turn.run_id], pending: turn.phase !== "ended" && streaming, execution: { stage, submittedText: turn.user_text, statusError: "", error: turn.error_message ? { code: turn.error_code || "run_failed", message: turn.error_message } : activity?.error || null } },
+      { id: `answer:${turn.id}`, role: "assistant", background_execution_id: turn.background_execution_id, content: turn.assistant_text ?? answer?.content ?? "", reasoning: answer?.reasoning || "", created_at: turn.finished_at || turn.accepted_at, run_ids: [turn.run_id], pending: turn.phase !== "ended" && streaming, execution: { stage, submittedText: turn.user_text, statusError: "", error: turn.error_message ? { code: turn.error_code || "run_failed", message: turn.error_message } : activity?.error || null } },
     ];
   }), [turns, live, activities, streaming]);
   const activeRunId = state?.active_turn?.run_id || runRef.current;

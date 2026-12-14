@@ -5,13 +5,15 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from dotclaw.background.models import (
-    BackgroundJob, Continuity, ImmediateSchedule, JobDetail, JobLifecycle, JobListItem,
+    BackgroundConflict, BackgroundJob, BackgroundNotFound, Continuity, ControlReceipt, ExecutionControl,
+    ExecutionDetail, ExecutionState, ImmediateSchedule, JobDetail, JobLifecycle, JobListItem, TriggerKind,
     JobPage, JobReceipt, NotificationMode, SourceEntry, SourceRef,
 )
 from dotclaw.channel.web.background_routes import create_job, get_job, list_jobs, update_job, _runtime_projection
@@ -104,3 +106,71 @@ async def test_background_validation_errors_use_invalid_arguments_only_for_backg
     other = await handler(SimpleNamespace(url=SimpleNamespace(path="/api/v1/sessions")), error)
     assert json.loads(background.body)["error"]["code"] == "invalid_arguments"
     assert json.loads(other.body)["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_generic_routes_redirect_background_control_without_driving():
+    run = SimpleNamespace(scope=RunScope(RunScopeKind.BACKGROUND, "j", "e"))
+    interaction = SimpleNamespace(get_run_by_id=AsyncMock(return_value=run), get_approval_run=AsyncMock(return_value=run))
+    app = create_app()
+    app.state.host = SimpleNamespace(session_interaction=interaction)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for path, body in (("runs/r/resume", {}), ("delegations/child/resume", {}), ("approvals/a", {"approved": True})):
+            response = await client.post(f"/api/v1/{path}", json=body)
+            assert response.status_code == 409
+            assert "控制卡" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_execution_control_http_only_accepts_versioned_decisions():
+    host = _host()
+    service = host.background_service
+    receipt = ControlReceipt("r", "e", "pending")
+    service.request_approval = AsyncMock(return_value=receipt)
+    service.request_resume = AsyncMock(return_value=receipt)
+    app = create_app()
+    app.state.host = host
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        url = "/api/v1/background/executions/e"
+        body = {"request_id": "r", "target_version": "v"}
+        for extra in ({"run_id": "forged"}, {"approved": True}, {"call_id": "other"}):
+            assert (await client.post(url + "/resume", json={**body, **extra})).status_code == 422
+        service.request_resume.assert_not_awaited()
+        assert (await client.post(url + "/approvals/a", json={**body, "approved": "true"})).status_code == 422
+        service.request_approval.assert_not_awaited()
+        decision = await client.post(url + "/approvals/a", json={**body, "approved": False})
+        assert decision.status_code == 202
+        assert decision.json() == {"request_id": "r", "execution_id": "e", "status": "pending", "reason": None}
+        service.request_approval.assert_awaited_once_with("e", "a", "r", False, "v")
+        resumed = await client.post(url + "/resume", json=body)
+        assert resumed.status_code == 202
+        service.request_resume.assert_awaited_once_with("e", "r", "v")
+        service.request_resume.side_effect = BackgroundConflict("版本已变化")
+        assert (await client.post(url + "/resume", json=body)).status_code == 409
+        service.request_approval.side_effect = BackgroundNotFound("审批不存在")
+        assert (await client.post(url + "/approvals/a", json={**body, "approved": True})).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_detail_explicitly_requests_child_approval_preview():
+    host = _host()
+    host.session_interaction = SimpleNamespace(snapshot_run_by_id=AsyncMock(side_effect=FileNotFoundError))
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    detail = ExecutionDetail(
+        id="e", job_id="j", job_version=1, context_epoch=1, created_at=now, updated_at=now,
+        trigger_kind=TriggerKind.IMMEDIATE, scheduled_first_at=now, scheduled_last_at=now,
+        state=ExecutionState.DISPATCHED, run_id="root", previous_execution_id=None,
+        effective_deadline=None, timeout_at=None, started_at=now, settled_at=None, outcome=None,
+        stop_reason=None, result=None, error_code=None, error_message=None, cancel_requested_at=None,
+        controls=(ExecutionControl("approval", "child", "v", "写入", now, "a", "c", "test.txt", "拟写文本"),),
+        last_control=ControlReceipt("old", "e", "stale", "原稿变化"),
+    )
+    host.background_service.get_execution = AsyncMock(return_value=detail)
+    app = create_app()
+    app.state.host = host
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/v1/background/executions/e")
+    host.background_service.get_execution.assert_awaited_once_with("e", include_preview=True)
+    assert response.json()["controls"][0]["preview"] == "拟写文本"
+    assert response.json()["controls"][0]["run_id"] == "child"
+    assert response.json()["last_control"]["reason"] == "原稿变化"

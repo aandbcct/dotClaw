@@ -99,7 +99,7 @@ async def test_followup_policy_disables_model_fallback_without_changing_user_pol
     resolver = AgentPolicyResolver(
         AgentIdentity(ASSISTANT_AGENT_ID),
         Config(),
-        SimpleNamespace(snapshot_definitions=lambda: ()),
+        SimpleNamespace(snapshot_definitions=lambda: (), granted_tool_names=lambda _: (), policy_snapshot=lambda _: {}),
         tmp_path,
     )
     background = RunRequest(

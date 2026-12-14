@@ -263,3 +263,33 @@ async def test_cancelled_call_without_result_does_not_increment_logical_call_sta
     )
     assert events[-1].data["result_message_id"] == ""
     assert events[-1].message_ids == ()
+
+async def test_invalidated_approval_replays_without_user_decision_or_second_result():
+    from dotclaw.common.tool_replay import ToolExecutionEvidence
+    from dotclaw.runtime.domain.facts import ApprovalStatus
+
+    runs, checkpoints, approvals, service, run, checkpoint = await _seed()
+    await service.wait_approval(run, "call-1", "approval-1", checkpoint, operation_keys=("old",))
+    waiting = await runs.load_run(run.scope, run.run_id)
+    checkpoint = await checkpoints.load(run.scope, run.run_id)
+    approval = await approvals.find("approval-1")
+    runs.failure_stage = "messages"
+    with pytest.raises(OSError, match="messages"):
+        await service.invalidate_approval(waiting, approval, "权限已撤销", checkpoint)
+    resumed = ToolRecoveryService(runs, checkpoints, approvals)
+    await resumed.recover_projection(run.scope, run.run_id)
+    await resumed.recover_projection(run.scope, run.run_id)
+    ledger = await runs.load_tool_ledger(run.scope, run.run_id)
+    record = ledger.calls[0]
+    assert record.state is ToolCallState.FAILED and record.approval_decision is None
+    assert record.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED
+    assert record.result.tool_error_code == "POLICY_DENIED"
+    consumed = await approvals.find("approval-1")
+    assert consumed.status is ApprovalStatus.CONSUMED and consumed.decision is None
+    events = await runs.load_events(run.scope, run.run_id)
+    assert sum(item.event_type is RunEventType.TOOL_COMPLETED for item in events) == 1
+    assert not any(item.event_type is RunEventType.APPROVAL_RESOLVED for item in events)
+    checkpoint = await checkpoints.load(run.scope, run.run_id)
+    assert checkpoint.action is AgentAction.EXECUTE_TOOLS and "approval_id" not in checkpoint.pending
+    with pytest.raises(ValueError, match="缺少决议"):
+        await resumed.decide_approval(waiting, "approval-1", True, checkpoint)

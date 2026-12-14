@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, getAssistantBatch, getAssistantContactPreferences, getAssistantFollowupMessage, getRuntimeSettings, getWorkspaceOptions, listAssistantFollowupMessages, retryAssistantBatch, retryAssistantTurnIndex, updateAssistantContactPreferences } from "./api";
+import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
 import { ConversationPanel } from "./ConversationPanel";
 import { AssistantHistory } from "./AssistantHistory";
 import { Dialog } from "./Dialog";
@@ -11,12 +12,13 @@ import type { AssistantHistoryTarget, AssistantWorkRef, FollowupContactPreferenc
 import "./assistant-workspace.css";
 
 /** 助理入口持续观察运行，交谈段变化不会切换草稿归属。 */
-export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+export function AssistantWorkspace({ controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+  controlExecutionId?: string | null; onControlExecution?: (id: string | null) => void;
   active: boolean; theme: "light" | "dark"; onToggleTheme: () => void; onOpenNavigation: () => void;
   onFocusTask: (taskId: string) => void; onOpenWork: (ref: AssistantWorkRef) => void; onOperationsCommitted: () => void;
   notificationRevision?: number; targetNotificationId?: number | null; onTargetNotificationHandled?: () => void;
 }) {
-  const workspace = useAssistantWorkspace();
+  const workspace = useAssistantWorkspace(enabled);
   const { draft, setDraft, storageFailed } = useDraft("assistant:personal");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTopic, setHistoryTopic] = useState<string | undefined>();
@@ -188,7 +190,7 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
   const organizing = workspace.state?.organizing;
   const batchIds = Array.from(new Set([...(organizing?.failed_batch_ids || []), ...(organizing?.blocked_batch_id ? [organizing.blocked_batch_id] : [])]));
   return <>
-    <ConversationPanel assistantMode modalOpen={Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending}
+    <ConversationPanel assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending}
       messages={workspace.messages} phase={workspace.phase} activity={workspace.activity} activitiesByRunId={workspace.activities}
       activeMessageId={workspace.activeMessageId} abandoningRunId={workspace.abandoningRunId} loading={workspace.loading}
       error={workspace.error} detached={workspace.detached} busy={workspace.busy} streaming={workspace.streaming}
@@ -218,11 +220,15 @@ export function AssistantWorkspace({ active: enabled, theme, onToggleTheme, onOp
         {organizerError && <span role="alert">{organizerError}</span>}{organizerMessage && <span role="status">{organizerMessage}</span>}
       </>}
       onFocusTask={onFocusTask} results={results.results} resultErrors={results.errors} resultsLoading={results.loading} onRetryResults={(runId) => void results.refreshRun(runId)} assistantPreviewFor={results.previewFor} onRetryAssistantPreview={results.retryPreview}
-      renderSources={(message) => message.run_ids?.length ? <SearchSources sessionId={null} runIds={message.run_ids} /> : null}
+      renderSources={(message) => <>
+        {message.background_execution_id && <button className="background-receipt-link" type="button" onClick={() => onControlExecution?.(message.background_execution_id!)}>查看并处理后台执行</button>}
+        {message.run_ids?.length ? <SearchSources sessionId={null} runIds={message.run_ids} /> : null}
+      </>}
       followupMessages={followupMessages} replyReference={replyReference} targetMessage={targetMessage} targetMessageRevision={targetMessageRevision} onTargetMessageHandled={() => setTargetMessage(null)}
       onReplyToFollowup={(notificationId, title) => { const message = followupMessages.find((item) => item.id === notificationId); if (message) setReplyReference({ notificationId, title, body: message.body }); }}
       onJumpToFollowup={(notificationId) => void jumpToFollowup(notificationId)} onClearReplyReference={() => setReplyReference(null)} onOpenFollowupSettings={() => setPreferencesOpen(true)} onLoadOlderFollowups={() => void loadOlderFollowups()} canLoadOlderFollowups={followupBefore !== null} loadingFollowups={followupLoading} externalError={followupError}
     />
+    {enabled && controlExecutionId && <BackgroundExecutionDialog key={controlExecutionId} executionId={controlExecutionId} onClose={() => onControlExecution?.(null)} />}
     {historyOpen && <AssistantHistory initialTopicId={historyTopic} onClose={() => setHistoryOpen(false)} onContinue={(target, title) => setContinueReference({ target, title })} onOpenWork={(ref) => { setHistoryOpen(false); onOpenWork(ref); }} />}
     {models && <Dialog title="选择助理模型" onClose={() => setModels(null)}><p className="muted">用于后续消息，当前运行保持原模型。</p><div className="menu-actions">{models.map((model) => <button key={model} type="button" disabled={modelBusy} aria-pressed={workspace.state?.model_id === model} onClick={() => void changeModel(model)}>{model}</button>)}</div>{modelError && <p role="alert">{modelError}</p>}</Dialog>}
     {preferencesOpen && <FollowupPreferencesDialog onClose={() => setPreferencesOpen(false)} />}

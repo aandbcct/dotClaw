@@ -18,7 +18,7 @@ class TestAgentIdentity:
         assert identity.agent_id == "test-agent"
         assert identity.agent_name == "测试Agent"
         assert identity.max_loop_steps == 20
-        assert identity.allowed_tools == []
+        assert identity.default_tools == []
 
     def test_frozen(self) -> None:
         """frozen=True 不能修改字段。"""
@@ -42,6 +42,13 @@ class TestAgentIdentity:
         identity = AgentIdentity(agent_id="test")
         result = identity.resolve_system_prompt()
         assert result == ""
+
+    def test_missing_card_falls_back_but_existing_card_expands_identity(self, tmp_path, monkeypatch):
+        path = tmp_path / "worker.yaml"
+        assert load_agent_config("worker", path) == AgentIdentity(agent_id="worker")
+        monkeypatch.setenv("DOTCLAW_TEST_WORKER_ID", "expanded-worker")
+        path.write_text("agent_id: ${DOTCLAW_TEST_WORKER_ID}", encoding="utf-8")
+        assert load_agent_config("worker", path).agent_id == "expanded-worker"
 
     def test_personal_assistant_prompt_resolves_json_literals(self) -> None:
         identity = load_agent_config("personal-assistant")

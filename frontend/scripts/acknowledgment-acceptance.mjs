@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceFixture } from "./workspace-fixtures.mjs";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -15,7 +16,8 @@ try {
     for (const outcome of ["disconnected", "failed"]) {
     const context = await browser.newContext({ viewport });
     // 可控流只验证浏览器展示；真实 HTTP 首包时序由后端临时服务测试证明。
-    await context.addInitScript((theme) => {
+    const page = await context.newPage();
+    await page.addInitScript((theme) => {
       localStorage.setItem("dotclaw.theme", theme);
       const nativeFetch = window.fetch.bind(window);
       const fixture = window.__ackFixture = { sends: 0 };
@@ -31,10 +33,11 @@ try {
       fixture.push = (event, data) => fixture.controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
       fixture.close = () => fixture.controller.close();
     }, theme);
-    const page = await context.newPage();
     const errors = [], queries = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/api/v1/**", (route) => {
+      const workspace = workspaceFixture(route.request());
+      if (workspace) return route.fulfill(workspace);
       const url = new URL(route.request().url());
       // 所有业务读取均隔离，禁止访问真实会话或外部模型。
       if (url.pathname.includes("/activity")) {

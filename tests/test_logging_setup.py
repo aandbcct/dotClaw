@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -12,6 +13,7 @@ from dotclaw.config.settings import Config
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, EmptyModelResponseError, Message, TextDeltaKind
 from dotclaw.runtime.adapters.llm_proxy_adapter import LLMProxyAdapter
 from tests.llm.test_empty_model_response import _proxy
+from tests.runtime_v2.pa5_test_support import session_scope
 from tests.runtime_v2.test_llm_proxy_adapter import _make_context, _make_execution
 
 
@@ -92,7 +94,11 @@ async def test_adapter_log_context_isolated_between_concurrent_calls(tmp_path) -
             logging.getLogger("dotclaw.llm").info("模型节点")
             yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, "回答"),))
     adapter = LLMProxyAdapter(ConcurrentProxy())
-    await asyncio.gather(*(adapter.complete(_make_context(), _make_execution("r" + str(i), "s" + str(i))) for i in range(2)))
+    executions = [
+        replace(_make_execution(f"r{i}", session_scope(f"s{i}")), projection_session_id=f"s{i}")
+        for i in range(2)
+    ]
+    await asyncio.gather(*(adapter.complete(_make_context(), execution) for execution in executions))
     logging.getLogger("dotclaw.llm").info("作用域外")
     text = (tmp_path / "calls.log").read_text(encoding="utf-8")
     assert "session_id=s0 run_id=r0 模型节点" in text

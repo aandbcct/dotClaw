@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceFixture } from "./workspace-fixtures.mjs";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,7 +12,8 @@ const session = { id: "inline-fixture", title: "消息内过程验收", agent_id
 const results = [];
 async function fixture(width = 1440, theme = "light", creating = false) {
   const context = await browser.newContext({ viewport: { width, height: width < 768 ? 844 : 900 }, reducedMotion: "reduce" });
-  await context.addInitScript((theme) => {
+  const page = await context.newPage(), errors = [];
+  await page.addInitScript((theme) => {
     localStorage.setItem("dotclaw.theme", theme);
     const native = fetch.bind(window);
     const fixture = window.__process = { sends: 0, controls: 0 };
@@ -26,10 +28,11 @@ async function fixture(width = 1440, theme = "light", creating = false) {
     fixture.push = (event, data) => fixture.controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
     fixture.close = () => fixture.controller.close();
   }, theme);
-  const page = await context.newPage(), errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   let activity = null, saved = false, queryFails = false, rejectCreation;
   await page.route("**/api/v1/**", (route) => {
+    const workspace = workspaceFixture(route.request());
+    if (workspace) return route.fulfill(workspace);
     const url = new URL(route.request().url());
     // 所有业务请求由隔离夹具处理，不访问真实会话、模型或配置。
     if (url.pathname.includes("/activity")) return queryFails ? route.fulfill({ status: 503, json: { error: { code: "query_failed", message: "隔离查询暂时不可用" } } }) : route.fulfill({ json: activity });

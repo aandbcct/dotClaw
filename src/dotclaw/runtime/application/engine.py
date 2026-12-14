@@ -40,15 +40,18 @@ from ..domain.context import (
     ConversationMessagesSlotContent,
     ConversationSlotMessage,
     TextSlotContent,
+    ToolDefinitionSlotContent,
+    ToolDefinitionsSlotContent,
     ContextVersion,
     StagedHistoryCompression,
     StagedHistoryCompressionStatus,
     SuccessCommitIntent,
     new_context_version,
 )
-from dotclaw.runtime.application.execution import PendingDelegation, RunBudget, RunExecution
+from dotclaw.runtime.application.execution import PendingDelegation, RunBudget, RunExecution, RunExecutionView
 from ..domain.facts import (
     AgentRun,
+    ApprovalStatus,
     HistoryCompressionSnapshot,
     JSONMap,
     JSONValue,
@@ -98,11 +101,13 @@ from .dto import (
     ToolResultStatus,
     ToolActivityScan,
     ToolRecoveryContract,
+    ToolRecoveryDecision,
     ToolStepKind,
     ToolStepResult,
 )
 from ..domain.tool_recovery import (
     ToolCallKind,
+    ToolCallLedger,
     ToolCallState,
     ToolEffectCertainty,
     ToolOutcomeSnapshot,
@@ -110,7 +115,7 @@ from ..domain.tool_recovery import (
     ToolOutcomeStatus,
     ToolRecoveryAction,
 )
-from ..domain.scope import RunScope
+from ..domain.scope import RunScope, RunScopeKind
 from .tool_correction import ConsecutiveFailurePolicy, ToolRepeatPolicy, ToolGuardDecision, build_correction_context, canonical_call_key
 from .history_compaction import ConversationBatch, HistoryCompactorUnavailable, compact_in_batches, select_oldest_conversations
 from .ports import CheckpointRepository, ContextPort, DelegationPort, HistoryCompactorPort, InvalidLLMResponseError, LLMPort, LLMOutputPort, LLMUnavailableError, RunPersistenceError, RunPolicyPort, RunRepository, TokenCounterPort, ToolPort
@@ -393,6 +398,110 @@ class RuntimeEngine:
         return RunResult(run.run_id, run.scope, state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE,
             "运行正在保存结果，暂不能恢复或放弃，请等待提交完成"))
 
+    @staticmethod
+    def _inspection_view(run: AgentRun, checkpoint: RunCheckpoint, version: ContextVersion) -> RunExecutionView:
+        """只从持久化身份与执行绑定构造预检视图，不登记驱动。"""
+        return RunExecutionView(
+            run.run_id, run.scope, run.policy, run.state, RunBudget(run.policy.max_iterations),
+            checkpoint.message_sequence, None, action=checkpoint.action, active_context_version=version,
+            projection_session_id=run.projection_session_id, execution_binding=run.execution_binding,
+            root_run_id=run.root_run_id, input_message_id=run.input_message_id,
+        )
+
+    async def inspect_tool_recovery(self, run_id: str) -> tuple[ToolRecoveryDecision, ...]:
+        """只读检查工具批次。投影未补齐或缺少恢复依据时不下发继续决定。"""
+        run = await self._run_repository.find_run(run_id)
+        if run is None or run.state.is_ended():
+            return ()
+        checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run_id)
+        if (checkpoint is None or ledger is None or ledger.pending_projection is not None
+                or (checkpoint.scope, checkpoint.run_id) != (run.scope, run_id)
+                or checkpoint.action not in (AgentAction.EXECUTE_TOOLS, AgentAction.SUSPEND)
+                or checkpoint.tool_ledger_revision not in (ledger.revision - 1, ledger.revision)
+                or checkpoint.active_context_version is None):
+            return ()
+        versions = await self._run_repository.load_context_versions(run.scope, run_id)
+        version = next((item for item in versions if item.version == checkpoint.active_context_version), None)
+        if version is None:
+            return ()
+        batch_id = checkpoint.pending.get("tool_batch_id")
+        batch = tuple(item for item in ledger.calls if item.source_message_id == batch_id)
+        messages = await self._run_repository.load_messages(run.scope, run_id)
+        source = next((item for item in messages if item.message_id == batch_id), None)
+        if not batch or source is None or tuple(item.call for item in batch) != source.tool_calls:
+            return ()
+        view = self._inspection_view(run, checkpoint, version)
+        contracts = {
+            item.call.call_id: await self._tool_port.describe_recovery(item.call, view)
+            for item in batch if item.kind is ToolCallKind.ORDINARY and not item.is_settled
+        }
+        return self._tool_recovery.recovery_decisions(batch, contracts)
+
+    async def inspect_approval(self, approval_id: str) -> tuple[str | None, str | None, str | None]:
+        """核对实际待批调用和冻结操作，不消费审批、补提交或改写文件。"""
+        approval = await self._approval_service.find(approval_id)
+        if approval is None or approval.scope.kind is not RunScopeKind.BACKGROUND or approval.status is not ApprovalStatus.PENDING:
+            return None, None, "后台审批不存在或已处理"
+        run = await self._run_repository.load_run_snapshot(approval.scope, approval.run_id)
+        if (run is None or not run.state.is_waiting_approval() or run.state.mode.control_id != approval_id
+                or await self._run_repository.load_cancellation(run.scope, run.run_id) is not None):
+            return None, None, "运行已取消或不再等待该审批"
+        checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+        if (not checkpoint or not ledger or ledger.pending_projection is not None
+                or checkpoint.pending.get("approval_id") != approval_id
+                or checkpoint.tool_ledger_revision not in (ledger.revision - 1, ledger.revision)):
+            return None, None, "待批调用缺少一致的检查点和账本"
+        matches = [item for item in ledger.calls if item.approval_id == approval_id]
+        if (len(matches) != 1 or matches[0].call.call_id != approval.call_id
+                or matches[0].state is not ToolCallState.WAITING_APPROVAL or matches[0].approval_decision is not None):
+            return None, None, "原待批调用已变化"
+        versions = await self._run_repository.load_context_versions(run.scope, run.run_id)
+        version = next((item for item in versions if item.version == checkpoint.active_context_version), None)
+        if version is None:
+            return None, None, "待批调用缺少原响应的上下文版本"
+        record = matches[0]
+        result = await self._tool_port.preflight(
+            ToolInvocation(run.run_id, record.call, attempt=record.attempt + 1,
+                           idempotency_key=record.idempotency_key, approval_operation_keys=record.approval_operation_keys),
+            self._inspection_view(run, checkpoint, version),
+        )
+        if result.status is ToolResultStatus.FAILED:
+            return None, None, result.output or "原操作已不再允许"
+        if result.approval_operation_keys != record.approval_operation_keys:
+            return None, None, "审批资源已变化，请重新读取并提出新调用"
+        if record.call.name == "builtin.files.write_text":
+            if not record.approval_operation_keys:
+                return None, None, "原审批缺少文件版本依据"
+            _, path, original, proposed = json.loads(record.approval_operation_keys[0])
+            version = "新建文件" if original == "missing" else f"原稿 SHA256：{original}"
+            return path, f"{version}\n拟写 SHA256：{proposed}\n拟写全文：\n{record.call.arguments['content']}", None
+        return None, None, None
+
+    async def invalidate_approval(self, approval_id: str, reason: str) -> None:
+        """扫描发现失效时，在取消短锁内重验，保留已写入的用户决定。"""
+        approval = await self._approval_service.find(approval_id)
+        if approval is None or approval.scope.kind is not RunScopeKind.BACKGROUND:
+            return
+        async with self._cancellation_service.gate(approval.run_id):
+            current = await self._approval_service.find_pending(approval_id)
+            if current != approval or await self._run_repository.load_cancellation(approval.scope, approval.run_id) is not None:
+                return
+            run = await self._run_repository.load_run_snapshot(approval.scope, approval.run_id)
+            checkpoint = await self._checkpoint_repository.load(approval.scope, approval.run_id)
+            ledger = await self._run_repository.load_tool_ledger(approval.scope, approval.run_id)
+            if (run is None or not run.state.is_waiting_approval() or run.state.mode.control_id != approval_id
+                    or not checkpoint or checkpoint.pending.get("approval_id") != approval_id
+                    or not ledger or ledger.pending_projection is not None
+                    or checkpoint.tool_ledger_revision not in (ledger.revision - 1, ledger.revision)):
+                return
+            _, _, invalid = await self.inspect_approval(approval_id)
+            if invalid is None or invalid != reason:
+                return
+            await self._tool_recovery.invalidate_approval(run, approval, invalid, checkpoint)
+            self._run_change_notifier.notify(run.run_id)
+
     async def resolve_approval(
         self,
         approval_id: str,
@@ -418,6 +527,10 @@ class RuntimeEngine:
             if ledger is not None and cancellation is None:
                 call = next((item for item in ledger.calls if item.approval_id == approval_id), None)
                 if call is not None and (call.approval_decision is not None or not run.state.is_ended()):
+                    if run.scope.kind is RunScopeKind.BACKGROUND and call.approval_decision is None:
+                        _, _, invalid = await self.inspect_approval(approval_id)
+                        if invalid is not None:
+                            raise ValueError(invalid)
                     await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             committing_result = await self._pending_success_result_locked(run)
             if committing_result is not None:
@@ -434,6 +547,10 @@ class RuntimeEngine:
                 except ValueError as error:
                     raise RunPersistenceError(str(error)) from error
                 checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
+                if run.scope.kind is RunScopeKind.BACKGROUND:
+                    _, _, invalid = await self.inspect_approval(approval_id)
+                    if invalid is not None:
+                        raise ValueError(invalid)
                 await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             elif ledger is None and cancellation is None:
                 raise RunPersistenceError("审批关联运行缺少工具账本和活动检查点")
@@ -1707,7 +1824,13 @@ class RuntimeEngine:
                 if suspended is None:
                     raise ValueError("关联子运行后父运行不存在")
                 return RunResult(run.run_id, run.scope, suspended.state, child_run_id=submission.child_run_id)
-            step = await self._execute_one_tool(execution, run, record, checkpoint)
+            if decision.reason == "approved_contract_changed":
+                step = await self._commit_tool_guard(
+                    execution, run, record, checkpoint,
+                    ToolGuardDecision(False, "POLICY_DENIED", "已批准的工具已停用或执行契约已变化，未执行"),
+                )
+            else:
+                step = await self._execute_one_tool(execution, run, record, checkpoint)
             if step.kind is not ToolStepKind.COMPLETED:
                 return step.run_result
             run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
@@ -1738,12 +1861,14 @@ class RuntimeEngine:
         if needs_preflight:
             preflight_result = await self._tool_port.preflight(
                 ToolInvocation(run.run_id, record.call, approved=record.approval_decision is True, attempt=record.attempt + 1,
+                    approval_operation_keys=record.approval_operation_keys if record.approval_id else None,
                     idempotency_key=record.idempotency_key), execution.view(),
             )
             operation_keys = preflight_result.approval_operation_keys
-            if record.state is ToolCallState.WAITING_APPROVAL and record.approval_operation_keys and operation_keys != record.approval_operation_keys:
+            if (preflight_result.status is not ToolResultStatus.FAILED and record.state is ToolCallState.WAITING_APPROVAL
+                    and record.approval_operation_keys and operation_keys != record.approval_operation_keys):
                 return await self._commit_tool_guard(execution, run, record, checkpoint,
-                    ToolGuardDecision(False, "APPROVAL_DENIED", "已批准资源与重新预检结果不一致"))
+                    ToolGuardDecision(False, "POLICY_DENIED", "已批准资源与重新预检结果不一致"))
             admission = await self._check_tool_admission(run, record, operation_keys)
             if not admission.allowed:
                 return await self._commit_tool_guard(execution, run, record, checkpoint, admission)
@@ -1822,6 +1947,7 @@ class RuntimeEngine:
                 run.run_id, RunOperationKind.TOOL,
                 lambda: self._tool_port.execute(
                     ToolInvocation(run.run_id, record.call, approved=record.approval_decision is True,
+                        approval_operation_keys=record.approval_operation_keys if record.approval_id else None,
                         attempt=record.attempt, idempotency_key=record.idempotency_key), execution.view(),
                 ),
                 call_id=record.call.call_id,
@@ -2174,6 +2300,8 @@ class RuntimeEngine:
         messages: list[RunMessage],
     ) -> _PreparedContext:
         """在每次 LLM_STARTED 前构造、精确计数并必要时生成历史压缩候选。"""
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+        execution.loaded_tool_names = _loaded_tool_names(ledger)
         context: ContextBundle = await self._context_port.build(execution.request, execution.view())
         decision: ContextBudgetDecision = await self._budget_planner.plan(
             _token_request(context, execution.request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
@@ -2832,6 +2960,23 @@ def _history_summary_message(summary: str) -> str:
     return f"以下是此前对话的压缩摘要：\n{summary}"
 
 
+def _loaded_tool_names(ledger: ToolCallLedger | None) -> tuple[str, ...]:
+    """账本按运行和调用标识保证唯一，重复加载的同名定义只保留一次。"""
+    if ledger is None:
+        return ()
+    loaded: set[str] = set()
+    for record in ledger.calls:
+        if (record.call.name != "builtin.tools.load" or record.state is not ToolCallState.SUCCEEDED
+                or record.result is None or record.result.status is not ToolOutcomeStatus.COMPLETED):
+            continue
+        receipt = json.loads(record.result.output)
+        names = receipt["loaded"]
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("工具加载回执的 loaded 必须是名称列表")
+        loaded.update(names)
+    return tuple(sorted(loaded))
+
+
 def _context_slots_from_bundle(
     request: RunRequest,
     context: ContextBundle,
@@ -2842,12 +2987,23 @@ def _context_slots_from_bundle(
         system_content: str = "\n\n".join(message.content for message in context.messages if message.role is MessageRole.SYSTEM)
         history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
         conversation_content: ConversationMessagesSlotContent = ConversationMessagesSlotContent(tuple(ConversationSlotMessage(message.message_id, message.role, message.content, message.created_at) for message in request.input_snapshot.messages if message.role is not MessageRole.SYSTEM))
-        return (
+        slots = (
             ContextSlotSnapshot("context_port", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if system_content else ContextSlotStatus.EMPTY, 0, TextSlotContent(system_content), _hash_text(system_content) if system_content else ""),
             ContextSlotSnapshot("history_compressions", ContextOwner.SCOPE, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if history_text else ContextSlotStatus.EMPTY, 1, TextSlotContent(history_text), _hash_text(history_text) if history_text else ""),
             ContextSlotSnapshot("conversation", ContextOwner.RUN, ContextContributionKind.CONVERSATION_MESSAGES, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if conversation_content.messages else ContextSlotStatus.EMPTY, 2, conversation_content, _hash_json_value([message.to_dict() for message in conversation_content.messages]) if conversation_content.messages else ""),
         )
-    return context.metadata.slot_snapshots
+    else:
+        slots = context.metadata.slot_snapshots
+    if not context.tools or any(slot.slot_id == "tools" for slot in slots):
+        return slots
+    # 自定义上下文端口也必须记录原响应实际绑定的工具，审批恢复不能借用授权上限。
+    content = ToolDefinitionsSlotContent(tuple(
+        ToolDefinitionSlotContent(tool.name, tool.description, tool.parameters) for tool in context.tools
+    ))
+    return (*slots, ContextSlotSnapshot(
+        "tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT,
+        ContextSlotStatus.INCLUDED, 20, content, _hash_json_value([tool.to_dict() for tool in content.tools]),
+    ))
 
 
 def _snapshot_content_hash(slots: tuple[ContextSlotSnapshot, ...]) -> str:

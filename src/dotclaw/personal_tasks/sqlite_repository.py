@@ -327,7 +327,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9):
+            elif version not in (8, 9, 10):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -340,10 +340,30 @@ class SqlitePersonalTaskRepository:
                 connection.execute("PRAGMA user_version=9")
                 version = 9
             if version == 9:
+                connection.execute("ALTER TABLE background_executions ADD COLUMN approval_wait_started_at TEXT")
+                connection.execute("ALTER TABLE background_executions ADD COLUMN auto_resume_version TEXT")
+                connection.execute("ALTER TABLE notifications ADD COLUMN background_event_key TEXT")
+                connection.execute("""CREATE TABLE background_control_requests(
+                    request_id TEXT PRIMARY KEY NOT NULL, execution_id TEXT NOT NULL REFERENCES background_executions(id),
+                    run_id TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('approval','resume')),
+                    approval_id TEXT, target_version TEXT NOT NULL, approved INTEGER CHECK(approved IN (0,1)),
+                    payload_hash TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','claimed','applied','stale','failed')),
+                    reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    CHECK((action='approval' AND approval_id IS NOT NULL AND approved IS NOT NULL)
+                       OR (action='resume' AND approval_id IS NULL AND approved IS NULL)))""")
+                connection.execute("CREATE UNIQUE INDEX idx_background_control_approval ON background_control_requests(approval_id) WHERE approval_id IS NOT NULL")
+                connection.execute("CREATE UNIQUE INDEX idx_background_control_active ON background_control_requests(execution_id,target_version) WHERE status IN ('pending','claimed')")
+                connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
+                connection.execute("PRAGMA user_version=10")
+                version = 10
+            if version == 10:
+                connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
+                connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
+                connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")
                 from ..assistant.history.schema import validate_history_schema
                 validate_history_schema(connection)
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
-                    raise PersonalTaskStorageError("版本 9 数据库存在外键错误")
+                    raise PersonalTaskStorageError("版本 10 数据库存在外键错误")
             connection.execute("COMMIT")
             if foreign_keys_disabled:
                 connection.execute("PRAGMA foreign_keys=ON")

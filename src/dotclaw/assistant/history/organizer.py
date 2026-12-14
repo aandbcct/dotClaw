@@ -35,7 +35,10 @@ from .service import AssistantHistoryService
 logger = logging.getLogger(__name__)
 
 
-def _stamp(value: datetime) -> str:
+def _stamp(value: datetime | str) -> str:
+    # 运行结束时间可能带 UTC 偏移，历史记录统一保存为 Z 格式。
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
@@ -383,13 +386,13 @@ class AssistantHistoryOrganizer:
             run = await self._runs.find_run(run.run_id)
             if run is None or not run.state.is_ended() or await self._runs.list_active_runs(self.scope):
                 return batch
-            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="interrupted", message="已开始的无工具整理运行已通过Runtime放弃收口，请显式重试", now=run.ended_at or _stamp(now))
+            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="interrupted", message="已开始的无工具整理运行已通过Runtime放弃收口，请显式重试", now=_stamp(run.ended_at or now))
         result = await self._coordinator.get_run_result(run.run_id)
         if result is None or not result.state.is_ended():
             # 运行还有持久提交/取消收尾占用时，不把摘要终态当作已完整落盘。
             return batch
         if result.state.mode.outcome is not RunOutcome.COMPLETED or result.final_message is None:
-            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="model_failed", message=result.error.message if result.error else "整理运行未产生成功最终输出", now=run.ended_at or _stamp(now))
+            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="model_failed", message=result.error.message if result.error else "整理运行未产生成功最终输出", now=_stamp(run.ended_at or now))
         try:
             proposal = parse_batch_output(result.final_message.content, batch.frozen_input)
         except ValueError as error:

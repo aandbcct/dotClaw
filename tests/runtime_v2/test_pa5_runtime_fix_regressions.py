@@ -52,7 +52,7 @@ def _executor(child_rules: dict[str, str]) -> ToolExecutor:
     [
         ("deny", "allow", True, True, False),
         ("ask", "allow", False, False, True),
-        ("allow", "allow", True, False, False),
+        ("allow", "allow", True, False, True),
     ],
 )
 async def test_delegated_policy_ceiling_cannot_be_relaxed(ceiling, child, approved, denied, approval_required):
@@ -71,7 +71,7 @@ async def test_delegated_policy_ceiling_cannot_be_relaxed(ceiling, child, approv
     assert preflight.approval_required is approval_required
     result = await executor.execute_for_runtime("regression.write", {"path": "report.txt"}, context, approved=approved)
     assert result.is_error is denied
-    assert _calls == ([] if denied or approval_required else [str(Path.cwd() / "report.txt")])
+    assert _calls == ([] if denied or (approval_required and not approved) else [str(Path.cwd() / "report.txt")])
 
 
 def test_execution_binding_reads_legacy_payload_without_policy_ceiling():

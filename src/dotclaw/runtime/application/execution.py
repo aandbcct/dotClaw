@@ -120,6 +120,9 @@ class RunExecution:
     run_events: tuple[RunEvent, ...] = ()
     """Context Provider 用于精确排除旧审批假结果的只读运行事件。"""
 
+    loaded_tool_names: tuple[str, ...] = ()
+    """仅由当前运行账本的成功加载回执重建，不另写检查点。"""
+
     def __post_init__(self) -> None:
         """按进入运行时的已提交摘要固定本次候选版本。"""
         previous: HistoryCompressionSnapshot | None = self.request.input_snapshot.compressed_history
@@ -137,6 +140,7 @@ class RunExecution:
             pending_control=self.pending_control,
             run_messages=self.run_messages,
             run_events=self.run_events,
+            loaded_tool_names=self.loaded_tool_names,
             active_context_version=self.active_context_version,
             staged_history_compressions=self.staged_history_compressions,
             replay_active_context=self.replay_active_context,
@@ -227,3 +231,4 @@ class RunExecutionView:
     """本次 Run 的用户输入消息标识。"""
     input_created_at: str = ""
     """本次 Run 的用户输入消息时间。"""
+    loaded_tool_names: tuple[str, ...] = ()

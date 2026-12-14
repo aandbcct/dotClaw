@@ -25,6 +25,10 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
             connection.execute("ALTER TABLE assistant_history_batches DROP COLUMN attempt_started_at")
         else:
             connection.execute("UPDATE assistant_history_batches SET attempt_started_at='2026-12-08T00:01:00Z' WHERE id='committed'")
+        connection.execute("DROP TABLE background_control_requests")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN approval_wait_started_at")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN auto_resume_version")
+        connection.execute("ALTER TABLE notifications DROP COLUMN background_event_key")
         connection.execute("PRAGMA user_version=8")
         columns = [row[1] for row in connection.execute("PRAGMA table_info(assistant_history_batches)")]
         original = connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall()
@@ -32,7 +36,7 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         schema.validate_history_schema(connection)
         assert connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall() == original
         starts = dict(connection.execute("SELECT id,attempt_started_at FROM assistant_history_batches"))
@@ -47,6 +51,10 @@ async def test_v9_validation_failure_rolls_back_column_and_version(tmp_path, mon
     await repository.initialize()
     with sqlite3.connect(path) as connection:
         connection.execute("ALTER TABLE assistant_history_batches DROP COLUMN attempt_started_at")
+        connection.execute("DROP TABLE background_control_requests")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN approval_wait_started_at")
+        connection.execute("ALTER TABLE background_executions DROP COLUMN auto_resume_version")
+        connection.execute("ALTER TABLE notifications DROP COLUMN background_event_key")
         connection.execute("PRAGMA user_version=8")
 
     def fail(connection):

@@ -80,8 +80,8 @@ class CreateJobInput(StrictModel):
     instructions: Annotated[str, Field(min_length=1, max_length=32000, description="每次执行使用的具体操作指令。")]
     schedule: ScheduleInput = Field(description="一次性或周期安排；周期时区保存后固定。")
     expected_output: Annotated[str, Field(max_length=8000, description="期望输出形式，可留空。")] = ""
-    constraints: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list, max_length=32, description="执行约束列表。")
-    input_refs: list[InputRefInput] = Field(default_factory=list, max_length=64, description="本任务授权使用的输入资料。")
+    constraints: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list, max_length=32, description="给执行者的工作指令，不改变系统权限。")
+    input_refs: list[InputRefInput] = Field(default_factory=list, max_length=64, description="输入资料引用，不扩大或限定工作区权限。")
     task_id: str | None = Field(default=None, description="可选关联事务 ID；不提供不影响任务独立运行。")
     valid_until: AwareDateTime | None = Field(default=None, description="任务硬截止时刻；超过后不再启动后续执行。")
     occurrence_ttl_seconds: Annotated[int, Field(gt=0, description="单轮执行最长存活秒数，超时后结束该轮。")] | None = None
@@ -104,8 +104,8 @@ class UpdateJobInput(StrictModel):
     objective: Annotated[str, Field(min_length=1, max_length=4000, description="替换任务目标。")] | None = None
     instructions: Annotated[str, Field(min_length=1, max_length=32000, description="替换每轮执行指令。")] | None = None
     expected_output: Annotated[str, Field(max_length=8000, description="替换期望输出形式，可使用空字符串清除。")] | None = None
-    constraints: list[Annotated[str, Field(max_length=2000)]] | None = Field(default=None, description="整体替换执行约束列表。")
-    input_refs: list[InputRefInput] | None = Field(default=None, description="整体替换授权输入资料列表。")
+    constraints: list[Annotated[str, Field(max_length=2000)]] | None = Field(default=None, description="整体替换工作指令，不改变系统权限。")
+    input_refs: list[InputRefInput] | None = Field(default=None, description="整体替换资料引用，不改变工作区权限。")
     task_id: str | None = Field(default=None, description="关联事务 ID；显式 null 清除关联。")
     schedule: ScheduleInput | None = Field(default=None, description="整体替换未来安排，不会取消已领取执行。")
     valid_until: AwareDateTime | None = Field(default=None, description="任务硬截止时刻；显式 null 表示不设截止。")

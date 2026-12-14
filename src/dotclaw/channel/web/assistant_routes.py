@@ -106,6 +106,12 @@ async def post_message(payload: AssistantMessageRequest, request: Request) -> St
         return _error(error)
     adapter = SSEOutputAdapter(assistant_accepted=accepted)
 
+    async def finish_turn(event: SSEEvent) -> None:
+        execution_id = await AssistantHistoryViews(host.assistant_history_service).background_execution_id(accepted.turn_id)
+        if execution_id:
+            event.data["background_execution_id"] = execution_id
+        await adapter.finish(event)
+
     async def produce() -> None:
         try:
             await adapter.on_run_accepted(RunAcceptedEvent(host.assistant_entry_service.foreground_scope, accepted.run_id))
@@ -115,12 +121,16 @@ async def post_message(payload: AssistantMessageRequest, request: Request) -> St
                     await host.assistant_entry_service.reconcile(accepted.run_id)
                     event = SSEEvent(SSEEventType.RUN_SNAPSHOT, _observation_activity(observation).model_dump(mode="json"), str(observation.cursor))
                     if observation.terminal:
-                        await adapter.finish(event)
+                        await finish_turn(event)
                         return
                     await adapter.publish(event)
                 return
             result = await host.assistant_entry_service.drive(accepted.run_id, adapter)
-            await adapter.finish(result_event(None, result, observing=True))
+            event = result_event(None, result, observing=True)
+            if result.state.is_ended():
+                await finish_turn(event)
+            else:
+                await adapter.finish(event)
         except Exception:
             # SSE已开始后不能改HTTP状态；保留服务端诊断并明确通知同步失败。
             logger.exception("助理消息流失败 run_id=%s", accepted.run_id)
