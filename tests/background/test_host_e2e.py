@@ -255,7 +255,7 @@ async def test_worker_discovers_attachment_directory_in_original_run(live_client
         if len(outputs) == 2:
             return call("builtin.tools.load", names=[json.loads(outputs[-1])[0]["name"]])
         if len(outputs) == 3:
-            return call(directory, path=outputs[0].splitlines()[0])
+            return call(directory, path=outputs[0])
         if len(outputs) == 4:
             return call("builtin.background.save_artifact", relative_path="目录.txt", content=outputs[-1], media_type="text/plain")
         return None
@@ -295,8 +295,7 @@ async def test_find_previous_report_across_topics_and_deliver_new_artifact(live_
             if not outputs:
                 return call("builtin.files.read_text", path=user.split("文件位置=", 1)[1].splitlines()[0])
             if len(outputs) == 1:
-                content = outputs[0].split("\n\n[本次读取版本", 1)[0]
-                return call("builtin.background.save_artifact", relative_path="report.md", content=content + "\n补充结论", media_type="text/markdown")
+                return call("builtin.background.save_artifact", relative_path="report.md", content=outputs[0] + "\n补充结论", media_type="text/markdown")
             return None
         if "旅行" in user:
             return answer("这轮只讨论旅行。")

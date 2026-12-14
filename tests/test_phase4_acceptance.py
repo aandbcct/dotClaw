@@ -1,30 +1,20 @@
-"""
-Phase 4 验收测试 — 7 个场景
+"""记忆存储、检索、分块、缓存和运行上下文注入验收。"""
 
-运行方式: cd D:/dev/dotClaw && python tests/test_phase4_acceptance.py
-"""
-
-from __future__ import annotations
-
-import json
-import sys
 import tempfile
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
 
-from dotclaw.memory.storage import MemoryStorage, MemoryChunk, SearchResult
-from dotclaw.memory.chunker import TextChunker, TextChunk as ChunkerChunk
+from dotclaw.context import ContextDependencies, build_context_provider
+from dotclaw.memory.chunker import TextChunker
 from dotclaw.memory.embedding import EmbeddingCache
 from dotclaw.memory.manager import MemoryManager
-from dotclaw.agent.context import AgentContext
-from dotclaw.agent.prompt.providers import MemoryProvider
-
-
-pytestmark = pytest.mark.legacy
+from dotclaw.memory.storage import MemoryChunk, MemoryStorage, SearchResult
+from dotclaw.runtime.domain.context import ContextSlotStatus
+from dotclaw.runtime.domain.facts import MessageRole
+from tests.runtime_v2.test_context_port import _execution, _request
 
 
 # ============================================================
@@ -139,25 +129,16 @@ def test_3_chunker():
     chunks = chunker.chunk_text(text)
     assert len(chunks) >= 2, f"应至少 2 个 chunk: {len(chunks)}"
 
-    # 不切断 ## 标题：检查每个 chunk 中标题是否在非空内容的开头
-    for c in chunks:
-        trimmed = c.text.strip()
-        if trimmed.startswith("##"):
-            continue  # 标题在开头，正确
-        # 如果不是以 ## 开头，检查内嵌的 ## 是否在段首
-        lines = c.text.split("\n")
-        non_empty_lines = [l.strip() for l in lines if l.strip()]
-        # 跳过首行是空行的 chunk
-        pass
-
-    print(f"  ✅ {len(chunks)} 个 chunk, 未切断标题边界")
+    assert [chunk.title for chunk in chunks] == ["第一章", "第二章", "第三章"]
+    for chunk in chunks:
+        assert f"## {chunk.title}" in chunk.text.splitlines()
 
 
 # ============================================================
 # 场景 4：MemoryManager 无 embedding 降级
 # ============================================================
 
-def test_4_manager_fallback():
+async def test_4_manager_fallback():
     print("\n=== 场景 4：MemoryManager 无 embedding 降级 ===")
     with tempfile.TemporaryDirectory() as td:
         db = Path(td) / "test.db"
@@ -178,8 +159,9 @@ def test_4_manager_fallback():
             sync_on_search=False,
         )
 
-        results = manager._storage.search_keyword("路由", limit=5)
-        assert len(results) >= 1, f"纯关键词搜索应有结果"
+        # 两字短查询走关键词回退，验证检索入口而非向量相似度阈值。
+        results = await manager.search("路由", max_results=5, min_score=0)
+        assert [result.snippet for result in results] == ["模型路由使用优先级制选择"]
 
         s.close()
         print(f"  ✅ embedding=None 降级为纯关键词搜索, 不抛异常")
@@ -219,68 +201,27 @@ def test_5_embedding_cache():
 
 
 # ============================================================
-# 场景 6：MemoryProvider 注入
+# 场景 6：检索结果注入运行上下文
 # ============================================================
 
-def test_6_memory_provider():
-    print("\n=== 场景 6：MemoryProvider 注入 ===")
-    provider = MemoryProvider()
+@pytest.mark.parametrize("has_memory", [False, True])
+async def test_6_memory_provider(has_memory):
+    request = _request(("memory",))
+    record = SearchResult("m.md", 0, 1, 1.0, "API 设计原则", "memory")
+    manager = AsyncMock()
+    manager.search.return_value = [record] if has_memory else []
+    provider = build_context_provider(ContextDependencies(memory_manager=manager))
 
-    # 空 memory_summary → None
-    ctx_empty = AgentContext(
-        session_id="s", workspace=Path("/tmp"), project_root=Path("/tmp"),
-        model="m", system_prompt="h", request_id="r",
-        memory_summary="",
-    )
-    assert provider.provide(ctx_empty) is None
+    bundle = await provider.build(request, _execution(request).view())
 
-    # 有内容 → 格式化注入
-    ctx_full = AgentContext(
-        session_id="s", workspace=Path("/tmp"), project_root=Path("/tmp"),
-        model="m", system_prompt="h", request_id="r",
-        memory_summary="- (memory:m.md) API 设计原则",
-    )
-    result = provider.provide(ctx_full)
-    assert result is not None
-    assert "## 相关记忆" in result
-    assert "API 设计原则" in result
-
-    print(f"  ✅ 空 memory_summary 返回 None, 有内容时正确格式化")
-
-
-
-
-def main():
-    tests = [
-        ("场景1-MemoryStorage", test_1_storage_crud_search),
-        ("场景2-向量检索", test_2_vector_search),
-        ("场景3-TextChunker", test_3_chunker),
-        ("场景4-Embedding降级", test_4_manager_fallback),
-        ("场景5-EmbeddingCache", test_5_embedding_cache),
-        ("场景6-MemoryProvider", test_6_memory_provider),
-    ]
-    passed, failed = 0, 0
-    failures = []
-    for name, func in tests:
-        print(f"\n{'='*60}")
-        try:
-            func()
-            passed += 1
-            print(f"\n✅ {name} — 通过")
-        except (AssertionError, Exception) as e:
-            failed += 1
-            failures.append((name, str(e)))
-            print(f"\n❌ {name}: {e}")
-            import traceback
-            traceback.print_exc()
-
-    total = len(tests)
-    print(f"\n{'='*60}")
-    print(f"结果: {passed}/{total} 通过")
-    if failures:
-        for n, e in failures:
-            print(f"  ❌ {n}: {e[:150]}")
-
-
-if __name__ == "__main__":
-    main()
+    manager.search.assert_awaited_once_with(request.user_message.content)
+    snapshot, = bundle.metadata.slot_snapshots
+    assert snapshot.slot_id == "memory"
+    if not has_memory:
+        assert snapshot.status is ContextSlotStatus.EMPTY
+        assert bundle.messages == ()
+    else:
+        assert snapshot.status is ContextSlotStatus.INCLUDED
+        message, = bundle.messages
+        assert message.role is MessageRole.SYSTEM
+        assert message.content == "## 相关记忆\n\n- (memory:m.md) API 设计原则"

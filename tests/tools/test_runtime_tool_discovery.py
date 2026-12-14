@@ -67,6 +67,10 @@ def test_discovery_tools_are_registered_with_only_public_arguments():
         assert definition.replay_policy is ToolReplayPolicy.SAFE_RETRY
         assert set(definition.parameters["properties"]) == {field}
         assert definition.parameters["additionalProperties"] is False
+    description = registry.get(LOAD).definition().description
+    assert "不要在同一条模型响应中加载并调用新工具" in description
+    assert "收到 loaded 或 already_loaded 回执后，直接调用当前已提供定义的工具继续任务" in description
+    assert "不等待用户再发消息，不用最终答复代替调用" in description
 
 
 @pytest.mark.asyncio

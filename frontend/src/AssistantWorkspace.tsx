@@ -18,7 +18,7 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   onFocusTask: (taskId: string) => void; onOpenWork: (ref: AssistantWorkRef) => void; onOperationsCommitted: () => void;
   notificationRevision?: number; targetNotificationId?: number | null; onTargetNotificationHandled?: () => void;
 }) {
-  const workspace = useAssistantWorkspace();
+  const workspace = useAssistantWorkspace(enabled);
   const { draft, setDraft, storageFailed } = useDraft("assistant:personal");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTopic, setHistoryTopic] = useState<string | undefined>();

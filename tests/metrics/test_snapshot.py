@@ -2,8 +2,8 @@
 
 import pytest
 
-from dotclaw.metrics.events import AgentEvent, EventType
-from dotclaw.metrics.snapshot import (
+from dotclaw.journal.events import AgentEvent, EventType
+from dotclaw.journal.metrics_types import (
     AgentGeneralMetrics,
     AgentRunSnapshot,
     MemoryMetrics,
@@ -14,50 +14,48 @@ from dotclaw.metrics.snapshot import (
 )
 
 
-pytestmark = pytest.mark.legacy
-
-
 class TestAgentEvent:
     def test_construction(self):
         e = AgentEvent(
             timestamp=1000.0,
-            event_type=EventType.REACT_LOOP_START,
+            created_at="00:16:40.000",
+            event_type=EventType.LOOP_START,
             data={"loop_index": 0},
         )
         assert e.timestamp == 1000.0
-        assert e.event_type == EventType.REACT_LOOP_START
+        assert e.created_at == "00:16:40.000"
+        assert e.event_type == EventType.LOOP_START
         assert e.data == {"loop_index": 0}
 
     def test_frozen(self):
-        e = AgentEvent(timestamp=1000.0, event_type="test")
+        e = AgentEvent(timestamp=1000.0, created_at="00:16:40.000", event_type="test")
         with pytest.raises(Exception):
             e.timestamp = 2000.0  # type: ignore
 
     def test_default_data(self):
-        e = AgentEvent(timestamp=1000.0, event_type="test")
+        e = AgentEvent(timestamp=1000.0, created_at="00:16:40.000", event_type="test")
         assert e.data == {}
 
 
 class TestEventType:
-    def test_14_event_types(self):
+    def test_snapshot_event_types(self):
         constants = [
-            EventType.REACT_LOOP_START,
-            EventType.REACT_LOOP_END,
-            EventType.REACT_EMPTY_ACTION,
-            EventType.TOOL_CALL_START,
-            EventType.TOOL_CALL_END,
-            EventType.SKILL_TRIGGER,
+            EventType.LOOP_START,
+            EventType.LOOP_END,
+            EventType.EMPTY_ACTION,
+            EventType.TOOL_START,
+            EventType.TOOL_END,
             EventType.SKILL_BODY_LOADED,
             EventType.SKILL_SCRIPT_EXEC,
             EventType.MEMORY_RETRIEVAL,
             EventType.MEMORY_WRITE,
-            EventType.LLM_REQUEST_START,
-            EventType.LLM_REQUEST_END,
+            EventType.LLM_CALL_START,
+            EventType.LLM_RESPONSE_END,
             EventType.SESSION_START,
             EventType.SESSION_END,
         ]
-        assert len(constants) == 14
-        assert len(set(constants)) == 14  # all unique
+        assert len(constants) == 13
+        assert len(set(constants)) == len(constants)
 
 
 class TestRunMeta:
@@ -218,8 +216,8 @@ class TestAgentGeneralMetrics:
 
 class TestAgentRunSnapshot:
     def test_construction_defaults(self):
-        s = AgentRunSnapshot()
-        assert s.run_id == ""
+        s = AgentRunSnapshot(meta=RunMeta("", "", "", "", "", 0))
+        assert s.meta.run_id == ""
         assert isinstance(s.react, ReactLoopMetrics)
         assert isinstance(s.tools, ToolCallMetrics)
         assert isinstance(s.skills, SkillMetrics)
@@ -228,27 +226,29 @@ class TestAgentRunSnapshot:
 
     def test_construction_with_metrics(self):
         react = ReactLoopMetrics(total_loops=10)
-        snapshot = AgentRunSnapshot(run_id="test", react=react)
-        assert snapshot.run_id == "test"
+        snapshot = AgentRunSnapshot(meta=RunMeta("test", "", "", "", "", 0), react=react)
+        assert snapshot.meta.run_id == "test"
         assert snapshot.react.total_loops == 10
 
     def test_frozen(self):
-        s = AgentRunSnapshot()
+        s = AgentRunSnapshot(meta=RunMeta("", "", "", "", "", 0))
         with pytest.raises(Exception):
-            s.run_id = "new_id"  # type: ignore
+            s.meta = RunMeta("new_id", "", "", "", "", 0)  # type: ignore
 
     def test_meta_fields(self):
         s = AgentRunSnapshot(
-            run_id="r1",
-            timestamp="2026-06-07T00:00:00",
-            git_commit="abc123",
-            config_hash="xyz",
-            test_dataset="bench_v1",
-            test_dataset_size=50,
+            meta=RunMeta(
+                run_id="r1",
+                timestamp="2026-06-07T00:00:00",
+                git_commit="abc123",
+                config_hash="xyz",
+                test_dataset="bench_v1",
+                test_dataset_size=50,
+            ),
         )
-        assert s.run_id == "r1"
-        assert s.timestamp == "2026-06-07T00:00:00"
-        assert s.git_commit == "abc123"
-        assert s.config_hash == "xyz"
-        assert s.test_dataset == "bench_v1"
-        assert s.test_dataset_size == 50
+        assert s.meta.run_id == "r1"
+        assert s.meta.timestamp == "2026-06-07T00:00:00"
+        assert s.meta.git_commit == "abc123"
+        assert s.meta.config_hash == "xyz"
+        assert s.meta.test_dataset == "bench_v1"
+        assert s.meta.test_dataset_size == 50

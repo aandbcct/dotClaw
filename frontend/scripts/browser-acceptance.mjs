@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceFixture } from "./workspace-fixtures.mjs";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -18,8 +19,8 @@ const options = { models: ["chat-model", "fast-model"], default_model: "chat-mod
 const results = [];
 async function fixture(viewport, theme, scenario = "chat") {
   const context = await browser.newContext({ viewport });
-  await context.addInitScript(({ theme }) => { localStorage.setItem("dotclaw.theme", theme); localStorage.setItem("dotclaw.sidebar.v1", "false"); }, { theme });
   const page = await context.newPage();
+  await page.addInitScript(({ theme }) => { localStorage.setItem("dotclaw.theme", theme); localStorage.setItem("dotclaw.sidebar.v1", "false"); }, { theme });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   let sessions = scenario === "new" ? [] : Array.from({ length: 20 }, (_, i) => ({ ...a, id: i ? "visual-" + i : a.id, title: i ? "项目讨论 " + i : a.title }));
@@ -27,6 +28,8 @@ async function fixture(viewport, theme, scenario = "chat") {
   let model = a.model;
   let sends = 0, creates = 0;
   await page.route("**/api/v1/**", async (route) => {
+    const workspace = workspaceFixture(route.request());
+    if (workspace) return route.fulfill(workspace);
     const request = route.request(); const url = new URL(request.url()); const p = url.pathname;
     let data;
     if (p.endsWith("/sessions/search")) data = url.searchParams.get("q")?.includes("不存在") ? { items: [], has_more: false } : { items: [{ session_id: a.id, title: a.title, archived: false, updated_at: a.updated_at, message_id: history.findLast((message) => message.role === "assistant")?.id || null, role: "assistant", snippet: "每个会话独立保存运行状态。" }], has_more: false };
@@ -48,9 +51,10 @@ async function fixture(viewport, theme, scenario = "chat") {
       data = sessions;
     } else if (p.endsWith("/activity")) {
       const id = url.searchParams.get("run_id");
-      if (id) data = { ...activity, run_id: id };
+      // 按运行 ID 复查时，当前运行仍须返回现场状态，只有历史运行已完成。
+      if (id && id !== "run-live") data = { ...activity, run_id: id };
       else if (scenario === "approval") data = { ...activity, run_id: "run-live", status: "waiting_approval", approval_id: "approval-a", approval_call_id: "tool-a", tools: [{ ...activity.tools[0], name: "builtin.files.write_text", status: "approval_required", result: "", arguments: { path: "demo.txt", content: "待审内容" } }] };
-      else if (scenario === "generating") data = { ...activity, status: "running" };
+      else if (scenario === "generating") data = { ...activity, run_id: "run-live", status: "running" };
       else data = null;
     } else if (request.method() === "PATCH") {
       const changes = request.postDataJSON(); sessions = sessions.map((item) => p.endsWith(item.id) ? { ...item, ...changes } : item); data = sessions.find((item) => p.endsWith(item.id)) || a;

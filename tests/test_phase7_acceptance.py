@@ -1,18 +1,15 @@
-"""Phase 7 验收测试 — Skill 系统完善
+"""技能元数据、配置、扫描、注册和运行上下文注入验收。"""
 
-覆盖：SkillMeta / SkillLifecycle / SkillScanner / SkillRegistry / SkillsProvider / SkillsConfig
-"""
-
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
-
-pytestmark = pytest.mark.legacy
-
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from dotclaw.context import ContextDependencies, build_context_provider
+from dotclaw.runtime.domain.context import ContextSlotStatus
+from dotclaw.runtime.domain.facts import MessageRole
+from dotclaw.skills.registry import SkillRegistry
+from tests.runtime_v2.test_context_port import _execution, _request
 
 
 def _make_skill_dir(base: Path, name: str, frontmatter: str, body: str = "") -> Path:
@@ -305,7 +302,6 @@ class TestSkillRegistry:
     """SkillRegistry 测试"""
 
     def test_register_and_get(self):
-        from dotclaw.skills.registry import SkillRegistry
         from dotclaw.skills.models import SkillMeta
 
         registry = SkillRegistry()
@@ -315,7 +311,6 @@ class TestSkillRegistry:
         assert registry.get("nonexistent") is None
 
     def test_list_all(self):
-        from dotclaw.skills.registry import SkillRegistry
         from dotclaw.skills.models import SkillMeta
 
         registry = SkillRegistry()
@@ -324,7 +319,6 @@ class TestSkillRegistry:
         assert len(registry.list_all()) == 2
 
     def test_duplicate_override(self):
-        from dotclaw.skills.registry import SkillRegistry
         from dotclaw.skills.models import SkillMeta
 
         registry = SkillRegistry()
@@ -335,13 +329,10 @@ class TestSkillRegistry:
         assert registry.get("test") is meta2
 
     def test_descriptions_block_empty(self):
-        from dotclaw.skills.registry import SkillRegistry
-
         registry = SkillRegistry()
         assert registry.get_descriptions_block() == ""
 
     def test_descriptions_block_format(self):
-        from dotclaw.skills.registry import SkillRegistry
         from dotclaw.skills.models import SkillMeta
         from pathlib import Path
 
@@ -361,115 +352,50 @@ class TestSkillRegistry:
 
 
 # ============================================================
-# 场景 5: SkillsProvider
+# 场景 5：技能摘要注入运行上下文
 # ============================================================
 
 class TestSkillsProvider:
-    """SkillsProvider 测试"""
+    @pytest.mark.parametrize("registry", [None, SkillRegistry()], ids=["missing", "empty"])
+    async def test_no_skills_omit_system_message(self, registry):
+        request = _request(("skills",))
+        provider = build_context_provider(ContextDependencies(skill_registry=registry))
+        bundle = await provider.build(request, _execution(request).view())
 
-    def test_provide_none_when_null_registry(self):
-        from dotclaw.agent.prompt.providers import SkillsProvider
-        from dotclaw.agent.context import AgentContext
-        from pathlib import Path
+        snapshot, = bundle.metadata.slot_snapshots
+        assert snapshot.slot_id == "skills"
+        assert snapshot.status is ContextSlotStatus.EMPTY
+        assert bundle.messages == ()
 
-        provider = SkillsProvider()
-        ctx = AgentContext(
-            session_id="test",
-            workspace=Path("."),
-            project_root=Path("."),
-            model="test",
-            system_prompt="test",
-        )
-        result = provider.provide(ctx)
-        assert result is None
-
-    def test_provide_with_registry(self):
-        from dotclaw.agent.prompt.providers import SkillsProvider
-        from dotclaw.agent.context import AgentContext
-        from dotclaw.skills.registry import SkillRegistry
+    async def test_provide_with_registry(self, tmp_path):
         from dotclaw.skills.models import SkillMeta
-        from pathlib import Path
 
         registry = SkillRegistry()
-        meta = SkillMeta(
-            name="hello",
-            description="A test skill for demo",
-            skill_dir=Path("/skills/hello"),
-            skill_md_path=Path("/skills/hello/SKILL.md"),
-        )
-        registry.register(meta)
+        path = tmp_path / "hello" / "SKILL.md"
+        registry.register(SkillMeta(name="hello", description="示例技能", skill_dir=path.parent, skill_md_path=path))
+        request = _request(("skills",))
+        provider = build_context_provider(ContextDependencies(skill_registry=registry))
+        bundle = await provider.build(request, _execution(request).view())
 
-        provider = SkillsProvider()
-        ctx = AgentContext(
-            session_id="test",
-            workspace=Path("."),
-            project_root=Path("."),
-            model="test",
-            system_prompt="test",
-            skill_registry=registry,
-        )
-        result = provider.provide(ctx)
-        assert result is not None
-        assert "技能系统" in result
-        assert "mandatory" in result
-        assert "hello" in result
-        assert "read_file" in result
-        assert "SKILL.md" in result
-
-    def test_provide_empty_registry(self):
-        from dotclaw.agent.prompt.providers import SkillsProvider
-        from dotclaw.agent.context import AgentContext
-        from dotclaw.skills.registry import SkillRegistry
-        from pathlib import Path
-
-        provider = SkillsProvider()
-        ctx = AgentContext(
-            session_id="test",
-            workspace=Path("."),
-            project_root=Path("."),
-            model="test",
-            system_prompt="test",
-            skill_registry=SkillRegistry(),
-        )
-        result = provider.provide(ctx)
-        assert result is None
+        snapshot, = bundle.metadata.slot_snapshots
+        assert snapshot.slot_id == "skills"
+        assert snapshot.status is ContextSlotStatus.INCLUDED
+        message, = bundle.messages
+        assert message.role is MessageRole.SYSTEM
+        assert message.content == f"## 可用技能\n\n- **hello**: 示例技能 `{path}`"
 
 
 # ============================================================
-# 场景 6: AgentContext
+# 场景 6：上下文依赖
 # ============================================================
 
-class TestAgentContextSkill:
-    """AgentContext skill_registry 字段测试"""
-
+class TestContextDependencies:
     def test_skill_registry_field(self):
-        from dotclaw.agent.context import AgentContext
-        from dotclaw.skills.registry import SkillRegistry
-        from pathlib import Path
-
         registry = SkillRegistry()
-        ctx = AgentContext(
-            session_id="test",
-            workspace=Path("."),
-            project_root=Path("."),
-            model="test",
-            system_prompt="test",
-            skill_registry=registry,
-        )
-        assert ctx.skill_registry is registry
+        assert ContextDependencies(skill_registry=registry).skill_registry is registry
 
     def test_skill_registry_default_none(self):
-        from dotclaw.agent.context import AgentContext
-        from pathlib import Path
-
-        ctx = AgentContext(
-            session_id="test",
-            workspace=Path("."),
-            project_root=Path("."),
-            model="test",
-            system_prompt="test",
-        )
-        assert ctx.skill_registry is None
+        assert ContextDependencies().skill_registry is None
 
 
 # ============================================================

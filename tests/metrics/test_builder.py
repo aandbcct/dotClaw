@@ -7,19 +7,19 @@
 - 边界（P95、除零、单事件）
 """
 
-import math
+from datetime import UTC, datetime
 
-import pytest
-
-from dotclaw.metrics.builder import SnapshotBuilder, _p95, _safe_div
-from dotclaw.metrics.events import AgentEvent, EventType
-from dotclaw.metrics.snapshot import (
+from dotclaw.journal.snapshot import SnapshotBuilder, _p95, _safe_div
+from dotclaw.journal.events import AgentEvent, EventType
+from dotclaw.journal.metrics_types import (
     AgentRunSnapshot,
     RunMeta,
 )
 
 
-pytestmark = pytest.mark.legacy
+def make_event(timestamp: float, event_type: str, data: dict) -> AgentEvent:
+    created_at = datetime.fromtimestamp(timestamp, UTC).strftime("%H:%M:%S.000")
+    return AgentEvent(timestamp, created_at, event_type, data)
 
 
 def make_meta(run_id: str = "test_001") -> RunMeta:
@@ -84,53 +84,52 @@ class TestGolden:
 
     EVENTS = [
         # Task 1: success
-        AgentEvent(1000.0, EventType.SESSION_START, {"session_id": "s1", "task_index": 0}),
-        AgentEvent(1001.0, EventType.REACT_LOOP_START, {"loop_index": 0, "thought_tokens": 100}),
-        AgentEvent(1002.0, EventType.TOOL_CALL_START, {"tool_name": "read"}),
-        AgentEvent(1003.0, EventType.TOOL_CALL_END, {"tool_name": "read", "success": True, "duration_ms": 50.0}),
-        AgentEvent(1004.0, EventType.LLM_REQUEST_START, {"model": "deepseek", "input_tokens": 500}),
-        AgentEvent(1005.0, EventType.LLM_REQUEST_END, {"model": "deepseek", "output_tokens": 200, "duration_ms": 300.0, "ttft_ms": 100.0, "tps": 50.0}),
-        AgentEvent(1006.0, EventType.MEMORY_RETRIEVAL, {"query": "test", "hit": True, "duration_ms": 80.0}),
-        AgentEvent(1007.0, EventType.REACT_LOOP_END, {"loop_index": 0, "action": "read", "duration_ms": 400.0, "action_input": "file1"}),
-        AgentEvent(1008.0, EventType.REACT_LOOP_START, {"loop_index": 1, "thought_tokens": 150}),
-        AgentEvent(1009.0, EventType.TOOL_CALL_START, {"tool_name": "write"}),
-        AgentEvent(1010.0, EventType.TOOL_CALL_END, {"tool_name": "write", "success": True, "duration_ms": 100.0}),
-        AgentEvent(1011.0, EventType.TOOL_CALL_START, {"tool_name": "write"}),
-        AgentEvent(1012.0, EventType.TOOL_CALL_END, {"tool_name": "write", "success": False, "duration_ms": 200.0, "error_type": "permission"}),
-        AgentEvent(1013.0, EventType.LLM_REQUEST_START, {"model": "deepseek", "input_tokens": 300}),
-        AgentEvent(1014.0, EventType.LLM_REQUEST_END, {"model": "deepseek", "output_tokens": 150, "duration_ms": 200.0, "ttft_ms": 80.0, "tps": 60.0}),
-        AgentEvent(1015.0, EventType.REACT_LOOP_END, {"loop_index": 1, "action": "write", "duration_ms": 350.0, "action_input": "out1"}),
-        AgentEvent(1016.0, EventType.SKILL_TRIGGER, {"skill_name": "xlsx", "trigger_source": "tool_result"}),
-        AgentEvent(1017.0, EventType.SKILL_BODY_LOADED, {"skill_name": "xlsx", "duration_ms": 30.0, "cached": False, "token_count": 300}),
-        AgentEvent(1018.0, EventType.SKILL_SCRIPT_EXEC, {"skill_name": "xlsx", "script_path": "xlsx/scripts/export.py", "success": True}),
-        AgentEvent(1019.0, EventType.MEMORY_WRITE, {"memory_type": "daily_note", "success": True}),
-        AgentEvent(1020.0, EventType.SESSION_END, {"session_id": "s1", "success": True, "total_duration_ms": 5000.0}),
+        make_event(1000.0, EventType.SESSION_START, {"session_id": "s1", "task_index": 0}),
+        make_event(1001.0, EventType.LOOP_START, {"loop_index": 0, "thought_tokens": 100}),
+        make_event(1002.0, EventType.TOOL_START, {"tool_name": "read"}),
+        make_event(1003.0, EventType.TOOL_END, {"tool_name": "read", "success": True, "duration_ms": 50.0}),
+        make_event(1004.0, EventType.LLM_CALL_START, {"model": "deepseek"}),
+        make_event(1005.0, EventType.LLM_RESPONSE_END, {"model": "deepseek", "input_tokens": 500, "output_tokens": 200, "duration_ms": 300.0, "ttft_ms": 100.0, "tps": 50.0}),
+        make_event(1006.0, EventType.MEMORY_RETRIEVAL, {"query": "test", "hit": True, "duration_ms": 80.0}),
+        make_event(1007.0, EventType.LOOP_END, {"loop_index": 0, "action": "read", "duration_ms": 400.0, "action_input": "file1"}),
+        make_event(1008.0, EventType.LOOP_START, {"loop_index": 1, "thought_tokens": 150}),
+        make_event(1009.0, EventType.TOOL_START, {"tool_name": "write"}),
+        make_event(1010.0, EventType.TOOL_END, {"tool_name": "write", "success": True, "duration_ms": 100.0}),
+        make_event(1011.0, EventType.TOOL_START, {"tool_name": "write"}),
+        make_event(1012.0, EventType.TOOL_END, {"tool_name": "write", "success": False, "duration_ms": 200.0, "error_type": "permission"}),
+        make_event(1013.0, EventType.LLM_CALL_START, {"model": "deepseek"}),
+        make_event(1014.0, EventType.LLM_RESPONSE_END, {"model": "deepseek", "input_tokens": 300, "output_tokens": 150, "duration_ms": 200.0, "ttft_ms": 80.0, "tps": 60.0}),
+        make_event(1015.0, EventType.LOOP_END, {"loop_index": 1, "action": "write", "duration_ms": 350.0, "action_input": "out1"}),
+        make_event(1017.0, EventType.SKILL_BODY_LOADED, {"skill_name": "xlsx", "cached": False, "token_count": 300}),
+        make_event(1018.0, EventType.SKILL_SCRIPT_EXEC, {"skill_name": "xlsx", "script_path": "xlsx/scripts/export.py", "success": True}),
+        make_event(1019.0, EventType.MEMORY_WRITE, {"memory_type": "daily_note", "success": True}),
+        make_event(1020.0, EventType.SESSION_END, {"session_id": "s1", "success": True, "total_duration_ms": 5000.0}),
 
         # Task 2: failure
-        AgentEvent(2000.0, EventType.SESSION_START, {"session_id": "s2", "task_index": 1}),
-        AgentEvent(2001.0, EventType.REACT_LOOP_START, {"loop_index": 0, "thought_tokens": 80}),
-        AgentEvent(2002.0, EventType.TOOL_CALL_START, {"tool_name": "exec"}),
-        AgentEvent(2003.0, EventType.TOOL_CALL_END, {"tool_name": "exec", "success": True, "duration_ms": 500.0}),
-        AgentEvent(2004.0, EventType.LLM_REQUEST_START, {"model": "deepseek", "input_tokens": 400}),
-        AgentEvent(2005.0, EventType.LLM_REQUEST_END, {"model": "deepseek", "output_tokens": 100, "duration_ms": 250.0, "ttft_ms": 90.0, "tps": 40.0}),
-        AgentEvent(2006.0, EventType.MEMORY_RETRIEVAL, {"query": "test2", "hit": False, "duration_ms": 60.0}),
-        AgentEvent(2007.0, EventType.REACT_LOOP_END, {"loop_index": 0, "action": "exec", "duration_ms": 800.0, "action_input": "cmd1"}),
-        AgentEvent(2008.0, EventType.REACT_EMPTY_ACTION, {"loop_index": 1}),
-        AgentEvent(2009.0, EventType.SESSION_END, {"session_id": "s2", "success": False, "total_duration_ms": 3000.0}),
+        make_event(2000.0, EventType.SESSION_START, {"session_id": "s2", "task_index": 1}),
+        make_event(2001.0, EventType.LOOP_START, {"loop_index": 0, "thought_tokens": 80}),
+        make_event(2002.0, EventType.TOOL_START, {"tool_name": "exec"}),
+        make_event(2003.0, EventType.TOOL_END, {"tool_name": "exec", "success": True, "duration_ms": 500.0}),
+        make_event(2004.0, EventType.LLM_CALL_START, {"model": "deepseek"}),
+        make_event(2005.0, EventType.LLM_RESPONSE_END, {"model": "deepseek", "input_tokens": 400, "output_tokens": 100, "duration_ms": 250.0, "ttft_ms": 90.0, "tps": 40.0}),
+        make_event(2006.0, EventType.MEMORY_RETRIEVAL, {"query": "test2", "hit": False, "duration_ms": 60.0}),
+        make_event(2007.0, EventType.LOOP_END, {"loop_index": 0, "action": "exec", "duration_ms": 800.0, "action_input": "cmd1"}),
+        make_event(2008.0, EventType.EMPTY_ACTION, {"loop_index": 1}),
+        make_event(2009.0, EventType.SESSION_END, {"session_id": "s2", "success": False, "total_duration_ms": 3000.0}),
 
         # Task 3: success with redundant action
-        AgentEvent(3000.0, EventType.SESSION_START, {"session_id": "s3", "task_index": 2}),
-        AgentEvent(3001.0, EventType.REACT_LOOP_START, {"loop_index": 0, "thought_tokens": 120}),
-        AgentEvent(3002.0, EventType.TOOL_CALL_START, {"tool_name": "read"}),
-        AgentEvent(3003.0, EventType.TOOL_CALL_END, {"tool_name": "read", "success": True, "duration_ms": 40.0}),
-        AgentEvent(3004.0, EventType.LLM_REQUEST_START, {"model": "gpt-4o", "input_tokens": 600}),
-        AgentEvent(3005.0, EventType.LLM_REQUEST_END, {"model": "gpt-4o", "output_tokens": 250, "duration_ms": 350.0, "ttft_ms": 120.0, "tps": 55.0}),
-        AgentEvent(3006.0, EventType.REACT_LOOP_END, {"loop_index": 0, "action": "read", "duration_ms": 430.0, "action_input": "file2"}),
-        AgentEvent(3007.0, EventType.REACT_LOOP_START, {"loop_index": 1, "thought_tokens": 50}),
-        AgentEvent(3008.0, EventType.TOOL_CALL_START, {"tool_name": "read"}),
-        AgentEvent(3009.0, EventType.TOOL_CALL_END, {"tool_name": "read", "success": True, "duration_ms": 35.0}),
-        AgentEvent(3010.0, EventType.REACT_LOOP_END, {"loop_index": 1, "action": "read", "duration_ms": 100.0, "action_input": "file2"}),
-        AgentEvent(3011.0, EventType.SESSION_END, {"session_id": "s3", "success": True, "total_duration_ms": 4500.0}),
+        make_event(3000.0, EventType.SESSION_START, {"session_id": "s3", "task_index": 2}),
+        make_event(3001.0, EventType.LOOP_START, {"loop_index": 0, "thought_tokens": 120}),
+        make_event(3002.0, EventType.TOOL_START, {"tool_name": "read"}),
+        make_event(3003.0, EventType.TOOL_END, {"tool_name": "read", "success": True, "duration_ms": 40.0}),
+        make_event(3004.0, EventType.LLM_CALL_START, {"model": "gpt-4o"}),
+        make_event(3005.0, EventType.LLM_RESPONSE_END, {"model": "gpt-4o", "input_tokens": 600, "output_tokens": 250, "duration_ms": 350.0, "ttft_ms": 120.0, "tps": 55.0}),
+        make_event(3006.0, EventType.LOOP_END, {"loop_index": 0, "action": "read", "duration_ms": 430.0, "action_input": "file2"}),
+        make_event(3007.0, EventType.LOOP_START, {"loop_index": 1, "thought_tokens": 50}),
+        make_event(3008.0, EventType.TOOL_START, {"tool_name": "read"}),
+        make_event(3009.0, EventType.TOOL_END, {"tool_name": "read", "success": True, "duration_ms": 35.0}),
+        make_event(3010.0, EventType.LOOP_END, {"loop_index": 1, "action": "read", "duration_ms": 100.0, "action_input": "file2"}),
+        make_event(3011.0, EventType.SESSION_END, {"session_id": "s3", "success": True, "total_duration_ms": 4500.0}),
     ]
 
     EXPECTED = {
@@ -162,11 +161,12 @@ class TestGolden:
             "total_triggers": 1,
             "triggers_by_skill": {"xlsx": 1},
             "trigger_rate": 0.3333,
-            "avg_body_load_ms": 30.0,
+            # 正文随提示注入，脚本执行时延归工具统计。
+            "avg_body_load_ms": 0.0,
             "body_cache_hit_rate": 0.0,
             "avg_scripts_per_trigger": 1.0,
             "script_success_rate": 1.0,
-            "avg_skill_duration_ms": 30.0,
+            "avg_skill_duration_ms": 0.0,
             "token_overhead_per_skill": 300.0,
         },
         "memory": {
@@ -287,9 +287,9 @@ class TestGolden:
 class TestIdempotency:
     def test_build_idempotent(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.SESSION_START, {"session_id": "s1"}))
-        builder.process(AgentEvent(1001.0, EventType.REACT_LOOP_START, {"loop_index": 0}))
-        builder.process(AgentEvent(1010.0, EventType.SESSION_END, {"session_id": "s1", "success": True}))
+        builder.process(make_event(1000.0, EventType.SESSION_START, {"session_id": "s1"}))
+        builder.process(make_event(1001.0, EventType.LOOP_START, {"loop_index": 0}))
+        builder.process(make_event(1010.0, EventType.SESSION_END, {"session_id": "s1", "success": True}))
 
         s1 = builder.build()
         s2 = builder.build()
@@ -314,7 +314,7 @@ class TestIdempotency:
 class TestBoundary:
     def test_single_event(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.REACT_LOOP_START, {"loop_index": 0}))
+        builder.process(make_event(1000.0, EventType.LOOP_START, {"loop_index": 0}))
         snapshot = builder.build()
         assert snapshot.react.total_loops == 1
         assert snapshot.tools.total_calls == 0
@@ -322,16 +322,16 @@ class TestBoundary:
     def test_no_session_end(self):
         """Loops without session.end still count but task_completion_rate = 0."""
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.SESSION_START, {}))
-        builder.process(AgentEvent(1001.0, EventType.REACT_LOOP_START, {}))
-        builder.process(AgentEvent(1002.0, EventType.REACT_LOOP_END, {"duration_ms": 100.0}))
+        builder.process(make_event(1000.0, EventType.SESSION_START, {}))
+        builder.process(make_event(1001.0, EventType.LOOP_START, {}))
+        builder.process(make_event(1002.0, EventType.LOOP_END, {"duration_ms": 100.0}))
         snapshot = builder.build()
         assert snapshot.react.total_loops == 1
         assert snapshot.react.task_completion_rate == 0.0  # no success recorded
 
     def test_unknown_event_type(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, "unknown.event.type", {}))
+        builder.process(make_event(1000.0, "unknown.event.type", {}))
         snapshot = builder.build()
         # Unknown events should not crash, snapshot should still be valid
         assert isinstance(snapshot, AgentRunSnapshot)
@@ -340,8 +340,8 @@ class TestBoundary:
     def test_duration_zero_handling(self):
         """Events with duration_ms=0 should not contribute to averages."""
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.REACT_LOOP_END, {"duration_ms": 0.0}))
-        builder.process(AgentEvent(1001.0, EventType.MEMORY_RETRIEVAL, {"duration_ms": 0.0}))
+        builder.process(make_event(1000.0, EventType.LOOP_END, {"duration_ms": 0.0}))
+        builder.process(make_event(1001.0, EventType.MEMORY_RETRIEVAL, {"duration_ms": 0.0}))
         snapshot = builder.build()
         assert snapshot.react.avg_loop_duration_ms == 0.0
         assert snapshot.memory.avg_retrieval_ms == 0.0
@@ -349,32 +349,41 @@ class TestBoundary:
     def test_task_count_floor(self):
         """task_count=0 should not divide by zero."""
         builder = SnapshotBuilder(make_meta(), task_count=0)
-        builder.process(AgentEvent(1000.0, EventType.SESSION_START, {}))
-        builder.process(AgentEvent(1001.0, EventType.REACT_LOOP_START, {}))
-        builder.process(AgentEvent(1010.0, EventType.SESSION_END, {"success": True}))
+        builder.process(make_event(1000.0, EventType.SESSION_START, {}))
+        builder.process(make_event(1001.0, EventType.LOOP_START, {}))
+        builder.process(make_event(1010.0, EventType.SESSION_END, {"success": True}))
         snapshot = builder.build()
         # Should default to using session count as denominator
         assert snapshot.react.task_completion_rate == 1.0
 
     def test_cost_by_model_tracks_all_models(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.LLM_REQUEST_START, {"model": "deepseek", "input_tokens": 100}))
-        builder.process(AgentEvent(1001.0, EventType.LLM_REQUEST_END, {"model": "deepseek", "output_tokens": 50}))
-        builder.process(AgentEvent(2000.0, EventType.LLM_REQUEST_START, {"model": "gpt-4o", "input_tokens": 200}))
-        builder.process(AgentEvent(2001.0, EventType.LLM_REQUEST_END, {"model": "gpt-4o", "output_tokens": 100}))
+        builder.process(make_event(1000.0, EventType.LLM_CALL_START, {"model": "deepseek"}))
+        builder.process(make_event(1001.0, EventType.LLM_RESPONSE_END, {"model": "deepseek", "input_tokens": 100, "output_tokens": 50}))
+        builder.process(make_event(2000.0, EventType.LLM_CALL_START, {"model": "gpt-4o"}))
+        builder.process(make_event(2001.0, EventType.LLM_RESPONSE_END, {"model": "gpt-4o", "input_tokens": 200, "output_tokens": 100}))
         snapshot = builder.build()
         assert set(snapshot.general.cost_by_model.keys()) == {"deepseek", "gpt-4o"}
 
     def test_skill_cached_hit(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.SKILL_BODY_LOADED,
-            {"skill_name": "test", "duration_ms": 10.0, "cached": True, "token_count": 100}))
+        builder.process(make_event(1000.0, EventType.SKILL_BODY_LOADED,
+            {"skill_name": "test", "cached": True, "token_count": 100}))
         snapshot = builder.build()
         assert snapshot.skills.body_cache_hit_rate == 1.0
 
-    def test_memory_write_failure(self):
+    def test_memory_write_status_overrides_legacy_success(self):
         builder = SnapshotBuilder(make_meta(), task_count=1)
-        builder.process(AgentEvent(1000.0, EventType.MEMORY_WRITE,
+        builder.process(make_event(1000.0, EventType.MEMORY_WRITE,
+                                   {"write_type": "note", "status": "success", "success": False}))
+        assert builder.build().memory.write_failures == 0
+        builder.process(make_event(1001.0, EventType.MEMORY_WRITE,
+                                   {"write_type": "note", "status": "error", "success": True}))
+        assert builder.build().memory.write_failures == 1
+
+    def test_legacy_memory_write_failure(self):
+        builder = SnapshotBuilder(make_meta(), task_count=1)
+        builder.process(make_event(1000.0, EventType.MEMORY_WRITE,
             {"memory_type": "daily_note", "success": False}))
         snapshot = builder.build()
         assert snapshot.memory.write_failures == 1

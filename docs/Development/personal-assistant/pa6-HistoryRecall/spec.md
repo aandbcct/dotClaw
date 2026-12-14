@@ -215,7 +215,7 @@ sequenceDiagram
 
 1. 请求先校验格式并计算哈希，再在提交锁内查client_request_id；哈希覆盖正文与引用ID，不含生成时间。相同ID相同请求直接接回已接受轮次，不因原通知后来被删除而重新拒绝；若仍preparing，按§5.3用原请求补prepare，不新建或重复执行已开始运行。不同内容同ID返回409。仅首次接受才检查继续引用、通知对象是否仍可访问。
 2. 进入每助理短提交锁；先结算已有前台运行。存在未终结/待审批/可恢复运行则 409，前端禁用发送；还须沿用Runtime的committing/cancelling与资源收尾占用判断，不能只看SQL轮次是否ended。两客户端并发由服务端锁和 SQLite 部分唯一索引共同保证，不仅靠按钮。
-3. 前台已空闲且距离上一轮实际结束时间 `>=30分钟`，接受新输入时关闭旧段并开新段；第一条也创建新段。运行耗时、挂起等待不算空闲；后台、通知、刷新不续期。
+3. 上一轮实际结束后前台空闲满 30 分钟，停留、重开或切回助理页面均显示空白入口，保留草稿与历史。页面到点重新查询状态，运行中或挂起等待时保留本段。只有接受新输入时才关闭旧段并开新段，第一条输入也创建新段。后台、通知和刷新不续期。
 4. 组装输入，冻结确定的 model_id、run_id、input_message_id、lease_id；初始 run_id/turn_id 在任何外部调用前生成。通知引用先按通知ID读出实际内容，显式传给业务资料读取器；不能在落库前用尚不存在的input_link查询它。短事务保存新段（若有）、turn、通知关联和冻结请求，并复核通知仍有效；失败不得留下空段。数据库事务内不读文件或请求模型。预算发现当前输入本身超限时仍保存输入并准备运行，由Runtime预算拒绝形成真实失败状态，不能悄悄裁剪或丢弃用户输入。
 5. 调用既有 prepare。准备成功才发送 accepted 并启动实际驱动。客户端断开不表示撤销已接受请求；按既有 Runtime 驱动/取消契约处理。
 6. 主页面在 accepted 返回的新 episode_id 上切换，旧段移到历史列表；发送前临时输入由 client_request_id 对齐真实轮次，不能产生两条用户输入。
@@ -407,7 +407,7 @@ history/views.py集中负责只读Web投影；history/release.py在数据库升�
 
 | 方法与路径 | 请求/响应 |
 |---|---|
-| `GET /state` | `{current_episode,active_turn,focus,model_id,organizing:{pending,failed,running_batch_id,index_failed_turn_ids,index_failed_count,failed_batch_ids,blocked_batch_id,blocked_reason}}`；无历史 current_episode=null；失败切片只展示简短状态/重试入口 |
+| `GET /state` | `{current_episode,episode_idle_remaining_ms,active_turn,focus,model_id,organizing:{pending,failed,running_batch_id,index_failed_turn_ids,index_failed_count,failed_batch_ids,blocked_batch_id,blocked_reason}}`。无历史或已空闲满 30 分钟时 `current_episode=null`。仅在当前段等待空闲到期时返回剩余毫秒数，其余情况为 `null`。失败切片只展示简短状态和重试入口。 |
 | `POST /messages` | `{client_request_id,content,reply_to_notification_id?,continue_ref?}`；复用 SSE 内容/状态事件，accepted 增加 `episode_id,turn_id,user_message_id,run_id`；相同请求只接回已有运行 |
 | `PATCH /settings` | `{model_id}`，限已配置聊天模型；有前台运行返回409，只改变后续运行 |
 | `GET /episodes?before=&limit=20` | 标题、开始/结束、轮次数、next_cursor；limit≤50，倒序稳定分页 |

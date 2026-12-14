@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dotclaw.agent.identity import load_agent_config
 from dotclaw.background.artifacts import BackgroundArtifactService
 from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunScopeKind
 from dotclaw.tools.background_artifact_tool import register_background_artifact_tool
@@ -147,6 +148,18 @@ async def test_explicit_approval_and_denied_paths_survive_restart(worker):
     assert not worker.root.exists()
 
 
+async def test_background_write_definition_distinguishes_loading_from_submission(worker):
+    identity = load_agent_config(path=Path(__file__).parents[2] / ".dotclaw/agentConfig/background-default.yaml")
+    prompt = identity.resolve_system_prompt()
+    assert WRITE not in identity.default_tools
+    assert "加载工具不会提交审批" in prompt
+    assert f"收到 {WRITE} 定义后须调用它提交拟稿，不得用最终回复代替" in prompt
+    assert "审批期间由系统暂停，不得以等待审批为由结束任务，拒绝后不得重发" in prompt
+    definition = worker.executor.registry.get(WRITE).definition()
+    assert definition.needs_approval
+    assert "后台修改原稿时，调用本工具即提交审批，批准后才实际写入" in definition.description
+
+
 async def test_regular_background_write_needs_approval_and_cannot_target_managed_files(worker, tmp_path):
     worker.scope.global_rules["workspace.write"] = PolicyDecision.ALLOW
     worker.context.frozen_policy = worker.executor.policy_snapshot("worker")
@@ -179,6 +192,23 @@ async def test_redirected_directory_cannot_escape_binding(worker, tmp_path):
     assert result.error_code == "POLICY_DENIED"
 
 
+async def test_background_read_keeps_version_out_of_body_and_preserves_original_text(worker, tmp_path):
+    path = tmp_path / "draft.md"
+    body = "原稿\r\n\r\n[本次读取版本 SHA256: " + "a" * 64 + "]\r\n"
+    raw = body.encode("utf-8")
+    path.write_bytes(raw)
+    result = await worker.executor.execute_for_runtime(READ, {"path": path.name}, worker.context, approved=False)
+    assert not result.is_error and result.output == body
+    assert worker.guard.expected(worker.context.agentrun_id, path) == hashlib.sha256(raw).hexdigest()
+
+    args = {"path": path.name, "content": "修订\n" + result.output}
+    pending = await worker.executor.preflight_for_runtime(WRITE, args, worker.context)
+    assert pending.approval_required and path.read_bytes() == raw
+    approved = replace(worker.context, approved=True, approval_operation_keys=pending.approval_operation_keys)
+    written = await worker.executor.execute_for_runtime(WRITE, args, approved, approved=True)
+    assert not written.is_error and path.read_bytes() == ("修订\n" + body).encode("utf-8")
+
+
 async def test_historical_artifact_digest_verified_again_when_reading(worker, tmp_path):
     path = tmp_path / "jobs/past/executions/old/artifacts/old.md"
     path.parent.mkdir(parents=True)
@@ -188,7 +218,7 @@ async def test_historical_artifact_digest_verified_again_when_reading(worker, tm
         execution_id="old", relative_path="old.md", sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
     result = await worker.executor.execute_for_runtime(READ, {"path": str(path)}, worker.context, approved=False)
-    assert not result.is_error and "original" in result.output
+    assert not result.is_error and result.output == "original"
     path.write_bytes(b"tampered")
     result = await worker.executor.execute_for_runtime(READ, {"path": str(path)}, worker.context, approved=True)
     assert result.error_code == "POLICY_DENIED" and "tampered" not in result.output

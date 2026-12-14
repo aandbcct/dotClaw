@@ -25,7 +25,7 @@ function phaseFor(activity: RunActivity | null): RunPhase {
 interface LiveAnswer { content: string; reasoning: string; stage: MessageExecution["stage"]; }
 
 /** 助理以轮次和真实运行定位，交谈段只决定当前原文范围。 */
-export function useAssistantWorkspace() {
+export function useAssistantWorkspace(active = true) {
   const [state, setState] = useState<AssistantState | null>(null);
   const stateRef = useRef(state); stateRef.current = state;
   const [turns, setTurns] = useState<AssistantTurn[]>([]);
@@ -77,6 +77,8 @@ export function useAssistantWorkspace() {
       if (next.active_turn) {
         runRef.current = next.active_turn.run_id;
         observe(next.active_turn.run_id);
+      } else if (!next.current_episode && !streamingRef.current) {
+        stopObservation(); runRef.current = null; setDetached(false);
       } else if (runRef.current && !streamingRef.current) {
         const activity = activitiesRef.current[runRef.current];
         if (activity && ended(activity)) { stopObservation(); setDetached(false); }
@@ -236,12 +238,22 @@ export function useAssistantWorkspace() {
     await updateAssistantModel(model); await refresh();
   }
   useEffect(() => {
-    alive.current = true; void refresh();
+    alive.current = true;
     const refreshOnFocus = () => { if (document.visibilityState === "visible") void refresh(); };
     const timer = window.setInterval(refreshOnFocus, 15000);
     window.addEventListener("focus", refreshOnFocus); window.addEventListener("online", refreshOnFocus); document.addEventListener("visibilitychange", refreshOnFocus);
     return () => { alive.current = false; window.clearInterval(timer); stopObservation(); stream.current?.abort(); window.removeEventListener("focus", refreshOnFocus); window.removeEventListener("online", refreshOnFocus); document.removeEventListener("visibilitychange", refreshOnFocus); };
   }, []);
+  useEffect(() => {
+    if (active || !stateRef.current) void refresh();
+  }, [active]);
+  useEffect(() => {
+    const remaining = state?.episode_idle_remaining_ms;
+    if (remaining == null) return;
+    // 到点重新核对服务端状态，其他页面可能已接续本段或有运行正在等审批。
+    const timer = window.setTimeout(() => void refresh(), remaining);
+    return () => window.clearTimeout(timer);
+  }, [state]);
   const messages = useMemo<DisplayMessage[]>(() => turns.flatMap((turn) => {
     const answer = live[turn.run_id];
     const activity = activities[turn.run_id];

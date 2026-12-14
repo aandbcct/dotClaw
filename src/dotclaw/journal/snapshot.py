@@ -207,7 +207,9 @@ class SnapshotBuilder:
             self._total_writes += 1
             mem_type = data.get("write_type") or data.get("memory_type", "unknown")
             self._writes_by_type[mem_type] = self._writes_by_type.get(mem_type, 0) + 1
-            if not data.get("success", True):
+            # 现行写入事件使用 status，旧事件仅提供布尔值 success。
+            failed = data["status"] == "error" if "status" in data else not data.get("success", True)
+            if failed:
                 self._write_failures += 1
 
         elif etype == EventType.LLM_CALL_START:

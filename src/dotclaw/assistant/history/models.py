@@ -1,6 +1,6 @@
 """历史模型：严格区分原文事实、派生资料和恢复控制记录。"""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 from typing import Annotated, Literal
@@ -150,6 +150,11 @@ class HistoryState(HistoryModel):
     focus_version: int = Field(default=1, ge=1)
     model_id: str = ""
     revision: int = Field(default=1, ge=1)
+
+
+def episode_idle_deadline(last_finished_at: str) -> datetime:
+    """页面展示和新消息分段共用上一轮实际结束后的空闲期限。"""
+    return datetime.fromisoformat(last_finished_at) + timedelta(minutes=30)
 
 
 class HistoryEpisode(HistoryModel):

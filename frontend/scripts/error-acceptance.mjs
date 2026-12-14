@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceFixture } from "./workspace-fixtures.mjs";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -16,13 +17,15 @@ const results = [];
 async function fixture(mode, viewport = { width: 1440, height: 900 }, theme = "light") {
   const context = await browser.newContext({ viewport });
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await context.addInitScript((theme) => localStorage.setItem("dotclaw.theme", theme), theme);
   const page = await context.newPage();
+  await page.addInitScript((theme) => localStorage.setItem("dotclaw.theme", theme), theme);
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(e.message));
   let sends = 0, started = false, queryFails = mode === "query-failure", completed = false, release;
   const queries = [];
   await page.route("**/api/v1/**", async (route) => {
+    const workspace = workspaceFixture(route.request());
+    if (workspace) return route.fulfill(workspace);
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     // 所有业务请求均由隔离夹具响应，不接触用户会话、真实模型或外部服务。
     if (p.endsWith("/messages")) {

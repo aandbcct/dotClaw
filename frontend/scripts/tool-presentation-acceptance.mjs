@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceFixture } from "./workspace-fixtures.mjs";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -17,14 +18,16 @@ const sampleTools = [tool("cmd", "builtin.process.execute", command.arguments, l
 async function fixture(mode, width, theme) {
   const context = await browser.newContext({ viewport: { width, height: width < 768 ? 844 : 1000 }, reducedMotion: "reduce" });
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await context.addInitScript((theme) => localStorage.setItem("dotclaw.theme", theme), theme);
   const page = await context.newPage(), errors = [];
+  await page.addInitScript((theme) => localStorage.setItem("dotclaw.theme", theme), theme);
   page.on("pageerror", (error) => errors.push(error.message));
   let posts = 0, sends = 0, release, queryFails = false;
   const isApproval = ["command", "write", "missing"].includes(mode);
   const tools = isApproval ? [tool("old", "builtin.process.execute", { command: "旧审批命令，不应作为本次摘要" }), mode === "write" ? file : command] : sampleTools;
   let activity = { run_id: "tool-run", status: isApproval ? "waiting_approval" : "recoverable", approval_id: isApproval ? "current-approval" : null, approval_call_id: isApproval ? mode === "missing" ? null : mode === "write" ? "write" : "cmd" : null, child_run_id: null, event_sequence: 10, tools, steps: tools.map((item, index) => ({ id: `tool-run:${index + 1}`, sequence: index + 1, kind: "tool", status: isApproval && item.call_id !== "old" ? "approval_required" : "completed", started_at: item.started_at, completed_at: item.completed_at, call_id: item.call_id })) };
   await page.route("**/api/v1/**", (route) => {
+    const workspace = workspaceFixture(route.request());
+    if (workspace) return route.fulfill(workspace);
     const request = route.request(), url = new URL(request.url());
     // 所有业务请求均隔离；不执行命令、不写文件、不连接模型或外部搜索。
     if (url.pathname.endsWith("/abandon")) {
@@ -75,6 +78,11 @@ try {
       await f.context.close();
     }
     const f = await fixture("abandon", width, theme);
+    // 当前工具事件默认折叠，逐个展开结果后再验证预览、复制和来源。
+    const resultsToOpen = f.page.locator(".execution-event-data summary").filter({ hasText: /^结果$/ });
+    await resultsToOpen.first().waitFor();
+    assert.equal(await resultsToOpen.count(), sampleTools.length);
+    for (const result of await resultsToOpen.all()) await result.click();
     const firstOutput = f.page.locator(".tool-output").first();
     await firstOutput.getByText(/已截断展示前 4000 字符/).waitFor();
     await firstOutput.getByRole("button", { name: "复制完整结果" }).click();

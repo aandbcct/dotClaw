@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import hashlib
 import json
 import sqlite3
@@ -23,7 +23,7 @@ from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunSc
 from ..runtime.domain.state import Created
 from .context import AssistantContextReader
 from .history.context import AssistantHistoryContext
-from .history.models import HistoryEpisode, HistoryTarget, HistoryTurn
+from .history.models import HistoryEpisode, HistoryTarget, HistoryTurn, episode_idle_deadline
 from .history.repository import HistoryConflict, HistoryNotFound, SqliteAssistantHistoryRepository
 from .history.work_refs import AssistantHistoryWorkRefs
 from .service import AssistantService
@@ -114,7 +114,7 @@ class AssistantEntryService:
                 raise HistoryConflict("已有未结束或正在收尾的前台运行")
             state = await self._history.get_state(self._assistant_id)
             current = await self._history.get_episode(self._assistant_id, state.current_episode_id) if state.current_episode_id else None
-            if current is None or (current.last_finished_at and now - datetime.fromisoformat(current.last_finished_at.replace("Z", "+00:00")) >= timedelta(minutes=30)):
+            if current is None or (current.last_finished_at and now >= episode_idle_deadline(current.last_finished_at)):
                 title = f"{now.astimezone(self._timezone).date().isoformat()} {' '.join(content.splitlines())}"[:80]
                 episode = HistoryEpisode(id=str(uuid4()), assistant_id=self._assistant_id, title=title, started_at=stamp)
             else:

@@ -21,6 +21,12 @@ def test_personal_identity_prompt_renders_with_migrated_default_tools():
         "builtin.background.jobs.create", "builtin.background.executions.get",
     }
     assert all(name in prompt for name in discovery)
+    assert "先检查本轮工具定义，已提供的工具直接调用" in prompt
+    assert "若已提供 builtin.background.jobs.create，直接用它创建任务" in prompt
+    assert "builtin.tools.discover 只查已授权的非常驻工具，结果为空不代表本轮没有提供该工具" in prompt
+    assert "不要在同一条模型响应中加载并调用新工具" in prompt
+    assert "收到 loaded 或 already_loaded 回执后，直接调用当前已提供定义的工具继续任务" in prompt
+    assert "不等待用户再发消息，不用最终答复代替调用" in prompt
     root = Path(__file__).resolve().parents[2]
     for config_path in (root / "config.example.yaml", root / "docker/config.example.yaml"):
         roles = load_config(config_path).rbac

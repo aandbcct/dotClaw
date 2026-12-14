@@ -71,7 +71,9 @@ def register_discovery_tools(registry: ToolRegistry) -> None:
     for name, handler, description in (
         (discover, _discover, "按名称或描述搜索已授权的非常驻工具，最多返回 10 项及其加载状态。"
          "建议用单个短关键词（如“目录”），多个关键词用空格分隔，匹配任一即可。未命中可传空串列出候选。"),
-        (load, _load, "按准确名称加载已授权工具，可直接传入多个名称。仅下一轮起可调用，不执行目标工具。"),
+        (load, _load, "按准确名称加载一个或多个已授权工具，加载本身不执行目标工具。"
+         "不要在同一条模型响应中加载并调用新工具。收到 loaded 或 already_loaded 回执后，"
+         "直接调用当前已提供定义的工具继续任务，不等待用户再发消息，不用最终答复代替调用。"),
     ):
         meta = ToolMeta(
             name=name, description=description, args_style="fields", args_model=_infer_args_model(handler, name),

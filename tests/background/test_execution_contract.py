@@ -297,6 +297,38 @@ async def test_cleanup_failure_evidence_blocks_job_but_does_not_count_as_active(
     assert coordinator._tree_blocked((inspection,))
 
 
+@pytest.mark.asyncio
+async def test_background_prompt_requires_string_arrays_and_plain_text_conclusions(tmp_path):
+    _, _, execution = await _claim_immediate(tmp_path)
+    prompt = build_background_prompt(execution.job_snapshot.job, None, None)
+    assert "completed_items、remaining_items、conclusions、artifact_ids 均为字符串数组" in prompt
+    assert '每条结论只写纯文本，不要写成对象，例如 "conclusions":["两份记录一致"]' in prompt
+
+    result = json.loads(prompt.rsplit("最终 JSON schema: ", 1)[1])
+    result.update(completion="completed", conclusions=["两份记录一致"], made_progress=True)
+    assert BackgroundRuntimeAdapter.parse_result(json.dumps(result)).conclusions == ("两份记录一致",)
+    for field in ("completed_items", "remaining_items", "conclusions", "artifact_ids"):
+        with pytest.raises(ValueError, match=field):
+            BackgroundRuntimeAdapter.parse_result(json.dumps({**result, field: [{"text": "两份记录一致"}]}))
+
+
+@pytest.mark.asyncio
+async def test_background_prompt_explains_how_to_request_original_file_approval(tmp_path):
+    _, _, execution = await _claim_immediate(tmp_path)
+    job = replace(execution.job_snapshot.job, instructions="按资料修改原稿，改写前请我审批")
+    prompt = build_background_prompt(job, None, None)
+    assert job.instructions in prompt
+    assert "本次运行中先用 builtin.files.read_text 读取原稿" in prompt
+    assert "不要在同一条模型响应中加载并调用新工具" in prompt
+    assert "收到 loaded 或 already_loaded 回执后，直接调用当前已提供定义的工具继续任务" in prompt
+    assert "不等待用户再发消息，不用最终答复代替调用" in prompt
+    assert "builtin.tools.load 加载 builtin.files.write_text，收到回执且已有定义后直接调用" in prompt
+    assert "builtin.files.write_text(path, content) 提交原路径和拟写入的完整内容" in prompt
+    assert "系统会自动挂起等待审批，无需查找独立审批工具" in prompt
+    assert "不得把自然语言当作批准，不得绕过拒绝" in prompt
+    assert "只有收到写入成功回执才能报告修改完成" in prompt
+
+
 @pytest.mark.parametrize("mode", ["each", "silent"])
 @pytest.mark.asyncio
 async def test_background_prompt_separates_host_notifications_from_external_delivery(tmp_path, mode):
@@ -326,6 +358,9 @@ async def test_background_prompt_lists_artifact_source_and_keeps_independent_con
     assert "artifact_id=artifact-explicit" in prompt
     assert "来源执行=execution-previous" in prompt
     assert "D:/workspace/jobs/old/artifacts/report.md" in prompt
+    assert "artifact_ids 只填写本次执行中 builtin.background.save_artifact 成功新建并返回的产物 ID" in prompt
+    assert "不要列入输入或历史产物，也不要列入普通文件修改" in prompt
+    assert "没有新产物时填 []" in prompt
     independent = build_background_prompt(job, None, None)
     assert "artifact-previous" not in independent
 

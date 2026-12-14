@@ -1,11 +1,29 @@
 """原尝试补准备/补提交与新模型尝试边界；未运行。"""
 
+from dataclasses import replace
 import sqlite3
 from unittest.mock import AsyncMock
 
 import pytest
 
+from dotclaw.runtime.domain.state import RunOutcome
 from .organizer_support import organizer_case, unassigned
+
+
+@pytest.mark.asyncio
+async def test_failed_run_with_utc_offset_can_recover_without_retry(history, ended):
+    case = organizer_case(history)
+    await case.organizer.tick()
+    batch = (await history.list_batches("personal"))[0]
+    case.runtime.finish(batch.run_id, None, outcome=RunOutcome.FAILED)
+    case.runtime.runs[batch.run_id] = replace(
+        case.runtime.runs[batch.run_id], ended_at="2026-12-08T01:04:00.180390+00:00"
+    )
+    await case.organizer.recover()
+    failed = await history.get_batch("personal", batch.id)
+    assert failed.error_code == "model_failed"
+    assert failed.finished_at == "2026-12-08T01:04:00.180390Z"
+    assert case.runtime.scheduled == [batch.run_id]
 
 
 @pytest.mark.asyncio

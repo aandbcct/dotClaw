@@ -825,7 +825,7 @@ dotClaw/
 python -m pytest
 ```
 
-默认测试配置排除 `legacy` 标记的历史迁移测试。
+默认收集整个 `tests/`，包括已迁移的记忆、技能、指标、日志和命令行测试。见[测试迁移清单](docs/Development/test-migration.md)。
 
 按模块运行：
 

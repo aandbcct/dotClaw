@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,7 +28,7 @@ from .recall_support import publish
 async def web_case(history):
     """真实隔离历史库配受控运行，无旧助理会话目录。"""
     case = entry_case(history)
-    history_service = AssistantHistoryService(history)
+    history_service = AssistantHistoryService(history, clock=lambda: case.clock.now)
     organizer = SimpleNamespace(
         status=AsyncMock(return_value={"pending": 0, "failed": 0, "running_batch_id": None, "index_failed_turn_ids": [], "index_failed_count": 0, "blocked_batch_id": None, "blocked_reason": None}),
         retry=AsyncMock(return_value={"id": "batch", "state": "failed"}),
@@ -151,6 +152,42 @@ async def test_input_format_and_busy_conflict_are_http_before_stream(history):
         conflict = await client.post("/api/v1/assistant/messages", json={"client_request_id": "occupied", "content": "改变正文"})
         assert busy.status_code == conflict.status_code == 409
         assert "run.accepted" not in busy.text
+
+
+@pytest.mark.asyncio
+async def test_idle_state_hides_old_episode_without_creating_or_closing_history(history):
+    async with web_case(history) as (case, host, client):
+        first = await case.entry.accept("旧消息", "one")
+        await case.entry.drive(first.run_id)
+        finished = datetime.fromisoformat(case.runtime.runs[first.run_id].ended_at)
+        case.clock.now = finished + timedelta(minutes=30, milliseconds=-1)
+        visible = (await client.get("/api/v1/assistant/state")).json()
+        assert visible["current_episode"]["id"] == first.episode_id
+        assert visible["episode_idle_remaining_ms"] == 1
+
+        case.clock.now += timedelta(milliseconds=1)
+        empty = (await client.get("/api/v1/assistant/state")).json()
+        assert empty["current_episode"] is None and empty["episode_idle_remaining_ms"] is None
+        episodes = (await client.get("/api/v1/assistant/episodes")).json()["items"]
+        assert len(episodes) == 1 and episodes[0]["closed_at"] is None
+        page = (await client.get(f"/api/v1/assistant/episodes/{first.episode_id}/turns")).json()
+        assert page["items"][0]["user_text"] == "旧消息"
+        second = await case.entry.accept("新消息", "two")
+        assert second.episode_id != first.episode_id
+
+
+@pytest.mark.asyncio
+async def test_unfinished_turn_keeps_episode_visible_past_previous_idle_deadline(history):
+    async with web_case(history) as (case, host, client):
+        first = await case.entry.accept("第一轮", "one")
+        await case.entry.drive(first.run_id)
+        case.clock.now = datetime.fromisoformat(case.runtime.runs[first.run_id].ended_at) + timedelta(minutes=29)
+        second = await case.entry.accept("还在处理", "two")
+        case.clock.now += timedelta(hours=1)
+        visible = (await client.get("/api/v1/assistant/state")).json()
+        assert visible["active_turn"]["id"] == second.turn_id
+        assert visible["current_episode"]["id"] == first.episode_id
+        assert visible["episode_idle_remaining_ms"] is None
 
 
 @pytest.mark.asyncio

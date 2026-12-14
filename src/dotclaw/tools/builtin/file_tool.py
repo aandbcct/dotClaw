@@ -73,8 +73,7 @@ async def read_text(path: Annotated[str, Field(description=WORKSPACE_PATH_DESCRI
                 if registered is not None and hashlib.sha256(raw).hexdigest() != registered:
                     return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="历史产物内容与登记摘要不符", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
                 if guard is not None and context.scope is not None and context.scope.kind is RunScopeKind.BACKGROUND:
-                    digest = guard.observe(context.agentrun_id, file_path, raw)
-                    return f"{raw.decode('utf-8', errors='replace')}\n\n[本次读取版本 SHA256: {digest}]"
+                    guard.observe(context.agentrun_id, file_path, raw)
                 return raw.decode("utf-8", errors="replace")
             finally:
                 if lock is not None:
@@ -87,7 +86,7 @@ async def read_text(path: Annotated[str, Field(description=WORKSPACE_PATH_DESCRI
 
 @tool(
     name="builtin.files.write_text",
-    description="写入内容到文件（覆盖）。",
+    description="写入内容到文件（覆盖）。后台修改原稿时，调用本工具即提交审批，批准后才实际写入。",
     policy=ToolPolicy.WORKSPACE_WRITE,
     needs_approval=True,
     timeout=10.0,

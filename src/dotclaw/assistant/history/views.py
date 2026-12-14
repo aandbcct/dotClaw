@@ -2,9 +2,10 @@
 
 import base64
 import json
+import math
 import sqlite3
 
-from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary
+from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary, episode_idle_deadline
 from .repository import HistoryConflict, HistoryNotFound
 from .service import AssistantHistoryService, decode_cursor, encode_cursor
 
@@ -33,12 +34,20 @@ class AssistantHistoryViews:
                 raise HistoryNotFound(self._assistant_id)
             current = self._episode(connection, state["current_episode_id"]) if state["current_episode_id"] else None
             turn = connection.execute("SELECT * FROM assistant_turns WHERE assistant_id=? AND phase!='ended'", (self._assistant_id,)).fetchone()
+            # 过期只改变当前页投影，真正关闭旧段、创建新段仍在接收消息的事务中完成。
+            remaining_ms = None
+            if turn is None and current and current["last_finished_at"]:
+                remaining = episode_idle_deadline(current["last_finished_at"]) - self._history._clock()
+                if remaining.total_seconds() <= 0:
+                    current = None
+                else:
+                    remaining_ms = math.ceil(remaining.total_seconds() * 1000)
             focus = None
             if state["focus_topic_id"]:
                 topic = self._repository._owned(connection, "topics", state["focus_topic_id"], self._assistant_id)
                 focus = {"topic_id": topic["id"], "focus_version": state["focus_version"], "title": topic["title"],
                          "summary_state": topic["summary_state"], "read_target": {"kind": "topic", "id": topic["id"]}}
-            return {"current_episode": current,
+            return {"current_episode": current, "episode_idle_remaining_ms": remaining_ms,
                     "active_turn": self._active_turn(turn) if turn else None,
                     "focus": focus, "model_id": state["model_id"] or default_model}
 

@@ -32,7 +32,7 @@ def _scenario(user, outputs):
         return call(READ, path="原稿.txt")
     if "另存报告" in user:
         if len(outputs) == 1:
-            return call(SAVE, relative_path="报告.md", content="# 根据原稿整理\n" + outputs[0].splitlines()[0],
+            return call(SAVE, relative_path="报告.md", content="# 根据原稿整理\n" + outputs[0],
                         media_type="text/markdown")
         return None
     if len(outputs) == 1:
