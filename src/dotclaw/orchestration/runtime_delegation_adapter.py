@@ -13,7 +13,7 @@ from ..runtime.domain.cancellation import CancellationOrigin, CancellationReceip
 from ..runtime.domain.facts import AgentRun, MessageRole, RunOrigin, RunOriginKind
 from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope
 from ..runtime.domain.context import ContextOwner
-from ..runtime.application.tool_permissions import can_delegate_to, effective_tool_names
+from ..runtime.application.tool_permissions import NON_BUSINESS_TOOLS, can_delegate_to, effective_tool_names
 from ..runtime.domain.state import Created, Running, Suspended
 from ..context.defaults import default_context_plan_configuration
 from .dispatcher import AgentDispatcher
@@ -70,7 +70,7 @@ class RuntimeDelegationAdapter(DelegationPort):
             ):
                 raise ValueError("父运行没有委派权限或目标与父运行没有可用工具交集")
             child_tool_names = parent_tool_names.intersection(self._granted_tool_names(identity.agent_id))
-        elif parent.execution_binding is not None and not (child_tool_names - {"delegate"}):
+        elif parent.execution_binding is not None and not (child_tool_names - NON_BUSINESS_TOOLS):
             raise ValueError("委派目标与父运行没有可用工具交集")
         key = json.dumps(["dotclaw-delegation-v1", request.parent_run_id,
                           request.source_tool_call_id or request.input_message.message_id], ensure_ascii=False)

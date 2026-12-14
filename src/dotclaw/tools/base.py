@@ -227,7 +227,7 @@ class ToolExecutionContext:
     """共享文件路径锁与运行内版本观察器。"""
 
     available_tool_names: tuple[str, ...] = ()
-    """当前 Run 身份快照实际可调用的工具名。"""
+    """产生本次调用的模型响应实际可见且仍获授权的工具名。"""
 
     frozen_policy: dict | None = None
     """运行创建时冻结的资源策略，旧运行缺少此项。"""
@@ -237,6 +237,12 @@ class ToolExecutionContext:
 
     approval_operation_keys: tuple[str, ...] | None = None
     """账本中的原审批操作键，不能由模型参数指定。"""
+
+    granted_tool_descriptions: dict[str, str] = field(default_factory=dict)
+    """冻结上限与当前权限交集内的工具名称及冻结描述，仅供发现和加载。"""
+
+    default_tool_names: tuple[str, ...] = ()
+    """有效常驻项，发现时排除，按名称加载时视作已加载。"""
 
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。

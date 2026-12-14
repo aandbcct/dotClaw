@@ -74,7 +74,7 @@ class AssistantEntryService:
         self._preferred_model = preferred_model
         self._model_settings = model_settings
         self._timezone = timezone
-        self._tools = tools
+        self._default_tools = tools
         self._assistant_id = assistant_id
         self._clock = clock or (lambda: datetime.now(UTC))
         self._binding = execution_binding
@@ -128,7 +128,7 @@ class AssistantEntryService:
             prepared = await self._context.build(
                 self._assistant_id, episode.id, user_text=content, business_context=business,
                 tokenizer_encoding=encoding, context_window=window,
-                system_instructions=self._profile.system_instructions, tools=self._tools(), continue_ref=continue_ref,
+                system_instructions=self._profile.system_instructions, tools=self._default_tools(), continue_ref=continue_ref,
             )
             request = RunRequest(
                 self._scope, lease_id, self._agent_id,

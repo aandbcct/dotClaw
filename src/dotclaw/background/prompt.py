@@ -15,6 +15,9 @@ def build_background_prompt(
     """将冻结的委托目标转为本轮用户指令。"""
     sections = [
         "你正在执行一项后台委托。请按目标完成工作，并且最终只输出一个符合要求的 JSON 对象。",
+        "仅调用当前提供的工具。缺少工具时，用 builtin.tools.discover 按名称或描述查找，"
+        "再用 builtin.tools.load 提交完整名称列表；已知名称可直接加载。等下一轮收到定义后再调用，"
+        "加载不会执行操作或扩大权限。所需工具不可用时如实报告阻碍。",
         f"任务：{job.title}",
     ]
     if task_title:

@@ -19,15 +19,20 @@ from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
+from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.config.settings import ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
 
-_ASSISTANT_TOOL_NAMES = list(ASSISTANT_TOOL_OPERATIONS) + list(ASSISTANT_HISTORY_TOOL_NAMES)
+_ASSISTANT_DEFAULTS = [
+    *DISCOVERY_TOOL_NAMES, *ASSISTANT_HISTORY_TOOL_NAMES, "builtin.assistant.tasks.query",
+    "builtin.background.jobs.create", "builtin.background.executions.get",
+]
+_ASSISTANT_TOOL_NAMES = list(dict.fromkeys([*ASSISTANT_TOOL_OPERATIONS, *_ASSISTANT_DEFAULTS]))
 
 
 def _assistant_identity() -> AgentIdentity:
-    return AgentIdentity(agent_id="personal-assistant", default_tools=list(_ASSISTANT_TOOL_NAMES))
+    return AgentIdentity(agent_id="personal-assistant", default_tools=list(_ASSISTANT_DEFAULTS))
 
 
 def _write_assistant_identity_config(project_root: Path) -> None:

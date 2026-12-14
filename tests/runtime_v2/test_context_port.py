@@ -414,6 +414,33 @@ async def test_replay_rechecks_frozen_defaults_and_parent_grants() -> None:
     assert (await provider.build(request, execution.view())).tools == ()
 
 
+async def test_load_rebuilds_an_empty_tool_slot_without_refreshing_other_frozen_slots() -> None:
+    request = _request(("identity", "tools", "conversation"))
+    first = _execution(request)
+    first.policy.policy_data["default_tool_names"] = []
+    grants = {"agent-1": ("lookup", "new")}
+    provider = build_context_provider(ContextDependencies(granted_tool_names=grants.__getitem__))
+    initial = await provider.build(request, first.view())
+    assert not initial.tools
+    first.active_context_version = ContextVersion(1, "t", initial.metadata.slot_snapshots, "", "")
+    first.replay_active_context = True
+    first.loaded_tool_names = ("lookup", "new")
+    first.policy.policy_data["system_prompt"] = "不应重新读取"
+    rebuilt = await provider.build(request, first.view())
+    assert [tool.name for tool in rebuilt.tools] == ["lookup"]
+    for old, new in zip(initial.metadata.slot_snapshots, rebuilt.metadata.slot_snapshots, strict=True):
+        if old.slot_id == "tools":
+            assert old.status is ContextSlotStatus.EMPTY and new.status is ContextSlotStatus.INCLUDED
+            assert old.content_hash != new.content_hash
+        else:
+            assert old == new
+    # 同身份的另一个运行没有加载回执，空常驻及禁用工具槽都必须保持为空。
+    other = replace(first, run_id="other", replay_active_context=False, active_context_version=None, loaded_tool_names=())
+    assert not (await provider.build(request, other.view())).tools
+    restricted = replace(request, profile=replace(request.profile, context_slots=("identity", "conversation")))
+    assert not (await provider.build(restricted, first.view())).tools
+
+
 def test_available_agents_filters_by_parent_tool_intersection() -> None:
     """后台运行只展示与父运行实际工具有交集的委派目标。"""
     execution = SimpleNamespace(
@@ -431,6 +458,11 @@ def test_available_agents_filters_by_parent_tool_intersection() -> None:
     grants = {"reader": ("builtin.files.read_text",), "writer": ("builtin.files.write_text",),
               "background-default": ("builtin.files.read_text", "delegate"), "personal-assistant": ()}
     dependencies = ContextDependencies(agent_registry=registry, granted_tool_names=grants.__getitem__)
+    discovery = ("builtin.tools.discover", "builtin.tools.load")
+    execution.execution_binding.allowed_tool_names += discovery
+    execution.policy.policy_data["tools"].extend({"name": name} for name in discovery)
+    grants["background-default"] += discovery
+    grants["writer"] += discovery
     text = _available_agents_text(dependencies, execution)
     assert "reader" in text
     assert "writer" not in text

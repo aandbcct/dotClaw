@@ -6,6 +6,9 @@ from ..domain.facts import AgentPolicySnapshot
 from ..domain.scope import ExecutionBinding
 
 
+NON_BUSINESS_TOOLS = frozenset({"delegate", "builtin.tools.discover", "builtin.tools.load"})
+
+
 def effective_tool_names(
     policy: AgentPolicySnapshot,
     binding: ExecutionBinding | None,
@@ -35,5 +38,5 @@ def can_delegate_to(
     return (
         target_id != parent_id
         and (target_slots is None or "tools" in target_slots)
-        and bool((parent_tools - {"delegate"}).intersection(grants(target_id)))
+        and bool((parent_tools - NON_BUSINESS_TOOLS).intersection(grants(target_id)))
     )

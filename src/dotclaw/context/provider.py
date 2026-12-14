@@ -18,6 +18,7 @@ from dotclaw.runtime.domain.context import (
     ConversationMessagesSlotContent,
     RunMessageReferencesSlotContent,
     TextSlotContent,
+    ToolDefinitionSlotContent,
     ToolDefinitionsSlotContent,
 )
 from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMessage, RunMessageKind
@@ -179,7 +180,8 @@ def _fact_reference_ids(contributions: tuple[ContextContribution, ...]) -> tuple
 def _visible_tool_names(dependencies: ContextDependencies, execution: RunExecutionView) -> set[str]:
     """旧运行沿用冻结的工具列表作为原常驻项。"""
     granted = effective_tool_names(execution.policy, execution.execution_binding, dependencies.granted_tool_names)
-    visible = granted.intersection(execution.policy.policy_data.get("default_tool_names", granted))
+    defaults = execution.policy.policy_data.get("default_tool_names", granted)
+    visible = granted.intersection(set(defaults).union(execution.loaded_tool_names))
     if "delegate" in visible and not _available_agents_text(dependencies, execution):
         visible.remove("delegate")
     return visible
@@ -195,16 +197,13 @@ def _bundle_from_active_version(
     visible = _visible_tool_names(dependencies, execution) if "tools" in slots else set()
     for slot in active:
         content, status = slot.content, slot.status
-        if isinstance(content, ToolDefinitionsSlotContent):
-            content = ToolDefinitionsSlotContent(tuple(tool for tool in content.tools if tool.name in visible))
-            if not content.tools:
-                status = ContextSlotStatus.EMPTY
-        elif slot.slot_id == "available_agents" and isinstance(content, TextSlotContent):
-            current = _available_agents_text(dependencies, execution) if "delegate" in visible else ""
-            lines = [line for line in content.text.splitlines()[1:] if line in current.splitlines()]
-            content = TextSlotContent("## 可用子 Agent\n" + "\n".join(lines) if lines else "")
-            if not lines:
-                status = ContextSlotStatus.EMPTY
+        if slot.slot_id == "tools":
+            # 重放允许加入此前尚不可见的定义，来源仍是本次运行冻结的完整授权。
+            content = ToolDefinitionsSlotContent(tuple(
+                ToolDefinitionSlotContent(tool["name"], tool["description"], tool["parameters"])
+                for tool in execution.policy.policy_data.get("tools", []) if tool["name"] in visible
+            ))
+            status = ContextSlotStatus.INCLUDED if content.tools else ContextSlotStatus.EMPTY
         contribution = ContextContribution(slot.contribution_kind, status, content, slot.error_code)
         contributions.append(contribution)
         filtered.append(replace(slot, content=content, status=status, content_hash=_content_hash(contribution))

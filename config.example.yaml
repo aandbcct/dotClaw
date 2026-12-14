@@ -139,6 +139,8 @@ rbac:
       rules: {}
     assistant:
       tools:
+        - builtin.tools.discover
+        - builtin.tools.load
         - builtin.web.search
         - builtin.assistant.history_search
         - builtin.assistant.history_read
@@ -180,6 +182,8 @@ rbac:
       rules: {}
     worker:
       tools:
+        - builtin.tools.discover
+        - builtin.tools.load
         - builtin.files.read_text
         - builtin.files.write_text
         - builtin.files.list_directory

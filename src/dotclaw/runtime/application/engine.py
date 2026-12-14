@@ -40,6 +40,8 @@ from ..domain.context import (
     ConversationMessagesSlotContent,
     ConversationSlotMessage,
     TextSlotContent,
+    ToolDefinitionSlotContent,
+    ToolDefinitionsSlotContent,
     ContextVersion,
     StagedHistoryCompression,
     StagedHistoryCompressionStatus,
@@ -105,6 +107,7 @@ from .dto import (
 )
 from ..domain.tool_recovery import (
     ToolCallKind,
+    ToolCallLedger,
     ToolCallState,
     ToolEffectCertainty,
     ToolOutcomeSnapshot,
@@ -396,11 +399,11 @@ class RuntimeEngine:
             "运行正在保存结果，暂不能恢复或放弃，请等待提交完成"))
 
     @staticmethod
-    def _inspection_view(run: AgentRun, checkpoint: RunCheckpoint) -> RunExecutionView:
+    def _inspection_view(run: AgentRun, checkpoint: RunCheckpoint, version: ContextVersion) -> RunExecutionView:
         """只从持久化身份与执行绑定构造预检视图，不登记驱动。"""
         return RunExecutionView(
             run.run_id, run.scope, run.policy, run.state, RunBudget(run.policy.max_iterations),
-            checkpoint.message_sequence, None, action=checkpoint.action,
+            checkpoint.message_sequence, None, action=checkpoint.action, active_context_version=version,
             projection_session_id=run.projection_session_id, execution_binding=run.execution_binding,
             root_run_id=run.root_run_id, input_message_id=run.input_message_id,
         )
@@ -419,7 +422,8 @@ class RuntimeEngine:
                 or checkpoint.active_context_version is None):
             return ()
         versions = await self._run_repository.load_context_versions(run.scope, run_id)
-        if not any(item.version == checkpoint.active_context_version for item in versions):
+        version = next((item for item in versions if item.version == checkpoint.active_context_version), None)
+        if version is None:
             return ()
         batch_id = checkpoint.pending.get("tool_batch_id")
         batch = tuple(item for item in ledger.calls if item.source_message_id == batch_id)
@@ -427,7 +431,7 @@ class RuntimeEngine:
         source = next((item for item in messages if item.message_id == batch_id), None)
         if not batch or source is None or tuple(item.call for item in batch) != source.tool_calls:
             return ()
-        view = self._inspection_view(run, checkpoint)
+        view = self._inspection_view(run, checkpoint, version)
         contracts = {
             item.call.call_id: await self._tool_port.describe_recovery(item.call, view)
             for item in batch if item.kind is ToolCallKind.ORDINARY and not item.is_settled
@@ -453,11 +457,15 @@ class RuntimeEngine:
         if (len(matches) != 1 or matches[0].call.call_id != approval.call_id
                 or matches[0].state is not ToolCallState.WAITING_APPROVAL or matches[0].approval_decision is not None):
             return None, None, "原待批调用已变化"
+        versions = await self._run_repository.load_context_versions(run.scope, run.run_id)
+        version = next((item for item in versions if item.version == checkpoint.active_context_version), None)
+        if version is None:
+            return None, None, "待批调用缺少原响应的上下文版本"
         record = matches[0]
         result = await self._tool_port.preflight(
             ToolInvocation(run.run_id, record.call, attempt=record.attempt + 1,
                            idempotency_key=record.idempotency_key, approval_operation_keys=record.approval_operation_keys),
-            self._inspection_view(run, checkpoint),
+            self._inspection_view(run, checkpoint, version),
         )
         if result.status is ToolResultStatus.FAILED:
             return None, None, result.output or "原操作已不再允许"
@@ -2292,6 +2300,8 @@ class RuntimeEngine:
         messages: list[RunMessage],
     ) -> _PreparedContext:
         """在每次 LLM_STARTED 前构造、精确计数并必要时生成历史压缩候选。"""
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+        execution.loaded_tool_names = _loaded_tool_names(ledger)
         context: ContextBundle = await self._context_port.build(execution.request, execution.view())
         decision: ContextBudgetDecision = await self._budget_planner.plan(
             _token_request(context, execution.request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
@@ -2950,6 +2960,23 @@ def _history_summary_message(summary: str) -> str:
     return f"以下是此前对话的压缩摘要：\n{summary}"
 
 
+def _loaded_tool_names(ledger: ToolCallLedger | None) -> tuple[str, ...]:
+    """账本按运行和调用标识保证唯一，重复加载的同名定义只保留一次。"""
+    if ledger is None:
+        return ()
+    loaded: set[str] = set()
+    for record in ledger.calls:
+        if (record.call.name != "builtin.tools.load" or record.state is not ToolCallState.SUCCEEDED
+                or record.result is None or record.result.status is not ToolOutcomeStatus.COMPLETED):
+            continue
+        receipt = json.loads(record.result.output)
+        names = receipt["loaded"]
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("工具加载回执的 loaded 必须是名称列表")
+        loaded.update(names)
+    return tuple(sorted(loaded))
+
+
 def _context_slots_from_bundle(
     request: RunRequest,
     context: ContextBundle,
@@ -2960,12 +2987,23 @@ def _context_slots_from_bundle(
         system_content: str = "\n\n".join(message.content for message in context.messages if message.role is MessageRole.SYSTEM)
         history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
         conversation_content: ConversationMessagesSlotContent = ConversationMessagesSlotContent(tuple(ConversationSlotMessage(message.message_id, message.role, message.content, message.created_at) for message in request.input_snapshot.messages if message.role is not MessageRole.SYSTEM))
-        return (
+        slots = (
             ContextSlotSnapshot("context_port", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if system_content else ContextSlotStatus.EMPTY, 0, TextSlotContent(system_content), _hash_text(system_content) if system_content else ""),
             ContextSlotSnapshot("history_compressions", ContextOwner.SCOPE, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if history_text else ContextSlotStatus.EMPTY, 1, TextSlotContent(history_text), _hash_text(history_text) if history_text else ""),
             ContextSlotSnapshot("conversation", ContextOwner.RUN, ContextContributionKind.CONVERSATION_MESSAGES, ContextPersistenceMode.SNAPSHOT, ContextSlotStatus.INCLUDED if conversation_content.messages else ContextSlotStatus.EMPTY, 2, conversation_content, _hash_json_value([message.to_dict() for message in conversation_content.messages]) if conversation_content.messages else ""),
         )
-    return context.metadata.slot_snapshots
+    else:
+        slots = context.metadata.slot_snapshots
+    if not context.tools or any(slot.slot_id == "tools" for slot in slots):
+        return slots
+    # 自定义上下文端口也必须记录原响应实际绑定的工具，审批恢复不能借用授权上限。
+    content = ToolDefinitionsSlotContent(tuple(
+        ToolDefinitionSlotContent(tool.name, tool.description, tool.parameters) for tool in context.tools
+    ))
+    return (*slots, ContextSlotSnapshot(
+        "tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT,
+        ContextSlotStatus.INCLUDED, 20, content, _hash_json_value([tool.to_dict() for tool in content.tools]),
+    ))
 
 
 def _snapshot_content_hash(slots: tuple[ContextSlotSnapshot, ...]) -> str:

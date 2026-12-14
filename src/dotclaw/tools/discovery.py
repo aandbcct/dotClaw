@@ -1,18 +1,18 @@
-"""工具发现（Tool v1 阶段二新增）。
+"""启动时发现本地工具，并在运行中检索、加载授权工具。
 
 职责：导入可信工具包（dotclaw.tools.builtin 及其子模块），收集被 @tool 标记的
 函数，按元数据构造 FunctionToolHandler。对于未显式提供 args_model 的函数，尝试
 从签名推导等价 Pydantic 模型；不满足支持范围的签名必须抛 ToolDeclarationError，
 绝不降级为无校验调用（规则见总体设计 §4.1）。
 
-依赖方向：discovery 只依赖 decorator / schema / function_handler / registry，
-不执行工具、不扫描任意工作区目录。所有新增注释使用中文。
+运行时入口只处理授权描述和名称，不执行候选工具、不扫描工作区目录。
 """
 
 from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import logging
 import pkgutil
 from dataclasses import dataclass, field, replace
@@ -25,13 +25,58 @@ from pydantic import AfterValidator, BeforeValidator, BaseModel, ConfigDict, cre
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
+from ..common.tool_replay import ToolReplayPolicy, ToolSideEffect
 from .base import ToolExecutionContext, ToolSource
 from .decorator import ToolMeta, get_tool_meta
 from .function_handler import FunctionToolHandler
 from .handler import ToolHandler
-from .registry import DuplicateToolError
+from .registry import DuplicateToolError, ToolRegistry
 
 logger = logging.getLogger("dotclaw.tools.discovery")
+
+DISCOVERY_TOOL_NAMES = ("builtin.tools.discover", "builtin.tools.load")
+
+
+async def _discover(query: str, *, context: ToolExecutionContext) -> str:
+    """只在有效授权的非常驻项中检索，描述沿用本次运行冻结版本。"""
+    term = query.casefold()
+    matches = []
+    for name, description in sorted(context.granted_tool_descriptions.items()):
+        if name in context.default_tool_names:
+            continue
+        if term in name.casefold() or term in description.casefold():
+            matches.append({"name": name, "description": description, "loaded": name in context.available_tool_names})
+            if len(matches) == 10:
+                break
+    return json.dumps(matches, ensure_ascii=False, separators=(",", ":"))
+
+
+async def _load(names: list[str], *, context: ToolExecutionContext) -> str:
+    """只产生加载回执，当前模型响应和其他运行的工具集合保持不变。"""
+    receipt: dict[str, list[str]] = {"loaded": [], "already_loaded": [], "unavailable": []}
+    for name in dict.fromkeys(names):
+        if name not in context.granted_tool_descriptions:
+            receipt["unavailable"].append(name)
+        elif name in context.available_tool_names or name in context.default_tool_names:
+            receipt["already_loaded"].append(name)
+        else:
+            receipt["loaded"].append(name)
+    return json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+
+
+def register_discovery_tools(registry: ToolRegistry) -> None:
+    """宿主统一注册前后台共用的只读入口，不执行任何候选工具。"""
+    discover, load = DISCOVERY_TOOL_NAMES
+    for name, handler, description in (
+        (discover, _discover, "按名称或描述搜索已授权的非常驻工具，最多返回 10 项及其加载状态。"),
+        (load, _load, "按准确名称加载已授权工具，可直接传入多个名称。仅下一轮起可调用，不执行目标工具。"),
+    ):
+        meta = ToolMeta(
+            name=name, description=description, args_style="fields", args_model=_infer_args_model(handler, name),
+            side_effect=ToolSideEffect.NONE, replay_policy=ToolReplayPolicy.SAFE_RETRY,
+            replay_contract_version="1", recovery_max_retries=3,
+        )
+        registry.register(FunctionToolHandler(handler, meta))
 
 # 签名推导支持的 JSON 标量类型（总体设计 §4.1）。
 _BASIC_TYPES = (str, int, float, bool)

@@ -92,7 +92,7 @@ class AssistantHistoryContext:
         system_instructions: str, tools: tuple[ToolDefinition, ...] = (),
         continue_ref: HistoryTarget | None = None,
     ) -> PreparedHistoryContext:
-        """按实际编码预算选取最新连续轮次，遗漏入口也计入历史预算。"""
+        """按首轮常驻工具和实际编码预留预算，选取最新连续轮次并计入遗漏入口。"""
         return await self._repository._run(partial(
             self._build, assistant_id, episode_id, user_text, business_context,
             tokenizer_encoding, context_window, system_instructions, tools, continue_ref,

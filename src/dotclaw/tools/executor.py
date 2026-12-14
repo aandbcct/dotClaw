@@ -40,6 +40,7 @@ from .base import (
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy
 from .capability import CapabilityBroker, CapabilityRequest, ResourceKind
 from .decorator import ToolPolicy
+from .discovery import DISCOVERY_TOOL_NAMES
 from .file_access_guard import is_managed_artifact
 from .handler import ToolHandler
 from .policy import (
@@ -365,21 +366,23 @@ class ToolExecutor:
         frozen = execution_context.frozen_policy if execution_context else None
         parents = (frozen or {}).get("parents", [])
         background = bool(execution_context and execution_context.scope and execution_context.scope.kind is RunScopeKind.BACKGROUND)
+        check_visible = (
+            binding is not None or frozen is not None or self._agent_tools_resolver is not None
+            or name in DISCOVERY_TOOL_NAMES or bool(execution_context and execution_context.granted_tool_descriptions)
+        )
         if (
             (self._agent_tools_resolver is not None and (
                 not execution_context or not execution_context.agent_id
                 or name not in self.granted_tool_names(execution_context.agent_id)
                 or any(name not in self.granted_tool_names(parent["agent_id"]) for parent in parents)
             ))
-            or ((binding is not None or frozen is not None or self._agent_tools_resolver is not None) and (
-                not execution_context or name not in execution_context.available_tool_names
-            ))
+            or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
             or (binding and name not in binding.allowed_tool_names)
             or (background and (not binding or name.startswith(("builtin.background.jobs.", "builtin.background.executions."))))
             or (definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact")
         ):
             return self._finish(ToolResult.from_error(
-                code=ToolErrorCode.POLICY_DENIED, message="工具不在当前身份与冻结执行许可交集中",
+                code=ToolErrorCode.POLICY_DENIED, message="工具未在本轮绑定或不在当前身份与冻结执行许可交集中",
                 error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
             ), name, journal, handler)
         scopes = self._resource_scopes(execution_context)
@@ -584,24 +587,25 @@ class ToolExecutor:
         scope = self._agent_scope(agent_id)
         names = (self._agent_tools_resolver(agent_id) if self._agent_tools_resolver is not None
                  else tuple(item.name for item in self.get_definitions()))
-        granted = []
-        for name in names:
-            if name == "delegate":
-                granted.append(name)
-                continue
-            handler = self._registry.get(name)
-            if handler is None:
-                continue
-            definition = handler.definition()
-            profile = definition.policy_profile
-            if profile and scope.decision(profile) is PolicyDecision.DENY:
-                continue
-            if definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value:
-                requests = self._broker.resolve(definition, {}, scope.workspace_root)
-                if self._policy_engine.evaluate(requests, scope).decision is PolicyDecision.DENY:
-                    continue
-            granted.append(name)
-        return tuple(granted)
+        return tuple(name for name in names if self._static_allowed(name, [scope]))
+
+    def _static_allowed(self, name: str, scopes: list[PolicyScope]) -> bool:
+        """只评估无需调用参数即可判断的禁令，保留需要审批的候选。"""
+        if name == "delegate":
+            return True
+        handler = self._registry.get(name)
+        if handler is None:
+            return False
+        definition = handler.definition()
+        profile = definition.policy_profile
+        if profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact":
+            return False
+        if profile and any(scope.decision(profile) is PolicyDecision.DENY for scope in scopes):
+            return False
+        if definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value:
+            requests = self._broker.resolve(definition, {}, scopes[0].workspace_root)
+            return all(self._policy_engine.evaluate(requests, scope).decision is not PolicyDecision.DENY for scope in scopes)
+        return True
 
     def policy_snapshot(self, agent_id: str) -> dict:
         """保存可序列化的资源规则，恢复时与现行规则分别裁定。"""
@@ -671,6 +675,24 @@ class ToolExecutor:
         if journal is not None and http_client is not None:
             http_client = _AuditHttpClient(http_client, journal, tool_name)
         context = execution_context or ToolExecutionContext()
+        if tool_name in DISCOVERY_TOOL_NAMES:
+            # 在实际调用时重查可变的注册表和角色权限，不能依靠加载回执自行扩权。
+            names = set(context.granted_tool_descriptions)
+            binding = context.execution_binding
+            if binding is not None:
+                names.intersection_update(binding.allowed_tool_names)
+            if binding is None or binding.artifact_root is None:
+                names.discard("builtin.background.save_artifact")
+            if context.scope and context.scope.kind.value == "background":
+                names = {name for name in names if not name.startswith(("builtin.background.jobs.", "builtin.background.executions."))}
+            if self._agent_tools_resolver is not None:
+                names.intersection_update(self._agent_tools_resolver(context.agent_id))
+                for parent in (context.frozen_policy or {}).get("parents", []):
+                    names.intersection_update(self._agent_tools_resolver(parent["agent_id"]))
+            scopes = self._resource_scopes(context)
+            context = dataclasses.replace(context, granted_tool_descriptions={
+                name: context.granted_tool_descriptions[name] for name in names if self._static_allowed(name, scopes)
+            })
         if tool_name == "builtin.files.list_directory":
             scopes = self._resource_scopes(context)
             binding = context.execution_binding

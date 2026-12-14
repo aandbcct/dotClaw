@@ -19,7 +19,7 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.state import RunOutcome
 from ..runtime.domain.facts import RunOriginKind
 from ..scheduler.calendar_rules import due_range, next_after, validate_schedule
-from .models import ControlRequest, ControlReceipt, BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
+from .models import ControlRequest, ControlReceipt, BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, BackgroundInvalidTransition, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
 
 
 class SqliteBackgroundRepository:

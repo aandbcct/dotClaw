@@ -1,4 +1,4 @@
-"""真实宿主启动时校验后台身份包含虚拟委派与受策略限制的搜索工具。"""
+"""真实宿主启动时分开校验角色授权、首轮常驻和预算。"""
 
 from __future__ import annotations
 
@@ -60,8 +60,10 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
     await host.initialize()
     try:
         identity = host._agent_registry.get("background-default")
-        assert "delegate" in identity.default_tools
-        assert "builtin.web.search" in identity.default_tools
+        assert set(identity.default_tools) == {
+            "builtin.tools.discover", "builtin.tools.load", "builtin.files.read_text", "builtin.background.save_artifact",
+        }
+        assert {"delegate", "builtin.files.list_directory", *identity.default_tools} <= set(host.tool_executor.granted_tool_names(identity.agent_id))
         assert host._tool_executor.registry.get("builtin.web.search") is not None
         assert "tavily" not in host._tool_executor.policy_engine.scope.network_services
         assistant = host._agent_registry.get("personal-assistant")
@@ -72,7 +74,12 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
         assert ("builtin.assistant.tasks.query" in assistant.default_tools) is not omit_default
         assert not {"builtin.web.search", "builtin.math.calculate"} & names
         assert not {"builtin.files.read_text", "builtin.process.execute"} & names
+        budget = {item.name for item in host.assistant_entry_service._default_tools()}
+        assert budget == names.intersection(assistant.default_tools)
+        assert "builtin.assistant.reminders.create" in names - budget
+        assert {"builtin.tools.discover", "builtin.tools.load"} <= budget
         host._tool_executor.registry.set_enabled("builtin.assistant.tasks.query", False)
+        assert "builtin.assistant.tasks.query" not in {item.name for item in host.assistant_entry_service._default_tools()}
         assert "builtin.assistant.tasks.query" not in {item.name for item in resolver._allowed_definitions(assistant)}
         assert "builtin.assistant.tasks.query" in {item.name for item in frozen}
     finally:

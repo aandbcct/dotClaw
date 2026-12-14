@@ -117,7 +117,7 @@ def build_runtime_services(
         checkpoint_repository=checkpoint_repository,
         context_port=context_port,
         llm_port=LLMProxyAdapter(llm_proxy),
-        tool_port=ToolExecutorAdapter(tool_executor),
+        tool_port=ToolExecutorAdapter(tool_executor, agent_registry=agent_registry),
         policy_port=AgentPolicyResolver(
             identity,
             config,

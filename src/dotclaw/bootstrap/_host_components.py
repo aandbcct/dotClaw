@@ -167,7 +167,7 @@ def _build_tools(
     from dotclaw.tools.registry import ToolRegistry
     from dotclaw.tools.executor import ToolExecutor
     from dotclaw.tools.approval import ApprovalManager
-    from dotclaw.tools.discovery import ToolDiscovery
+    from dotclaw.tools.discovery import ToolDiscovery, register_discovery_tools
     from dotclaw.tools.parser import SkillParser
     from dotclaw.tools.policy import (
         PolicyEngine,
@@ -186,6 +186,7 @@ def _build_tools(
     if config.tools.builtin_enabled:
         for handler in ToolDiscovery.discover_builtin():
             registry.register(handler)
+        register_discovery_tools(registry)
 
     if assistant_service is not None:
         from dotclaw.tools.assistant_tools import register_assistant_tools

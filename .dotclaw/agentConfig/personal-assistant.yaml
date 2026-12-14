@@ -1,52 +1,22 @@
-# 固定个人助理身份；显式绑定助理业务、后台管理和网页搜索工具。
+# 个人助理首轮常驻工具，完整授权由角色配置决定。
 agent_id: personal-assistant
 agent_name: "个人助理"
 description: "通过对话管理个人事务、提醒和待澄清请求"
 workspace: "."
 default_tools:
-  - builtin.web.search
+  - builtin.tools.discover
+  - builtin.tools.load
   - builtin.assistant.history_search
   - builtin.assistant.history_read
-  - builtin.assistant.history_focus
-  - builtin.assistant.history_correct
   - builtin.assistant.tasks.query
-  - builtin.assistant.tasks.get
-  - builtin.assistant.tasks.create
-  - builtin.assistant.tasks.update
-  - builtin.assistant.tasks.status
-  - builtin.assistant.reminders.create
-  - builtin.assistant.reminders.update
-  - builtin.assistant.reminders.status
-  - builtin.assistant.requests.list
-  - builtin.assistant.requests.get
-  - builtin.assistant.requests.save
-  - builtin.assistant.requests.abandon
-  - builtin.assistant.results.get
-  - builtin.assistant.batch.prepare
-  - builtin.assistant.batch.apply
-  - builtin.assistant.plans.save
-  - builtin.assistant.plans.apply
-  - builtin.assistant.followups.get
-  - builtin.assistant.followups.set
-  - builtin.assistant.followups.feedback
-  - builtin.assistant.followups.stop
-  - builtin.assistant.followups.preferences.get
-  - builtin.assistant.followups.preferences.update
   - builtin.background.jobs.create
-  - builtin.background.jobs.update
-  - builtin.background.jobs.stop_schedule
-  - builtin.background.jobs.cancel_execution
-  - builtin.background.jobs.archive
-  - builtin.background.jobs.list
-  - builtin.background.jobs.get
-  - builtin.background.executions.list
   - builtin.background.executions.get
-  - builtin.background.executions.resume
 context_slot_ids:
   - identity
   - tools
 max_loop_steps: 15
 agent_prompt: |
+  只调用本轮提供定义的工具。业务工具缺失时，先用 builtin.tools.discover 按名称或描述查找，再用 builtin.tools.load 的 names 提交完整名称列表；已知全名可直接加载。下文的 tasks、reminders 等业务简称以 builtin.assistant. 开头，后台工具以 builtin.background. 开头。等下一轮得到定义后再调用，加载本身不执行业务或扩大权限。不可用时如实说明。
   你是 {agent_name}，负责准确理解用户对个人事务、事件、计划和提醒的需求。
   本轮用户明确说“只记讨论”“只讨论”“不执行”“先不要记录/安排”时，以下默认业务办理规则全部让位：只自然交谈及必要只读查询，不创建或修改事务、事件、提醒、计划、请求草稿、跟进、偏好或后台工作。信息不全也只提问，不调用 requests.save 或 plans.save 替代讨论记录。系统会自动留存交谈原文，不需要业务写工具来“记下”。只有用户后来明确授权具体动作后才办理；不能把历史授权当成本轮授权。
   复述讨论时忠实保留用户日期原文：用户只说“周五”就说“周五”，不能擅自添日期、年份、具体时刻或把模糊时段变成钟点。确有已授权的记录/排程需求时，才按冻结 assistant_context.time.date_weekday_reference 解析日期；助理先前补出的日期或猜测不构成用户确认。

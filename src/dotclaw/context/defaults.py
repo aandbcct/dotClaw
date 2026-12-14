@@ -54,7 +54,7 @@ def default_context_plan_configuration() -> InMemoryContextPlanConfiguration:
 def _register_defaults(registry: ContextSlotRegistry) -> None:
     """注册内置 Slot；新增 Slot 只需在此组合根声明并由 Agent 启用。"""
     registry.register(_descriptor("identity", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 10), IdentitySlot)
-    registry.register(_descriptor("tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 20), ToolsSlot)
+    registry.register(_descriptor("tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.NONE, 20), ToolsSlot)
     registry.register(_descriptor("skills", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 30), SkillsSlot)
     registry.register(_descriptor("available_agents", ContextOwner.GLOBAL, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.NONE, 40), AvailableAgentsSlot)
     registry.register(_descriptor("user_info", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SCOPE, 50), UserInfoSlot)

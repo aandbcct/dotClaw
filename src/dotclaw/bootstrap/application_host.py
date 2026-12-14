@@ -314,14 +314,13 @@ class ApplicationHost:
         else:
             names = set(self._tool_executor.registry.all_names())
             default_tools = (
-                "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-                "builtin.web.search", "builtin.background.save_artifact",
-                "delegate",
+                "builtin.tools.discover", "builtin.tools.load",
+                "builtin.files.read_text", "builtin.background.save_artifact",
             )
             background_identity = AgentIdentity(
                 agent_id="background-default",
                 agent_name="后台执行",
-                default_tools=[name for name in default_tools if name == "delegate" or name in names],
+                default_tools=[name for name in default_tools if name in names],
                 agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
                 max_loop_steps=20,
                 context_slot_ids=("identity", "tools"),
@@ -427,10 +426,12 @@ class ApplicationHost:
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
         )
-        def assistant_tools() -> tuple[ToolDefinition, ...]:
-            allowed = set(assistant_identity.default_tools) & set(self._tool_executor.granted_tool_names(assistant_identity.agent_id))
+        def assistant_default_tools() -> tuple[ToolDefinition, ...]:
+            """首轮仅为当前获准的常驻工具预留预算，加载后的定义由运行上下文计费。"""
             if "tools" not in assistant_slots:
                 return ()
+            allowed = set(assistant_identity.default_tools) & set(self._tool_executor.granted_tool_names(assistant_identity.agent_id))
+            allowed.discard("builtin.background.save_artifact")
             return tuple(ToolDefinition(item.name, item.description, item.parameters)
                          for item in self._tool_executor.snapshot_definitions() if item.name in allowed)
 
@@ -461,7 +462,7 @@ class ApplicationHost:
                                assistant_identity.resolve_system_prompt() or config.agent.system_prompt,
                                assistant_identity.max_loop_steps, True),
             model_ids=chat_models, preferred_model=preferred_model,
-            model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_tools,
+            model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_default_tools,
         )
         await self._assistant_entry_service.recover()
         self._assistant_history_organizer = AssistantHistoryOrganizer(

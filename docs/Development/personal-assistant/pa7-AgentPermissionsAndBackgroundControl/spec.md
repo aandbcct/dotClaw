@@ -1,6 +1,6 @@
 # PA7 后台委托的权限、接管与恢复
 
-2026-12-14，方案稿，基于本地 `097450a`。方向见 [discussion.md](discussion.md)，交付拆分见 [plan.md](plan.md)。下文目标行为尚未实施。
+2026-12-14，基于本地 `097450a` 制定。方向见 [discussion.md](discussion.md)，交付拆分见 [plan.md](plan.md)。下文定义目标行为，实际运行效果待动态验收。
 
 ## 1. 一件事如何办完
 
