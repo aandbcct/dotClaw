@@ -3,7 +3,7 @@ agent_id: personal-assistant
 agent_name: "个人助理"
 description: "通过对话管理个人事务、提醒和待澄清请求"
 workspace: "."
-allowed_tools:
+default_tools:
   - builtin.web.search
   - builtin.assistant.history_search
   - builtin.assistant.history_read

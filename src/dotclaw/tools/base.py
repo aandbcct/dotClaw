@@ -9,11 +9,12 @@ import logging
 from math import isfinite
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from ..runtime.domain.scope import ExecutionBinding, RunScope
     from .file_access_guard import FileAccessGuard
     # HttpClient 协议由阶段二新增的 http_client.py 定义；此处仅用于类型标注，
@@ -227,6 +228,12 @@ class ToolExecutionContext:
 
     available_tool_names: tuple[str, ...] = ()
     """当前 Run 身份快照实际可调用的工具名。"""
+
+    frozen_policy: dict | None = None
+    """运行创建时冻结的资源策略，旧运行缺少此项。"""
+
+    entry_allowed: Callable[[Path], bool] | None = None
+    """列举目录时按真实路径逐项核对工作区及禁令。"""
 
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。

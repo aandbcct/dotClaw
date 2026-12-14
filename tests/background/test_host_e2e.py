@@ -11,7 +11,7 @@ import pytest
 
 from dotclaw.bootstrap import application_host
 from dotclaw.channel.web.app import create_app
-from dotclaw.config.settings import Config, ModelConfig, RouterConfig
+from dotclaw.config.settings import Config, ModelConfig, RouterConfig, load_config
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, ToolCall
 
 
@@ -56,6 +56,7 @@ class ScriptedModel:
 async def live_client(tmp_path, monkeypatch):
     """隔离全部持久数据，保持真实宿主装配与每秒调度。"""
     config = Config()
+    config.rbac = load_config(Path(__file__).parents[2] / "config.example.yaml").rbac
     config.session.directory = str(tmp_path / "sessions")
     config.runtime.directory = str(tmp_path / "runtime")
     config.personal_tasks.database_path = str(tmp_path / "tasks.sqlite3")
@@ -75,7 +76,7 @@ async def live_client(tmp_path, monkeypatch):
     identity_dir.mkdir(parents=True)
     shutil.copyfile(Path(__file__).parents[2] / ".dotclaw/agentConfig/personal-assistant.yaml", identity_dir / "personal-assistant.yaml")
     (identity_dir / "default.yaml").write_text(
-        "agent_id: default\nallowed_tools:\n  - builtin.background.jobs.create\ncontext_slot_ids:\n  - identity\n  - tools\n", encoding="utf-8",
+        "agent_id: default\ndefault_tools:\n  - builtin.background.jobs.create\ncontext_slot_ids:\n  - identity\n  - tools\n", encoding="utf-8",
     )
     monkeypatch.setattr(application_host, "_build_llm", lambda *_: ScriptedModel())
     host = application_host.ApplicationHost(config, tmp_path)

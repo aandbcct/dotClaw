@@ -100,6 +100,7 @@ class CapabilityRequest:
 _PROFILE_FIELD: dict[ToolPolicy, str] = {
     ToolPolicy.WORKSPACE_READ: "path",
     ToolPolicy.WORKSPACE_WRITE: "path",
+    ToolPolicy.ARTIFACT_CREATE: "relative_path",
     ToolPolicy.PROCESS: "command",
     ToolPolicy.MCP: "server",
 }
@@ -189,7 +190,7 @@ class CapabilityBroker:
             # 声明了档案但缺少对应参数：仍形成一条请求，让 Policy 按档案默认判定。
             value = ""
 
-        if policy in (ToolPolicy.WORKSPACE_READ, ToolPolicy.WORKSPACE_WRITE):
+        if policy in (ToolPolicy.WORKSPACE_READ, ToolPolicy.WORKSPACE_WRITE, ToolPolicy.ARTIFACT_CREATE):
             return [self._file_request(policy, str(value), workspace_root, field)]
         if policy is ToolPolicy.PROCESS:
             return [self._process_request(str(value))]
@@ -208,7 +209,7 @@ class CapabilityBroker:
         absolute = resolve_workspace_path(workspace_root, path)
         kind = (
             ResourceKind.FILE_WRITE
-            if policy is ToolPolicy.WORKSPACE_WRITE
+            if policy in (ToolPolicy.WORKSPACE_WRITE, ToolPolicy.ARTIFACT_CREATE)
             else ResourceKind.FILE_READ
         )
         return CapabilityRequest(

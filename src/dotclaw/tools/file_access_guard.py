@@ -7,12 +7,27 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..background.artifacts import BackgroundArtifactService
+
+
+def is_managed_artifact(workspace: Path, target: Path) -> bool:
+    """按后台目录结构识别本次和历史产物，Windows 路径忽略大小写。"""
+    if not target.is_relative_to(workspace):
+        return False
+    parts = target.relative_to(workspace).parts
+    return len(parts) >= 5 and tuple(os.path.normcase(parts[i]) for i in (0, 2, 4)) == (
+        "jobs", "executions", "artifacts",
+    )
 
 
 class FileAccessGuard:
     """让受控文件工具在同一路径上串行，并记录后台本次运行读到的原字节版本。"""
 
     def __init__(self) -> None:
+        self.artifacts: BackgroundArtifactService | None = None
         self._locks: dict[str, threading.RLock] = {}
         self._versions: dict[tuple[str, str], str] = {}
         self._mutex = threading.Lock()

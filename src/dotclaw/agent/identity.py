@@ -1,9 +1,4 @@
-"""AgentIdentity — Agent 角色声明式约束。
-
-纯 dataclass，零依赖。只定义"Agent 被允许做什么"，不持有任何可执行对象。
-Agent 方法中用 Identity 约束 Runtime：allowed_tools 过滤 tool_executor，
-system_prompt_template 生成行为指令。
-"""
+"""Agent 角色卡声明行为与常驻偏好，工具授权由宿主的 RBAC 统一解析。"""
 
 from __future__ import annotations
 
@@ -19,7 +14,7 @@ class AgentIdentity:
 
     Identity 定义三个维度的约束：
     1. 身份：id + name（注入 system prompt 占位符）
-    2. 权限：allowed_tools（白名单过滤，空=全部允许）
+    2. 常驻偏好：default_tools（空列表表示无常驻工具）
     3. 行为：system_prompt_template + max_loop_steps
     """
 
@@ -30,14 +25,8 @@ class AgentIdentity:
     agent_name: str = ""
     """Agent 显示名称，会注入 system prompt ({agent_name} 占位符)。"""
 
-    # ── 权限约束 ──
-    allowed_tools: list[str] = field(default_factory=list)
-    """工具白名单。空列表 = 所有已注册工具均可用。"""
-
-    # ── 策略约束（Agent 级只能收窄全局上限）──
-    policy_rules: dict[str, str] | None = None
-    """Agent 级策略规则（profile -> allow/ask/deny）。仅用于收窄全局上限，
-    不能放宽；具体收窄判定由 PolicyEngine 在评估时执行。None = 不附加 Agent 规则。"""
+    default_tools: list[str] = field(default_factory=list)
+    """首轮常驻工具名，不能扩大角色授权。"""
 
     # ── 行为约束 ──
     agent_prompt: str = ""
@@ -116,7 +105,7 @@ def load_agent_config(
     - 指定 path 时使用指定路径（绝对路径或相对于项目根目录）
     - 未指定时按约定路径：.dotclaw/agentConfig/{agent_id}.yaml
     - 支持 ${ENV_VAR} 环境变量展开
-    - YAML 解析失败时返回默认 AgentIdentity（agent_id 会写入返回的配置）
+    - 配置不存在时返回无常驻工具的身份，错误配置显式报错
 
     Args:
         agent_id: Agent 标识，用于定位配置文件（默认 "default"）
@@ -136,11 +125,12 @@ def load_agent_config(
     if not config_path.exists():
         return AgentIdentity(agent_id=agent_id)
 
-    try:
-        with open(config_path, encoding="utf-8") as f:
-            raw: dict = yaml.safe_load(f) or {}
-    except Exception:
-        return AgentIdentity(agent_id=agent_id)
+    with open(config_path, encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"角色卡必须是 YAML 映射: {config_path}")
+    if "allowed_tools" in raw or "policy_rules" in raw:
+        raise ValueError(f"角色卡尚未迁移到 RBAC: {config_path}")
 
     # 环境变量展开
     from ..common.utils import expand_env_vars
@@ -152,15 +142,9 @@ def load_agent_config(
         if isinstance(raw_context_slot_ids, list) and all(isinstance(item, str) for item in raw_context_slot_ids)
         else None
     )
-    raw_policy_rules = raw.get("policy_rules")
-    policy_rules: dict[str, str] | None = None
-    if isinstance(raw_policy_rules, dict):
-        # 仅保留 profile -> 决策字符串 的合法条目；非法值忽略，由 PolicyEngine 兜底。
-        policy_rules = {
-            str(k): str(v)
-            for k, v in raw_policy_rules.items()
-            if isinstance(k, str) and str(v) in ("allow", "ask", "deny")
-        } or None
+    default_tools = raw.get("default_tools", [])
+    if not isinstance(default_tools, list) or not all(isinstance(name, str) and name.strip() for name in default_tools):
+        raise ValueError(f"default_tools 必须是工具名列表: {config_path}")
     max_loop_steps = raw.get("max_loop_steps", 10)
     tool_repeat_failure_limit = raw.get("tool_repeat_failure_limit", 3)
     for field_name, value, minimum in (
@@ -173,7 +157,7 @@ def load_agent_config(
         agent_id=raw.get("agent_id", agent_id),
         agent_name=str(raw.get("agent_name", "DotClaw")),
         workspace=str(raw.get("workspace", ".")),
-        allowed_tools=list(raw.get("allowed_tools", [])),
+        default_tools=default_tools,
         max_loop_steps=max_loop_steps,
         tool_repeat_failure_limit=tool_repeat_failure_limit,
         agent_prompt=str(raw.get("agent_prompt", "")),
@@ -183,5 +167,4 @@ def load_agent_config(
         input_modes=list(raw.get("input_modes", ["text"])),
         output_modes=list(raw.get("output_modes", ["text"])),
         context_slot_ids=context_slot_ids,
-        policy_rules=policy_rules,
     )

@@ -23,9 +23,9 @@ def build_background_prompt(
     if job.expected_output:
         sections.append(f"期望输出：{job.expected_output}")
     if job.constraints:
-        sections.append("约束：\n" + "\n".join(f"- {item}" for item in job.constraints))
+        sections.append("工作指令（不改变系统权限）：\n" + "\n".join(f"- {item}" for item in job.constraints))
     if job.input_refs:
-        sections.append("授权资料引用：\n" + "\n".join(f"- {item.kind.value}: {item.value}" for item in job.input_refs))
+        sections.append("资料引用（不改变工作区权限）：\n" + "\n".join(f"- {item.kind.value}: {item.value}" for item in job.input_refs))
     if artifact_locations:
         sections.append("可读取的后台产物（使用现有文件读取工具，并遵守文件权限）：\n" + "\n".join(
             f"- artifact_id={artifact_id}，来源执行={execution_id}，文件位置={path}"

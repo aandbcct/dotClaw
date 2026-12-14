@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Callable, Protocol, Sequence
 
 from ..runtime.application.ports import ContextPort
 from ..runtime.application.dto import ContextMetadata
@@ -61,7 +61,7 @@ class AgentDescriptor(Protocol):
     agent_name: str
     description: str
     capabilities: list[str]
-    allowed_tools: list[str]
+    context_slot_ids: tuple[str, ...] | None
 
 
 class AgentDirectoryPort(Protocol):
@@ -96,3 +96,4 @@ class ContextDependencies:
     user_profile: UserProfile | None = None
     agent_registry: AgentDirectoryPort | None = None
     plan_configuration: ContextPlanConfigurationPort | None = None
+    granted_tool_names: Callable[[str], tuple[str, ...]] | None = None

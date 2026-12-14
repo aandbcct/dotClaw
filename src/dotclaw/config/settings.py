@@ -404,6 +404,54 @@ class JournalConfig:
     state: bool = True
 
 
+@dataclass(frozen=True)
+class PermissionRole:
+    """一个权限角色的精确工具名和资源限制。"""
+
+    tools: tuple[str, ...]
+    rules: dict[str, str]
+
+
+@dataclass
+class RbacConfig:
+    """宿主按受信身份查询唯一权限角色。"""
+
+    bindings: dict[str, str] = field(default_factory=dict)
+    roles: dict[str, PermissionRole] = field(default_factory=dict)
+
+    def role_for(self, agent_id: str) -> PermissionRole:
+        if agent_id not in self.bindings:
+            raise ValueError(f"rbac.bindings 缺少身份 {agent_id}")
+        return self.roles[self.bindings[agent_id]]
+
+
+def _parse_rbac(raw: dict[str, Any]) -> RbacConfig:
+    if not isinstance(raw, dict) or set(raw) - {"bindings", "roles"}:
+        raise ValueError("rbac 仅接受 bindings 和 roles")
+    bindings, roles = raw.get("bindings", {}), raw.get("roles", {})
+    if not isinstance(bindings, dict) or not isinstance(roles, dict):
+        raise ValueError("rbac.bindings 与 rbac.roles 必须是映射")
+    result = RbacConfig(bindings=bindings)
+    for name, role in roles.items():
+        if (not isinstance(name, str) or not name.strip() or not isinstance(role, dict)
+                or set(role) - {"tools", "rules"}):
+            raise ValueError(f"rbac.roles 角色配置无效: {name}")
+        tools, rules = role.get("tools"), role.get("rules", {})
+        if not isinstance(tools, list) or not all(isinstance(tool, str) and tool.strip() and "*" not in tool for tool in tools):
+            raise ValueError(f"rbac.roles.{name}.tools 必须为精确工具名列表")
+        if not isinstance(rules, dict) or any(
+            not isinstance(key, str) or not key.strip() or value not in _VALID_POLICY_DECISIONS
+            for key, value in rules.items()
+        ):
+            raise ValueError(f"rbac.roles.{name}.rules 资源规则无效")
+        result.roles[name] = PermissionRole(tuple(dict.fromkeys(tools)), rules)
+    for agent_id, name in bindings.items():
+        if (not isinstance(agent_id, str) or not agent_id.strip()
+                or not isinstance(name, str) or name not in result.roles):
+            raise ValueError(f"rbac.bindings 身份 {agent_id} 必须绑定一个已定义角色")
+    return result
+
+
 @dataclass
 class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -419,6 +467,7 @@ class Config:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     journal: JournalConfig = field(default_factory=JournalConfig)
+    rbac: RbacConfig = field(default_factory=RbacConfig)
 
 
 # ============================================================
@@ -898,6 +947,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         llm=llm,
         agent=agent,
         tools=tools,
+        rbac=_parse_rbac(raw.get("rbac", {})),
         skills=skills,
         memory=memory,
         session=session,
@@ -958,6 +1008,27 @@ def _parse_mcp_servers(raw_servers: list[dict]) -> list[McpServerConfig]:
     return servers
 
 
+class _ConfigLoader(yaml.SafeLoader):
+    """在 YAML 转字典覆盖重复项之前拒绝歧义授权。"""
+
+    def construct_mapping(self, node, deep=False):
+        sections = [value for key, value in node.value if key.value == "rbac"]
+        if len(sections) > 1:
+            raise ValueError("rbac 不允许重复定义")
+        for section in sections:
+            pending, visited = [section], set()
+            while pending:
+                mapping = pending.pop()
+                if not isinstance(mapping, yaml.MappingNode) or mapping in visited:
+                    continue
+                visited.add(mapping)
+                keys = [key.value for key, _ in mapping.value]
+                if len(keys) != len(set(keys)):
+                    raise ValueError("rbac 不允许重复键")
+                pending.extend(value for _, value in mapping.value)
+        return super().construct_mapping(node, deep)
+
+
 def load_config(path: str | Path = "config.yaml") -> Config:
     """
     加载 YAML 配置文件。
@@ -976,7 +1047,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         return Config()
 
     with open(config_path, encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
+        raw = yaml.load(f, Loader=_ConfigLoader)
 
     raw = _expand_env(raw)
     return _raw_to_config(raw)

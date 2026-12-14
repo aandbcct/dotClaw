@@ -176,7 +176,6 @@ def _build_tools(
     )
     from dotclaw.tools.capability import CapabilityBroker
     from dotclaw.tools.network import KNOWN_NETWORK_HOSTS
-    from dotclaw.agent.identity import load_agent_config as _load_id
     from dotclaw.tools.file_access_guard import FileAccessGuard
 
     registry = ToolRegistry()
@@ -242,19 +241,10 @@ def _build_tools(
     capability_broker = CapabilityBroker()
     approval_mgr = ApprovalManager()
 
-    # Agent 级策略按 agent_id 解析（带缓存），供 ToolExecutor 每次调用冻结独立作用域
-    # （P1 修复：避免 delegation 子 Agent 继承主 Agent 规则，或全局作用域污染所有 Agent）。
-    _policy_rules_cache: dict[str, object] = {}
-
-    def _resolve_agent_policy_rules(agent_id: str) -> "dict[str, str] | None":
-        if agent_id in _policy_rules_cache:
-            return _policy_rules_cache[agent_id]  # type: ignore[return-value]
-        try:
-            rules = _load_id(agent_id=agent_id).policy_rules
-        except Exception:
-            rules = None
-        _policy_rules_cache[agent_id] = rules
-        return rules
+    for name, role in config.rbac.roles.items():
+        unknown = set(role.rules) - scope.global_rules.keys() - {"background.artifact.create"}
+        if unknown:
+            raise ValueError(f"rbac.roles.{name}.rules 未知资源策略: {sorted(unknown)}")
 
     skill_parser = SkillParser(skill_registry) if skill_registry else None
     executor = ToolExecutor(
@@ -265,7 +255,10 @@ def _build_tools(
         skill_parser=skill_parser,
         approval_commands=set(config.tools.approval_commands),
         unattended_allow_profiles=set(config.tools.unattended_allow_profiles),
-        agent_policy_resolver=_resolve_agent_policy_rules,
+        agent_policy_resolver=lambda agent_id: config.rbac.role_for(agent_id).rules,
+        agent_tools_resolver=lambda agent_id: tuple(
+            name for name in config.rbac.role_for(agent_id).tools if name not in config.tools.disabled_tools
+        ),
         http_client=http_client,
         file_access_guard=file_access_guard,
     )

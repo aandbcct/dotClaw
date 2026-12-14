@@ -12,9 +12,9 @@
 
 ## 后台身份与写入授权
 
-应用使用专用身份 `.dotclaw/agentConfig/background-default.yaml`。它只允许配置的文件读写、目录列表、受控网页搜索、产物保存和受限委派，不包含进程执行工具。不要把密钥写进任务提示或本示例。
+应用使用专用身份 `.dotclaw/agentConfig/background-default.yaml`。它的权限来自 `config.yaml` 中 `rbac.bindings.background-default` 指向的角色。角色卡只设置常驻工具。资料引用和“不要联网”等工作指令不会改变授权。要强制禁用某个工具，请从对应角色移除它或在全局禁用。
 
-默认 `workspace.write` 是 `ask`，而 `tools.unattended_allow_profiles` 默认为空。若明确需要后台无人值守写入，必须同时把写入策略设为 `allow`，并在无人值守档案中列出 `workspace.write`。这是全局工具策略，会影响普通交互工具调用；不应误认为它只作用于后台。建议把 `workspace_root` 收窄到包含后台工作区及必要输入文件的最小父目录，并继续让 `process.exec` 保持 `ask`。
+默认保留 `workspace.write: ask`。若要让后台自动交付新报告，在全局和对应角色的规则中都显式允许 `background.artifact.create`。以下示例假设该角色名为 `worker`，只展示需要合并的配置项。保留已有角色绑定、工具列表、其他规则和拒绝路径，确保该角色已获 `builtin.background.save_artifact` 权限。
 
 ```yaml
 background:
@@ -25,22 +25,26 @@ background:
   workspace_root: "./data/background-workspace"
 
 tools:
-  unattended_allow_profiles:
-    - workspace.write
   policy:
     workspace_root: "." # 按实际文件位置收窄到最小合适父目录
     rules:
-      workspace.write: allow
-      process.exec: ask
+      workspace.write: ask
+      background.artifact.create: allow
+
+rbac:
+  roles:
+    worker:
+      rules:
+        background.artifact.create: allow
 ```
 
-如果不愿意全局放开 `workspace.write`，保留默认 `ask`；无人值守写入不会获得授权。代码仓库中的配置模型提供后台默认值，配置文件可按需显式写出上面的 `background` 段。
+预授权仅允许在本次执行的产物目录内新建文件，同名文件不会被覆盖。路径禁令、写入拒绝和额外的显式审批要求仍然有效。后台用普通文件工具修改原稿至少需要一次审批。无需为此放开全局普通写入或修改无人值守档案。
 
 后台自动扫描由 `scheduler.enabled` 控制，默认配置为启用；关闭它会停止提醒 Scheduler 的周期 tick，也就不会自动派发到期后台任务。
 
 ## 产物和安全边界
 
-`builtin.background.save_artifact` 保存 UTF-8 文本（最多 10 MiB），适用于 Markdown、TXT、JSON、CSV 或 HTML 等内容；不生成 DOCX 或 PDF。文件保存后可从对应任务执行详情下载。写入仍受 `workspace.write` 策略约束。
+`builtin.background.save_artifact` 保存 UTF-8 文本（最多 10 MiB），适用于 Markdown、TXT、JSON、CSV 或 HTML 等内容。文件保存后可从对应任务执行详情下载。引用旧报告时使用登记的产物，保留原文件。
 
 文件访问的哈希校验和短时路径锁用于协调本应用内的受控操作，不约束外部编辑器或其他进程。若文件已落盘、但结果尚未写入工具账本，系统无法确认这次副作用是否完成，因此不会自动重写该文件。若成功回执已入账而产物索引尚未登记，则核验文件哈希后只补索引，不重写文件。
 

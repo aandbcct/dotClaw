@@ -4,12 +4,7 @@ agent_name: "代码工程师"
 description: "编写、调试、审查代码，执行脚本，操作文件和目录。适合编程、脚本、代码审查类任务。"
 
 workspace: "."
-allowed_tools:
-  - exec
-  - read_file
-  - write_file
-  - list_dir
-  - get_time
+default_tools: []
 
 max_loop_steps: 15
 

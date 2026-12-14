@@ -279,13 +279,14 @@ class BackgroundCoordinator:
                     source_execution = await self._repository.load_execution_record(artifact.execution_id)
                     if source_execution is None:
                         raise RuntimeError("后台产物索引引用了不存在的执行")
-                    root = self._artifacts.artifact_root_for(source_execution)
-                    path = (root / Path(*artifact.relative_path.split("/"))).resolve()
-                    if not path.is_relative_to(root):
-                        raise RuntimeError("后台产物索引路径超出执行目录")
                     try:
+                        root = self._artifacts.artifact_root_for(source_execution)
+                        path = root / Path(*artifact.relative_path.split("/"))
+                        if not path.is_relative_to(root) or path.resolve() != path:
+                            artifact_unavailable = True
+                            break
                         contents = await asyncio.to_thread(path.read_bytes)
-                    except FileNotFoundError:
+                    except (OSError, ValueError):
                         artifact_unavailable = True
                         break
                     if len(contents) != artifact.size_bytes or hashlib.sha256(contents).hexdigest() != artifact.sha256:

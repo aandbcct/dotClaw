@@ -19,7 +19,7 @@ from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
-from dotclaw.config.settings import ModelConfig, RouterConfig
+from dotclaw.config.settings import ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
 
@@ -27,7 +27,7 @@ _ASSISTANT_TOOL_NAMES = list(ASSISTANT_TOOL_OPERATIONS) + list(ASSISTANT_HISTORY
 
 
 def _assistant_identity() -> AgentIdentity:
-    return AgentIdentity(agent_id="personal-assistant", allowed_tools=list(_ASSISTANT_TOOL_NAMES))
+    return AgentIdentity(agent_id="personal-assistant", default_tools=list(_ASSISTANT_TOOL_NAMES))
 
 
 def _write_assistant_identity_config(project_root: Path) -> None:
@@ -101,6 +101,9 @@ class _FakeMCP:
 
 
 class _FakeTools:
+    def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
+        return tuple(_ASSISTANT_TOOL_NAMES) if agent_id == "personal-assistant" else ()
+
     class _Registry:
         def all_names(self) -> list[str]:
             return list(_ASSISTANT_TOOL_NAMES)
@@ -157,6 +160,7 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
         workspace_root=".", enabled=False, model_id=None, max_concurrent=1, max_run_seconds=30,
     )
     return types.SimpleNamespace(session=session, skills=skills, tools=tools, memory=memory, llm=llm, debug=debug,
+                                 rbac=load_config(Path(__file__).parents[2] / "config.example.yaml").rbac,
                                  eval=types.SimpleNamespace(dataset_directory="./data/datasets"), personal_tasks=personal_tasks,
                                  scheduler=scheduler, runtime=runtime, background=background, agent=agent)
 

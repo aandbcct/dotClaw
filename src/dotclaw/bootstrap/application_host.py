@@ -278,18 +278,9 @@ class ApplicationHost:
             name for name in self._tool_executor.registry.all_names()
             if name.startswith("builtin.assistant.")
         }
-        background_tool_names = {
-            name for name in self._tool_executor.registry.all_names()
-            if name.startswith(("builtin.background.jobs.", "builtin.background.executions."))
-        }
-        # 必需业务工具不可缺失；其余工具仍按身份显式白名单与可用注册快照绑定。
-        if (
-            assistant_tool_names != set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
-            or not (assistant_tool_names | background_tool_names) <= set(assistant_identity.allowed_tools)
-        ):
-            raise RuntimeError(
-                f"固定助理工具注册与白名单不匹配: {assistant_config_path}"
-            )
+        expected = set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
+        if assistant_tool_names != expected - set(config.tools.disabled_tools):
+            raise RuntimeError(f"固定助理工具注册不完整: {assistant_config_path}")
         background_identity_path = root / AGENT_CONFIG_DIRNAME / "background-default.yaml"
         if background_identity_path.exists():
             try:
@@ -298,9 +289,6 @@ class ApplicationHost:
                 raise RuntimeError(f"后台默认 Identity 配置无效: {background_identity_path}") from error
             if (not isinstance(raw_background_identity, dict)
                     or raw_background_identity.get("agent_id") != "background-default"
-                    or not isinstance(raw_background_identity.get("allowed_tools", []), list)
-                    or not raw_background_identity.get("allowed_tools")
-                    or not all(isinstance(name, str) and name for name in raw_background_identity.get("allowed_tools", []))
                     or ("context_slot_ids" in raw_background_identity and (
                         not isinstance(raw_background_identity["context_slot_ids"], list)
                         or not all(isinstance(name, str) and name for name in raw_background_identity["context_slot_ids"])
@@ -333,7 +321,7 @@ class ApplicationHost:
             background_identity = AgentIdentity(
                 agent_id="background-default",
                 agent_name="后台执行",
-                allowed_tools=[name for name in default_tools if name == "delegate" or name in names],
+                default_tools=[name for name in default_tools if name == "delegate" or name in names],
                 agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
                 max_loop_steps=20,
                 context_slot_ids=("identity", "tools"),
@@ -353,19 +341,30 @@ class ApplicationHost:
         self._mcp_provider = await _init_async(
             "MCP", _build_mcp(config, self._tool_executor)
         ) or None
-        if background_identity_path.exists():
-            for name in background_identity.allowed_tools:
-                if name == "delegate":
-                    continue
-                handler = self._tool_executor.registry.get(name)
-                if handler is None:
-                    raise RuntimeError(f"后台默认 Identity 引用了未注册工具: {name}")
-                if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
-                    raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
-                if handler.definition().side_effect.value != "none" and name not in {
-                    "builtin.files.write_text", "builtin.background.save_artifact",
-                }:
-                    raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
+        registered = {*self._tool_executor.registry.all_names(), "delegate"}
+        for role_name, role in config.rbac.roles.items():
+            unknown = set(role.tools) - registered - set(config.tools.disabled_tools)
+            if unknown:
+                logger.warning("权限角色 %s 引用了未注册工具: %s", role_name, sorted(unknown))
+        for identity in self._agent_registry.list_all():
+            config.rbac.role_for(identity.agent_id)
+            granted = set(self._tool_executor.granted_tool_names(identity.agent_id))
+            excluded = set(identity.default_tools) - granted
+            if excluded:
+                logger.warning("身份 %s 的未授权或不可用常驻工具已排除: %s", identity.agent_id, sorted(excluded))
+        background_grants = self._tool_executor.granted_tool_names(background_identity.agent_id)
+        for name in background_grants:
+            if name == "delegate":
+                continue
+            handler = self._tool_executor.registry.get(name)
+            if handler is None:
+                raise RuntimeError(f"后台默认 Identity 引用了未注册工具: {name}")
+            if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
+                raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
+            if handler.definition().side_effect.value != "none" and name not in {
+                "builtin.files.write_text", "builtin.background.save_artifact",
+            }:
+                raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
 
         # ── 装配 Runtime（Host 私有组装函数）──
         # 文本流端口不再在构造期绑定到 LLMProxyAdapter；改为 CLI 每次消息构造
@@ -394,8 +393,7 @@ class ApplicationHost:
                 tool_recovery=self._runtime_services.tool_recovery,
                 agent_registry=self._agent_registry,
                 background_identity=background_identity,
-                allowed_tool_names=tuple(background_identity.allowed_tools),
-                registered_tool_names=tuple(self._tool_executor.registry.all_names()),
+                granted_tool_names=self._tool_executor.granted_tool_names,
                 model_id=background_model,
                 workspace_root=background_root,
             ),
@@ -428,7 +426,9 @@ class ApplicationHost:
             system_prompt=config.agent.system_prompt,
         )
         def assistant_tools() -> tuple[ToolDefinition, ...]:
-            allowed = set(assistant_identity.allowed_tools)
+            allowed = set(assistant_identity.default_tools) & set(self._tool_executor.granted_tool_names(assistant_identity.agent_id))
+            if "tools" not in assistant_slots:
+                return ()
             return tuple(ToolDefinition(item.name, item.description, item.parameters)
                          for item in self._tool_executor.snapshot_definitions() if item.name in allowed)
 

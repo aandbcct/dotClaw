@@ -30,7 +30,7 @@ from dotclaw.context import (
 )
 from dotclaw.runtime.application.dto import ContextBundle, ConversationMessage, InputSnapshot, RunRequest
 from dotclaw.runtime.application.execution import RunBudget, RunExecution
-from dotclaw.runtime.domain.context import ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextSlotStatus, TextSlotContent, ToolDefinitionsSlotContent
+from dotclaw.runtime.domain.context import ContextVersion, ContextContributionKind, ContextOwner, ContextPersistenceMode, ContextSlotStatus, TextSlotContent, ToolDefinitionsSlotContent
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.facts import AgentPolicySnapshot, MessageRole, RunMessage, RunMessageKind, ToolCall
 from dotclaw.runtime.domain.state import AgentRunState, Created, Running, Suspended, Ended, RunStage, SuspendReason, RunOutcome
@@ -392,6 +392,28 @@ async def test_signal_payload_filtering_and_owner_key_isolation() -> None:
     assert [slot.refreshes for slot in instances] == [0, 1]
 
 
+async def test_replay_rechecks_frozen_defaults_and_parent_grants() -> None:
+    """旧快照仅能移除撤权项，不能将新增权限写回冻结定义。"""
+    grants = {"agent-1": ("lookup", "other"), "parent": ("lookup",)}
+    provider = build_context_provider(ContextDependencies(granted_tool_names=grants.__getitem__))
+    request = _request(("tools",))
+    execution = _execution(request)
+    execution.policy.policy_data["resource_policy"] = {"parents": [{"agent_id": "parent"}]}
+    initial = await provider.build(request, execution.view())
+    assert [tool.name for tool in initial.tools] == ["lookup"]
+    execution.active_context_version = ContextVersion(1, "t", initial.metadata.slot_snapshots, "", "")
+    execution.replay_active_context = True
+    grants["parent"] = ("other",)
+    replay = await provider.build(request, execution.view())
+    assert replay.tools == ()
+    assert replay.metadata.slot_snapshots[0].content == ToolDefinitionsSlotContent(())
+    assert initial.metadata.slot_snapshots[0].content.tools[0].name == "lookup"
+    execution.replay_active_context = False
+    grants["parent"] = ("lookup",)
+    execution.policy.policy_data["default_tool_names"] = []
+    assert (await provider.build(request, execution.view())).tools == ()
+
+
 def test_available_agents_filters_by_parent_tool_intersection() -> None:
     """后台运行只展示与父运行实际工具有交集的委派目标。"""
     execution = SimpleNamespace(
@@ -403,10 +425,13 @@ def test_available_agents_filters_by_parent_tool_intersection() -> None:
     )
     registry = SimpleNamespace(list_all=lambda: [
         AgentIdentity(agent_id="background-default", agent_name="后台"),
-        AgentIdentity(agent_id="reader", agent_name="读取者", allowed_tools=["builtin.files.read_text"]),
-        AgentIdentity(agent_id="writer", agent_name="写入者", allowed_tools=["builtin.files.write_text"]),
+        AgentIdentity(agent_id="reader", agent_name="读取者", default_tools=["builtin.files.read_text"]),
+        AgentIdentity(agent_id="writer", agent_name="写入者", default_tools=["builtin.files.write_text"]),
     ])
-    text = _available_agents_text(ContextDependencies(agent_registry=registry), execution)
+    grants = {"reader": ("builtin.files.read_text",), "writer": ("builtin.files.write_text",),
+              "background-default": ("builtin.files.read_text", "delegate"), "personal-assistant": ()}
+    dependencies = ContextDependencies(agent_registry=registry, granted_tool_names=grants.__getitem__)
+    text = _available_agents_text(dependencies, execution)
     assert "reader" in text
     assert "writer" not in text
     assert "background-default" not in text
@@ -414,9 +439,7 @@ def test_available_agents_filters_by_parent_tool_intersection() -> None:
         execution_binding=None,
         policy=SimpleNamespace(agent_id="personal-assistant", policy_data={"tools": []}),
     )
-    ordinary_text = _available_agents_text(ContextDependencies(agent_registry=registry), ordinary_execution)
-    assert "writer" in ordinary_text
-    assert "background-default" in ordinary_text
+    assert _available_agents_text(dependencies, ordinary_execution) == ""
 
 
 def test_legacy_approval_filter_removes_only_exact_fake_result_and_keeps_empty_result() -> None:

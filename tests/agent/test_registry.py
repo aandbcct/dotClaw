@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from dotclaw.orchestration.registry import AgentRegistry
 
@@ -77,16 +78,13 @@ output_modes:
 
             assert registry.list_all() == []
 
-    def test_invalid_yaml_is_skipped(self) -> None:
-        """YAML 解析失败时不崩溃，跳过该文件。"""
+    def test_invalid_yaml_stops_registration(self) -> None:
+        """角色卡损坏不能降级成其他身份。"""
         with tempfile.TemporaryDirectory() as tmp:
             config_dir = Path(tmp)
             (config_dir / "bad.yaml").write_text(":: invalid yaml ::][", encoding="utf-8")
             (config_dir / "good.yaml").write_text("agent_id: good", encoding="utf-8")
 
             registry = AgentRegistry()
-            registry.load_all(config_dir)
-
-            # bad.yaml 被跳过，good.yaml 成功加载
-            assert registry.get("good") is not None
-            assert registry.get("good").agent_id == "good"
+            with pytest.raises(yaml.YAMLError):
+                registry.load_all(config_dir)

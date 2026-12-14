@@ -20,6 +20,11 @@ class BackgroundArtifactService:
         self._repository = repository
         self._workspace_root = workspace_root.resolve()
 
+    @property
+    def workspace_root(self) -> Path:
+        """供普通文件工具识别托管目录。"""
+        return self._workspace_root
+
     async def resolve_execution(self, root_run_id: str) -> BackgroundExecution:
         execution = await self._repository.find_execution_by_run_id(root_run_id)
         if execution is None:
@@ -27,10 +32,23 @@ class BackgroundArtifactService:
         return execution
 
     def artifact_root_for(self, execution: BackgroundExecution) -> Path:
-        root = (self._workspace_root / "jobs" / execution.job_id / "executions" / execution.id / "artifacts").resolve()
-        if not root.is_relative_to(self._workspace_root):
-            raise ValueError("后台产物目录经真实路径解析后超出工作区")
+        root = self._workspace_root / "jobs" / execution.job_id / "executions" / execution.id / "artifacts"
+        if root.resolve() != root:
+            raise ValueError("后台产物目录被重定向")
         return root
+
+    async def registered_digest(self, path: Path) -> str:
+        """按实际文件定位登记记录，返回供文件锁内核对的摘要。"""
+        parts = path.relative_to(self._workspace_root).parts
+        execution_id = parts[3]
+        relative = "/".join(parts[5:])
+        artifact_id = uuid5(NAMESPACE_URL, f"dotclaw:artifact:{execution_id}:{relative}").hex
+        artifact = await self._repository.get_artifact(artifact_id)
+        execution = await self._repository.load_execution_record(execution_id)
+        if (artifact is None or execution is None or artifact.execution_id != execution_id
+                or self.artifact_root_for(execution) / artifact.relative_path != path):
+            raise ValueError("后台产物未登记或路径与登记记录不符")
+        return artifact.sha256
 
     @staticmethod
     def build_receipt(execution_id: str, relative_path: str, mime_type: str, raw: bytes) -> dict[str, object]:
@@ -121,13 +139,13 @@ class BackgroundArtifactService:
         return artifact, path
 
     def _artifact_path(self, job_id: str, execution_id: str, relative_path: str) -> Path:
-        root = (self._workspace_root / "jobs" / job_id / "executions" / execution_id / "artifacts").resolve()
-        if not root.is_relative_to(self._workspace_root):
-            raise ValueError("后台产物目录经真实路径解析后超出工作区")
+        root = self._workspace_root / "jobs" / job_id / "executions" / execution_id / "artifacts"
+        if root.resolve() != root:
+            raise ValueError("后台产物目录被重定向")
         relative = PurePosixPath(relative_path)
         if not relative.parts or relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
             raise ValueError("后台产物相对路径无效")
-        path = (root / Path(*relative.parts)).resolve()
-        if not path.is_relative_to(root):
+        path = root / Path(*relative.parts)
+        if not path.is_relative_to(root) or path.resolve() != path:
             raise ValueError("后台产物路径超出执行目录")
         return path

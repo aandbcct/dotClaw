@@ -89,6 +89,7 @@ def build_runtime_services(
         memory_manager=memory_manager,
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
+        granted_tool_names=tool_executor.granted_tool_names,
     ))
     approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(storage_root)
     run_repository: RunRepositoryAdapter = RunRepositoryAdapter(
@@ -102,6 +103,7 @@ def build_runtime_services(
         dispatcher,
         preferred_model,
         run_repository=run_repository,
+        granted_tool_names=tool_executor.granted_tool_names,
     )
     notifier = RunChangeNotifier()
     cancellation_service = CancellationService()
@@ -122,6 +124,7 @@ def build_runtime_services(
             project_root,
             agent_registry,
             load_router_config(project_root / "model_router_config.yaml"),
+            run_repository=run_repository,
         ),
         approval_service=approval_service,
         cancellation_service=cancellation_service,

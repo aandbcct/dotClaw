@@ -12,7 +12,8 @@ from ...orchestration.registry import AgentRegistry
 from ...tools.base import ToolDefinition as LegacyToolDefinition
 from ...tools.executor import ToolExecutor
 from ..application.dto import RunRequest, ToolDefinition
-from ..application.ports import RunPolicyPort
+from ..application.ports import RunPolicyPort, RunRepository
+from ..application.tool_permissions import can_delegate_to
 from ..domain.facts import AgentPolicySnapshot
 
 
@@ -27,8 +28,10 @@ class AgentPolicyResolver(RunPolicyPort):
         project_root: Path,
         agent_registry: AgentRegistry | None = None,
         router_config: RouterConfig | None = None,
+        run_repository: RunRepository | None = None,
     ) -> None:
         """绑定一个 Agent 的身份、配置和工具注册表。"""
+        self._run_repository = run_repository
         self._identity: AgentIdentity = identity
         self._config: Config = config
         self._executor: ToolExecutor = executor
@@ -42,12 +45,36 @@ class AgentPolicyResolver(RunPolicyPort):
         tools: tuple[ToolDefinition, ...] = tuple(
             ToolDefinition(definition.name, definition.description, definition.parameters)
             for definition in self._allowed_definitions(identity)
-        )
+        ) if "tools" in request.profile.context_slots else ()
         if request.execution_binding is None or request.execution_binding.artifact_root is None:
             tools = tuple(tool for tool in tools if tool.name != "builtin.background.save_artifact")
         if request.execution_binding is not None:
             allowed = set(request.execution_binding.allowed_tool_names)
             tools = tuple(tool for tool in tools if tool.name in allowed)
+        resource_policy = self._executor.policy_snapshot(identity.agent_id)
+        if request.execution_binding is not None and request.parent_run_id is not None:
+            if self._run_repository is None:
+                raise ValueError("无法读取父运行冻结策略")
+            parent = await self._run_repository.find_run(request.parent_run_id)
+            if parent is None:
+                raise ValueError("找不到委派父运行")
+            parent_policy = dict(parent.policy.policy_data.get("resource_policy", {}))
+            ancestors = parent_policy.pop("parents", [])
+            resource_policy["parents"] = [*ancestors, {**parent_policy, "agent_id": parent.agent_id}]
+
+        names = {tool.name for tool in tools}
+        if ("tools" in request.profile.context_slots and "available_agents" in request.profile.context_slots
+                and "delegate" in self._executor.granted_tool_names(identity.agent_id)
+                and (request.execution_binding is None or "delegate" in request.execution_binding.allowed_tool_names)
+                and self._agent_registry is not None
+                and any(can_delegate_to(names, identity.agent_id, target.agent_id,
+                                        target.context_slot_ids, self._executor.granted_tool_names)
+                        for target in self._agent_registry.list_all())):
+            tools += (ToolDefinition("delegate", "将任务交给可用子 Agent。", {
+                "type": "object",
+                "properties": {key: {"type": "string"} for key in ("target_agent_id", "title", "objective")},
+                "required": ["target_agent_id", "title", "objective"],
+            }),)
         identity_version: str = _identity_version(identity)
         model_name: str = request.model_id
         if not model_name:
@@ -66,6 +93,8 @@ class AgentPolicyResolver(RunPolicyPort):
                 "system_prompt": system_prompt,
                 "tool_correction": {"version": 1, "repeat_failure_limit": identity.tool_repeat_failure_limit},
                 "tools": [tool.to_dict() for tool in tools],
+                "default_tool_names": [tool.name for tool in tools if tool.name in identity.default_tools],
+                "resource_policy": resource_policy,
                 "project_root": str(self._project_root),
                 "max_context_tokens": self._config.agent.max_context_tokens,
                 "context_window": context_window,
@@ -88,24 +117,9 @@ class AgentPolicyResolver(RunPolicyPort):
         return identity
 
     def _allowed_definitions(self, identity: AgentIdentity) -> list[LegacyToolDefinition]:
-        """按 Agent 白名单过滤当前可用工具。
-
-        工具集在每次 Run 解析时通过 snapshot_definitions() 捕获一次不可变快照，
-        Run 内不再读取动态 Registry（总体设计 §9 / 开发计划阶段四）。
-        """
-        definitions: list[LegacyToolDefinition] = self._executor.snapshot_definitions()
-        if not identity.allowed_tools:
-            return [
-                definition
-                for definition in definitions
-                if not definition.name.startswith("builtin.assistant.")
-            ]
-        allowed: set[str] = set(identity.allowed_tools)
-        return [
-            definition
-            for definition in definitions
-            if definition.name in allowed
-        ]
+        """冻结注册表中角色可调用的定义，与常驻偏好无关。"""
+        allowed = set(self._executor.granted_tool_names(identity.agent_id))
+        return [item for item in self._executor.snapshot_definitions() if item.name in allowed]
 
     def _model_budget_settings(self, model_name: str) -> tuple[int, str]:
         """冻结模型窗口与显式 Tokenizer 编码；未配置时拒绝由后续预算端口处理。"""

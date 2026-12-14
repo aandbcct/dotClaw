@@ -10,6 +10,7 @@ from ...tools.base import ToolExecutionContext
 from ...tools.executor import ToolExecutor
 from ..application.dto import ToolInvocation, ToolResult, ToolResultStatus, ToolRecoveryContract
 from ..application.ports import ToolPort
+from ..application.tool_permissions import effective_tool_names
 from dotclaw.runtime.application.execution import RunExecutionView
 from ..domain.facts import RunError, RunErrorCode, ToolCall
 
@@ -78,6 +79,7 @@ class ToolExecutorAdapter(ToolPort):
 
     def _context(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolExecutionContext:
         """把账本身份与稳定幂等键注入底层处理上下文。"""
+        granted = effective_tool_names(execution.policy, execution.execution_binding, self._executor.granted_tool_names)
         return ToolExecutionContext(
             agentrun_id=invocation.run_id, scope=execution.scope, session_id=execution.projection_session_id,
             execution_binding=execution.execution_binding, root_run_id=execution.root_run_id,
@@ -86,7 +88,8 @@ class ToolExecutorAdapter(ToolPort):
             approved=invocation.approved,
             input_message_id=execution.input_message_id,
             input_created_at=execution.input_created_at,
-            available_tool_names=tuple(item["name"] for item in execution.policy.policy_data.get("tools", [])),
+            available_tool_names=tuple(sorted(granted)),
+            frozen_policy=execution.policy.policy_data.get("resource_policy"),
         )
 
     async def describe_recovery(self, call: ToolCall, execution: RunExecutionView) -> ToolRecoveryContract:

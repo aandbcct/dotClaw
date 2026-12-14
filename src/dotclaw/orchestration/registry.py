@@ -37,12 +37,11 @@ class AgentRegistry:
             return
 
         for path in agent_config_dir.glob("*.yaml"):
-            try:
-                identity: AgentIdentity = load_agent_config(path=path)
-                self._identities[identity.agent_id] = identity
-                logger.info("已注册 Agent [%s]: %s", identity.agent_id, identity.agent_name)
-            except Exception:
-                logger.warning("跳过无效 Agent 配置: %s", path)
+            identity = load_agent_config(path=path)
+            if identity.agent_id in self._identities:
+                raise ValueError(f"重复的 Agent 身份: {identity.agent_id}")
+            self.register(identity)
+            logger.info("已注册 Agent [%s]: %s", identity.agent_id, identity.agent_name)
 
     # ── 查询 ──
 

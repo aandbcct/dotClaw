@@ -120,8 +120,8 @@ class UpdateJobArgs(UpdateJobInput):
 def register_background_tools(registry: ToolRegistry, service: BackgroundService) -> tuple[str, ...]:
     """注册共享业务工具；后台 scope 在执行边界被拒绝。"""
     tools = (
-        ("builtin.background.jobs.create", "创建一次性或周期后台任务。continuity=independent 每轮从新上下文开始；continue 只把上轮输出交接到新上下文。valid_until 是任务硬截止，occurrence_ttl_seconds 是单轮最长时长。notification_mode=silent 关闭推送但仍保留站内通知。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
-        ("builtin.background.jobs.update", "按明确任务 ID 和当前版本局部修改定义；时间安排变更只影响未来轮次，不取消已领取执行。显式 null 可清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
+        ("builtin.background.jobs.create", "创建一次性或周期后台任务。constraints 是工作指令，input_refs 是资料引用，均不改变系统权限。continuity=independent 每轮从新上下文开始；continue 只把上轮输出交接到新上下文。valid_until 是任务硬截止，occurrence_ttl_seconds 是单轮最长时长。notification_mode=silent 关闭推送但仍保留站内通知。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
+        ("builtin.background.jobs.update", "按明确任务 ID 和当前版本局部修改定义；工作指令和资料引用不改变系统权限；时间安排变更只影响未来轮次，不取消已领取执行。显式 null 可清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
         ("builtin.background.jobs.stop_schedule", "停止未来安排并保留当前执行；这是停止后续安排，不会取消已经领取的执行。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "stop", True),
         ("builtin.background.jobs.cancel_execution", "提交停止指定执行的持久化意图；回执表示请求已记录，不代表执行已停止。", ExecutionIdInput, ToolPolicy.ASSISTANT_WRITE, "cancel", True),
         ("builtin.background.jobs.archive", "归档已停止或结束的任务；保留任务和执行历史。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "archive", True),

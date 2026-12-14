@@ -469,6 +469,8 @@ Copy-Item model_router_config.example.yaml model_router_config.yaml
 
 `.env`、`config.yaml` 和 `model_router_config.yaml` 都是本地文件，已被 Git 忽略；需要共享默认配置时，只修改对应的 `*.example` 模板。
 
+从旧版本升级时，请在启动前按[权限配置迁移说明](src/dotclaw/config/RBAC迁移.md)同步更新角色卡和 `config.yaml` 的 `rbac` 段。已有自定义授权时先导出旧宿主的工具清单，避免覆盖本地配置。
+
 当前模板的 `purposes.chat.priority` 首选模型来自 Qwen。在项目根目录的 `.env` 中填写：
 
 ```dotenv
@@ -604,6 +606,7 @@ dotclaw --eval-ci <dataset>
 
 ```text
 Agent 默认值
+RBAC 身份绑定、工具授权与资源规则
 Tool / Network / MCP
 Skills / Memory
 Session
@@ -630,9 +633,8 @@ Agent Identity：
 ```text
 agent_id
 agent_name
-system_prompt_template
-allowed_tools
-policy_rules
+agent_prompt
+default_tools
 context_slot_ids
 max_loop_steps
 tool_repeat_failure_limit
@@ -655,7 +657,7 @@ description: "面向代码阅读与修改的本地 Agent"
 
 workspace: "."
 
-allowed_tools:
+default_tools:
   - builtin.files.read_text
   - builtin.files.write_text
   - builtin.files.list_directory
@@ -663,7 +665,7 @@ allowed_tools:
 
 max_loop_steps: 12
 
-system_prompt_template: |
+agent_prompt: |
   你是 {agent_name}，一个代码助手。
   修改代码前先阅读相关文件。
   对有副作用或高风险操作先请求确认。
@@ -680,7 +682,25 @@ context_slot_ids:
 .dotclaw/agentConfig/coding.yaml
 ```
 
-重新启动后，`ApplicationHost` 会扫描 Agent Identity 目录。
+在 `config.yaml` 的现有 `rbac` 下合并以下条目，保留其他身份和角色。每个身份绑定一个角色，多个身份可以共用角色。角色授予具体工具，角色卡的 `default_tools` 仅决定哪些已授权工具常驻模型请求，空列表表示无常驻工具。
+
+```yaml
+rbac:
+  bindings:
+    coding: code-worker
+  roles:
+    code-worker:
+      tools:
+        - builtin.files.read_text
+        - builtin.files.write_text
+        - builtin.files.list_directory
+        - builtin.process.execute
+      rules:
+        workspace.write: ask
+        process.exec: ask
+```
+
+重启后配置生效。执行时还会检查全局策略、实际资源和运行绑定。后台报告的受限预授权见[后台任务使用指南](docs/background-tasks.md)。
 
 ---
 

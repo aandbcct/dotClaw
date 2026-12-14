@@ -3,7 +3,7 @@ agent_id: background-default
 agent_name: "后台执行"
 description: "按用户冻结的任务安排独立处理工作"
 workspace: "./data/background-workspace"
-allowed_tools:
+default_tools:
   - builtin.files.read_text
   - builtin.files.write_text
   - builtin.files.list_directory

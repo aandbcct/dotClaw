@@ -18,7 +18,7 @@ class TestAgentIdentity:
         assert identity.agent_id == "test-agent"
         assert identity.agent_name == "测试Agent"
         assert identity.max_loop_steps == 20
-        assert identity.allowed_tools == []
+        assert identity.default_tools == []
 
     def test_frozen(self) -> None:
         """frozen=True 不能修改字段。"""

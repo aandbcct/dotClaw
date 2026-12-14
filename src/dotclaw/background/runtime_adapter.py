@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..orchestration.registry import AgentRegistry
 from ..runtime.application.cancellation_service import CancellationService
 from ..runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest
 from ..runtime.application.run_coordinator import RunCoordinator
+from ..runtime.application.tool_permissions import can_delegate_to
 from ..runtime.application.tool_recovery import ToolRecoveryService
 from ..runtime.adapters.run_repository import RunRepositoryAdapter
 from ..runtime.domain.cancellation import CancellationOrigin, CancellationRecord
@@ -52,8 +54,7 @@ class BackgroundRuntimeAdapter:
         tool_recovery: ToolRecoveryService,
         agent_registry: AgentRegistry,
         background_identity: AgentIdentity,
-        allowed_tool_names: tuple[str, ...],
-        registered_tool_names: tuple[str, ...],
+        granted_tool_names: Callable[[str], tuple[str, ...]],
         model_id: str,
         workspace_root: Path,
     ) -> None:
@@ -63,8 +64,7 @@ class BackgroundRuntimeAdapter:
         self._tool_recovery = tool_recovery
         self._agents = agent_registry
         self._identity = background_identity
-        self._allowed_tool_names = allowed_tool_names
-        self._registered_tool_names = registered_tool_names
+        self._granted_tool_names = granted_tool_names
         self._model_id = model_id
         self._workspace_root = workspace_root.resolve()
 
@@ -80,18 +80,18 @@ class BackgroundRuntimeAdapter:
         prompt = build_background_prompt(job, snapshot.task_title, latest_failure, previous_progress, artifact_locations)
         scope = RunScope(RunScopeKind.BACKGROUND, job.id, execution.id)
         slots = ["identity", "tools", "conversation", "run_messages"]
-        parent_tools = set(self._allowed_tool_names) & set(self._registered_tool_names)
-        parent_tools.discard("delegate")
-        eligible_targets = [
-            identity for identity in self._agents.list_all()
-            if identity.agent_id != self._identity.agent_id
-            and parent_tools & (set(identity.allowed_tools) if identity.allowed_tools else parent_tools)
-        ]
-        if "delegate" in self._allowed_tool_names and eligible_targets:
+        if self._identity.context_slot_ids is not None and "tools" not in self._identity.context_slot_ids:
+            slots.remove("tools")
+        grants = self._granted_tool_names(self._identity.agent_id) if "tools" in slots else ()
+        parent_tools = set(grants)
+        if "delegate" in grants and any(
+            can_delegate_to(parent_tools, self._identity.agent_id, target.agent_id,
+                            target.context_slot_ids, self._granted_tool_names)
+            for target in self._agents.list_all()
+        ):
             slots.append("available_agents")
-        allowed_tools = self._allowed_tool_names if eligible_targets else tuple(
-            name for name in self._allowed_tool_names if name != "delegate"
-        )
+        else:
+            grants = tuple(name for name in grants if name != "delegate")
         return RunRequest(
             scope=scope,
             lease_id=f"background:{execution.id}",
@@ -103,7 +103,7 @@ class BackgroundRuntimeAdapter:
             execution_binding=ExecutionBinding(
                 str(self._workspace_root),
                 str(self._workspace_root / "jobs" / job.id / "executions" / execution.id / "artifacts"),
-                allowed_tools, (), True,
+                grants, (), True,
             ),
             run_id=execution.run_id,
             model_id=self._model_id,
