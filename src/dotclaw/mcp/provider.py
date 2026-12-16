@@ -136,7 +136,8 @@ class MCPToolProvider(ToolProvider):
                 description=tool_info.description,
                 input_schema=tool_info.input_schema,
                 timeout=client.get_tool_timeout(),
-                needs_approval=needs_approval,
+                output_schema=tool_info.output_schema,
+                global_approval=needs_approval,
             )
             self._registry.register(handler)
             registered.append(handler.definition().name)

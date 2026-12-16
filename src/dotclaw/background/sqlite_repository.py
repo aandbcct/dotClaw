@@ -19,12 +19,18 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.state import RunOutcome
 from ..runtime.domain.facts import RunOriginKind
 from ..scheduler.calendar_rules import due_range, next_after, validate_schedule
+from .work_links import ActorVisibility, authorize_links, insert_work_links
+from .schemas import LinkExecutionInput, LinkExecutionReceipt, WorkLinks
 from .models import ControlRequest, ControlReceipt, BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, BackgroundInvalidTransition, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
 
 
 class SqliteBackgroundRepository:
     def __init__(self, personal_tasks: SqlitePersonalTaskRepository):
         self._tasks = personal_tasks
+        self._visible: ActorVisibility | None = None
+
+    def bind_visibility(self, visible: ActorVisibility) -> None:
+        self._visible = visible
 
     @staticmethod
     def _stamp(value: datetime | None) -> str | None:
@@ -123,14 +129,16 @@ class SqliteBackgroundRepository:
             cls._date(row["next_fire_at"]), row["blocked_execution_id"],
         )
 
-    async def create_job(self, job: BackgroundJob, operation_key: str, payload_hash: str) -> tuple[JobReceipt, bool]:
-        return await asyncio.to_thread(self._create_job, job, operation_key, payload_hash)
+    async def create_job(self, job: BackgroundJob, operation_key: str, payload_hash: str, *, links: WorkLinks | None = None, actor: str | None = None) -> tuple[JobReceipt, bool]:
+        return await asyncio.to_thread(self._create_job, job, operation_key, payload_hash, links=links, actor=actor)
 
-    async def replay_operation(self, operation_key: str, action: Literal["create", "update", "stop_schedule", "archive", "cancel_execution"], payload_hash: str) -> JobReceipt | CancelExecutionReceipt | None:
-        return await asyncio.to_thread(self._replay_operation, operation_key, action, payload_hash)
+    async def replay_operation(self, operation_key: str, action: Literal["create", "update", "stop_schedule", "archive", "cancel_execution"], payload_hash: str, *, links: WorkLinks | None = None, actor: str | None = None) -> JobReceipt | CancelExecutionReceipt | None:
+        return await asyncio.to_thread(self._replay_operation, operation_key, action, payload_hash, links=links, actor=actor)
 
-    def _replay_operation(self, operation_key: str, action: Literal["create", "update", "stop_schedule", "archive", "cancel_execution"], payload_hash: str) -> JobReceipt | CancelExecutionReceipt | None:
+    def _replay_operation(self, operation_key: str, action: Literal["create", "update", "stop_schedule", "archive", "cancel_execution"], payload_hash: str, *, links: WorkLinks | None = None, actor: str | None = None) -> JobReceipt | CancelExecutionReceipt | None:
         with self._tasks._connection_scope(snapshot=True) as connection:
+            if links is not None:
+                authorize_links(connection, links, actor, self._visible)
             row = connection.execute("SELECT action,payload_hash,response_json FROM background_operations WHERE operation_key=?", (operation_key,)).fetchone()
             if row is None:
                 return None
@@ -143,8 +151,10 @@ class SqliteBackgroundRepository:
                 return CancelExecutionReceipt(value["execution_id"], value["run_id"], CancelStatus(value["status"]), ExecutionOutcome(value["outcome"]) if value["outcome"] else None)
             return self._decode_receipt(row["response_json"])
 
-    def _create_job(self, job: BackgroundJob, operation_key: str, payload_hash: str) -> tuple[JobReceipt, bool]:
+    def _create_job(self, job: BackgroundJob, operation_key: str, payload_hash: str, *, links: WorkLinks | None = None, actor: str | None = None) -> tuple[JobReceipt, bool]:
         with self._tasks._connection_scope(write=True) as connection:
+            if links is not None:
+                authorize_links(connection, links, actor, self._visible)
             old = connection.execute("SELECT action,payload_hash,response_json FROM background_operations WHERE operation_key=?", (operation_key,)).fetchone()
             if old:
                 if old["action"] != "create" or old["payload_hash"] != payload_hash:
@@ -158,10 +168,37 @@ class SqliteBackgroundRepository:
                 raise ValueError("安排在保存时已无有效的未来时点")
             job = replace(job, created_at=now, updated_at=now, next_fire_at=next_fire_at)
             connection.execute("INSERT INTO background_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", self._encode_job(job))
+            if links is not None:
+                insert_work_links(connection, job.id, None, links)
             receipt = self._receipt(job)
             response = {"id": receipt.id, "version": receipt.version, "lifecycle": receipt.lifecycle.value, "next_fire_at": self._stamp(receipt.next_fire_at), "href": receipt.href}
             connection.execute("INSERT INTO background_operations VALUES(?,?,?,?,?)", (operation_key, "create", payload_hash, self._json("value", response), self._stamp(now)))
             return receipt, False
+
+    async def link_execution(self, command: LinkExecutionInput, operation_key: str, payload_hash: str,
+                             *, actor: str) -> LinkExecutionReceipt:
+        return await asyncio.to_thread(self._link_execution, command, operation_key, payload_hash, actor)
+
+    def _link_execution(self, command: LinkExecutionInput, operation_key: str, payload_hash: str,
+                        actor: str) -> LinkExecutionReceipt:
+        with self._tasks._connection_scope(write=True) as connection:
+            authorize_links(connection, command, actor, self._visible)
+            old = connection.execute("""SELECT action,payload_hash,response_json FROM background_operations
+                WHERE operation_key=?""", (operation_key,)).fetchone()
+            body = command.model_dump(mode="json")
+            if old:
+                if old["action"] != "link_execution" or old["payload_hash"] != payload_hash:
+                    raise BackgroundConflict("operation_key 已用于不同操作")
+                receipt = LinkExecutionReceipt.model_validate(self._unwrap(old["response_json"], "value"))
+                if receipt.model_dump(exclude={"added_count"}) != body:
+                    raise ValueError("单轮绑定回执与请求不符")
+                return receipt
+            added = insert_work_links(connection, command.job_id, command.execution_id, command)
+            receipt = LinkExecutionReceipt(**body, added_count=added)
+            connection.execute("INSERT INTO background_operations VALUES(?,?,?,?,?)", (
+                operation_key, "link_execution", payload_hash, self._json("value", receipt.model_dump()),
+                self._stamp(datetime.now(UTC))))
+            return receipt
 
     async def get_job(self, job_id: str) -> BackgroundJob | None:
         return await asyncio.to_thread(self._get_job, job_id)

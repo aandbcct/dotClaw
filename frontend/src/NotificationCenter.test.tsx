@@ -188,3 +188,73 @@ describe("通知中心", () => {
     resolvePermission();
   });
 });
+
+it("无事务汇报刷新后可沿取代关系打开新消息，只引用当前显示的通知", async () => {
+  const first = { ...notification, kind: "followup", strategy: "awareness", title: "录用消息", body: "周五入职",
+    members: [], can_reply: true, check_id: "c1", basis_status: "available", read_at: notification.created_at };
+  const next = { ...first, id: 16, title: "入职更正", body: "周一入职", check_id: "c2", purpose: "correction" };
+  const outdated = { ...first, superseded_at: notification.created_at, superseded_by_id: 16 };
+  let changed = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/notifications?")) return json(page(changed ? [next] : [first]));
+    if (url.endsWith("/notifications/12")) return json(changed ? outdated : first);
+    if (url.endsWith("/notifications/16")) return json(next);
+    throw new Error(url);
+  }));
+  const user = userEvent.setup(), onReplyToFollowup = vi.fn();
+  const view = render(<NotificationCenter {...props} onReplyToFollowup={onReplyToFollowup} />);
+  await user.click(await screen.findByRole("button", { name: /录用消息/ }));
+  expect(screen.queryByText("提醒事项")).toBeNull();
+  changed = true;
+  view.rerender(<NotificationCenter {...props} revision={1} onReplyToFollowup={onReplyToFollowup} />);
+  await user.click(await screen.findByRole("button", { name: "查看替代消息" }));
+  expect(await screen.findByRole("heading", { name: "入职更正" })).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "在助理中查看并回复" }));
+  expect(onReplyToFollowup).toHaveBeenCalledExactlyOnceWith(16);
+});
+
+it("合法历史空引用保留问原文入口，不允许重试原生通知", async () => {
+  const old = { ...notification, kind: "followup", members: [], check_id: null, basis_status: "unavailable",
+    can_reply: true, read_at: notification.created_at, deliveries: [{ ...notification.deliveries[0], channel: "windows", status: "failed" }] };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => json(String(input).includes("?") ? page([old]) : old)));
+  const user = userEvent.setup(), onReplyToFollowup = vi.fn();
+  render(<NotificationCenter {...props} onReplyToFollowup={onReplyToFollowup} />);
+  await user.click(await screen.findByRole("button", { name: /离线期间提醒汇总/ }));
+  expect(screen.getByText(/原始依据不可用/)).toBeTruthy();
+  await user.click(screen.getByText("投递状态（1）"));
+  expect(screen.queryByRole("button", { name: "手动重试" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "在助理中询问原文" }));
+  expect(onReplyToFollowup).toHaveBeenCalledExactlyOnceWith(12);
+});
+
+it("单条通知复读失权时移除之前可见的正文和跳转目标", async () => {
+  const old = { ...notification, kind: "followup", title: "旧消息", body: "只在授权期可见的结果", check_id: "c1", members: [], can_reply: true };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    String(input).includes("?") ? json(page([old])) : json({ error: { code: "forbidden", message: "来源已撤权" } }, 403)));
+  const user = userEvent.setup();
+  render(<NotificationCenter {...props} onNavigateWork={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: /旧消息/ }));
+  expect((await screen.findByRole("alert")).textContent).toContain("来源已撤权");
+  expect(screen.queryByText(old.body)).toBeNull();
+  expect(screen.queryByRole("button", { name: "查看关联工作" })).toBeNull();
+});
+
+it("展开汇报时遇到撤权，清除列表、详情和引用入口", async () => {
+  const old = { ...notification, kind: "followup", title: "旧汇报", body: "授权期正文", read_at: notification.created_at,
+    check_id: "c1", members: [], can_reply: true, basis_status: "available" };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/notifications?")) return json(page([old]));
+    if (url.endsWith("/notifications/12")) return json(old);
+    if (url.endsWith("/awareness/reports/12")) return json({ error: { code: "forbidden", message: "汇报已撤权" } }, 403);
+    throw new Error(url);
+  }));
+  const user = userEvent.setup();
+  render(<NotificationCenter {...props} onNavigateWork={vi.fn()} onReplyToFollowup={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: /旧汇报/ }));
+  await user.click(await screen.findByRole("button", { name: "查看依据与最新进展" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("汇报已撤权");
+  expect(screen.queryByText(old.body)).toBeNull();
+  expect(screen.queryByRole("button", { name: /旧汇报|在助理中查看并回复|查看关联工作/ })).toBeNull();
+});

@@ -36,7 +36,7 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
 
     path = tmp_path / "upgrade.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    repository._initialize_to_v10_sync()
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE background_control_requests")
         db.execute("ALTER TABLE notifications DROP COLUMN background_event_key")
@@ -58,7 +58,7 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 

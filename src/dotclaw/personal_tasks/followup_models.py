@@ -230,8 +230,29 @@ class FollowupCheckContext:
     reminder_coverage: tuple[FollowupReminderCoverage, ...]
     progress_sequence: int
     preference_version: int
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[1, 2, 3] = 1
     contact_allowed_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ExternalFact:
+    """仅向事务判断提供已核准的关联事实，不带来源原文。"""
+
+    attention_id: str
+    version: int
+    event_id: str | None
+    observed_at: str | None
+    summary: str | None
+    node_bases: tuple[str, ...]
+    visible: bool
+    coverage: Literal["covered", "unavailable", "unresolved"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class FollowupCheckContextV3(FollowupCheckContext):
+    """单独扩展快照，保持历史版本序列化形状。"""
+
+    external_facts: tuple[ExternalFact, ...]
 
 
 class StrictFollowupModel(BaseModel):
@@ -421,6 +442,16 @@ class FollowupDecisionV2(StrictFollowupModel):
         for node_id, result in actual.items():
             if expected[node_id].kind == FollowupNodeKind.USER_TIME and result.outcome != FollowupNodeOutcomeV2.CONTACT:
                 raise ValueError("未覆盖的 user_time 节点必须联系")
+        if isinstance(context, FollowupCheckContextV3) and any(
+            node.kind == FollowupNodeKind.USER_TIME for node in context.due_checkpoints
+        ):
+            required = {fact.event_id for fact in context.external_facts if fact.visible}
+            if not required.issubset(self.evidence_refs):
+                raise ValueError("约定汇报必须引用已知的最新外部事实")
+            if not self.message or any(mark in self.message for mark in ("?", "？")):
+                raise ValueError("有外部依据的约定汇报不能重复询问")
+            if not required and not any(word in self.message for word in ("未核实", "无法核实", "冲突")):
+                raise ValueError("依据不可用时必须明确未核实或存在冲突")
         explicit_contacts = [
             node for node in context.arrangement.checkpoints
             if node.kind == FollowupNodeKind.USER_TIME and node.basis_ref.startswith("next-contact:")
@@ -511,7 +542,8 @@ class FollowupDetail:
 
 @dataclass(frozen=True)
 class FollowupSkip:
-    reason: Literal["not_due", "already_running", "inactive", "not_found", "covered", "stale"]
+    reason: Literal["not_due", "already_running", "inactive", "not_found", "covered", "stale", "awaiting_evidence"]
+    due_at: datetime | None = None
 
 
 @dataclass(frozen=True)

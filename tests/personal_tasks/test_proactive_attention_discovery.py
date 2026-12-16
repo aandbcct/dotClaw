@@ -22,6 +22,7 @@ from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.models import PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from tests.personal_tasks.test_proactive_attention_migration import _v1_check_input
 
 
 def _source(now: datetime, task_version: int = 1) -> FollowupSource:
@@ -43,6 +44,27 @@ async def _event(tasks, title: str, event_time: TaskDeadline | None):
         title=title,
         planning=TaskPlanning(PersonalTaskKind.EVENT, event_time=event_time),
     )
+
+
+def _past_contact(c, task_id, now, kind, basis, title, body):
+    """构造双向配对的旧版联系；无检查引用的历史不属于任何进度责任。"""
+    key = c.execute("""INSERT INTO notifications(kind,contact_keys_json,created_at,title,body)
+        VALUES('followup',?,?,?,?)""", (json.dumps([{"kind": kind, "basis_ref": basis}]),
+        now.isoformat(), title, body)).lastrowid
+    check_id = f"old-check-{key}"
+    node_id = f"old-node-{key}"
+    frozen = json.loads(_v1_check_input(check_id, task_id))
+    for node in [*frozen["due_checkpoints"], *frozen["arrangement"]["checkpoints"]]:
+        node.update(id=node_id, kind=kind, basis_ref=basis)
+    c.execute("""INSERT INTO followup_checks(id,strategy,trigger_kind,trigger_key,task_id,attention_id,
+        node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,
+        attempt,input_json,attempts_json,notification_id,created_at,updated_at)
+        VALUES(?,'task','task_due',?,?,?,?,?,?,4,4,0,'applied',1,?,'[]',?,?,?)""",
+        (check_id, check_id, task_id, f"task:{task_id}", node_id, json.dumps([node_id]), now.isoformat(),
+         json.dumps(frozen), key, now.isoformat(), now.isoformat()))
+    c.execute("UPDATE notifications SET followup_check_id=? WHERE id=?", (check_id, key))
+    c.execute("INSERT INTO notification_members VALUES(?,?,?,0,0)", (key, task_id, title))
+    return key
 
 
 @pytest.mark.asyncio
@@ -146,18 +168,10 @@ async def test_observed_reschedule_replaces_review_stales_check_and_supersedes_u
     assert check.input.due_checkpoints[0].kind == FollowupNodeKind.REVIEW
 
     with sqlite3.connect(path) as connection:
-        connection.execute(
-            "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body) VALUES('followup',NULL,NULL,?,NULL,?,NULL,?,?)",
-            (json.dumps([{"kind": "review", "basis_ref": old_basis}]), now.astimezone(UTC).isoformat(), "旧事件", "等待发送的关心"),
-        )
-        notification_id = connection.execute("SELECT max(id) FROM notifications").fetchone()[0]
-        connection.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)", (notification_id, created.task.id, "改期事件"))
-        connection.execute(
-            "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body) VALUES('followup',NULL,NULL,?,NULL,?,NULL,?,?)",
-            (json.dumps([{"kind": "planned_result", "basis_ref": f"task:{created.task.id}:event:2026-11-28"}]), now.astimezone(UTC).isoformat(), "已发送旧事件", "已经到达用户"),
-        )
-        delivered_id = connection.execute("SELECT max(id) FROM notifications").fetchone()[0]
-        connection.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)", (delivered_id, created.task.id, "改期事件"))
+        notification_id = _past_contact(connection, created.task.id, now, "review", old_basis,
+                                        "旧事件", "等待发送的关心")
+        delivered_id = _past_contact(connection, created.task.id, now, "planned_result",
+                                     f"task:{created.task.id}:event:2026-11-28", "已发送旧事件", "已经到达用户")
         connection.execute("INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at,error) VALUES(?,'browser','delivered-old','accepted',?,?,NULL)", (delivered_id, now.astimezone(UTC).isoformat(), now.astimezone(UTC).isoformat()))
 
     moved = await tasks.update(
@@ -238,12 +252,8 @@ async def test_explicit_set_upgrades_observed_and_preserves_review_and_contact_h
     observed = await followups.get(created.task.id)
     review = observed.arrangement.checkpoints[0]
     with sqlite3.connect(path) as connection:
-        connection.execute(
-            "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body) VALUES('followup',NULL,NULL,?,NULL,?,NULL,?,?)",
-            (json.dumps([{"kind": "review", "basis_ref": review.basis_ref}]), now.isoformat(), "已问", "结果怎么样？"),
-        )
-        notification_id = connection.execute("SELECT max(id) FROM notifications").fetchone()[0]
-        connection.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)", (notification_id, created.task.id, "显式升级"))
+        notification_id = _past_contact(connection, created.task.id, now, "review", review.basis_ref,
+                                        "已问", "结果怎么样？")
 
     upgraded = await followups.set(
         FollowupSetInput(
@@ -276,18 +286,13 @@ async def test_event_review_uses_full_history_and_normalizes_legacy_planned_resu
     path, tasks, repository, followups = await _setup(tmp_path, now, timezone)
     created = await _event(tasks, "历史事件", TaskDeadline("date", date(2026, 11, 28)))
     event_basis = f"task:{created.task.id}:event:2026-11-28"
+    await followups.discover_observations(now)
     with sqlite3.connect(path) as connection:
         for index in range(12):
             kind = "planned_result" if index == 0 else "deadline_result"
             basis_ref = event_basis if index == 0 else f"other-basis-{index}"
-            connection.execute(
-                "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,read_at,title,body) VALUES('followup',NULL,NULL,?,NULL,?,NULL,?,?)",
-                (json.dumps([{"kind": kind, "basis_ref": basis_ref}]), now.isoformat(), f"历史-{index}", "已发送"),
-            )
-            notification_id = connection.execute("SELECT max(id) FROM notifications").fetchone()[0]
-            connection.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)", (notification_id, created.task.id, "历史事件"))
+            _past_contact(connection, created.task.id, now, kind, basis_ref, f"历史-{index}", "已发送")
 
-    await followups.discover_observations(now)
     observed = await followups.get(created.task.id)
     review_basis = observed.arrangement.checkpoints[0].basis_ref
     check = await repository.prepare_check(created.task.id, now, timezone.key)

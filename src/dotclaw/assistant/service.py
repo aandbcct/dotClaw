@@ -7,7 +7,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
-from typing import Awaitable, Callable, Literal, TypeVar
+from typing import Awaitable, Callable, Literal, TypeVar, TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
@@ -37,6 +37,7 @@ from ..personal_tasks.followup_models import (
 )
 from ..personal_tasks.followup_repository import SqliteFollowupRepository
 from ..personal_tasks.followup_service import FollowupService
+from ..personal_tasks.notification_access import Visibility
 from ..personal_tasks.repository import (
     InvalidReminderInput,
     InvalidReminderTransition,
@@ -66,6 +67,7 @@ from .models import (
     AssistantInputRef,
     AssistantOperation,
     AssistantOperationData,
+    AssistantOperationName,
     AssistantOperationResult,
     AssistantProposal,
     AssistantProposalItem,
@@ -128,6 +130,7 @@ from .schemas import (
     PlanApplyInput,
 )
 from .sqlite_repository import (
+    project_operation_result,
     AssistantRequestConflict,
     AssistantStorageError,
     SqliteAssistantRepository,
@@ -140,7 +143,7 @@ ASSISTANT_AGENT_ID = "personal-assistant"
 ASSISTANT_ID = "personal"
 # 仅用于旧事实解码、升级预检和拒绝保留的旧入口，不作为新运行的身份或归属。
 ASSISTANT_SESSION_ID = "personal-assistant"
-ASSISTANT_TOOL_OPERATIONS: dict[str, str] = {
+ASSISTANT_TOOL_OPERATIONS: dict[str, AssistantOperationName] = {
     "builtin.assistant.tasks.query": "tasks.query",
     "builtin.assistant.tasks.get": "tasks.get",
     "builtin.assistant.tasks.create": "tasks.create",
@@ -197,6 +200,10 @@ _DOMAIN_ERRORS = (
 )
 
 
+if TYPE_CHECKING:
+    from ..awareness.review_store import ReviewStore
+
+
 class AssistantService:
     def __init__(
         self,
@@ -211,6 +218,19 @@ class AssistantService:
         self._repository = repository
         self._clock = clock or (lambda: datetime.now(UTC))
         self._run_repository: RunRepository | None = None
+        self._review_store: "ReviewStore | None" = None
+        self._visible_for: Callable[[sqlite3.Connection, str, str], bool] | None = None
+
+    def bind_review_store(self, store: "ReviewStore",
+                          visible_for: Callable[[sqlite3.Connection, str, str], bool] | None = None) -> None:
+        self._review_store = store
+        self._visible_for = visible_for
+
+    def _visibility(self, actor: str) -> Visibility | None:
+        visible_for = self._visible_for
+        if not actor or visible_for is None:
+            return None
+        return lambda c, key: visible_for(c, actor, key)
 
     def bind_run_repository(self, repository: RunRepository) -> None:
         if self._run_repository is not None:
@@ -254,7 +274,7 @@ class AssistantService:
 
     @staticmethod
     def _result(
-        operation: str,
+        operation: AssistantOperationName,
         *,
         outcome: Literal["succeeded", "failed", "partial"] = "succeeded",
         data: AssistantOperationData | None = None,
@@ -286,7 +306,7 @@ class AssistantService:
         code: str,
         message: str,
         *,
-        operation: str | None = None,
+        operation: AssistantOperationName | None = None,
     ) -> AssistantOperationResult:
         return cls._result(
             operation or ASSISTANT_TOOL_OPERATIONS[tool_name],
@@ -300,7 +320,7 @@ class AssistantService:
         tool_name: str,
         error: Exception,
         *,
-        operation: str | None = None,
+        operation: AssistantOperationName | None = None,
     ) -> AssistantOperationResult:
         if isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
             code = "not_found"
@@ -330,8 +350,9 @@ class AssistantService:
             raise AssistantConfigurationError("助理工具缺少运行时稳定幂等键")
         return context.idempotency_key
 
-    def _followup_service(self, connection: sqlite3.Connection, now: datetime) -> FollowupService:
-        repository = SqliteFollowupRepository(self._db_path, connection=connection)
+    def _followup_service(self, connection: sqlite3.Connection, now: datetime, actor: str) -> FollowupService:
+        repository = SqliteFollowupRepository(self._db_path, connection=connection, review_store=self._review_store,
+                                              visible=self._visibility(actor))
         return FollowupService(repository, timezone=self._timezone, clock=lambda: now)
 
     async def _followup_source(
@@ -382,7 +403,7 @@ class AssistantService:
         action: _TransactionAction[AssistantOperationResult],
         *,
         web_request_id: str | None = None,
-        error_operation: str | None = None,
+        error_operation: AssistantOperationName | None = None,
     ) -> AssistantOperationResult:
         if context is not None:
             self._assert_context(context)
@@ -406,7 +427,8 @@ class AssistantService:
             if existing is not None:
                 if existing.arguments_hash != arguments_hash:
                     return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数", operation=error_operation)
-                return existing.result
+                visible = self._visibility(context.agent_id if context else ASSISTANT_AGENT_ID)
+                return await asyncio.to_thread(project_operation_result, connection, existing.result, visible)
 
             await asyncio.to_thread(connection.execute, "SAVEPOINT effect")
             try:
@@ -417,6 +439,8 @@ class AssistantService:
                 result = self._domain_error_result(tool_name, error, operation=error_operation)
             else:
                 await asyncio.to_thread(connection.execute, "RELEASE effect")
+            if isinstance(result.data, FollowupCheckData):
+                result = project_operation_result(connection, result, None)
             record = AssistantOperation(
                 operation_key=operation_key,
                 assistant_id=assistant_id,
@@ -695,7 +719,7 @@ class AssistantService:
                     min_contact_interval_minutes=followup.min_contact_interval_minutes,
                     source_quote=followup.source_quote,
                 )
-                followup_service = self._followup_service(connection, now)
+                followup_service = self._followup_service(connection, now, context.agent_id)
                 followup_detail = await followup_service.set(followup_input, source, context.idempotency_key)
             request_id = await self._resolve_request(connection, request, (view.task.id,), now)
             return self._result(
@@ -861,7 +885,7 @@ class AssistantService:
 
     async def get_followup(self, input: FollowupGetInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
-        detail = await SqliteFollowupRepository(self._db_path).get(input.task_id)
+        detail = await SqliteFollowupRepository(self._db_path, visible=self._visibility(context.agent_id)).get(input.task_id)
         return self._result("followups.get", data=FollowupDetailData(kind="followup_detail", detail=detail))
 
     async def get_followup_preferences(self, input: FollowupPreferencesGetInput, context: ToolExecutionContext) -> AssistantOperationResult:
@@ -882,7 +906,7 @@ class AssistantService:
             if request is not None and request.kind != "followup":
                 raise InvalidPersonalTaskInput("只能关联 followup 类型的未结请求")
             source = await self._followup_source(context, value.source_quote, now, value.request_id)
-            service = self._followup_service(connection, now)
+            service = self._followup_service(connection, now, context.agent_id)
             if operation == "set":
                 payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
                 for field in ("first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"):
@@ -901,8 +925,13 @@ class AssistantService:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
                 detail = await service.stop(plain, source, context.idempotency_key)
             resolved_id = await self._resolve_request(connection, request, (value.task_id,), now)
+            await asyncio.to_thread(
+                connection.execute,
+                "INSERT INTO attention_inputs(attention_id,input_message_id,operation_key) VALUES(?,?,?)",
+                (f"task:{value.task_id}", source.input_message_id, context.idempotency_key),
+            )
             return self._result(
-                f"followups.{operation}",
+                ASSISTANT_TOOL_OPERATIONS[tool_name],
                 data=FollowupDetailData(kind="followup_detail", detail=detail),
                 request_id=resolved_id,
             )
@@ -922,7 +951,7 @@ class AssistantService:
         tool_name = "builtin.assistant.followups.preferences.update"
 
         async def action(connection, task_service, reminder_service, now):
-            service = self._followup_service(connection, now)
+            service = self._followup_service(connection, now, context.agent_id)
             preferences = FollowupContactPreferenceSnapshot(value.window_start, value.window_end, value.expected_version)
             saved = await service.update_preferences(preferences, expected_version=value.expected_version)
             return self._result("followups.preferences.update", data=FollowupPreferencesData(kind="followup_preferences", preferences=saved))
@@ -953,16 +982,17 @@ class AssistantService:
             FollowupWebOperation.RETRY: "builtin.assistant.followups.retry",
             FollowupWebOperation.PREFERENCES_UPDATE: "builtin.assistant.followups.preferences.update",
         }[operation]
-        error_operation = {
+        operations: dict[FollowupWebOperation, AssistantOperationName] = {
             FollowupWebOperation.SET: "followups.set",
             FollowupWebOperation.FEEDBACK: "followups.feedback",
             FollowupWebOperation.STOP: "followups.stop",
             FollowupWebOperation.RETRY: "followups.retry",
             FollowupWebOperation.PREFERENCES_UPDATE: "followups.preferences.update",
-        }[operation]
+        }
+        error_operation = operations[operation]
 
         async def action(connection, task_service, reminder_service, now):
-            service = self._followup_service(connection, now)
+            service = self._followup_service(connection, now, ASSISTANT_AGENT_ID)
             source = FollowupSource(FollowupSourceKind.WEB_INPUT, now, session_id=None, request_id=request_id)
             if operation in (FollowupWebOperation.SET, FollowupWebOperation.FEEDBACK, FollowupWebOperation.STOP):
                 if operation is FollowupWebOperation.SET:
@@ -974,7 +1004,7 @@ class AssistantService:
                 else:
                     plain = value
                     detail = await service.stop(plain, source, f"web-followup:{request_id}")
-                return self._result(f"followups.{operation.value}", data=FollowupDetailData(kind="followup_detail", detail=detail))
+                return self._result(error_operation, data=FollowupDetailData(kind="followup_detail", detail=detail))
             if operation is FollowupWebOperation.RETRY:
                 check = await service.retry_latest(value.task_id, value.expected_task_version, value.expected_followup_version, now)
                 return self._result("followups.retry", data=FollowupCheckData(kind="followup_check", check=check))
@@ -1862,7 +1892,7 @@ class AssistantService:
         run = await repository.find_run(run_id)
         if run is None:
             raise AssistantRequestSourceError("助理运行不存在")
-        result_sets, operations = await self._repository.list_run_results(assistant_id, run_id)
+        result_sets, operations = await self._repository.list_run_results(assistant_id, run_id, visible=self._visibility(ASSISTANT_AGENT_ID))
         return AssistantRunResults(run_id=run_id, result_sets=result_sets, operations=operations)
 
     async def get_proposal(

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from hashlib import sha256
 from dataclasses import asdict
 from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from ..awareness.review_input import AwarenessInput
 from ..personal_tasks.followup_models import FollowupCheckContext, FollowupCheckState, FollowupSkip
 from ..personal_tasks.followup_rules import followup_evidence_ids
 from ..personal_tasks.followup_service import FollowupService
@@ -22,8 +24,18 @@ from ..runtime.domain.facts import MessageRole, RunOrigin, RunOriginKind
 from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
 from ..runtime.domain.state import Ended, RunOutcome
 from .followup_prompt import followup_system_prompt
-from .followup_ports import FollowupRunResult, FollowupRunStatus
+from .followup_ports import FollowupBindingMismatch, FollowupRunResult, FollowupRunStatus
 from .service import ASSISTANT_AGENT_ID, ASSISTANT_ID, ASSISTANT_SESSION_ID
+
+if TYPE_CHECKING:
+    from ..awareness.review_store import ReviewStore
+
+
+def _prompt(check: FollowupCheckContext | AwarenessInput) -> str:
+    if isinstance(check, AwarenessInput):
+        from ..awareness.review import awareness_system_prompt
+        return awareness_system_prompt()
+    return followup_system_prompt(check.schema_version)
 
 
 class RuntimeFollowupRunner:
@@ -36,24 +48,48 @@ class RuntimeFollowupRunner:
         preferred_model: str,
         *,
         clock: Callable[[], datetime] | None = None,
+        review_store: ReviewStore | None = None,
     ) -> None:
         self._runtime = runtime
         self._service = service
+        self._review_store = review_store
         self._preferred_model = preferred_model
         self._clock = clock or (lambda: datetime.now(UTC))
 
-    async def run(self, check: FollowupCheckContext, run_id: str) -> FollowupRunResult:
-        stored = await self._service.load_check(check.check_id)
-        if stored.input != check or stored.run_id != run_id:
-            raise ValueError("跟进检查快照与运行标识不匹配")
+    def _store(self, check: FollowupCheckContext | AwarenessInput) -> FollowupService | ReviewStore:
+        if isinstance(check, AwarenessInput):
+            if self._review_store is None:
+                raise ValueError("未配置感知检查仓储")
+            return self._review_store
+        return self._service
+
+    async def _load(self, check_id: str):
+        if self._review_store is not None and await self._review_store.owns_check(check_id):
+            return await self._review_store.load_check(check_id)
+        return await self._service.load_check(check_id)
+
+    async def run(self, check: FollowupCheckContext | AwarenessInput, run_id: str) -> FollowupRunResult:
+        stored = await self._store(check).load_check(check.check_id)
+        if (stored.input != check or stored.run_id != run_id
+                or run_id != f"followup-{stored.id}-{stored.attempt}"):
+            raise FollowupBindingMismatch("跟进检查快照与运行标识不匹配")
         if stored.state not in (FollowupCheckState.PENDING, FollowupCheckState.RUNNING):
-            raise ValueError("跟进检查当前状态不允许提交运行")
+            raise FollowupBindingMismatch("跟进检查当前状态不允许提交运行")
+        if (stored.state is FollowupCheckState.RUNNING) != (stored.request is not None):
+            raise FollowupBindingMismatch("跟进检查状态与冻结请求不匹配")
         existing_run = await self._runtime.get_run(run_id)
-        frozen = None if stored.request is None else self._decode_request(stored.request, check, run_id, existing_run)
+        frozen = None
+        if stored.request is not None:
+            try:
+                frozen = self._decode_request(stored.request, check, run_id, existing_run)
+                self._validate_frozen_request(frozen, check, run_id,
+                                              existing_run.profile if existing_run is not None else None)
+            except (ValueError, KeyError, TypeError) as error:
+                raise FollowupBindingMismatch("冻结请求与跟进检查不匹配") from error
         scope = RunScope(RunScopeKind.ASSISTANT, "personal", f"followup:{check.check_id}")
+        if frozen is None and existing_run is not None:
+            raise FollowupBindingMismatch("已有运行缺少对应冻结请求")
         if frozen is not None:
-            self._validate_frozen_request(frozen, check, run_id,
-                                          existing_run.profile if existing_run is not None else None)
             existing_scope = await self._runtime.get_run_scope(run_id)
             if existing_scope is not None:
                 runtime_run = await self._runtime.get_run(run_id)
@@ -68,7 +104,7 @@ class RuntimeFollowupRunner:
                         result = await self._runtime.abandon_run(run_id)
             else:
                 async def frozen_request_factory() -> RunRequest | None:
-                    validated = await self._service.validate_check(
+                    validated = await self._store(check).validate_check(
                         check.check_id,
                         _attempt_from_run_id(run_id),
                         self._clock().astimezone(UTC),
@@ -76,7 +112,7 @@ class RuntimeFollowupRunner:
                     if isinstance(validated, FollowupSkip):
                         return None
                     if validated.input != check or validated.run_id != run_id:
-                        raise ValueError("提交前的有效业务快照与冻结请求不一致")
+                        raise FollowupBindingMismatch("提交前的有效业务快照与冻结请求不一致")
                     return frozen
 
                 result = await self._drive(scope, run_id, frozen_request_factory)
@@ -86,11 +122,11 @@ class RuntimeFollowupRunner:
             result = await self._drive(scope, run_id, lambda: self._prepare_and_bind(check, run_id))
         if result is None:
             return self._busy(check.check_id)
-        current = await self._service.load_check(check.check_id)
+        current = await self._store(check).load_check(check.check_id)
         runtime_run = await self._runtime.get_run(run_id)
         self._validate_runtime_run(runtime_run, current, run_id)
         if result.run_id != run_id:
-            raise ValueError("Runtime 返回的 run_id 与跟进检查不一致")
+            raise FollowupBindingMismatch("Runtime 返回的 run_id 与跟进检查不一致")
         return self._result(check.check_id, run_id, result)
 
     async def _drive(
@@ -125,54 +161,56 @@ class RuntimeFollowupRunner:
             raise
 
     @staticmethod
-    def _decode_request(raw, check: FollowupCheckContext, run_id: str, runtime_run) -> RunRequest:
+    def _decode_request(raw, check: FollowupCheckContext | AwarenessInput, run_id: str, runtime_run) -> RunRequest:
         data = require_json_map(raw)
         if "session_id" not in data:
             return run_request_from_dict(data)
+        if isinstance(check, AwarenessInput) or check.schema_version == 3:
+            raise FollowupBindingMismatch("新检查不能使用旧会话冻结请求")
         if data["session_id"] != ASSISTANT_SESSION_ID:
-            raise ValueError("旧跟进冻结请求不属于助理会话")
+            raise FollowupBindingMismatch("旧跟进冻结请求不属于助理会话")
         scope = RunScope(RunScopeKind.ASSISTANT, "personal", f"followup:{check.check_id}")
         profile = runtime_run.profile if runtime_run is not None else None
         if profile is None:
             profile = RunProfile(
                 ("identity", "conversation", "run_messages"),
-                followup_system_prompt(check.schema_version), 1, False,
+                _prompt(check), 1, False,
             )
         binding = LegacyBinding(ASSISTANT_SESSION_ID, scope, None, profile,
                                 ExecutionBinding(None, None, (), (), False),
                                 "run_policy" if runtime_run is not None else "configured_legacy_plan")
         request = decode_legacy_run_request(data, binding, profile, binding.execution_binding)
         if request.run_id != run_id or request.origin != RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, check.check_id):
-            raise ValueError("旧冻结请求与跟进检查身份或来源不匹配")
+            raise FollowupBindingMismatch("旧冻结请求与跟进检查身份或来源不匹配")
         return request
 
     async def inspect(self, run_id: str) -> FollowupRunResult | None:
         check_id, attempt = _check_attempt_from_run_id(run_id)
-        check = await self._service.load_check(check_id)
+        check = await self._load(check_id)
         if check.run_id != run_id and not any(item.run_id == run_id and item.attempt == attempt for item in check.attempts):
-            raise ValueError("Runtime run_id 不属于该跟进检查")
+            raise FollowupBindingMismatch("Runtime run_id 不属于该跟进检查")
         runtime_run = await self._runtime.get_run(run_id)
         result = await self._runtime.get_run_result(run_id)
         if runtime_run is None:
             if result is not None:
-                raise ValueError("Runtime 结果缺少对应持久化运行")
+                raise FollowupBindingMismatch("Runtime 结果缺少对应持久化运行")
             return None
         self._validate_runtime_run(runtime_run, check, run_id)
         if result is None:
             return None
         if result.run_id != run_id:
-            raise ValueError("Runtime 结果 run_id 不匹配")
+            raise FollowupBindingMismatch("Runtime 结果 run_id 不匹配")
         return self._result(check_id, run_id, result)
 
     async def abandon_interrupted(self, run_id: str) -> None:
         check_id, attempt = _check_attempt_from_run_id(run_id)
-        check = await self._service.load_check(check_id)
+        check = await self._load(check_id)
         if check.run_id != run_id and not any(item.run_id == run_id and item.attempt == attempt for item in check.attempts):
-            raise ValueError("Runtime run_id 不属于该跟进检查")
+            raise FollowupBindingMismatch("Runtime run_id 不属于该跟进检查")
         self._validate_runtime_run(await self._runtime.get_run(run_id), check, run_id)
         await self._runtime.abandon_run(run_id)
 
-    async def _prepare_and_bind(self, check: FollowupCheckContext, run_id: str) -> RunRequest | None:
+    async def _prepare_and_bind(self, check: FollowupCheckContext | AwarenessInput, run_id: str) -> RunRequest | None:
         if not self._preferred_model:
             return None
         scope = RunScope(RunScopeKind.ASSISTANT, "personal", f"followup:{check.check_id}")
@@ -187,19 +225,19 @@ class RuntimeFollowupRunner:
                 created_at=check.now.isoformat(),
             ),
             input_snapshot=InputSnapshot((), 0),
-            profile=RunProfile(("identity", "conversation", "run_messages"), followup_system_prompt(check.schema_version), 1, False),
+            profile=RunProfile(("identity", "conversation", "run_messages"), _prompt(check), 1, False),
             projection_session_id=None,
             execution_binding=ExecutionBinding(None, None, (), (), False),
             run_id=run_id,
             model_id=self._preferred_model,
             origin=RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, check.check_id),
         )
-        validated = await self._service.validate_check(check.check_id, _attempt_from_run_id(run_id), self._clock().astimezone(UTC))
+        validated = await self._store(check).validate_check(check.check_id, _attempt_from_run_id(run_id), self._clock().astimezone(UTC))
         if isinstance(validated, FollowupSkip):
             return None
         if validated.input != check or validated.run_id != run_id:
-            raise ValueError("绑定前的有效业务快照与已冻结检查不一致")
-        bound = await self._service.bind_request(
+            raise FollowupBindingMismatch("绑定前的有效业务快照与已冻结检查不一致")
+        bound = await self._store(check).bind_request(
             check.check_id,
             _attempt_from_run_id(run_id),
             request.to_dict(),
@@ -212,14 +250,14 @@ class RuntimeFollowupRunner:
     @staticmethod
     def _validate_frozen_request(
         request: RunRequest,
-        check: FollowupCheckContext,
+        check: FollowupCheckContext | AwarenessInput,
         run_id: str,
         persisted_profile: RunProfile | None = None,
     ) -> None:
         frozen_snapshot = json.loads(request.user_message.content)
         legacy_shape = check.schema_version == 1 and "schema_version" not in frozen_snapshot
-        has_allowed_evidence_refs = check.schema_version == 2 and "allowed_evidence_refs" in frozen_snapshot
-        has_local_time_context = check.schema_version == 2 and "now_local" in frozen_snapshot
+        has_allowed_evidence_refs = check.schema_version == 3 or check.schema_version == 2 and "allowed_evidence_refs" in frozen_snapshot
+        has_local_time_context = check.schema_version == 3 or check.schema_version == 2 and "now_local" in frozen_snapshot
         if (
             request.run_id != run_id
             or request.scope != RunScope(RunScopeKind.ASSISTANT, "personal", f"followup:{check.check_id}")
@@ -228,11 +266,10 @@ class RuntimeFollowupRunner:
             or request.parent_run_id is not None
             or request.root_run_id is not None
             or request.delegation_task_id is not None
-            or request.input_snapshot.messages
-            or request.input_snapshot.compressed_history is not None
+            or request.input_snapshot != InputSnapshot((), 0)
             or request.projection_session_id is not None
             or request.execution_binding != ExecutionBinding(None, None, (), (), False)
-            or request.profile.system_instructions != followup_system_prompt(check.schema_version)
+            or request.profile.system_instructions != _prompt(check)
             or request.profile.max_iterations != 1
             or request.profile.allow_model_fallback
             or not set(request.profile.context_slots) <= {"identity", "conversation", "run_messages"}
@@ -249,7 +286,7 @@ class RuntimeFollowupRunner:
             )
             or not request.model_id
         ):
-            raise ValueError("持久化冻结请求与跟进检查不匹配")
+            raise FollowupBindingMismatch("持久化冻结请求与跟进检查不匹配")
 
     @staticmethod
     def _busy(check_id: str) -> FollowupRunResult:
@@ -278,16 +315,25 @@ class RuntimeFollowupRunner:
             or run.run_id != run_id
             or run.scope != RunScope(RunScopeKind.ASSISTANT, "personal", f"followup:{check_id}")
             or run.agent_id != ASSISTANT_AGENT_ID
+            or run.projection_session_id is not None
+            or run.policy.policy_data.get("tools")
             or run.origin != RunOrigin(RunOriginKind.ASSISTANT_FOLLOWUP, check_id)
         ):
-            raise ValueError("Runtime 持久化运行不属于当前事务跟进检查")
+            raise FollowupBindingMismatch("Runtime 持久化运行不属于当前事务跟进检查")
         if check.id != check_id:
-            raise ValueError("持久化跟进检查 ID 与 Runtime 来源不匹配")
+            raise FollowupBindingMismatch("持久化跟进检查 ID 与 Runtime 来源不匹配")
         if check.attempt == attempt and check.request is not None:
             frozen = RuntimeFollowupRunner._decode_request(check.request, check.input, run_id, run)
             RuntimeFollowupRunner._validate_frozen_request(frozen, check.input, run_id, run.profile)
+            if (run.input_message_id != frozen.user_message.message_id or run.parent_run_id is not None
+                    or run.root_run_id is not None or run.delegation_task_id is not None):
+                raise FollowupBindingMismatch("Runtime 运行输入与跟进冻结请求不匹配")
+            if run.prepared_request_hash is not None and "session_id" not in check.request:
+                encoded = json.dumps(frozen.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if sha256(encoded.encode()).hexdigest() != run.prepared_request_hash:
+                    raise FollowupBindingMismatch("Runtime 准备请求摘要与跟进冻结请求不匹配")
             if run.policy.model_id != frozen.model_id:
-                raise ValueError("Runtime 模型与跟进冻结请求不匹配")
+                raise FollowupBindingMismatch("Runtime 模型与跟进冻结请求不匹配")
 
 
 def _attempt_from_run_id(run_id: str) -> int:
@@ -297,10 +343,10 @@ def _attempt_from_run_id(run_id: str) -> int:
 def _check_attempt_from_run_id(run_id: str) -> tuple[str, int]:
     prefix = "followup-"
     if not run_id.startswith(prefix):
-        raise ValueError("Runtime run_id 不符合跟进检查格式")
+        raise FollowupBindingMismatch("Runtime run_id 不符合跟进检查格式")
     check_id, separator, attempt_text = run_id[len(prefix):].rpartition("-")
     if not separator or not check_id:
-        raise ValueError("Runtime run_id 不符合跟进检查格式")
+        raise FollowupBindingMismatch("Runtime run_id 不符合跟进检查格式")
     return check_id, int(attempt_text)
 
 
@@ -313,12 +359,15 @@ def _json_default(value: object) -> str:
 
 
 def _snapshot_json(
-    check: FollowupCheckContext,
+    check: FollowupCheckContext | AwarenessInput,
     *,
     legacy_shape: bool | None = None,
     include_allowed_refs: bool | None = None,
     include_local_time_context: bool | None = None,
 ) -> str:
+    if isinstance(check, AwarenessInput):
+        from ..awareness.review import awareness_snapshot
+        return awareness_snapshot(check)
     snapshot = asdict(check)
     if legacy_shape is None:
         legacy_shape = check.schema_version == 1
@@ -328,11 +377,11 @@ def _snapshot_json(
         for key in ("mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"):
             snapshot["arrangement"].pop(key)
     if include_allowed_refs is None:
-        include_allowed_refs = check.schema_version == 2
+        include_allowed_refs = check.schema_version in (2, 3)
     if include_allowed_refs:
         snapshot["allowed_evidence_refs"] = sorted(followup_evidence_ids(check))
     if include_local_time_context is None:
-        include_local_time_context = check.schema_version == 2
+        include_local_time_context = check.schema_version in (2, 3)
     if include_local_time_context:
         timezone = ZoneInfo(check.timezone)
         local_now = check.now.astimezone(timezone)

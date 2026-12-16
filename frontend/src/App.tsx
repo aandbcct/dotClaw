@@ -14,13 +14,18 @@ import { useDraft } from "./useDraft";
 import { useNotifications } from "./useNotifications";
 import { useSessionWorkspace } from "./useSessionWorkspace";
 import { exportMarkdown, readPreference, writePreference } from "./preferences";
-import type { RuntimeSettings, SearchHit, SessionSummary } from "./types";
+import type { RuntimeSettings, SearchHit, SessionSummary, WorkTarget } from "./types";
 
 type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications" | "background";
 
 function backgroundLocation() {
   const url = new URL(window.location.href);
+  const kind = url.searchParams.get("work");
+  const id = url.searchParams.get("work_id");
+  const target: WorkTarget | null = id && (kind === "source" || kind === "attention" || kind === "job" ||
+    kind === "check" || kind === "collection" || kind === "event" || kind === "report") ? { kind, id } : null;
   return {
+    target,
     active: url.searchParams.get("workspace") === "background",
     jobId: url.searchParams.get("job"),
     executionId: url.searchParams.get("execution"),
@@ -37,6 +42,7 @@ export function App() {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>(() => backgroundLocation().active ? "background" : "chat");
   const [backgroundJobId, setBackgroundJobId] = useState<string | null>(() => backgroundLocation().jobId);
   const [backgroundExecutionId, setBackgroundExecutionId] = useState<string | null>(() => backgroundLocation().executionId);
+  const [workTarget, setWorkTarget] = useState<WorkTarget | null>(() => backgroundLocation().target);
   const [chatResetKey, setChatResetKey] = useState(0);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
   const [focusNotificationId, setFocusNotificationId] = useState<number | null>(null);
@@ -55,18 +61,30 @@ export function App() {
     if (item.kind === "reminder" && item.members[0]) setFocusTaskId(item.members[0].task_id);
     if (item.kind === "recovery_summary") setFocusNotificationId(item.id);
   });
-  function selectBackground(jobId: string | null, executionId: string | null, push = true): void {
+  function selectBackground(jobId: string | null, executionId: string | null, push = true, target: WorkTarget | null = null): void {
+    setWorkTarget(target);
     setBackgroundJobId(jobId); setBackgroundExecutionId(executionId); setActiveWorkspace("background");
     const url = new URL(window.location.href);
     url.searchParams.set("workspace", "background");
     if (jobId) url.searchParams.set("job", jobId); else url.searchParams.delete("job");
     if (executionId) url.searchParams.set("execution", executionId); else url.searchParams.delete("execution");
-    window.history[push ? "pushState" : "replaceState"](window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    if (target) { url.searchParams.set("work", target.kind); url.searchParams.set("work_id", target.id); }
+    else { url.searchParams.delete("work"); url.searchParams.delete("work_id"); }
+    const fromWork = push ? activeWorkspace === "background" : window.history.state?.fromWork;
+    window.history[push ? "pushState" : "replaceState"]({ ...window.history.state, fromWork }, "", `${url.pathname}${url.search}${url.hash}`);
+  }
+  function openWork(target: WorkTarget) {
+    selectBackground(null, null, true, target);
+  }
+  function backToWork() {
+    if (window.history.state?.fromWork) window.history.back();
+    else selectBackground(null, null, false);
   }
   function openTask(taskId: string): void {
     setFocusTaskId(taskId); setActiveWorkspace("tasks");
     const url = new URL(window.location.href);
     url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
+    url.searchParams.delete("work"); url.searchParams.delete("work_id");
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   }
   async function openSourceSession(sessionId: string): Promise<void> {
@@ -81,6 +99,7 @@ export function App() {
     const url = new URL(window.location.href);
     if (url.searchParams.get("workspace") !== "background" && !url.searchParams.has("job") && !url.searchParams.has("execution")) return;
     url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
+    url.searchParams.delete("work"); url.searchParams.delete("work_id");
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
     setBackgroundJobId(null); setBackgroundExecutionId(null);
   }, [activeWorkspace]);
@@ -96,6 +115,7 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       const location = backgroundLocation();
+      setWorkTarget(location.target);
       if (location.active) { setActiveWorkspace("background"); setBackgroundJobId(location.jobId); setBackgroundExecutionId(location.executionId); }
       else { setBackgroundJobId(null); setBackgroundExecutionId(null); setActiveWorkspace("chat"); }
     };
@@ -205,16 +225,16 @@ export function App() {
     <aside className="sidebar" aria-label="工作区导航">{navigation}</aside>
     {mobileNav && <Dialog title="会话导航" className="mobile-navigation" onClose={() => setMobileNav(false)}>{navigation}</Dialog>}
     <main className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
-      {activeWorkspace === "tasks" && <PersonalTasks onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />}
-      {activeWorkspace === "background" && <BackgroundTasks jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || jobId !== backgroundJobId)} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />}
-      {activeWorkspace === "notifications" && <NotificationCenter onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
+      {activeWorkspace === "tasks" && <PersonalTasks onNavigateWork={openWork} onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />}
+      {activeWorkspace === "background" && <BackgroundTasks target={workTarget} onWork={openWork} onBack={backToWork} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || (jobId !== backgroundJobId && !(backgroundExecutionId && !backgroundJobId)))} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />}
+      {activeWorkspace === "notifications" && <NotificationCenter onNavigateWork={openWork} onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
       <div className="workspace-panel" hidden={activeWorkspace !== "chat"}>
         <ChatWorkspace workspace={workspace} active={activeWorkspace === "chat"} resetErrorKey={chatResetKey} draft={draft} setDraft={setDraft} storageFailed={storageFailed} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onOpenSessionMenu={(session) => { setActionError(""); setMenu(session); }} externalError={searchError} targetMessage={targetMessage} highlight={highlight}
           onTargetMessageHandled={handleTargetMessageHandled} onHighlighted={handleHighlighted} />
       </div>
       <div className="workspace-panel" hidden={activeWorkspace !== "assistant"}>
-        <AssistantWorkspace controlExecutionId={controlExecutionId} onControlExecution={setControlExecutionId} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
+        <AssistantWorkspace onNavigateWork={openWork} controlExecutionId={controlExecutionId} onControlExecution={setControlExecutionId} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onFocusTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }}
           onOpenWork={(ref) => { if (ref.kind === "personal_task") openTask(ref.entity_id); else if (ref.kind === "reminder") { if (ref.task_id) openTask(ref.task_id); else setActiveWorkspace("tasks"); } else if (ref.kind === "background_job") selectBackground(ref.entity_id, null); else if (ref.kind === "background_execution") selectBackground(null, ref.entity_id); }}
           onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} notificationRevision={notifications.revision} targetNotificationId={followupTargetId} onTargetNotificationHandled={() => setFollowupTargetId(null)} />

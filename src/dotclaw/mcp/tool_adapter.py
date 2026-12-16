@@ -23,6 +23,7 @@ from dotclaw.tools.base import (
     ToolDefinition,
     ToolExecutionContext,
     ToolResult,
+    StructuredToolResult,
     ToolSource,
 )
 from dotclaw.tools.handler import ToolHandler
@@ -71,6 +72,9 @@ class McpToolAdapter(ToolHandler):
         input_schema: dict,
         timeout: float = 60.0,
         needs_approval: bool = False,
+        *,
+        output_schema: dict | None = None,
+        global_approval: bool = False,
     ):
         # name 此处为原始 MCP tool 名；注册名由工具提供者统一加命名空间。
         self._client = client
@@ -79,13 +83,14 @@ class McpToolAdapter(ToolHandler):
         self._description = description
         self._input_schema = input_schema or {}
         self._timeout = timeout
-        self._needs_approval = needs_approval
+        self.output_schema = output_schema
+        self.global_approval = global_approval and not needs_approval
         self._definition = ToolDefinition(
             name=mcp_tool_name(self._server, name),
             description=description,
             parameters=self._input_schema,
             source=ToolSource.MCP,
-            needs_approval=needs_approval,
+            needs_approval=needs_approval or global_approval,
             timeout=timeout,
             metadata={
                 "server": self._server,
@@ -104,6 +109,45 @@ class McpToolAdapter(ToolHandler):
     def input_schema(self) -> dict:
         # 覆盖 ToolHandler 默认 None，供执行器走 JSON Schema 校验分支。
         return self._input_schema
+
+    def matches_connection(self, server_config) -> bool:
+        """重连后若工具已移除或定义漂移，旧注册不能继续读取。"""
+        return self._client.matches_registration(
+            server_config, self._mcp_tool_name, self._description, self._input_schema, self.output_schema,
+        )
+
+    async def read_structured(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        """专用调用不回传文本、外部错误详情或任意元数据。"""
+        from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+        from httpx import HTTPStatusError, TransportError
+        from mcp.shared.exceptions import MCPError
+
+        try:
+            result = await self._client.call_tool(self._mcp_tool_name, arguments, timeout=context.timeout)
+        except (asyncio.CancelledError, ResourceCleanupError, asyncio.TimeoutError):
+            raise
+        except McpUnavailableError:
+            return ToolResult(is_error=True, error_code="MCP_UNAVAILABLE")
+        except RuntimeError as error:
+            # SDK 先于适配层校验声明的输出，异常文本可能包含整段私有响应。
+            if "structured content" in str(error) or str(error).startswith("Invalid schema for tool "):
+                return ToolResult(is_error=True, error_code="INVALID_OUTPUT")
+            return ToolResult(is_error=True, error_code="EXECUTION_ERROR")
+        except MCPError as error:
+            return _read_failure(error.data)
+        except HTTPStatusError as error:
+            response = error.response
+            if response.status_code in (401, 403):
+                return _read_failure({"code": "permission_denied"})
+            if response.status_code == 429:
+                delay = response.headers.get("retry-after", "")
+                return _read_failure({"code": "rate_limited", "retry_after": int(delay) if delay.isdecimal() else None})
+            return _read_failure(None)
+        except (OSError, BrokenResourceError, ClosedResourceError, EndOfStream, TransportError):
+            return ToolResult(is_error=True, error_code="MCP_UNAVAILABLE")
+        if result.is_error:
+            return _read_failure(result.structured_content)
+        return StructuredToolResult(payload=result.structured_content)
 
     async def execute(
         self,
@@ -149,3 +193,15 @@ class McpToolAdapter(ToolHandler):
                 error_code="EXECUTION_ERROR",
                 error_type="execution",
             )
+
+
+def _read_failure(data: object) -> StructuredToolResult:
+    details = data if isinstance(data, dict) else {}
+    code = details.get("code")
+    if code not in ("invalid_cursor", "rate_limited", "permission_denied"):
+        code = "server_error"
+    seconds = details.get("retry_after")
+    return StructuredToolResult(
+        is_error=True, error_code=code,
+        retry_after=seconds if type(seconds) is int and seconds >= 0 else None,
+    )

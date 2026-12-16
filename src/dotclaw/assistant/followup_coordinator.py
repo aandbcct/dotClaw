@@ -6,17 +6,20 @@ import asyncio
 import logging
 import time
 from datetime import UTC, datetime
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 
+from ..awareness.review_input import AwarenessCheck
 from ..personal_tasks.followup_models import (
     FollowupCheck,
     FollowupCheckState,
-    InvalidFollowupDecision,
     FollowupSkip,
 )
 from ..personal_tasks.followup_service import FollowupService
-from .followup_ports import FollowupRunPort, FollowupRunStatus
+from .followup_ports import FollowupBindingMismatch, FollowupRunPort, FollowupRunStatus
 from .followup_prompt import parse_followup_decision
+
+if TYPE_CHECKING:
+    from ..awareness.review_store import ReviewStore
 
 
 logger = logging.getLogger(__name__)
@@ -32,8 +35,12 @@ class FollowupCoordinator:
         *,
         clock: Callable[[], datetime] | None = None,
         monotonic_clock: Callable[[], float] | None = None,
+        review_store: ReviewStore | None = None,
+        task_enabled: bool = True,
     ) -> None:
         self._service = service
+        self._review_store = review_store
+        self._task_enabled = task_enabled
         self._runner = runner
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic_clock = monotonic_clock or time.monotonic
@@ -41,15 +48,21 @@ class FollowupCoordinator:
         self._accepting_wakeups = False
         self._driver_task: asyncio.Task[None] | None = None
         self._wake_lock = asyncio.Lock()
-        self._startup_recoverable: tuple[FollowupCheck, ...] = ()
+        self._startup_recoverable: tuple[FollowupCheck | AwarenessCheck, ...] = ()
         self._last_discovery: float | None = None
+        self._prefer_task = False
         self._continue_after_discovery = False
 
     async def start(self) -> None:
         """先读取持久恢复清单，再启动受跟踪驱动，不在 Host 启动中运行模型。"""
         if self._started:
             return
-        recoverable = await self._service.list_recoverable()
+        recoverable = await self._service.list_recoverable() if self._task_enabled else ()
+        if self._review_store is not None:
+            pending = await self._review_store.list_recoverable()
+            recoverable = tuple(check for check in pending if check.state in (
+                FollowupCheckState.RUNNING, FollowupCheckState.PENDING,
+            )) + recoverable
         now = self._now()
         self._startup_recoverable = tuple(
             check
@@ -92,9 +105,12 @@ class FollowupCoordinator:
                 pass
         self._driver_task = None
 
-    async def retry(self, check_id: str) -> FollowupCheck:
+    async def retry(self, check_id: str) -> FollowupCheck | AwarenessCheck:
         """显式重试失败检查，并在服务已启动时唤醒处理器。"""
-        check = await self._service.retry_check(check_id, self._now())
+        if self._review_store is not None and await self._review_store.owns_check(check_id):
+            check = await self._review_store.retry_check(check_id, self._now())
+        else:
+            check = await self._service.retry_check(check_id, self._now())
         await self.wake()
         return check
 
@@ -104,7 +120,7 @@ class FollowupCoordinator:
             if self._startup_recoverable:
                 check = self._startup_recoverable[0]
                 self._startup_recoverable = self._startup_recoverable[1:]
-                if check.state is FollowupCheckState.FAILED:
+                if isinstance(check, FollowupCheck) and check.state is FollowupCheckState.FAILED:
                     await self._prepare_and_process(check.task_id, self._now())
                 else:
                     await self._process(check)
@@ -114,18 +130,34 @@ class FollowupCoordinator:
                 return
             await self._discover_if_due()
             now = self._now()
-            recoverable = await self._service.list_recoverable()
+            recoverable = await self._service.list_recoverable() if self._task_enabled else ()
             for check in recoverable:
-                if check.state is FollowupCheckState.FAILED and check.retry_at is not None and check.retry_at <= now and check.attempt < 3:
-                    await self._prepare_and_process(check.task_id, now)
-                    return
-            for check in recoverable:
-                if check.state in (FollowupCheckState.RUNNING, FollowupCheckState.PENDING):
+                if check.state == FollowupCheckState.PENDING and check.input is None:
+                    if await self._prepare_and_process(check.task_id, now):
+                        return
+                elif check.state in (FollowupCheckState.RUNNING, FollowupCheckState.PENDING):
                     await self._process(check)
                     return
-            task_ids = await self._service.list_due(now=now, limit=1)
-            if task_ids:
-                await self._prepare_and_process(task_ids[0], now)
+            # 两侧都有积压时交替优先。到期任务若需等待证据，本轮仍可处理该证据。
+            prefer_task = self._prefer_task
+            if prefer_task and self._review_store is not None:
+                # 感知侧由 prepare_next 复核已领取的检查，再领取新工作。
+                prefer_task = not any(
+                    item.state in (FollowupCheckState.RUNNING, FollowupCheckState.PENDING)
+                    for item in await self._review_store.list_recoverable()
+                )
+            for task_turn in (prefer_task, not prefer_task):
+                if task_turn and self._task_enabled:
+                    for task_id in await self._service.list_due(now=now, limit=20):
+                        if await self._prepare_and_process(task_id, now):
+                            self._prefer_task = False
+                            return
+                elif not task_turn and self._review_store is not None:
+                    review = await self._review_store.prepare_next(now)
+                    if review is not None:
+                        await self._process(review)
+                        self._prefer_task = self._task_enabled
+                        return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -139,57 +171,78 @@ class FollowupCoordinator:
                     self._driver_task = asyncio.create_task(self._run_cycle())
 
     async def _discover_if_due(self) -> None:
+        if not self._task_enabled:
+            return
         monotonic_now = self._monotonic_clock()
         if self._last_discovery is not None and monotonic_now - self._last_discovery < 60:
             return
         await self._service.discover_observations(now=self._now(), limit=20)
         self._last_discovery = monotonic_now
 
-    async def _prepare_and_process(self, task_id: str, now: datetime) -> None:
+    async def _prepare_and_process(self, task_id: str, now: datetime) -> bool:
         check = await self._service.prepare_check(task_id, now)
         if isinstance(check, FollowupSkip):
-            return
+            return False
         await self._process(check)
+        return True
 
-    async def _process(self, check: FollowupCheck) -> None:
+    async def _process(self, check: FollowupCheck | AwarenessCheck) -> None:
+        awareness = isinstance(check, AwarenessCheck)
+        store = self._review_store if awareness else self._service
+        assert store is not None
+        attempt = {"attempt": check.attempt} if awareness else {}
+        if check.input is None and check.state is FollowupCheckState.PENDING:
+            # v10 的人工重试只登记节点，恢复时沿原检查号首次冻结输入。
+            await self._prepare_and_process(check.task_id, self._now())
+            return
         if check.input is None or check.run_id is None:
-            await self._service.fail_check(check.id, "invalid_check", "检查缺少冻结输入或 Runtime run_id", self._now())
+            await store.fail_check(check.id, "invalid_check", "检查缺少冻结输入或 Runtime run_id", self._now(), **attempt)
             return
         try:
             result = await self._runner.run(check.input, check.run_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.exception("跟进 Runtime 运行失败 check_id=%s run_id=%s", check.id, check.run_id)
-            await self._service.fail_check(check.id, "runtime_error", str(error), self._now())
+            logger.error("判断运行失败 check_id=%s type=%s", check.id, type(error).__name__)
+            current = await store.load_check(check.id)
+            if current.state in (FollowupCheckState.PENDING, FollowupCheckState.RUNNING) and current.attempt == check.attempt:
+                code = "binding_mismatch" if isinstance(error, FollowupBindingMismatch) else "runtime_error"
+                await store.fail_check(check.id, code, "判断运行失败", self._now(), **attempt)
             return
         if result.status in (FollowupRunStatus.BUSY, FollowupRunStatus.RECOVERABLE):
             return
-        if result.status is FollowupRunStatus.COMPLETED:
-            current = await self._service.load_check(check.id)
-            if current.attempts and current.attempts[-1].outcome == "running":
-                await self._service.mark_run_completed(check.id, check.attempt, self._now())
-            try:
-                decision = parse_followup_decision(result.final_text, check.input)
-            except Exception as error:
-                logger.warning("跟进检查决定无效 check_id=%s run_id=%s: %s", check.id, check.run_id, error)
-                await self._service.fail_check(check.id, "invalid_decision", str(error), self._now())
-                return
-            try:
-                await self._service.apply_check(check.id, decision, self._now())
-            except InvalidFollowupDecision as error:
-                logger.warning("跟进检查决定提交时违反业务契约 check_id=%s: %s", check.id, error)
-                await self._service.fail_check(check.id, "invalid_decision", str(error), self._now())
-            except Exception as error:
-                logger.exception("跟进检查提交失败 check_id=%s run_id=%s", check.id, check.run_id)
-                await self._service.fail_check(check.id, "apply_failed", str(error), self._now())
+        current = await store.load_check(check.id)
+        if current.state is not FollowupCheckState.RUNNING or current.attempt != check.attempt:
             return
-        await self._service.fail_check(
-            check.id,
-            result.error_code or result.status.value,
-            result.error_message or "后台跟进检查未成功完成",
-            self._now(),
-        )
+        if result.check_id != check.id or result.run_id != check.run_id:
+            await store.fail_check(check.id, "binding_mismatch", "判断结果归属不匹配", self._now(), **attempt)
+            return
+        if result.status is not FollowupRunStatus.COMPLETED:
+            await store.fail_check(check.id, result.error_code or result.status.value,
+                                   "后台判断未成功完成", self._now(), **attempt)
+            return
+        if current.attempts and current.attempts[-1].outcome == "running":
+            await store.mark_run_completed(check.id, check.attempt, self._now())
+        assert result.final_text is not None
+        try:
+            if isinstance(check, AwarenessCheck):
+                from ..awareness.review import parse_awareness_decision
+                assert self._review_store is not None
+                review = parse_awareness_decision(result.final_text, check.input)
+                commit = self._review_store.apply_check(check.id, review, self._now(), attempt=check.attempt)
+            else:
+                decision = parse_followup_decision(result.final_text, check.input)
+                commit = self._service.apply_check(check.id, decision, self._now())
+        except ValueError:
+            await store.fail_check(check.id, "invalid_decision", "判断输出格式或证据无效", self._now(), **attempt)
+            return
+        try:
+            await commit
+        except ValueError:
+            await store.fail_check(check.id, "invalid_decision", "判断不满足提交条件", self._now(), **attempt)
+        except Exception as error:
+            logger.error("判断提交失败 check_id=%s type=%s", check.id, type(error).__name__)
+            await store.fail_check(check.id, "apply_failed", "判断提交失败", self._now(), **attempt)
 
     def _now(self) -> datetime:
         return self._clock().astimezone(UTC)

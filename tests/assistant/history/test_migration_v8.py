@@ -15,7 +15,7 @@ async def create_v7(path, monkeypatch):
         patch.setattr(schema, "migrate_history_v8", lambda connection: None)
         patch.setattr(schema, "migrate_history_v9", lambda connection: None)
         patch.setattr(schema, "validate_history_schema", lambda connection: None)
-        await SqlitePersonalTaskRepository(path).initialize()
+        SqlitePersonalTaskRepository(path)._initialize_to_v10_sync()
     with sqlite3.connect(path) as connection:
         connection.execute("DROP TABLE background_control_requests")
         connection.execute("ALTER TABLE background_executions DROP COLUMN approval_wait_started_at")
@@ -44,7 +44,7 @@ async def test_v8_only_cleans_fixed_assistant_projection(tmp_path, monkeypatch):
     await create_v7(path, monkeypatch)
     with sqlite3.connect(path) as connection:
         protected = {name: connection.execute(f"SELECT * FROM {name}").fetchall() for name in ("personal_tasks", "task_reminders", "notifications", "task_followups", "followup_checks", "background_jobs", "background_executions", "background_artifacts", "background_operations")}
-    await SqlitePersonalTaskRepository(path).initialize()
+    SqlitePersonalTaskRepository(path)._initialize_to_v10_sync()
     with sqlite3.connect(path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         for table in ("assistant_requests", "assistant_operations", "assistant_result_sets", "assistant_input_links"):
@@ -69,7 +69,7 @@ async def test_v8_schema_failure_rolls_back_delete_rename_and_version(tmp_path, 
         raise sqlite3.OperationalError("升级末尾故障")
     monkeypatch.setattr(schema, "migrate_history_v8", fail)
     with pytest.raises(PersonalTaskStorageError):
-        await SqlitePersonalTaskRepository(path).initialize()
+        SqlitePersonalTaskRepository(path)._initialize_to_v10_sync()
     with sqlite3.connect(path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         assert len(connection.execute("SELECT session_id FROM assistant_input_links").fetchall()) == 2
@@ -89,7 +89,7 @@ async def test_v7_backup_can_restore_original_database_after_v8_upgrade(tmp_path
         source.backup(target)
         tables = [row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
         original = {table: source.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
-    await SqlitePersonalTaskRepository(path).initialize()
+    SqlitePersonalTaskRepository(path)._initialize_to_v10_sync()
     with sqlite3.connect(path) as upgraded:
         assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 10
         assert upgraded.execute("SELECT COUNT(*) FROM assistant_history_state").fetchone()[0] == 1

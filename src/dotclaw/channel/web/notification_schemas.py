@@ -44,6 +44,16 @@ class NotificationResponse(BaseModel):
     deliveries: list[NotificationDeliveryResponse]
     background_job_id: str | None
     background_execution_id: str | None
+    superseded_at: datetime | None
+    check_id: str | None
+    strategy: Literal["task", "awareness"] | None
+    purpose: Literal["question", "report", "correction"] | None
+    attention_ids: list[str]
+    event_ids: list[str]
+    basis_status: Literal["available", "unavailable"] | None
+    superseded_by_id: int | None
+    deliver_after: datetime | None
+    can_reply: bool
 
 
 class NotificationListResponse(BaseModel):
@@ -64,6 +74,11 @@ class NotificationChangesResponse(BaseModel):
 class ClaimDeliveryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     channel: Literal["browser"]
+
+
+class VerifyDeliveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    claim_id: str = Field(min_length=1)
 
 
 class ReportDeliveryRequest(BaseModel):

@@ -14,7 +14,7 @@ from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepositor
 async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has_attempt_started_at):
     path = tmp_path / "v8.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    repository._initialize_to_v10_sync()
     with sqlite3.connect(path) as connection:
         for state in ("prepared", "running", "failed", "committed"):
             connection.execute(
@@ -36,7 +36,7 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
         schema.validate_history_schema(connection)
         assert connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall() == original
         starts = dict(connection.execute("SELECT id,attempt_started_at FROM assistant_history_batches"))
@@ -48,7 +48,7 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
 async def test_v9_validation_failure_rolls_back_column_and_version(tmp_path, monkeypatch):
     path = tmp_path / "v8.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    repository._initialize_to_v10_sync()
     with sqlite3.connect(path) as connection:
         connection.execute("ALTER TABLE assistant_history_batches DROP COLUMN attempt_started_at")
         connection.execute("DROP TABLE background_control_requests")

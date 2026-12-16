@@ -131,8 +131,8 @@ class CapabilityBroker:
         # MCP 工具：server 是注册期已知元数据，不来自运行参数。
         # 直接形成 mcp.call 资源请求，避免依赖参数中的 server 字段。
         if getattr(definition, "source", None) == ToolSource.MCP:
-            server = (definition.metadata or {}).get("server")
-            return [self._mcp_request(server or "")]
+            metadata = definition.metadata or {}
+            return [self._mcp_request(metadata.get("server") or "", metadata.get("mcp_tool_name"))]
 
         if profile_value is None:
             return []
@@ -264,12 +264,13 @@ class CapabilityBroker:
         ]
 
     @staticmethod
-    def _mcp_request(server: str) -> CapabilityRequest:
+    def _mcp_request(server: str, original_tool: str | None = None) -> CapabilityRequest:
         """形成 MCP 调用资源请求。"""
         return CapabilityRequest(
             kind=ResourceKind.MCP_CALL,
             profile=ToolPolicy.MCP.value,
             server=server,
+            resource_id=original_tool,
         )
 
 

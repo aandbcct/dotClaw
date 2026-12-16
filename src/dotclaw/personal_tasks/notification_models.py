@@ -45,6 +45,17 @@ class Notification:
     background_execution_id: str | None = None
     deliver_after: datetime | None = None
     background_job_id: str | None = None
+    strategy: Literal["task", "awareness"] | None = None
+    purpose: Literal["question", "report", "correction"] | None = None
+    attention_ids: tuple[str, ...] = ()
+    event_ids: tuple[str, ...] = ()
+    basis_status: Literal["available", "unavailable"] | None = None
+    superseded_by_id: int | None = None
+    can_reply: bool = False
+
+    @property
+    def check_id(self) -> str | None:
+        return self.followup_check_id
 
 
 @dataclass(frozen=True)

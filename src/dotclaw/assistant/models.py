@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..awareness.models import AttentionReceipt
 from ..personal_tasks.followup_models import FollowupCheck, FollowupContactPreferenceSnapshot, FollowupDetail
 
 
@@ -423,8 +424,35 @@ class FollowupCheckData(StrictModel):
     check: FollowupCheck
 
 
+class SourceReceipt(StrictModel):
+    """只保存来源操作结果，不把试读样本、令牌或固定参数写入工具回执。"""
+
+    kind: Literal["source"] = "source"
+    actor: str
+    grant_id: str
+    id: str | None = None
+    version: int | None = None
+    status: Literal["baselining", "active", "blocked", "stopped"] | None = None
+    reused: bool = False
+    preview_ref: str | None = None
+    count: int | None = None
+    error_code: str | None = None
+    summary: str
+
+
+class WorkReceipt(StrictModel):
+    """只保留本次操作的作用范围，不保存可变的来源内容。"""
+
+    kind: Literal["work"] = "work"
+    id: str
+    action: Literal["stop", "retry", "close"]
+    status: str
+    affected_ids: list[str]
+    new_check_id: str | None = None
+
+
 AssistantOperationData = Annotated[
-    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData,
+    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt | SourceReceipt | WorkReceipt,
     Field(discriminator="kind"),
 ]
 
@@ -442,16 +470,22 @@ class AssistantBatchItemResult(StrictModel):
     error: AssistantError | None = None
 
 
+AssistantOperationName = Literal[
+    "tasks.query", "tasks.get", "tasks.create", "tasks.update", "tasks.status",
+    "reminders.create", "reminders.update", "reminders.status", "requests.list",
+    "requests.get", "requests.save", "requests.abandon", "results.get",
+    "batch.prepare", "batch.apply", "plans.save", "plans.apply",
+    "followups.get", "followups.set", "followups.feedback", "followups.stop",
+    "followups.preferences.get", "followups.preferences.update", "followups.retry",
+    "attention.create", "attention.update", "attention.close",
+    "sources.preview", "sources.create", "sources.update", "sources.stop",
+    "sources.retry", "checks.retry",
+]
+
+
 class AssistantOperationResult(StrictModel):
     schema_version: Literal[1] = 1
-    operation: Literal[
-        "tasks.query", "tasks.get", "tasks.create", "tasks.update", "tasks.status",
-        "reminders.create", "reminders.update", "reminders.status", "requests.list",
-        "requests.get", "requests.save", "requests.abandon", "results.get",
-        "batch.prepare", "batch.apply", "plans.save", "plans.apply",
-        "followups.get", "followups.set", "followups.feedback", "followups.stop",
-        "followups.preferences.get", "followups.preferences.update", "followups.retry",
-    ]
+    operation: AssistantOperationName
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None
     task_refs: list[AssistantTaskRef] = Field(default_factory=list)

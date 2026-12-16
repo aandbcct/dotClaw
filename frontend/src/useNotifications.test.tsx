@@ -58,6 +58,7 @@ describe("全局通知轮询", () => {
       if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
       if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 1, watermark: 1 });
       if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [item], next_after_id: 2, has_more: false, unread_count: 1, watermark: 2 });
+      if (url.includes("-pending?")) return json({ items: [] });
       if (url === "/api/v1/notifications/2/deliveries/claim") return json({ notification_id: 2, channel: "browser", claim_id: "claim-2", status: "attempted", attempted_at: "2026-11-20T01:00:01Z", reported_at: null, error: null });
       if (url === "/api/v1/notifications/2/deliveries/report") {
         reports.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -83,6 +84,7 @@ describe("全局通知轮询", () => {
       if (url.endsWith("/notifications/capabilities")) return json({ system_channel: "browser", native_enabled: false, native_error: null });
       if (url.startsWith("/api/v1/notifications?")) return json({ items: [], next_before_id: null, unread_count: 1, watermark: 1 });
       if (url.startsWith("/api/v1/notifications/changes?")) return json({ items: [item], next_after_id: 2, has_more: false, unread_count: 1, watermark: 2 });
+      if (url.includes("-pending?")) return json({ items: [] });
       if (url === "/api/v1/notifications/2/deliveries/claim") return json({ notification_id: 2, channel: "browser", claim_id: "claim-2", status: "attempted", attempted_at: "2026-11-20T01:00:01Z", reported_at: null, error: null });
       if (url === "/api/v1/notifications/2/deliveries/report") {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -120,4 +122,38 @@ describe("全局通知轮询", () => {
     expect(delivery.deliver).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/deliveries/claim"))).toBe(false);
   });
+});
+
+it.each([true, false])("仅到期列表可触发主动联系，发送前再次核验（允许 %s）", async (allowed) => {
+  vi.useFakeTimers();
+  const followup = { ...item, kind: "followup", members: [], occurrence_id: null, title: "录用汇报", body: "结果已出" };
+  let pending = false;
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.endsWith("/capabilities")) return json({ system_channel: "browser", native_enabled: false });
+    if (url.includes("/notifications?")) return json({ items: [], unread_count: 0, watermark: 1 });
+    if (url.includes("/changes?")) return json({ items: pending ? [] : [followup], next_after_id: 2, has_more: false, unread_count: 1, watermark: 2 });
+    if (url.includes("/background-pending?")) return json({ items: [] });
+    if (url.includes("/followup-pending?")) return json({ items: pending ? [followup] : [] });
+    if (url.endsWith("/2/deliveries/claim")) return json({ claim_id: "claimed" });
+    if (url.endsWith("/2/deliveries/verify")) {
+      expect(JSON.parse(String(init?.body))).toEqual({ claim_id: "claimed" });
+      return json({ can_deliver: allowed });
+    }
+    if (url.endsWith("/2/deliveries/report")) return json({});
+    throw new Error(url);
+  }));
+  const delivery: NotificationDeliveryPort = { permission: () => "granted", requestPermission: async () => "granted", deliver: vi.fn() };
+  render(<Harness delivery={delivery} />);
+  await settlePromises();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(requests.some((url) => url.endsWith("/claim"))).toBe(false);
+  pending = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(requests.filter((url) => url.endsWith("/verify"))).toHaveLength(1);
+  expect(delivery.deliver).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(requests.filter((url) => url.endsWith("/report"))).toHaveLength(allowed ? 1 : 0);
+  expect(screen.getByRole("alert").textContent).toBe("");
 });

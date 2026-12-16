@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 
 from .notification_schemas import (ClaimDeliveryRequest, NotificationChangesResponse, NotificationDeliveryResponse,
     NotificationListResponse, NotificationMemberResponse, NotificationResponse, ReportDeliveryRequest)
-from .notification_schemas import NotificationCapabilitiesResponse
+from .notification_schemas import NotificationCapabilitiesResponse, VerifyDeliveryRequest
 from ...personal_tasks.repository import NotificationNotFound, NotificationDeliveryConflict, InvalidReminderInput
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
@@ -17,6 +17,11 @@ def _response(notification) -> NotificationResponse:
         id=notification.id, kind=notification.kind, occurrence_id=notification.occurrence_id,
         created_at=notification.created_at, read_at=notification.read_at, title=notification.title,
         body=notification.body,
+        check_id=notification.check_id, strategy=notification.strategy, purpose=notification.purpose,
+        attention_ids=list(notification.attention_ids), event_ids=list(notification.event_ids),
+        basis_status=notification.basis_status, can_reply=notification.can_reply,
+        superseded_by_id=notification.superseded_by_id, deliver_after=notification.deliver_after,
+        superseded_at=notification.superseded_at,
         background_job_id=notification.background_job_id,
         background_execution_id=notification.background_execution_id,
         members=[NotificationMemberResponse(
@@ -56,9 +61,18 @@ async def list_background_pending(request: Request, limit: int = Query(default=1
     return {"items": [_response(item) for item in items]}
 
 
+@router.get("/followup-pending")
+async def list_followup_pending(request: Request, limit: int = Query(default=100, ge=1, le=100)):
+    items = await request.app.state.host.notification_service.list_followup_pending(limit=limit)
+    return {"items": [_response(item) for item in items]}
+
+
 @router.get("/{notification_id}", response_model=NotificationResponse)
 async def get_notification(request: Request, notification_id: int = Path(ge=1)):
-    return _response(await request.app.state.host.notification_service.get(notification_id))
+    item = await request.app.state.host.notification_service.get(notification_id)
+    if item.kind == "followup" and not item.can_reply:
+        return JSONResponse(status_code=403, content={"error": {"code": "forbidden", "message": "无权查看该主动消息"}})
+    return _response(item)
 
 
 @router.post("/{notification_id}/read", response_model=NotificationResponse)
@@ -69,6 +83,14 @@ async def mark_notification_read(request: Request, notification_id: int):
 @router.post("/{notification_id}/deliveries/claim")
 async def claim_delivery(request: Request, notification_id: int, body: ClaimDeliveryRequest):
     return await request.app.state.host.notification_service.claim_delivery(notification_id, channel=body.channel)
+
+
+@router.post("/{notification_id}/deliveries/verify")
+async def verify_followup_delivery(request: Request, body: VerifyDeliveryRequest, notification_id: int = Path(ge=1)):
+    allowed = await request.app.state.host.notification_service.verify_followup_delivery(
+        notification_id, channel="browser", claim_id=body.claim_id,
+    )
+    return {"can_deliver": allowed}
 
 
 @router.post("/{notification_id}/deliveries/report")

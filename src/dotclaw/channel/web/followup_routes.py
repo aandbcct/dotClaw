@@ -97,6 +97,10 @@ def _message_response(notification: Notification) -> FollowupMessageResponse:
         kind="followup",
         created_at=notification.created_at,
         body=notification.body,
+        check_id=notification.check_id, strategy=notification.strategy, purpose=notification.purpose,
+        attention_ids=list(notification.attention_ids), event_ids=list(notification.event_ids),
+        basis_status=notification.basis_status, can_reply=notification.can_reply,
+        superseded_by_id=notification.superseded_by_id, deliver_after=notification.deliver_after,
         task_refs=[FollowupTaskRef(id=item.task_id, title=item.title_snapshot) for item in notification.members],
         read_at=notification.read_at,
         superseded_at=notification.superseded_at,
@@ -191,6 +195,9 @@ async def list_followup_messages(
 @router.get("/api/v1/assistant/followup-messages/{notification_id}", response_model=FollowupMessageResponse)
 async def get_followup_message(request: Request, notification_id: int = Path(ge=1)):
     try:
-        return _message_response(await request.app.state.host.notification_service.get_followup_message(notification_id))
+        item = await request.app.state.host.notification_service.get_followup_message(notification_id)
+        if not item.can_reply:
+            return _error(403, "forbidden", "无权查看该主动消息")
+        return _message_response(item)
     except Exception as error:
         return _mapped_error(error)

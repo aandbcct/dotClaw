@@ -57,6 +57,8 @@ from dotclaw.journal import Journal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ..config.settings import ReadGrant
+    from ..mcp.tool_adapter import McpToolAdapter
     from .http_client import HttpClient, ProviderHttpResponse
     from .parser import SkillParser
     from dotclaw.runtime.application.dto import ToolRecoveryContract
@@ -80,6 +82,7 @@ class ToolExecutor:
         http_client: "HttpClient | None" = None,
         file_access_guard: Any | None = None,
         agent_tools_resolver: Callable[[str], tuple[str, ...]] | None = None,
+        read_grants: Callable[[], list[ReadGrant]] | None = None,
     ):
         self._registry = registry
         self._approval = approval_manager or ApprovalManager()
@@ -99,6 +102,7 @@ class ToolExecutor:
         # 宿主按受信身份解析角色，隔离测试可直接提供策略作用域。
         self._agent_policy_resolver = agent_policy_resolver
         self._agent_tools_resolver = agent_tools_resolver
+        self._read_grants = read_grants
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
         # 仅供网络 Tool 的固定 Provider 使用，Agent 不可见、不可覆盖。
         self._http_client = http_client
@@ -159,7 +163,7 @@ class ToolExecutor:
                         "assistant_database_path": definition.metadata["assistant_database_path"],
                         "assistant_id": definition.metadata["assistant_id"],
                     }
-                    if definition.name.startswith("builtin.assistant.")
+                    if definition.name.startswith(("builtin.assistant.", "builtin.awareness."))
                     else {}
                 ),
             }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -213,6 +217,47 @@ class ToolExecutor:
             global_decision is PolicyDecision.ALLOW
             and agent_decision is PolicyDecision.ALLOW
         )
+
+    def granted_mcp_handler(self, grant: ReadGrant) -> McpToolAdapter | None:
+        """检查当前原名、身份、资源和审批约束；不连接、不读取。"""
+        from ..mcp.tool_adapter import McpToolAdapter, mcp_tool_name
+
+        if self._read_grants is None or not any(item is grant for item in self._read_grants()):
+            return None
+        name = mcp_tool_name(grant.server, grant.original_tool)
+        handler = self._registry.get(name)
+        if not isinstance(handler, McpToolAdapter) or name in self._approval_commands:
+            return None
+        definition = handler.definition()
+        if definition.needs_approval and not handler.global_approval:
+            return None
+        if not self._tool_granted(grant.agent_id, name):
+            return None
+        scope = self._agent_scope(grant.agent_id)
+        request, = self._broker.resolve(definition, {}, scope.workspace_root)
+        if not self._policy_engine.allows_granted_read(request, scope, grant.server, grant.original_tool):
+            return None
+        return handler
+
+    async def _read_granted_mcp(
+        self, grant: ReadGrant, handler: McpToolAdapter, *,
+        page_position: str | int | None, sync_position: str | int | None,
+    ) -> ToolResult:
+        """宿主专用入口。禁止由工具参数、普通运行上下文或审批标志进入。"""
+        if self.granted_mcp_handler(grant) is not handler:
+            return ToolResult(is_error=True, error_code="POLICY_DENIED")
+        args = dict(grant.fixed_args)
+        for key, value in ((grant.page_arg, page_position), (grant.sync_arg, sync_position)):
+            if value is not None:
+                if not key or type(value) not in (str, int):
+                    return ToolResult(is_error=True, error_code="INVALID_ARGUMENTS")
+                args[key] = value
+        name = handler.name
+        context = ToolExecutionContext(agent_id=grant.agent_id, available_tool_names=(name,))
+        result = await self._run_chain(name, args, context, None, None, pre_approved=True, read_handler=handler)
+        logger.info("授权读取 agent=%s grant=%s tool=%s status=%s",
+                    grant.agent_id, grant.id, name, result.error_code or "ok")
+        return result
 
     async def execute_approved(
         self,
@@ -314,6 +359,7 @@ class ToolExecutor:
         pre_approved: bool,
         runtime_approval: bool = False,
         preflight_only: bool = False,
+        read_handler: McpToolAdapter | None = None,
     ) -> ToolResult:
         """固定安全链路实现。
 
@@ -373,8 +419,8 @@ class ToolExecutor:
         if (
             (self._agent_tools_resolver is not None and (
                 not execution_context or not execution_context.agent_id
-                or name not in self.granted_tool_names(execution_context.agent_id)
-                or any(name not in self.granted_tool_names(parent["agent_id"]) for parent in parents)
+                or not self._tool_granted(execution_context.agent_id, name)
+                or any(not self._tool_granted(parent["agent_id"], name) for parent in parents)
             ))
             or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
             or (binding and name not in binding.allowed_tool_names)
@@ -522,7 +568,7 @@ class ToolExecutor:
         # ⑤ Handler 执行（超时控制）。
         try:
             result = await self._execute_handler(
-                name, validated, handler, execution_context, journal
+                name, validated, handler, execution_context, journal, read_handler=read_handler
             )
         except ResourceCleanupError:
             raise
@@ -546,6 +592,7 @@ class ToolExecutor:
         handler: ToolHandler,
         execution_context: ToolExecutionContext | None,
         journal: Journal | None,
+        *, read_handler: McpToolAdapter | None = None,
     ) -> ToolResult:
         """执行已通过策略/审批的工具，含超时控制与异常归一化。"""
         definition = handler.definition()
@@ -553,6 +600,10 @@ class ToolExecutor:
         ctx = self._build_context(timeout, execution_context, journal, name)
 
         try:
+            if read_handler is not None:
+                if handler is not read_handler:
+                    return ToolResult(is_error=True, error_code="POLICY_DENIED")
+                return await asyncio.wait_for(read_handler.read_structured(validated, ctx), timeout=timeout)
             result = await asyncio.wait_for(handler.execute(validated, ctx), timeout=timeout)
             return result
         except asyncio.TimeoutError:
@@ -566,6 +617,9 @@ class ToolExecutor:
         except ResourceCleanupError:
             raise
         except Exception as exc:  # 业务异常统一转为 EXECUTION_ERROR
+            if read_handler is not None:
+                logger.error("授权读取调度异常 tool=%s type=%s", name, type(exc).__name__)
+                return ToolResult(is_error=True, error_code="EXECUTOR_ERROR")
             logger.exception("工具 %s 调度出错", name)
             return ToolResult.from_error(
                 code=ToolErrorCode.EXECUTION_ERROR,
@@ -581,6 +635,11 @@ class ToolExecutor:
         return dataclasses.replace(
             self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()}
         )
+
+    def _tool_granted(self, agent_id: str, name: str) -> bool:
+        # 逐次鉴权只解析目标工具，沿用工具列表的角色和静态资源限制。
+        return (self._agent_tools_resolver is not None and name in self._agent_tools_resolver(agent_id)
+                and self._static_allowed(name, [self._agent_scope(agent_id)]))
 
     def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
         """身份只能获得已启用且未被静态资源策略禁止的工具。委派由运行内核处理。"""

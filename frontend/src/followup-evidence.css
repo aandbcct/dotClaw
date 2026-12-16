@@ -1,0 +1,11 @@
+.followup-evidence { min-width: 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.followup-evidence p { margin: 4px 0; white-space: pre-wrap; }
+.followup-evidence .followup-evidence__note { color: var(--muted); font-size: 12px; }
+.followup-evidence button, .followup-evidence a { display: inline-flex; align-items: center; min-height: 40px; padding: 4px 0; color: var(--accent); }
+.followup-evidence__body { padding: 10px 12px; border-radius: 8px; background: var(--canvas); }
+.followup-evidence__event { margin: 10px 0; padding-left: 10px; border-left: 2px solid var(--line); }
+.followup-evidence__attention { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+@media (max-width: 640px) {
+  .followup-evidence button, .followup-evidence a { min-height: 44px; }
+  .followup-evidence__body { padding: 8px; }
+}

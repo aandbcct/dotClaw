@@ -155,6 +155,14 @@ class ToolResult:
         )
 
 
+@dataclass
+class StructuredToolResult(ToolResult):
+    """只在授权读取内部传递，普通工具返回值不含此载荷。"""
+
+    payload: dict | None = field(default=None, repr=False)
+    retry_after: int | None = None
+
+
 def _default_error_type(code: ToolErrorCode) -> ToolErrorType:
     """为错误码提供缺省类别映射。"""
     return {

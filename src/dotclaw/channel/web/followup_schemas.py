@@ -130,6 +130,15 @@ class FollowupMessageResponse(StrictFollowupRequest):
     read_at: datetime | None
     superseded_at: datetime | None
     delivery_summary: FollowupDeliverySummary
+    check_id: str | None
+    strategy: Literal["task", "awareness"] | None
+    purpose: Literal["question", "report", "correction"] | None
+    attention_ids: list[str]
+    event_ids: list[str]
+    basis_status: Literal["available", "unavailable"] | None
+    superseded_by_id: int | None
+    deliver_after: datetime | None
+    can_reply: bool
 
 
 class FollowupMessagesResponse(StrictFollowupRequest):

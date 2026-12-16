@@ -5,6 +5,11 @@ from enum import StrEnum
 from typing import Protocol
 
 from ..personal_tasks.followup_models import FollowupCheckContext
+from ..awareness.review_input import AwarenessInput
+
+
+class FollowupBindingMismatch(ValueError):
+    """冻结输入或运行身份不一致，不允许自动换一次尝试重新运行。"""
 
 
 class FollowupRunStatus(StrEnum):
@@ -47,7 +52,7 @@ class FollowupRunResult:
 class FollowupRunPort(Protocol):
     """在独立跟进运行中执行、观察或放弃后台判断。"""
 
-    async def run(self, check: FollowupCheckContext, run_id: str) -> FollowupRunResult: ...
+    async def run(self, check: FollowupCheckContext | AwarenessInput, run_id: str) -> FollowupRunResult: ...
 
     async def inspect(self, run_id: str) -> FollowupRunResult | None: ...
 

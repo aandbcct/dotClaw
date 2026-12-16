@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { claimNotificationDelivery, getNotificationCapabilities, getNotificationChanges, listNotifications, listPendingBackgroundNotifications, reportNotificationDelivery } from "./api";
+import { claimNotificationDelivery, getNotificationCapabilities, getNotificationChanges, listNotifications,
+  listPendingBackgroundNotifications, listPendingFollowupNotifications, reportNotificationDelivery, verifyFollowupDelivery } from "./api";
 import type { NotificationDeliveryPort } from "./notificationDelivery";
 import type { NotificationCapabilities, NotificationItem } from "./types";
 
@@ -36,41 +37,63 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     let disposed = false;
     let timer = 0;
     let previousPoll = Date.now();
+    let lastRevision = previousPoll;
     let wasDisconnected = false;
     const controller = new AbortController();
     async function deliverNew(item: NotificationItem) {
       if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled) return;
       if (delivery.permission() !== "granted") return;
       const claim = await claimNotificationDelivery(item.id);
-      if (!claim) return;
+      if (!claim || disposed) return;
+      if (item.kind === "followup" && !(await verifyFollowupDelivery(item.id, claim.claim_id)).can_deliver) return;
+      if (disposed) return;
       try { await delivery.deliver(item, () => navigating.current(item)); }
       catch (error) { await reportNotificationDelivery(item.id, claim.claim_id, "failed", error instanceof Error ? error.message : "浏览器通知失败"); return; }
       await reportNotificationDelivery(item.id, claim.claim_id, "accepted", null);
     }
-    async function deliverPendingBackground() {
+    async function deliverPending() {
       if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled || delivery.permission() !== "granted") return;
-      const page = await listPendingBackgroundNotifications(100, controller.signal);
-      for (const item of page.items) await deliverNew(item);
+      for (const list of [listPendingBackgroundNotifications, listPendingFollowupNotifications]) {
+        const page = await list(100, controller.signal);
+        for (const item of page.items) {
+          if (disposed) return;
+          await deliverNew(item);
+        }
+      }
     }
     async function poll() {
       if (disposed || busy.current) return;
       busy.current = true;
       try {
         const now = Date.now();
-        if (started.current && wasDisconnected) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); wasDisconnected = false; previousPoll = now; setConnectionError(""); await deliverPendingBackground(); return; }
-        if (started.current && now - previousPoll > 30000) { const page = await listNotifications({ limit: 1 }, controller.signal); if (page.watermark !== cursor.current) setRevision((value) => value + 1); cursor.current = page.watermark; setUnreadCount(page.unread_count); previousPoll = now; setConnectionError(""); await deliverPendingBackground(); return; }
-        if (!started.current) { const page = await listNotifications({ limit: 1 }, controller.signal); cursor.current = page.watermark; setUnreadCount(page.unread_count); started.current = true; previousPoll = now; await deliverPendingBackground(); return; }
-        let more = true;
+        const restart = !started.current || wasDisconnected || now - previousPoll > 30000;
+        // 已有消息被取代、权限收回时可能没有新的通知 ID。
+        let changed = now - lastRevision >= 15000;
+        if (restart) {
+          const page = await listNotifications({ limit: 1 }, controller.signal);
+          changed = started.current;
+          cursor.current = page.watermark;
+          setUnreadCount(page.unread_count);
+          started.current = true;
+          wasDisconnected = false;
+        }
+        let more = !restart;
         while (more && !disposed) {
           const page = await getNotificationChanges(cursor.current, controller.signal);
           // 同一后台执行的新提示沿用通知 ID，更新水位时也要重读站内列表。
           if (page.items.length || page.watermark !== cursor.current) {
-            setRevision((value) => value + 1);
-            for (const item of page.items) { if (item.id > cursor.current && item.kind !== "background") await deliverNew(item); }
+            changed = true;
+            for (const item of page.items) {
+              if (item.id > cursor.current && item.kind !== "background" && item.kind !== "followup") await deliverNew(item);
+            }
           }
           cursor.current = page.next_after_id; setUnreadCount(page.unread_count); more = page.has_more;
         }
-        await deliverPendingBackground();
+        if (changed) {
+          setRevision((value) => value + 1);
+          lastRevision = now;
+        }
+        await deliverPending();
         previousPoll = now; setConnectionError("");
       } catch (error) { if (!disposed && !controller.signal.aborted) { wasDisconnected = true; setConnectionError(error instanceof Error ? error.message : "通知连接中断"); } }
       finally { busy.current = false; }

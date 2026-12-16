@@ -73,6 +73,8 @@ if TYPE_CHECKING:
     from dotclaw.assistant.entry_service import AssistantEntryService
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
+    from dotclaw.awareness.reports import ReportService
+    from dotclaw.awareness.work_service import WorkService
     from dotclaw.config.settings import Config
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
@@ -120,6 +122,8 @@ class ApplicationHost:
         self._background_artifact_service: BackgroundArtifactService | None = None
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
+        self._report_service: ReportService | None = None
+        self._work_service: WorkService | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
         self._assistant_history_service: AssistantHistoryService | None = None
@@ -231,7 +235,6 @@ class ApplicationHost:
         self._background_artifact_service = background_artifact_service
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
         self._reminder_service = ReminderService(task_repository, timezone=task_timezone)
-        self._followup_service = FollowupService(SqliteFollowupRepository(task_path), timezone=task_timezone)
         native_enabled = config.personal_tasks.native_notifications_enabled
         followup_enabled = config.personal_tasks.followup_enabled
         web_origin = config.personal_tasks.web_origin
@@ -249,12 +252,6 @@ class ApplicationHost:
             embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
-        assistant_context_reader = AssistantContextReader(
-            assistant_repository,
-            timezone=task_timezone,
-            scheduler_enabled=config.scheduler.enabled,
-            notification_service=self._notification_service,
-        )
 
         # ── 可降级组件 ──
         self._skill_registry = _init_sync("技能", lambda: _build_skills(config, root))
@@ -340,6 +337,35 @@ class ApplicationHost:
         self._mcp_provider = await _init_async(
             "MCP", _build_mcp(config, self._tool_executor)
         ) or None
+        from ..awareness.collector import Collector
+        from ..awareness.reader import AwarenessReader
+        from ..awareness.sources import SourceService
+        from ..awareness.review_store import ReviewStore
+        from ..awareness.reports import ReportService
+        from ..awareness.work_service import WorkService
+        from ..tools.awareness_tools import register_awareness_tools
+
+        # CRITICAL 工具组件构建失败已经中止启动。
+        assert self._tool_executor is not None
+        reader = AwarenessReader(config, self._tool_executor)
+        self._report_service = ReportService(task_path, reader)
+        task_repository.bind_visibility(self._report_service.visible)
+        background_repository.bind_visibility(self._report_service.visible_for)
+        history_service.source_visible = self._report_service.visible
+        assistant_context_reader = AssistantContextReader(
+            assistant_repository, timezone=task_timezone, scheduler_enabled=config.scheduler.enabled,
+            notification_service=self._notification_service, reports=self._report_service,
+        )
+        collector = Collector(task_path, reader)
+        review_store = ReviewStore(task_path, reader, collector, timezone=task_timezone)
+        assistant_service.bind_review_store(review_store, self._report_service.visible_for)
+        self._followup_service = FollowupService(
+            SqliteFollowupRepository(task_path, review_store=review_store, visible=self._report_service.visible),
+            timezone=task_timezone,
+        )
+        sources = SourceService(task_path, reader)
+        self._work_service = WorkService(sources, self._report_service, review_store, collector)
+        register_awareness_tools(self._tool_executor.registry, sources, set(config.tools.disabled_tools))
         registered = {*self._tool_executor.registry.all_names(), "delegate"}
         for role_name, role in config.rbac.roles.items():
             unknown = set(role.tools) - registered - set(config.tools.disabled_tools)
@@ -358,7 +384,7 @@ class ApplicationHost:
             handler = self._tool_executor.registry.get(name)
             if handler is None:
                 raise RuntimeError(f"后台默认 Identity 引用了未注册工具: {name}")
-            if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
+            if name.startswith(("builtin.assistant.", "builtin.awareness.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
                 raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
             if handler.definition().side_effect.value != "none" and name not in {
                 "builtin.files.write_text", "builtin.background.save_artifact",
@@ -484,12 +510,16 @@ class ApplicationHost:
         self._eval_draft_service = EvalCaseDraftService(dataset_root)
         self._trace_service = TraceService(self._runtime_services.run_repository)
 
-        if followup_enabled:
-            from ..assistant.followup_coordinator import FollowupCoordinator
-            from ..assistant.followup_runner import RuntimeFollowupRunner
+        from ..assistant.followup_coordinator import FollowupCoordinator
+        from ..assistant.followup_runner import RuntimeFollowupRunner
 
-            runner = RuntimeFollowupRunner(self._runtime_services.coordinator, self._followup_service, preferred_model)
-            self._followup_coordinator = FollowupCoordinator(self._followup_service, runner)
+        runner = RuntimeFollowupRunner(
+            self._runtime_services.coordinator, self._followup_service, preferred_model, review_store=review_store,
+        )
+        # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。
+        self._followup_coordinator = FollowupCoordinator(
+            self._followup_service, runner, review_store=review_store, task_enabled=followup_enabled,
+        )
         if native_enabled:
             from ..channel.windows_notifications import WindowsNotificationDelivery
 
@@ -500,10 +530,10 @@ class ApplicationHost:
             self._native_dispatcher = NativeNotificationDispatcher(self._notification_service, self._native_delivery, web_origin)
         self._reminder_scheduler = ReminderScheduler(
             self._reminder_service,
+            collector=collector,
             followup_coordinator=self._followup_coordinator,
             background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,
-            followup_enabled=followup_enabled,
         )
 
         if config.scheduler.enabled:
@@ -615,6 +645,18 @@ class ApplicationHost:
         if self._personal_task_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._personal_task_service
+
+    @property
+    def work_service(self) -> WorkService:
+        if self._work_service is None:
+            raise RuntimeError("后台工作服务尚未初始化")
+        return self._work_service
+
+    @property
+    def report_service(self) -> ReportService:
+        if self._report_service is None:
+            raise RuntimeError("汇报查询服务尚未初始化")
+        return self._report_service
 
     @property
     def assistant_service(self) -> AssistantService:

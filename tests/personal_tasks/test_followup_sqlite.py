@@ -341,7 +341,7 @@ async def test_progress_contact_aliases_cannot_create_second_contact(tmp_path):
     legacy_node = {"id":"legacy-progress-review", "kind":"review", "at":SqliteFollowupRepository._stamp(now+timedelta(minutes=1)),
         "purpose":"旧版依据格式", "basis_ref":legacy_basis, "explicit_time":False}
     with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,waiting='checkpoint',version=version+1 WHERE task_id=?",
+        connection.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,waiting='checkpoint',version=version+1 WHERE kind='task_progress' AND task_id=?",
             (json.dumps([legacy_node]), SqliteFollowupRepository._stamp(now+timedelta(minutes=1)), task.task.id))
     next_now = now + timedelta(minutes=1)
     second_check = await followups.prepare_check(task.task.id, next_now)
@@ -394,6 +394,10 @@ async def test_followup_check_freezes_binds_applies_and_deduplicates_contacts(tm
             node_id=node.id, outcome=FollowupNodeOutcomeV2.CONTACT, reason="节点到期"),), next_plan=None, waiting_reason="等待用户回应")
     applied = await followups.apply_check(check.id, decision, now)
     assert applied.notification_id is not None
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT attention_id,before_version,after_version FROM check_attentions WHERE check_id=?", (check.id,)
+        ).fetchall() == [(f"task:{task.task.id}", check.followup_version, check.followup_version + 1)]
     assert applied.check.state.value == "applied"
     detail = await followups.get(task.task.id)
     assert detail.recent_contacts[0].notification_id == applied.notification_id
@@ -504,6 +508,12 @@ async def test_followup_failure_manual_retry_uses_windows_safe_run_id(tmp_path):
 
     retry = await followups.retry_latest(task.task.id, task.task.version,
         configured.arrangement.version, now)
+    assert retry.input.check_id == retry.id
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT strategy,trigger_kind,trigger_key,attention_id,previous_check_id FROM followup_checks WHERE id=?",
+            (retry.id,),
+        ).fetchone() == ("task", "task_due", retry.id, f"task:{task.task.id}", failed.id)
     assert retry.id != failed.id
     assert retry.run_id.startswith(f"followup-{retry.id}-")
     assert (await followups.load_check(failed.id)).state.value == "stale"
@@ -561,3 +571,53 @@ async def test_followup_stale_snapshot_v2_wait_and_preferences(tmp_path):
     assert applied.check.state.value == "applied"
     assert all(checkpoint.kind != FollowupNodeKind.PROGRESS
         for checkpoint in (await followups.get(task.task.id)).arrangement.checkpoints)
+
+
+@pytest.mark.asyncio
+async def test_task_followup_leaves_watch_checks_and_reports_alone(tmp_path):
+    now = datetime(2030, 1, 2, 10, tzinfo=UTC)
+    path = tmp_path / "isolated.sqlite3"
+    repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
+    await repository.initialize()
+    tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
+    followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
+    task_id = (await tasks.create(title="参加面试")).task.id
+    stamp = now.isoformat()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO attentions(id,owner,kind,goal_key,goal,task_id,end_condition,status,version,created_at,updated_at) "
+            "VALUES('result','personal','watch','result','等待结果',?,'收到结果','active',1,?,?)",
+            (task_id, stamp, stamp),
+        )
+        connection.executemany(
+            "INSERT INTO followup_checks(id,task_id,state,attempt,attempts_json,created_at,updated_at,"
+            "strategy,trigger_kind,trigger_key,attention_id) VALUES(?,?,?,1,'[]',?,?,'awareness','watch_due',?,'result')",
+            [(key, task_id, state, stamp, stamp, key) for key, state in (("w1", "applied"), ("w2", "pending"))],
+        )
+        report = connection.execute(
+            "INSERT INTO notifications(kind,followup_check_id,contact_keys_json,created_at,title,body) "
+            "VALUES('followup','w1','[]',?,'结果','仍在等待')", (stamp,),
+        ).lastrowid
+        connection.execute("UPDATE followup_checks SET notification_id=? WHERE id='w1'", (report,))
+        connection.execute("INSERT INTO notification_members VALUES(?,?,'参加面试',0,0)", (report, task_id))
+    assert (await followups.get(task_id)).arrangement is None
+    assert await followups.list_recoverable() == ()
+    with pytest.raises(PersonalTaskNotFound):
+        await followups.load_check("w2")
+    active = await followups.set(FollowupSetInput(
+        task_id=task_id, expected_task_version=1, expected_followup_version=None,
+        agreement="确认参会", source_quote="请跟进", first_checkpoint=FollowupCheckpointInput(
+            kind=FollowupNodeKind.PROGRESS, at=now - timedelta(minutes=1), purpose="询问进展", explicit_time=False,
+        )), _source(now), "set-isolated")
+    assert active.recent_contacts == ()
+    assert await followups.list_due(now=now) == (task_id,)
+    check = await followups.prepare_check(task_id, now)
+    assert check.input.recent_contacts == ()
+    await followups.stop(FollowupStopInput(
+        task_id=task_id, expected_task_version=1, expected_followup_version=active.arrangement.version,
+        source_quote="停止进度跟进"), _source(now), "stop-isolated")
+    assert (await followups.load_check(check.id)).state.value == "stale"
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT status,version FROM attentions WHERE id='result'").fetchone() == ("active", 1)
+        assert connection.execute("SELECT state FROM followup_checks WHERE id='w2'").fetchone() == ("pending",)
+        assert connection.execute("SELECT superseded_at FROM notifications WHERE id=?", (report,)).fetchone() == (None,)

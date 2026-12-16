@@ -77,6 +77,7 @@ class AssistantHistoryService:
         self._runs = run_repository
         self._clock = clock or (lambda: datetime.now(UTC))
         self._cache = EmbeddingCache()
+        self.source_visible: Callable[[sqlite3.Connection, str], bool] | None = None
 
     def bind_run_repository(self, repository: RunRepository) -> None:
         self._runs = repository

@@ -3,12 +3,17 @@
 import asyncio
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import ValidationError
 
-from .models import AssistantOperation, AssistantRequest, AssistantResultSet
+from .models import (AssistantOperation, AssistantOperationResult, AssistantRequest, AssistantResultSet,
+                     FollowupCheckData, FollowupDetailData, SourceReceipt)
+from ..awareness.models import AttentionReceipt
+from ..personal_tasks.notification_access import Visibility
 from ..personal_tasks.repository import PersonalTaskStorageError
 
 
@@ -133,11 +138,37 @@ class SqliteAssistantTransaction:
         finally:
             connection.close()
 
-    async def __aexit__(self, exc_type, exc, traceback) -> bool:
+    async def __aexit__(self, exc_type, exc, traceback) -> Literal[False]:
         if self.connection is not None:
             await asyncio.to_thread(self._finish, self.connection, exc_type is None)
             self.connection = None
         return False
+
+
+def project_operation_result(connection: sqlite3.Connection, result: AssistantOperationResult,
+                            visible: Visibility | None) -> AssistantOperationResult:
+    """回执证明当时的操作结果，不授予当前读者读取原始依据的权限。"""
+    data = result.data
+    if isinstance(data, SourceReceipt):
+        # 试读尚无可查来源，不能通过通用运行结果页重新取得试读引用。
+        if not data.id or not visible or not visible(connection, data.id):
+            return result.model_copy(update={"data": None})
+    if isinstance(data, AttentionReceipt):
+        from ..background.work_links import attention_visible, check_visible
+
+        if (not visible or not attention_visible(connection, data.id, visible)
+                or data.check_id and not check_visible(connection, data.check_id, visible)):
+            return result.model_copy(update={"data": None})
+    if isinstance(data, FollowupDetailData):
+        from ..personal_tasks.followup_repository import visible_detail
+
+        detail = visible_detail(connection, data.detail, visible)
+        return result.model_copy(update={"data": data.model_copy(update={"detail": detail})})
+    if isinstance(data, FollowupCheckData):
+        # 仅返回重试受理及运行标识，恢复专用原文仍由检查仓储持有。
+        check = replace(data.check, input=None, request=None, decision=None, error_message=None)
+        return result.model_copy(update={"data": data.model_copy(update={"check": check})})
+    return result
 
 
 class SqliteAssistantRepository:
@@ -335,15 +366,21 @@ class SqliteAssistantRepository:
         finally:
             if owned: connection.close()
 
-    async def list_run_results(self, assistant_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
-        return await asyncio.to_thread(self._list_run_results_sync, assistant_id, run_id)
+    async def list_run_results(self, assistant_id: str, run_id: str, *, visible: Visibility | None = None) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
+        return await asyncio.to_thread(self._list_run_results_sync, assistant_id, run_id, visible)
 
-    def _list_run_results_sync(self, assistant_id: str, run_id: str) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
+    def _list_run_results_sync(self, assistant_id: str, run_id: str, visible: Visibility | None) -> tuple[list[AssistantResultSet], list[AssistantOperation]]:
         connection = self._connect()
         try:
+            connection.execute("BEGIN")
             sets = connection.execute("SELECT * FROM assistant_result_sets WHERE assistant_id=? AND run_id=? ORDER BY created_at,id", (assistant_id, run_id)).fetchall()
             operations = connection.execute("SELECT * FROM assistant_operations WHERE assistant_id=? AND run_id=? ORDER BY created_at,operation_key", (assistant_id, run_id)).fetchall()
-            return [self._result_set(row) for row in sets], [self._operation(row) for row in operations]
+            projected = []
+            for row in operations:
+                operation = self._operation(row)
+                result = project_operation_result(connection, operation.result, visible)
+                projected.append(operation.model_copy(update={"result": result}))
+            return [self._result_set(row) for row in sets], projected
         except sqlite3.Error as error:
             raise AssistantStorageError("读取助理运行结果失败") from error
         finally:

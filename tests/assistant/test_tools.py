@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -56,7 +57,8 @@ async def test_followup_tool_descriptions_prioritize_explicit_single_member_refe
     get_description = registry.get("builtin.assistant.followups.get").definition().description
     feedback_description = registry.get("builtin.assistant.followups.feedback").definition().description
 
-    assert "通知只有一名有效成员" in get_description
+    assert "事务询问通知只有一名有效成员、用户没有另指对象" in get_description
+    assert "感知消息或历史失联通知不能据此写反馈" in feedback_description
     assert "即使 pending_contacts 有多项或用户未复述标题，也不得追问对象" in feedback_description
     assert "source_quote 必须逐字取自当前用户输入" in feedback_description
     assert "不确定判断（如‘估计没后续’）不得推断事务已完成/取消" in feedback_description
@@ -363,6 +365,12 @@ async def test_feedback_update_mask_ignores_provider_nulls_and_applies_explicit_
         "builtin.assistant.followups.feedback", next_contact_input, next_contact_context
     )
     assert not replay.is_error and replay.output == feedback.output
+    with sqlite3.connect(service._db_path) as connection:
+        assert connection.execute(
+            "SELECT a.input_message_id,o.operation_key FROM attention_inputs a "
+            "JOIN assistant_operations o ON o.operation_key=a.operation_key "
+            "WHERE a.attention_id=? ORDER BY a.input_message_id", (f"task:{task_id}",),
+        ).fetchall() == [("input-next-contact", "feedback-next-contact"), ("input-set", "set-mask")]
     after_replay = await followups.get(task_id)
     assert after_replay.progress.sequence == first_sequence
     assert len([node for node in after_replay.arrangement.checkpoints if node.basis_ref.startswith(f"next-contact:{task_id}:")]) == 1

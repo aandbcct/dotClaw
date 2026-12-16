@@ -46,13 +46,15 @@ class McpToolInfo:
     name: str
     description: str
     input_schema: dict
+    output_schema: dict | None = None
 
     @classmethod
     def from_mcp(cls, mcp_tool: "Tool") -> "McpToolInfo":
         return cls(
             name=mcp_tool.name,
             description=mcp_tool.description or "",
-            input_schema=getattr(mcp_tool, 'inputSchema', {}) or {},
+            input_schema=getattr(mcp_tool, "input_schema", getattr(mcp_tool, "inputSchema", {})) or {},
+            output_schema=getattr(mcp_tool, "output_schema", getattr(mcp_tool, "outputSchema", None)),
         )
 
 
@@ -104,6 +106,7 @@ class McpToolResult:
     content: str
     is_error: bool = False
     error_message: str = ""
+    structured_content: dict[str, Any] | None = field(default=None, repr=False)
 
     @classmethod
     def from_mcp(cls, mcp_result: "CallToolResult") -> "McpToolResult":
@@ -119,7 +122,8 @@ class McpToolResult:
                 text_parts.append(f"[unsupported content type: {type(item).__name__}]")
         return cls(
             content="\n".join(text_parts),
-            is_error=getattr(mcp_result, 'isError', False),
+            is_error=bool(getattr(mcp_result, "is_error", getattr(mcp_result, "isError", False))),
+            structured_content=getattr(mcp_result, "structured_content", getattr(mcp_result, "structuredContent", None)),
         )
 
     @classmethod
@@ -178,6 +182,10 @@ class McpClient:
     @property
     def tools(self) -> list[McpToolInfo]:
         return self._tools
+
+    def matches_registration(self, config, name: str, description: str, input_schema: dict,
+                             output_schema: dict | None) -> bool:
+        return self._config is config and McpToolInfo(name, description, input_schema, output_schema) in self._tools
 
     @property
     def resources(self) -> list[McpResourceInfo]:

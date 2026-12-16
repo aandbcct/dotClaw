@@ -73,6 +73,7 @@ from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
 from .assistant_routes import router as assistant_router
 from .followup_routes import router as followup_router
+from .awareness_routes import router as awareness_router
 from .background_routes import router as background_router
 
 logger = logging.getLogger("dotclaw.channel.web")
@@ -110,6 +111,7 @@ def create_app(
     app = FastAPI(title="dotClaw GUI", version="0.1.0", lifespan=lifespan)
     app.include_router(assistant_router)
     app.include_router(followup_router)
+    app.include_router(awareness_router)
     app.include_router(background_router)
 
     @app.exception_handler(RequestValidationError)

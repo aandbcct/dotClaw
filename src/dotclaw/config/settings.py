@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 logger = logging.getLogger("dotclaw.config")
 
@@ -452,6 +453,58 @@ def _parse_rbac(raw: dict[str, Any]) -> RbacConfig:
     return result
 
 
+class ReadGrant(BaseModel):
+    """仅由本机配置授予的精确读取范围。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+    id: str
+    agent_id: str
+    server: str
+    original_tool: str
+    account_binding: str
+    fixed_args: dict[str, JsonValue] = Field(default_factory=dict)
+    page_arg: str | None = None
+    sync_arg: str | None = None
+    allowed_item_fields: list[str] = Field(min_length=1)
+    min_interval_seconds: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def check_scope(self) -> "ReadGrant":
+        dynamic = [key for key in (self.page_arg, self.sync_arg) if key is not None]
+        for key in (self.id, self.agent_id, self.server, self.original_tool, self.account_binding,
+                    *dynamic, *self.fixed_args, *self.allowed_item_fields):
+            if not key.strip() or "*" in key:
+                raise ValueError("读取授权必须指定非空的精确名称")
+        # 固定过滤条件会进入来源配置。连接和认证信息只能在宿主 MCP 连接中配置。
+        pending: list[JsonValue] = [self.fixed_args]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key.casefold().replace("-", "_") in {
+                        "authorization", "headers", "api_key", "apikey", "password", "access_token",
+                        "refresh_token", "client_secret", "cookie", "command", "script", "endpoint",
+                    }:
+                        raise ValueError("读取范围不得保存连接配置或凭据")
+                    pending.append(child)
+            elif isinstance(value, list):
+                pending.extend(value)
+        if len(set(dynamic)) != len(dynamic) or set(dynamic).intersection(self.fixed_args):
+            raise ValueError("分页、增量和固定参数不得重叠")
+        return self
+
+
+class AwarenessConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    read_grants: list[ReadGrant] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_ids(self) -> "AwarenessConfig":
+        if len({item.id for item in self.read_grants}) != len(self.read_grants):
+            raise ValueError("读取授权 ID 不得重复")
+        return self
+
+
 @dataclass
 class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -468,6 +521,7 @@ class Config:
     debug: DebugConfig = field(default_factory=DebugConfig)
     journal: JournalConfig = field(default_factory=JournalConfig)
     rbac: RbacConfig = field(default_factory=RbacConfig)
+    awareness: AwarenessConfig = field(default_factory=AwarenessConfig)
 
 
 # ============================================================
@@ -948,6 +1002,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         agent=agent,
         tools=tools,
         rbac=_parse_rbac(raw.get("rbac", {})),
+        awareness=AwarenessConfig.model_validate(raw.get("awareness", {})),
         skills=skills,
         memory=memory,
         session=session,

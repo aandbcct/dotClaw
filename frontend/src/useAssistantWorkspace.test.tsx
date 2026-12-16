@@ -185,3 +185,13 @@ it("终态事件之后的晚到文本不能追加到已确认回答", async () =
   await act(() => result.current.send("工作"));
   expect(result.current.messages.find((message) => message.role === "assistant")?.content).toBe("确认正文");
 });
+
+it("引用失权时释放未被接收的请求，允许用户更换引用后重发", async () => {
+  api.submit.mockRejectedValueOnce(new ApiError("无权引用", "forbidden", 403));
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  await act(() => result.current.send("当时原文是什么", 31));
+  expect(api.submit.mock.calls[0][0]).toMatchObject({ content: "当时原文是什么", reply_to_notification_id: 31 });
+  expect(result.current.pending).toBeNull();
+  expect(result.current.error).toBe("无权引用");
+});

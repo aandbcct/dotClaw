@@ -107,8 +107,10 @@ class NativeNotificationDispatcher:
         if delivery is None or delivery.status != "attempted":
             return
         reason = "read" if notification.read_at is not None else "superseded" if notification.superseded_at is not None else None
-        if reason is None and notification.kind == "followup" and any(member.current_status not in ("pending", "in_progress") for member in notification.members):
-            reason = "superseded"
+        if notification.kind == "followup" and not await self._service.verify_followup_delivery(
+            notification_id, claim_id=claim_id, channel="windows",
+        ):
+            return
         if reason is not None:
             await self._service._report_native_delivery(notification_id, claim_id=claim_id, status="skipped", error=reason)
             return
