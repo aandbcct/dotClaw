@@ -133,7 +133,7 @@ class SqliteFollowupRepository:
                 "SELECT t.* FROM personal_tasks t WHERE t.status IN ('pending','in_progress') "
                 "AND json_extract(t.planning_json,'$.kind')='event' "
                 "AND json_type(t.planning_json,'$.event_time')='object' "
-                "AND NOT EXISTS(SELECT 1 FROM task_followups f WHERE f.task_id=t.id)"
+                "AND NOT EXISTS(SELECT 1 FROM attentions f WHERE f.kind='task_progress' AND f.task_id=t.id)"
             ).fetchall()
             from .sqlite_repository import SqlitePersonalTaskRepository
             candidates = []
@@ -163,10 +163,10 @@ class SqliteFollowupRepository:
                 source_json = json.dumps(asdict(source), default=lambda value: value.value if hasattr(value, "value") else value.isoformat())
                 stamp = self._stamp(now)
                 cursor = c.execute(
-                    "INSERT INTO task_followups(task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at,mode,discovery_basis,next_action_reason,review_basis,review_count) "
-                    "VALUES(?,'active',NULL,'事件后结果核对（系统主动关注）',?,'checkpoint',?,?,NULL,NULL,0,1,?,?,'observed',?,NULL,?,0) "
-                    "ON CONFLICT(task_id) DO NOTHING",
-                    (task_id, source_json, checkpoint_json, self._stamp(checkpoint.at), stamp, stamp, event_ref, event_ref),
+                    "INSERT INTO attentions(id,owner,kind,goal_key,goal,task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at,mode,discovery_basis,next_action_reason,review_basis,review_count) "
+                    "VALUES(?,'personal','task_progress',?,'事件后结果核对（系统主动关注）',?,'active',NULL,'事件后结果核对（系统主动关注）',?,'checkpoint',?,?,NULL,NULL,0,1,?,?,'observed',?,NULL,?,0) "
+                    "ON CONFLICT(task_id) WHERE kind='task_progress' DO NOTHING",
+                    (f"task:{task_id}", f"task:{task_id}", task_id, source_json, checkpoint_json, self._stamp(checkpoint.at), stamp, stamp, event_ref, event_ref),
                 )
                 if cursor.rowcount:
                     discovered.append(task_id)
@@ -174,7 +174,7 @@ class SqliteFollowupRepository:
 
     def _list_due(self, now, limit):
         with self._scope() as c:
-            rows = c.execute("SELECT f.task_id FROM task_followups f JOIN personal_tasks t ON t.id=f.task_id WHERE f.status='active' AND t.status IN ('pending','in_progress') AND f.next_check_at<=? AND NOT EXISTS(SELECT 1 FROM followup_checks q WHERE q.task_id=f.task_id AND q.state IN ('pending','running')) AND NOT EXISTS(SELECT 1 FROM followup_checks q WHERE q.task_id=f.task_id AND q.state='failed' AND (q.attempt>=3 OR q.retry_at>?)) ORDER BY f.next_check_at,f.task_id LIMIT ?", (self._stamp(now), self._stamp(now), limit)).fetchall()
+            rows = c.execute("SELECT f.task_id FROM attentions f JOIN personal_tasks t ON t.id=f.task_id WHERE f.kind='task_progress' AND f.status='active' AND t.status IN ('pending','in_progress') AND f.next_check_at<=? AND NOT EXISTS(SELECT 1 FROM followup_checks q WHERE q.strategy='task' AND q.attention_id=f.id AND q.state IN ('pending','running')) AND NOT EXISTS(SELECT 1 FROM followup_checks q WHERE q.strategy='task' AND q.attention_id=f.id AND q.state='failed' AND (q.attempt>=3 OR q.retry_at>?)) ORDER BY f.next_check_at,f.task_id LIMIT ?", (self._stamp(now), self._stamp(now), limit)).fetchall()
             return tuple(row[0] for row in rows)
 
     async def get_preferences(self) -> FollowupContactPreferenceSnapshot:
@@ -194,10 +194,10 @@ class SqliteFollowupRepository:
             if not cur.rowcount:
                 raise PersonalTaskVersionConflict("contact_preferences")
             from .followup_rules import _windowed
-            for row in c.execute("SELECT * FROM task_followups WHERE status='active'").fetchall():
+            for row in c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND status='active'").fetchall():
                 nodes=json.loads(row["checkpoints_json"])
                 invalidated_ids=set()
-                for check in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE task_id=? AND state IN ('pending','running','failed')",(row["task_id"],)).fetchall():
+                for check in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')",(row["task_id"],)).fetchall():
                     invalidated_ids.update(json.loads(check[0]))
                 for node in nodes:
                     previous=node["at"]
@@ -206,8 +206,8 @@ class SqliteFollowupRepository:
                     if node["id"] in invalidated_ids or node["at"] != previous:
                         node["id"]=str(uuid4())
                 nodes.sort(key=lambda node:(node["at"],node["id"]))
-                c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?",(json.dumps(nodes),self._stamp(min((self._dt(node["at"]) for node in nodes),default=None)),self._stamp(now),row["task_id"]))
-                c.execute("UPDATE followup_checks SET state='stale',error_code='preferences_changed',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')",(self._stamp(now),row["task_id"]))
+                c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?",(json.dumps(nodes),self._stamp(min((self._dt(node["at"]) for node in nodes),default=None)),self._stamp(now),row["task_id"]))
+                c.execute("UPDATE followup_checks SET state='stale',error_code='preferences_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')",(self._stamp(now),row["task_id"]))
             return FollowupContactPreferenceSnapshot(p.window_start, p.window_end, expected + 1)
 
     async def bind_request(self, check_id: str, attempt: int, request_json: dict[str, JSONValue], now: datetime) -> FollowupCheck | FollowupSkip:
@@ -215,7 +215,7 @@ class SqliteFollowupRepository:
 
     def _bind_request(self, check_id, attempt, request, now):
         with self._scope(True) as c:
-            row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
             encoded = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -224,7 +224,7 @@ class SqliteFollowupRepository:
             if row["attempt"] != attempt or row["state"] != "pending" or row["request_json"] is not None:
                 raise ValueError("检查不处于可绑定完整请求的 pending 状态")
             task=c.execute("SELECT version,status FROM personal_tasks WHERE id=?",(row["task_id"],)).fetchone()
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(row["task_id"],)).fetchone()
+            f=c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?",(row["task_id"],)).fetchone()
             pref=self._get_preferences_sync(c)
             progress=c.execute("SELECT coalesce(max(sequence),0) FROM task_progress WHERE task_id=?",(row["task_id"],)).fetchone()[0]
             nodes={node["id"]:node for node in json.loads(f["checkpoints_json"])} if f else {}
@@ -237,37 +237,37 @@ class SqliteFollowupRepository:
             run_id = request["run_id"]
             attempts = json.loads(row["attempts_json"])
             attempts.append({"attempt": attempt, "run_id": run_id, "outcome": "running", "error_code": None})
-            c.execute("UPDATE followup_checks SET request_json=?,run_id=?,state='running',attempts_json=?,updated_at=? WHERE id=?", (encoded, run_id, json.dumps(attempts), self._stamp(now), check_id))
-            return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone())
+            c.execute("UPDATE followup_checks SET request_json=?,run_id=?,state='running',attempts_json=?,updated_at=? WHERE strategy='task' AND id=?", (encoded, run_id, json.dumps(attempts), self._stamp(now), check_id))
+            return self._check(c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone())
 
     async def list_recoverable(self) -> tuple[FollowupCheck, ...]:
         return await asyncio.to_thread(self._list_recoverable)
 
     def _list_recoverable(self):
         with self._scope() as c:
-            return tuple(self._check(row) for row in c.execute("SELECT * FROM followup_checks WHERE state IN ('pending','running','failed') ORDER BY created_at,id").fetchall())
+            return tuple(self._check(row) for row in c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND state IN ('pending','running','failed') ORDER BY created_at,id").fetchall())
 
     async def mark_run_completed(self, check_id: str, attempt: int, now: datetime) -> FollowupCheck:
         return await asyncio.to_thread(self._mark_run_completed, check_id, attempt, now)
 
     def _mark_run_completed(self, check_id, attempt, now):
         with self._scope(True) as c:
-            row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
             if row["state"] != "running" or row["attempt"] != attempt or row["request_json"] is None:
                 raise ValueError("运行完成标记与当前冻结请求不匹配")
             attempts = json.loads(row["attempts_json"])
             attempts[-1].update(outcome="completed")
-            c.execute("UPDATE followup_checks SET attempts_json=?,updated_at=? WHERE id=?", (json.dumps(attempts), self._stamp(now), check_id))
-            return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone())
+            c.execute("UPDATE followup_checks SET attempts_json=?,updated_at=? WHERE strategy='task' AND id=?", (json.dumps(attempts), self._stamp(now), check_id))
+            return self._check(c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone())
 
     async def retry_check(self, check_id: str, *, now: datetime) -> FollowupCheck:
         return await asyncio.to_thread(self._retry_check, check_id, now)
 
     def _retry_check(self, check_id, now):
         with self._scope(True) as c:
-            row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
             return self._retry_check_sync(c, row, now)
@@ -278,12 +278,12 @@ class SqliteFollowupRepository:
     def _retry_latest(self, task_id, expected_task_version, expected_followup_version, now):
         with self._scope(True) as c:
             task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
-            followup = c.execute("SELECT version FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            followup = c.execute("SELECT version FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             if task is None:
                 raise PersonalTaskNotFound(task_id)
             if task["version"] != expected_task_version or followup is None or followup["version"] != expected_followup_version:
                 raise PersonalTaskVersionConflict(task_id)
-            row = c.execute("SELECT * FROM followup_checks WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1", (task_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND task_id=? ORDER BY created_at DESC,id DESC LIMIT 1", (task_id,)).fetchone()
             if row is None or row["state"] != "failed":
                 raise InvalidPersonalTaskInput("最新跟进检查不是可重试的 failed 状态")
             return self._retry_check_sync(c, row, now)
@@ -292,7 +292,7 @@ class SqliteFollowupRepository:
         if row["state"] != "failed":
             raise InvalidPersonalTaskInput("只有 failed 检查可以人工重试")
         old_nodes = set(json.loads(row["due_node_ids_json"]))
-        followup = c.execute("SELECT * FROM task_followups WHERE task_id=?", (row["task_id"],)).fetchone()
+        followup = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (row["task_id"],)).fetchone()
         if followup is None or followup["status"] != "active":
             raise InvalidPersonalTaskInput("跟进已停止，不能重试")
         nodes = json.loads(followup["checkpoints_json"])
@@ -302,13 +302,16 @@ class SqliteFollowupRepository:
         for node in nodes:
             if node["id"] in replacements:
                 node["id"] = replacements[node["id"]]
-        c.execute("UPDATE task_followups SET checkpoints_json=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), self._stamp(now), row["task_id"]))
-        c.execute("UPDATE followup_checks SET state='stale',error_code='manual_retry',updated_at=? WHERE id=?", (self._stamp(now), row["id"]))
-        candidates = sorted((node for node in nodes if node["id"] in replacements.values()), key=lambda node: (node["at"], node["id"]))
-        new_id = str(uuid4())
-        task = c.execute("SELECT version FROM personal_tasks WHERE id=?", (row["task_id"],)).fetchone()
-        c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',1,?,NULL,NULL,'[]',?,?)", (new_id,row["task_id"],candidates[0]["id"],json.dumps([node["id"] for node in candidates]),candidates[0]["at"],task["version"],followup["version"]+1,row["progress_sequence"],f"followup-{new_id}-1",self._stamp(now),self._stamp(now)))
-        return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (new_id,)).fetchone())
+        c.execute("UPDATE attentions SET checkpoints_json=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (json.dumps(nodes), self._stamp(now), row["task_id"]))
+        c.execute("UPDATE followup_checks SET state='stale',error_code='manual_retry',updated_at=? WHERE strategy='task' AND id=?", (self._stamp(now), row["id"]))
+        # 换号、重建冻结输入和关联原检查必须在同一写事务中完成。
+        repository = SqliteFollowupRepository(self._db_path, connection=c)
+        retry = repository._prepare_check(
+            row["task_id"], now, json.loads(row["input_json"])["timezone"], previous_check_id=row["id"]
+        )
+        if isinstance(retry, FollowupSkip):
+            raise InvalidPersonalTaskInput("失败检查没有仍可执行的候选节点")
+        return retry
 
     async def load_check(self, check_id: str) -> FollowupCheck:
         return await asyncio.to_thread(self._load_check, check_id)
@@ -318,7 +321,7 @@ class SqliteFollowupRepository:
 
     def _validate_check(self, check_id, attempt, now):
         with self._scope(True) as c:
-            check=c.execute("SELECT * FROM followup_checks WHERE id=?",(check_id,)).fetchone()
+            check=c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?",(check_id,)).fetchone()
             if check is None: raise PersonalTaskNotFound(check_id)
             if check["state"] == "stale": return FollowupSkip("stale")
             active_state = check["state"] == "pending" or (
@@ -327,7 +330,7 @@ class SqliteFollowupRepository:
             if not active_state or check["attempt"] != attempt:
                 raise ValueError("检查 attempt 或状态与请求绑定不匹配")
             task=c.execute("SELECT version FROM personal_tasks WHERE id=?",(check["task_id"],)).fetchone()
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(check["task_id"],)).fetchone()
+            f=c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?",(check["task_id"],)).fetchone()
             prefs=self._get_preferences_sync(c)
             progress=c.execute("SELECT coalesce(max(sequence),0) FROM task_progress WHERE task_id=?",(check["task_id"],)).fetchone()[0]
             nodes=json.loads(f["checkpoints_json"]) if f else []
@@ -340,7 +343,7 @@ class SqliteFollowupRepository:
 
     def _load_check(self, check_id):
         with self._scope() as c:
-            row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
             return self._check(row)
@@ -407,7 +410,7 @@ class SqliteFollowupRepository:
 
     def _fail_check(self, check_id, code, message, now):
         with self._scope(True) as c:
-            row = c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone()
+            row = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone()
             if row is None:
                 raise PersonalTaskNotFound(check_id)
             if row["state"] != "running":
@@ -415,28 +418,29 @@ class SqliteFollowupRepository:
             attempts = json.loads(row["attempts_json"])
             attempts[-1].update(outcome="failed", error_code=code)
             retry = now + timedelta(seconds=(60 if row["attempt"] == 1 else 300)) if row["attempt"] < 3 else None
-            c.execute("UPDATE followup_checks SET state='failed',attempts_json=?,retry_at=?,error_code=?,error_message=?,updated_at=? WHERE id=?", (json.dumps(attempts), self._stamp(retry), code, message[:1000], self._stamp(now), check_id))
-            return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone())
+            c.execute("UPDATE followup_checks SET state='failed',attempts_json=?,retry_at=?,error_code=?,error_message=?,updated_at=? WHERE strategy='task' AND id=?", (json.dumps(attempts), self._stamp(retry), code, message[:1000], self._stamp(now), check_id))
+            return self._check(c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone())
 
     async def prepare_check(self, task_id: str, now: datetime, timezone: str = "UTC") -> FollowupCheck | FollowupSkip:
         return await asyncio.to_thread(self._prepare_check, task_id, now, timezone)
 
-    def _prepare_check(self, task_id, now, timezone):
+    def _prepare_check(self, task_id, now, timezone, *, previous_check_id: str | None = None):
         with self._scope(True) as c:
             task_row = c.execute("SELECT * FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
             if task_row is None:
                 return FollowupSkip("not_found")
-            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             if f is None or f["status"] != "active" or task_row["status"] not in ("pending", "in_progress"):
                 return FollowupSkip("inactive")
             nodes = json.loads(f["checkpoints_json"])
             due = [n for n in nodes if self._dt(n["at"]) <= now]
             if not due:
                 return FollowupSkip("not_due")
-            active = c.execute("SELECT id FROM followup_checks WHERE task_id=? AND state IN ('pending','running')", (task_id,)).fetchone()
-            if active:
+            active = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND task_id=? AND state IN ('pending','running')", (task_id,)).fetchone()
+            # v10 人工重试可能只写入了检查号，恢复时原地补齐尚未冻结的输入。
+            if active and (active["state"] != "pending" or active["input_json"] is not None):
                 return FollowupSkip("already_running")
-            contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?", (task_id,)).fetchone()[0]
+            contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (task_id,)).fetchone()[0]
             eligible_at = self._dt(f["contact_after"])
             if f["min_contact_interval_minutes"] and contact:
                 interval_at = self._dt(contact) + timedelta(minutes=f["min_contact_interval_minutes"])
@@ -446,7 +450,7 @@ class SqliteFollowupRepository:
                 for node in due:
                     node["at"] = self._stamp(eligible_at)
                 nodes.sort(key=lambda n: (n["at"], n["id"]))
-                c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), nodes[0]["at"], self._stamp(now), task_id))
+                c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (json.dumps(nodes), nodes[0]["at"], self._stamp(now), task_id))
                 return FollowupSkip("not_due")
             from .followup_rules import _windowed
             prefs = self._get_preferences_sync(c)
@@ -460,11 +464,11 @@ class SqliteFollowupRepository:
                         moved = True
             if moved:
                 nodes.sort(key=lambda n: (n["at"], n["id"]))
-                c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), nodes[0]["at"], self._stamp(now), task_id))
+                c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (json.dumps(nodes), nodes[0]["at"], self._stamp(now), task_id))
                 due = [n for n in due if self._dt(n["at"]) <= now]
                 if not due:
                     return FollowupSkip("not_due")
-            contact_rows = c.execute("SELECT n.contact_keys_json FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.contact_keys_json IS NOT NULL", (task_id,)).fetchall()
+            contact_rows = c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.contact_keys_json IS NOT NULL", (task_id,)).fetchall()
             covered = {
                 normalize_event_contact_key(item["kind"], item["basis_ref"], task_id)
                 for row in contact_rows for item in json.loads(row[0])
@@ -483,13 +487,13 @@ class SqliteFollowupRepository:
             if covered_nodes:
                 covered_ids = {n["id"] for n in covered_nodes}
                 nodes = [n for n in nodes if n["id"] not in covered_ids]
-                c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes), self._stamp(min((self._dt(n["at"]) for n in nodes), default=None)), self._stamp(now), task_id))
+                c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (json.dumps(nodes), self._stamp(min((self._dt(n["at"]) for n in nodes), default=None)), self._stamp(now), task_id))
             if not due:
                 return FollowupSkip("covered")
             due.sort(key=lambda n: (n["at"], n["id"]))
             progress = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             recent_progress_rows = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 5", (task_id,)).fetchall()
-            recent_contact_rows = c.execute("SELECT n.* FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='followup' ORDER BY n.id DESC LIMIT 10", (task_id,)).fetchall()
+            recent_contact_rows = c.execute("SELECT n.* FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.kind='followup' ORDER BY n.id DESC LIMIT 10", (task_id,)).fetchall()
             reminder_rows = c.execute("SELECT n.id AS notification_id,ro.id AS occurrence_id,ro.task_id,r.id AS reminder_id,r.rule_json,ro.scheduled_at FROM notifications n JOIN reminder_occurrences ro ON ro.id=n.occurrence_id JOIN task_reminders r ON r.id=ro.reminder_id JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='reminder'", (task_id,)).fetchall()
             reminder_coverage=[]
             for node in tuple(due):
@@ -504,19 +508,24 @@ class SqliteFollowupRepository:
                         nodes=[n for n in nodes if n["id"] != node["id"]]
                         break
             if reminder_coverage:
-                c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(nodes),self._stamp(min((self._dt(n["at"]) for n in nodes),default=None)),self._stamp(now),task_id))
+                c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (json.dumps(nodes),self._stamp(min((self._dt(n["at"]) for n in nodes),default=None)),self._stamp(now),task_id))
             if not due:
                 return FollowupSkip("covered")
             task_row = c.execute("SELECT * FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
-            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             nodes = json.loads(f["checkpoints_json"])
             current_nodes = {node["id"]: node for node in nodes}
             due = [current_nodes[node["id"]] for node in due if node["id"] in current_nodes and self._dt(current_nodes[node["id"]]["at"]) <= now]
             if not due:
                 return FollowupSkip("covered")
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
-            retry = c.execute("SELECT * FROM followup_checks WHERE task_id=? AND node_id=? AND state='failed' AND attempt<3 AND retry_at<=? ORDER BY updated_at DESC LIMIT 1", (task_id, due[0]["id"], self._stamp(now))).fetchone()
-            check_id = retry["id"] if retry else str(uuid4())
+            f=c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?",(task_id,)).fetchone()
+            retry = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND task_id=? AND node_id=? AND state='failed' ORDER BY updated_at DESC LIMIT 1", (task_id, due[0]["id"])).fetchone()
+            if retry and (retry["attempt"] >= 3 or self._dt(retry["retry_at"]) > now):
+                return FollowupSkip("not_due")
+            if active:
+                due.sort(key=lambda node: node["id"] != active["node_id"])
+            existing = active or retry
+            check_id = existing["id"] if existing else str(uuid4())
             attempt = retry["attempt"] + 1 if retry else 1
             run_id = f"followup-{check_id}-{attempt}"
             from .sqlite_repository import SqlitePersonalTaskRepository
@@ -538,11 +547,24 @@ class SqliteFollowupRepository:
             encoded = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             if len(encoded.encode("utf-8")) > 32 * 1024:
                 raise ValueError("跟进检查快照超过 32 KiB")
-            if retry:
-                c.execute("UPDATE followup_checks SET due_node_ids_json=?,scheduled_at=?,task_version=?,followup_version=?,progress_sequence=?,state='pending',attempt=?,run_id=?,input_json=?,request_json=NULL,retry_at=NULL,error_code=NULL,error_message=NULL,updated_at=? WHERE id=?", (json.dumps([n["id"] for n in due]),due[0]["at"],task_row["version"],f["version"],progress["sequence"] if progress else 0,attempt,run_id,encoded,self._stamp(now),check_id))
+            if retry or active:
+                c.execute("UPDATE followup_checks SET due_node_ids_json=?,scheduled_at=?,task_version=?,followup_version=?,progress_sequence=?,state='pending',attempt=?,run_id=?,input_json=?,request_json=NULL,retry_at=NULL,error_code=NULL,error_message=NULL,updated_at=? WHERE strategy='task' AND id=?", (json.dumps([n["id"] for n in due]),due[0]["at"],task_row["version"],f["version"],progress["sequence"] if progress else 0,attempt,run_id,encoded,self._stamp(now),check_id))
             else:
-                c.execute("INSERT INTO followup_checks(id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'pending',?,?, ?,NULL,'[]',?,?)", (check_id,task_id,due[0]["id"],json.dumps([n["id"] for n in due]),due[0]["at"],task_row["version"],f["version"],progress["sequence"] if progress else 0,attempt,run_id,encoded,self._stamp(now),self._stamp(now)))
-            return self._check(c.execute("SELECT * FROM followup_checks WHERE id=?", (check_id,)).fetchone())
+                c.execute(
+                    "INSERT INTO followup_checks(strategy,trigger_kind,trigger_key,attention_id,id,task_id,"
+                    "node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,"
+                    "state,attempt,run_id,input_json,request_json,attempts_json,created_at,updated_at,previous_check_id) "
+                    "VALUES('task','task_due',?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,NULL,'[]',?,?,?)",
+                    (check_id, f["id"], check_id, task_id, due[0]["id"], json.dumps([n["id"] for n in due]),
+                     due[0]["at"], task_row["version"], f["version"], progress["sequence"] if progress else 0,
+                     attempt, run_id, encoded, self._stamp(now), self._stamp(now), previous_check_id),
+                )
+            c.execute(
+                "INSERT INTO check_attentions(check_id,attention_id,before_version) VALUES(?,?,?) "
+                "ON CONFLICT(check_id,attention_id) DO UPDATE SET before_version=excluded.before_version",
+                (check_id, f["id"], f["version"]),
+            )
+            return self._check(c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?", (check_id,)).fetchone())
 
     def _get_preferences_sync(self,c):
         r=c.execute("SELECT * FROM assistant_contact_preferences WHERE id=1").fetchone()
@@ -553,17 +575,18 @@ class SqliteFollowupRepository:
 
     def _apply_check(self, check_id, decision, now):
         with self._scope(True) as c:
-            row=c.execute("SELECT * FROM followup_checks WHERE id=?",(check_id,)).fetchone()
+            row=c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?",(check_id,)).fetchone()
             if row is None: raise PersonalTaskNotFound(check_id)
             if row["state"] == "applied": return AppliedFollowupCheck(self._check(row),row["notification_id"],tuple(json.loads(row["due_node_ids_json"])))
             if row["state"] == "stale": return AppliedFollowupCheck(self._check(row),None,())
             if row["state"] != "running": raise ValueError("检查必须处于 running 状态")
             if not row["attempts_json"] or json.loads(row["attempts_json"])[-1]["outcome"] != "completed":
                 raise ValueError("只有当前 Runtime attempt 已完成才能提交检查结果")
-            f=c.execute("SELECT * FROM task_followups WHERE task_id=?",(row["task_id"],)).fetchone()
+            f=c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?",(row["task_id"],)).fetchone()
             task=c.execute("SELECT version FROM personal_tasks WHERE id=?",(row["task_id"],)).fetchone()
             pref=self._get_preferences_sync(c)
-            if task is None or f is None or task["version"] != row["task_version"] or f["version"] != row["followup_version"] or pref.version != json.loads(row["input_json"])["preference_version"]:
+            progress = c.execute("SELECT coalesce(max(sequence),0) FROM task_progress WHERE task_id=?", (row["task_id"],)).fetchone()[0]
+            if task is None or f is None or progress != row["progress_sequence"] or task["version"] != row["task_version"] or f["version"] != row["followup_version"] or pref.version != json.loads(row["input_json"])["preference_version"]:
                 return self._stale_check(c, row, now, "version_conflict")
             context=self._check(row).input
             if context.schema_version == 2:
@@ -573,7 +596,7 @@ class SqliteFollowupRepository:
                 raise ValueError("evidence_refs 引用了冻结快照之外的标识")
             context_nodes={node.id:node for node in context.due_checkpoints}
             contact_after=self._dt(f["contact_after"])
-            last_contact=c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?",(row["task_id"],)).fetchone()[0]
+            last_contact=c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchone()[0]
             if f["min_contact_interval_minutes"] and last_contact:
                 interval=self._dt(last_contact)+timedelta(minutes=f["min_contact_interval_minutes"])
                 contact_after=max(contact_after,interval) if contact_after else interval
@@ -581,7 +604,7 @@ class SqliteFollowupRepository:
                 return self._stale_check(c,row,now,"contact_limit_changed")
             new_keys={
                 normalize_event_contact_key(item["kind"],item["basis_ref"],row["task_id"])
-                for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?",(row["task_id"],)).fetchall()
+                for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchall()
                 for item in json.loads(record[0])
             }
             requested={
@@ -621,9 +644,11 @@ class SqliteFollowupRepository:
                 notification_id=cur.lastrowid
                 c.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)",(notification_id,row["task_id"],c.execute("SELECT title FROM personal_tasks WHERE id=?",(row["task_id"],)).fetchone()[0]))
             waiting="user" if contact_keys else (f["waiting"] if replacement else "user")
-            c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=? WHERE task_id=?",(json.dumps(replacement),self._stamp(min((self._dt(n["at"]) for n in replacement),default=None)),waiting,self._stamp(now),row["task_id"]))
-            c.execute("UPDATE followup_checks SET state='applied',decision_json=?,notification_id=?,updated_at=? WHERE id=?",(decision.model_dump_json(),notification_id,self._stamp(now),check_id))
-            updated=c.execute("SELECT * FROM followup_checks WHERE id=?",(check_id,)).fetchone()
+            changed = c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=? WHERE kind='task_progress' AND id=? AND version=?",(json.dumps(replacement),self._stamp(min((self._dt(n["at"]) for n in replacement),default=None)),waiting,self._stamp(now),row["attention_id"], row["followup_version"]))
+            if changed.rowcount != 1:
+                raise PersonalTaskVersionConflict(row["task_id"])
+            self._commit_task_check(c, row, decision, notification_id, now)
+            updated=c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?",(check_id,)).fetchone()
             return AppliedFollowupCheck(self._check(updated),notification_id,tuple(consumed))
 
     def _apply_v2(self, c, row, f, context, decision, now):
@@ -638,7 +663,7 @@ class SqliteFollowupRepository:
         except ValueError as exc:
             raise InvalidFollowupDecision(str(exc)) from exc
         has_contact = any(result.outcome.value == "contact" for result in decision.node_results)
-        last_contact_raw = c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?", (row["task_id"],)).fetchone()[0]
+        last_contact_raw = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (row["task_id"],)).fetchone()[0]
         current_allowed = earliest_contact_at(
             now,
             timezone=ZoneInfo(context.timezone),
@@ -672,7 +697,7 @@ class SqliteFollowupRepository:
         }
         historical = {
             normalize_followup_contact_key(item["kind"], item["basis_ref"], row["task_id"], progress_ids)
-            for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='followup'", (row["task_id"],)).fetchall()
+            for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.kind='followup'", (row["task_id"],)).fetchall()
             for item in json.loads(record[0])
         }
         if contacted & historical:
@@ -727,19 +752,35 @@ class SqliteFollowupRepository:
             c.execute("INSERT INTO notification_members(notification_id,task_id,title_snapshot,missed,overdue) VALUES(?,?,?,0,0)", (notification_id,row["task_id"],title))
         replacement.sort(key=lambda n:(n["at"],n["id"]))
         waiting = "user" if contact_keys else ("checkpoint" if replacement else "user")
-        c.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,waiting=?,next_action_reason=?,review_basis=?,review_count=?,version=version+1,updated_at=? WHERE task_id=?", (json.dumps(replacement),self._stamp(min((self._dt(n["at"]) for n in replacement),default=None)),waiting,reason,review_basis,review_count,self._stamp(now),row["task_id"]))
-        c.execute("UPDATE followup_checks SET state='applied',decision_json=?,notification_id=?,updated_at=? WHERE id=?", (decision.model_dump_json(),notification_id,self._stamp(now),row["id"]))
-        updated = c.execute("SELECT * FROM followup_checks WHERE id=?",(row["id"],)).fetchone()
+        changed = c.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,waiting=?,next_action_reason=?,review_basis=?,review_count=?,version=version+1,updated_at=? WHERE kind='task_progress' AND id=? AND version=?", (json.dumps(replacement),self._stamp(min((self._dt(n["at"]) for n in replacement),default=None)),waiting,reason,review_basis,review_count,self._stamp(now),row["attention_id"], row["followup_version"]))
+        if changed.rowcount != 1:
+            raise PersonalTaskVersionConflict(row["task_id"])
+        self._commit_task_check(c, row, decision, notification_id, now)
+        updated = c.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?",(row["id"],)).fetchone()
         return AppliedFollowupCheck(self._check(updated),notification_id,tuple(due_ids))
 
+    def _commit_task_check(
+        self, c: sqlite3.Connection, row: sqlite3.Row, decision: FollowupDecision | FollowupDecisionV2,
+        notification_id: int | None, now: datetime,
+    ) -> None:
+        c.execute(
+            "UPDATE followup_checks SET state='applied',decision_json=?,notification_id=?,updated_at=? "
+            "WHERE strategy='task' AND id=?",
+            (decision.model_dump_json(), notification_id, self._stamp(now), row["id"]),
+        )
+        c.execute(
+            "UPDATE check_attentions SET after_version=? WHERE check_id=? AND attention_id=?",
+            (row["followup_version"] + 1, row["id"], row["attention_id"]),
+        )
+
     def _stale_check(self, connection, row, now, code):
-        f=connection.execute("SELECT * FROM task_followups WHERE task_id=?",(row["task_id"],)).fetchone()
+        f=connection.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?",(row["task_id"],)).fetchone()
         if f:
             nodes=json.loads(f["checkpoints_json"])
             due=set(json.loads(row["due_node_ids_json"]))
             replacements={node["id"]:str(uuid4()) for node in nodes if node["id"] in due}
             eligibility=self._dt(f["contact_after"])
-            last=connection.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?",(row["task_id"],)).fetchone()[0]
+            last=connection.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchone()[0]
             if f["min_contact_interval_minutes"] and last:
                 interval=self._dt(last)+timedelta(minutes=f["min_contact_interval_minutes"])
                 eligibility=max(eligibility,interval) if eligibility else interval
@@ -755,9 +796,9 @@ class SqliteFollowupRepository:
                     node["id"]=replacements[node["id"]]
                     node["at"]=self._stamp(_windowed(max(old_at,eligibility),ZoneInfo(context.timezone),preference) if not node["explicit_time"] else max(old_at,eligibility))
             if replacements:
-                connection.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE task_id=?",(json.dumps(nodes),self._stamp(min((self._dt(n["at"]) for n in nodes),default=None)),self._stamp(now),row["task_id"]))
-        connection.execute("UPDATE followup_checks SET state='stale',error_code=?,updated_at=? WHERE id=?",(code,self._stamp(now),row["id"]))
-        check=connection.execute("SELECT * FROM followup_checks WHERE id=?",(row["id"],)).fetchone()
+                connection.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?",(json.dumps(nodes),self._stamp(min((self._dt(n["at"]) for n in nodes),default=None)),self._stamp(now),row["task_id"]))
+        connection.execute("UPDATE followup_checks SET state='stale',error_code=?,updated_at=? WHERE strategy='task' AND id=?",(code,self._stamp(now),row["id"]))
+        check=connection.execute("SELECT * FROM followup_checks WHERE strategy='task' AND id=?",(row["id"],)).fetchone()
         return AppliedFollowupCheck(self._check(check),None,())
 
     @staticmethod
@@ -786,7 +827,7 @@ class SqliteFollowupRepository:
             if latest:
                 raw = json.loads(latest["source_json"])
                 progress = FollowupProgress(latest["id"],latest["sequence"],latest["summary"],latest["blocker"],FollowupReportKind(latest["report"]),self._source(raw),latest["quote"],self._dt(latest["created_at"]),latest["operation_key"])
-            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             arrangement = None
             if f:
                 raw_nodes=json.loads(f["checkpoints_json"])
@@ -794,10 +835,10 @@ class SqliteFollowupRepository:
                 source=self._source(json.loads(f["source_json"]))
                 arrangement=FollowupArrangementSnapshot(FollowupStatus(f["status"]),FollowupStopReason(f["stop_reason"]) if f["stop_reason"] else None,f["agreement"],source,FollowupWaiting(f["waiting"]),checkpoints,self._dt(f["next_check_at"]),self._dt(f["contact_after"]),f["min_contact_interval_minutes"],f["consecutive_not_done"],f["version"],FollowupMode(f["mode"]),f["discovery_basis"],f["next_action_reason"],f["review_basis"],f["review_count"])
             contacts=[]
-            for n in c.execute("SELECT * FROM notifications WHERE id IN (SELECT notification_id FROM notification_members WHERE task_id=?) AND kind='followup' ORDER BY id DESC LIMIT 10",(task_id,)).fetchall():
+            for n in c.execute("SELECT * FROM notifications WHERE followup_check_id IN (SELECT id FROM followup_checks WHERE strategy='task' AND task_id=?) AND kind='followup' ORDER BY id DESC LIMIT 10",(task_id,)).fetchall():
                 keys=tuple((FollowupNodeKind(k["kind"]),k["basis_ref"]) for k in json.loads(n["contact_keys_json"]))
                 contacts.append(FollowupContactSnapshot(n["id"],self._dt(n["created_at"]),n["title"],n["body"],keys,self._dt(n["read_at"])))
-            error=c.execute("SELECT error_code,error_message FROM followup_checks WHERE task_id=? AND error_code IS NOT NULL ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
+            error=c.execute("SELECT error_code,error_message FROM followup_checks WHERE strategy='task' AND task_id=? AND error_code IS NOT NULL ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
             return FollowupDetail(task_snapshot,progress,arrangement,tuple(contacts),tuple(error) if error else None)
 
     async def append_progress(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int | None) -> None:
@@ -809,7 +850,7 @@ class SqliteFollowupRepository:
     def _record_feedback(self, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, next_contact_supplied, next_contact, now, timezone):
         with self._scope(True) as c:
             task_row = c.execute("SELECT * FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
-            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             if task_row is None:
                 raise PersonalTaskNotFound(task_id)
             source_data = asdict(progress.source)
@@ -834,7 +875,7 @@ class SqliteFollowupRepository:
             if f["status"] == "stopped" and next_contact_supplied and next_contact is not None:
                 raise InvalidPersonalTaskInput("已停止的跟进需先明确重新启用，不能通过反馈安排联系")
             invalidated_ids = set()
-            for check_row in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE task_id=? AND state IN ('pending','running','failed')", (task_id,)).fetchall():
+            for check_row in c.execute("SELECT due_node_ids_json FROM followup_checks WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (task_id,)).fetchall():
                 invalidated_ids.update(json.loads(check_row[0]))
             from .sqlite_repository import SqlitePersonalTaskRepository
             before = SqlitePersonalTaskRepository._row_to_task(task_row)
@@ -859,11 +900,11 @@ class SqliteFollowupRepository:
             c.execute("INSERT INTO task_progress(id,task_id,sequence,summary,blocker,report,source_json,quote,operation_key,operation_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (progress.id, task_id, sequence, progress.summary, progress.blocker, progress.report.value, source_json,
                     progress.quote, progress.operation_key, digest, self._stamp(progress.created_at)))
-            f = c.execute("SELECT * FROM task_followups WHERE task_id=?", (task_id,)).fetchone()
+            f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             if progress.report in (FollowupReportKind.COMPLETED, FollowupReportKind.CANCELLED):
                 return
             new_contact_after = contact_after if contact_after_supplied else self._dt(f["contact_after"])
-            last_contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND m.task_id=?", (task_id,)).fetchone()[0]
+            last_contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (task_id,)).fetchone()[0]
             lower_bound = new_contact_after
             if f["min_contact_interval_minutes"] is not None and last_contact:
                 interval_at = self._dt(last_contact) + timedelta(minutes=f["min_contact_interval_minutes"])
@@ -909,14 +950,16 @@ class SqliteFollowupRepository:
                 if node["id"] in invalidated_ids:
                     node["id"] = str(uuid4())
             nodes.sort(key=lambda node: (node["at"], node["id"]))
-            c.execute("UPDATE task_followups SET source_json=?,waiting=?,checkpoints_json=?,next_check_at=?,contact_after=?,consecutive_not_done=?,review_basis=?,review_count=?,next_action_reason=?,version=?,updated_at=? WHERE task_id=?",
+            changed = c.execute("UPDATE attentions SET source_json=?,waiting=?,checkpoints_json=?,next_check_at=?,contact_after=?,consecutive_not_done=?,review_basis=?,review_count=?,next_action_reason=?,version=?,updated_at=? WHERE kind='task_progress' AND id=? AND version=?",
                 (source_json, waiting, json.dumps(nodes), self._stamp(min((self._dt(n["at"]) for n in nodes), default=None)),
                     self._stamp(new_contact_after), count, review_basis, review_count, next_action_reason,
-                    expected_followup_version + 1, self._stamp(now), task_id))
-            c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')", (self._stamp(now), task_id))
-            c.execute("""UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL AND id IN (
-                SELECT m.notification_id FROM notification_members m WHERE m.task_id=? AND NOT EXISTS (
-                    SELECT 1 FROM notification_deliveries d WHERE d.notification_id=m.notification_id AND d.status='accepted'))""",
+                    expected_followup_version + 1, self._stamp(now), f["id"], f["version"]))
+            if changed.rowcount != 1:
+                raise PersonalTaskVersionConflict(task_id)
+            c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (self._stamp(now), task_id))
+            c.execute("""UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL
+                AND followup_check_id IN (SELECT id FROM followup_checks WHERE strategy='task' AND task_id=?)
+                AND NOT EXISTS (SELECT 1 FROM notification_deliveries d WHERE d.notification_id=notifications.id AND d.status='accepted')""",
                 (self._stamp(now), task_id))
 
     def _append_progress(self, task_id, progress, expected_task_version, expected_followup_version):
@@ -924,7 +967,7 @@ class SqliteFollowupRepository:
             task=c.execute("SELECT version FROM personal_tasks WHERE id=?",(task_id,)).fetchone()
             if task is None: raise PersonalTaskNotFound(task_id)
             if task["version"] != expected_task_version: raise PersonalTaskVersionConflict(task_id)
-            f=c.execute("SELECT version FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
+            f=c.execute("SELECT version FROM attentions WHERE kind='task_progress' AND task_id=?",(task_id,)).fetchone()
             if (f["version"] if f else None) != expected_followup_version: raise PersonalTaskVersionConflict(task_id)
             sequence=c.execute("SELECT coalesce(max(sequence),0)+1 FROM task_progress WHERE task_id=?",(task_id,)).fetchone()[0]
             source=json.dumps(asdict(progress.source),default=lambda value:value.value if hasattr(value,"value") else value.isoformat())
@@ -943,7 +986,7 @@ class SqliteFollowupRepository:
             task=c.execute("SELECT version FROM personal_tasks WHERE id=?",(task_id,)).fetchone()
             if task is None: raise PersonalTaskNotFound(task_id)
             if task["version"] != expected_task_version: raise PersonalTaskVersionConflict(task_id)
-            old=c.execute("SELECT version,created_at,status FROM task_followups WHERE task_id=?",(task_id,)).fetchone()
+            old=c.execute("SELECT version,created_at,status FROM attentions WHERE kind='task_progress' AND task_id=?",(task_id,)).fetchone()
             if (old["version"] if old else None) != expected_followup_version: raise PersonalTaskVersionConflict(task_id)
             if len(arrangement.checkpoints)>8:
                 raise InvalidPersonalTaskInput("跟进节点最多 8 个")
@@ -952,17 +995,49 @@ class SqliteFollowupRepository:
             if arrangement.status == FollowupStatus.ACTIVE and not arrangement.checkpoints and arrangement.waiting != FollowupWaiting.USER:
                 raise InvalidPersonalTaskInput("active 无节点时必须等待 user")
             nodes=[{"id":n.id,"kind":n.kind.value,"at":self._stamp(n.at),"purpose":n.purpose,"basis_ref":n.basis_ref,"explicit_time":n.explicit_time} for n in arrangement.checkpoints]
-            used={row[0] for row in c.execute("SELECT node_id FROM followup_checks WHERE task_id=?",(task_id,)).fetchall()}
+            used={row[0] for row in c.execute("SELECT node_id FROM followup_checks WHERE strategy='task' AND task_id=?",(task_id,)).fetchall()}
             for node in nodes:
                 if node["id"] in used:
                     node["id"]=str(uuid4())
             source=json.dumps(asdict(arrangement.source),default=lambda value:value.value if hasattr(value,"value") else value.isoformat())
             now=self._stamp(arrangement.source.recorded_at); version=(old["version"]+1 if old else 1)
             consecutive_not_done = 0 if old and old["status"] == FollowupStatus.STOPPED.value and arrangement.status == FollowupStatus.ACTIVE else arrangement.consecutive_not_done
-            c.execute("INSERT INTO task_followups(task_id,status,stop_reason,agreement,source_json,waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,consecutive_not_done,version,created_at,updated_at,mode,discovery_basis,next_action_reason,review_basis,review_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET status=excluded.status,stop_reason=excluded.stop_reason,agreement=excluded.agreement,source_json=excluded.source_json,waiting=excluded.waiting,checkpoints_json=excluded.checkpoints_json,next_check_at=excluded.next_check_at,contact_after=excluded.contact_after,min_contact_interval_minutes=excluded.min_contact_interval_minutes,consecutive_not_done=excluded.consecutive_not_done,version=excluded.version,updated_at=excluded.updated_at,mode=excluded.mode,discovery_basis=excluded.discovery_basis,next_action_reason=excluded.next_action_reason,review_basis=excluded.review_basis,review_count=excluded.review_count",(task_id,arrangement.status.value,arrangement.stop_reason.value if arrangement.stop_reason else None,arrangement.agreement,source,arrangement.waiting.value,json.dumps(nodes),self._stamp(min((n.at for n in arrangement.checkpoints),default=None)),self._stamp(arrangement.contact_after),arrangement.min_contact_interval_minutes,consecutive_not_done,version,old["created_at"] if old else now,now,arrangement.mode.value,arrangement.discovery_basis,arrangement.next_action_reason,arrangement.review_basis,arrangement.review_count))
-            c.execute("UPDATE followup_checks SET state='stale',error_code='followup_changed',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')",(now,task_id))
+            attention_id = f"task:{task_id}"
+            stop_basis = None
             if arrangement.status == FollowupStatus.STOPPED:
-                c.execute("UPDATE notifications SET superseded_at=coalesce(superseded_at,?) WHERE kind='followup' AND superseded_at IS NULL AND id IN (SELECT notification_id FROM notification_members WHERE task_id=?)",(now,task_id))
+                stop_basis = arrangement.source.input_message_id or arrangement.source.request_id or arrangement.source.run_id
+            changed = c.execute(
+                """INSERT INTO attentions(
+                    id,owner,kind,goal_key,goal,task_id,status,stop_reason,stop_basis,agreement,source_json,
+                    waiting,checkpoints_json,next_check_at,contact_after,min_contact_interval_minutes,
+                    consecutive_not_done,version,created_at,updated_at,mode,discovery_basis,next_action_reason,
+                    review_basis,review_count
+                ) VALUES(?,'personal','task_progress',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(task_id) WHERE kind='task_progress' DO UPDATE SET
+                    goal=excluded.goal,status=excluded.status,stop_reason=excluded.stop_reason,
+                    stop_basis=excluded.stop_basis,agreement=excluded.agreement,source_json=excluded.source_json,
+                    waiting=excluded.waiting,checkpoints_json=excluded.checkpoints_json,
+                    next_check_at=excluded.next_check_at,contact_after=excluded.contact_after,
+                    min_contact_interval_minutes=excluded.min_contact_interval_minutes,
+                    consecutive_not_done=excluded.consecutive_not_done,version=excluded.version,
+                    updated_at=excluded.updated_at,mode=excluded.mode,discovery_basis=excluded.discovery_basis,
+                    next_action_reason=excluded.next_action_reason,review_basis=excluded.review_basis,
+                    review_count=excluded.review_count
+                WHERE attentions.id=excluded.id AND attentions.version=?""",
+                (attention_id, attention_id, arrangement.agreement, task_id, arrangement.status.value,
+                 arrangement.stop_reason.value if arrangement.stop_reason else None, stop_basis,
+                 arrangement.agreement, source, arrangement.waiting.value, json.dumps(nodes),
+                 self._stamp(min((n.at for n in arrangement.checkpoints), default=None)),
+                 self._stamp(arrangement.contact_after), arrangement.min_contact_interval_minutes,
+                 consecutive_not_done, version, old["created_at"] if old else now, now, arrangement.mode.value,
+                 arrangement.discovery_basis, arrangement.next_action_reason, arrangement.review_basis,
+                 arrangement.review_count, expected_followup_version),
+            )
+            if changed.rowcount != 1:
+                raise PersonalTaskVersionConflict(task_id)
+            c.execute("UPDATE followup_checks SET state='stale',error_code='followup_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')",(now,task_id))
+            if arrangement.status == FollowupStatus.STOPPED:
+                c.execute("UPDATE notifications SET superseded_at=coalesce(superseded_at,?) WHERE kind='followup' AND superseded_at IS NULL AND followup_check_id IN (SELECT id FROM followup_checks WHERE strategy='task' AND task_id=?)",(now,task_id))
 
     async def apply_task_change(self, connection: sqlite3.Connection, before: PersonalTask, after: PersonalTask, source: FollowupSource, *, now: datetime, timezone: ZoneInfo) -> None:
         await asyncio.to_thread(apply_task_change_sync, connection, before, after, source, now=now, timezone=timezone)
@@ -970,15 +1045,15 @@ class SqliteFollowupRepository:
 
 def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask, source: FollowupSource, *, now: datetime, timezone: ZoneInfo) -> None:
     """在事务原有写事务中同步结束状态或重建时间依据节点。"""
-    row = connection.execute("SELECT * FROM task_followups WHERE task_id=?", (after.id,)).fetchone()
+    row = connection.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (after.id,)).fetchone()
     if row is None:
         return
     if row["status"] == "stopped" and after.status.value in ("pending", "in_progress"):
         return
     if after.status.value not in ("pending", "in_progress"):
-        connection.execute("UPDATE task_followups SET status='stopped',stop_reason='task_ended',waiting='none',checkpoints_json='[]',next_check_at=NULL,version=version+1,updated_at=? WHERE task_id=?", (SqliteFollowupRepository._stamp(now), after.id))
-        connection.execute("UPDATE followup_checks SET state='stale',error_code='task_ended',updated_at=? WHERE task_id=? AND state IN ('pending','running')", (SqliteFollowupRepository._stamp(now), after.id))
-        connection.execute("UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL AND id IN (SELECT notification_id FROM notification_members WHERE task_id=?)", (SqliteFollowupRepository._stamp(now), after.id))
+        connection.execute("UPDATE attentions SET status='stopped',stop_reason='task_ended',stop_basis=task_id,waiting='none',checkpoints_json='[]',next_check_at=NULL,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (SqliteFollowupRepository._stamp(now), after.id))
+        connection.execute("UPDATE followup_checks SET state='stale',error_code='task_ended',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
+        connection.execute("UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL AND followup_check_id IN (SELECT id FROM followup_checks WHERE strategy='task' AND task_id=?)", (SqliteFollowupRepository._stamp(now), after.id))
         return
     preferences = connection.execute("SELECT window_start,window_end,version FROM assistant_contact_preferences WHERE id=1").fetchone()
     prior = json.loads(row["checkpoints_json"])
@@ -1027,7 +1102,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
     else:
         checkpoints=prior
     active_due=set()
-    for check in connection.execute("SELECT due_node_ids_json FROM followup_checks WHERE task_id=?",(after.id,)).fetchall():
+    for check in connection.execute("SELECT due_node_ids_json FROM followup_checks WHERE strategy='task' AND task_id=?",(after.id,)).fetchall():
         active_due.update(json.loads(check[0]))
     changed_kinds=set()
     if deadline_changed: changed_kinds.update(("deadline_risk","deadline_result"))
@@ -1041,11 +1116,11 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
         raise InvalidPersonalTaskInput("跟进节点最多 8 个")
     checkpoints.sort(key=lambda node: (node["at"], node["id"]))
     next_at = min((node["at"] for node in checkpoints), default=None)
-    connection.execute("UPDATE task_followups SET source_json=?,checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=?,discovery_basis=?,review_basis=?,review_count=?,next_action_reason=? WHERE task_id=?", (json.dumps(asdict(source), default=lambda value: value.value if hasattr(value, "value") else value.isoformat()), json.dumps(checkpoints), next_at, "checkpoint" if checkpoints else "user", SqliteFollowupRepository._stamp(now), discovery_basis, review_basis, review_count, next_action_reason, after.id))
-    connection.execute("UPDATE followup_checks SET state='stale',error_code='task_changed',updated_at=? WHERE task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
+    connection.execute("UPDATE attentions SET source_json=?,checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=?,discovery_basis=?,review_basis=?,review_count=?,next_action_reason=? WHERE kind='task_progress' AND task_id=?", (json.dumps(asdict(source), default=lambda value: value.value if hasattr(value, "value") else value.isoformat()), json.dumps(checkpoints), next_at, "checkpoint" if checkpoints else "user", SqliteFollowupRepository._stamp(now), discovery_basis, review_basis, review_count, next_action_reason, after.id))
+    connection.execute("UPDATE followup_checks SET state='stale',error_code='task_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
     if observed_event_change and row["discovery_basis"] is not None:
         changed_at=SqliteFollowupRepository._stamp(now)
-        for notification in connection.execute("SELECT n.id,n.contact_keys_json FROM notifications n JOIN notification_members m ON m.notification_id=n.id WHERE n.kind='followup' AND n.superseded_at IS NULL AND m.task_id=?",(after.id,)).fetchall():
+        for notification in connection.execute("SELECT n.id,n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND n.superseded_at IS NULL AND fc.task_id=?",(after.id,)).fetchall():
             old_event_contact=any(
                 normalize_event_contact_key(item["kind"],item["basis_ref"],after.id)==(FollowupNodeKind.REVIEW.value,row["discovery_basis"])
                 for item in json.loads(notification["contact_keys_json"])

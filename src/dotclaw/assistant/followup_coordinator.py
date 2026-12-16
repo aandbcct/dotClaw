@@ -116,12 +116,12 @@ class FollowupCoordinator:
             now = self._now()
             recoverable = await self._service.list_recoverable()
             for check in recoverable:
-                if check.state is FollowupCheckState.FAILED and check.retry_at is not None and check.retry_at <= now and check.attempt < 3:
-                    await self._prepare_and_process(check.task_id, now)
-                    return
-            for check in recoverable:
                 if check.state in (FollowupCheckState.RUNNING, FollowupCheckState.PENDING):
                     await self._process(check)
+                    return
+            for check in recoverable:
+                if check.state is FollowupCheckState.FAILED and check.retry_at is not None and check.retry_at <= now and check.attempt < 3:
+                    await self._prepare_and_process(check.task_id, now)
                     return
             task_ids = await self._service.list_due(now=now, limit=1)
             if task_ids:
@@ -152,6 +152,10 @@ class FollowupCoordinator:
         await self._process(check)
 
     async def _process(self, check: FollowupCheck) -> None:
+        if check.state is FollowupCheckState.PENDING and check.input is None:
+            # v10 的人工重试只登记节点，恢复时沿原检查号首次冻结输入。
+            await self._prepare_and_process(check.task_id, self._now())
+            return
         if check.input is None or check.run_id is None:
             await self._service.fail_check(check.id, "invalid_check", "检查缺少冻结输入或 Runtime run_id", self._now())
             return

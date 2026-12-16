@@ -11,6 +11,7 @@ from dotclaw.assistant.followup_coordinator import FollowupCoordinator
 from dotclaw.assistant.followup_ports import FollowupRunPort, FollowupRunResult, FollowupRunStatus
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
+from dotclaw.personal_tasks.repository import PersonalTaskStorageError
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
 from .conftest import NOW, ZONE, snapshot
@@ -44,6 +45,7 @@ async def test_v10_reopen_and_read_only_history(v10_history):
     before = snapshot(path)
     repository = SqlitePersonalTaskRepository(path, ZONE)
     await repository.initialize()
+    await repository.initialize()
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZONE, clock=lambda: NOW)
     assert (await followups.load_check("legacy-check")).input.schema_version == 1
     adapter = TaskReviewAdapter(path)
@@ -66,6 +68,8 @@ async def test_v10_reopen_and_read_only_history(v10_history):
                           (job_id,)).fetchall() == [(key,) for key in executions]
         assert db.execute("SELECT count(*) FROM background_executions WHERE job_id=?", (other_job_id,)).fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM notifications WHERE background_execution_id=?", (executions[0],)).fetchone() == (1,)
+    assert await repository.claim_native_delivery(deleted.id, claim_id="skip-old", now=NOW) is None
+    assert await repository.claim_notification_delivery(deleted.id, channel="other", claim_id="skip-old", now=NOW) is None
     assert snapshot(path) == before
 
 
@@ -81,12 +85,18 @@ def broken_history(v10_history, request, tmp_path):
     return copy, ids["feedback"], request.param
 
 
-def test_broken_references_are_isolated(broken_history, v10_history):
+async def test_broken_references_are_isolated(broken_history, v10_history):
     path, key, kind = broken_history
     with sqlite3.connect(path) as db:
         assert bool(db.execute("PRAGMA foreign_key_check").fetchall()) == (kind == "dangling")
         assert db.execute("""SELECT n.id FROM notifications n JOIN followup_checks c ON c.notification_id=n.id
                              WHERE n.followup_check_id IS NOT c.id""").fetchall() == [(key,)]
+    before = snapshot(path)
+    with pytest.raises(PersonalTaskStorageError, match=rf"主键 {key}|关联 {key}"):
+        await SqlitePersonalTaskRepository(path, ZONE).initialize()
+    assert snapshot(path) == before
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (10,)
     with sqlite3.connect(v10_history[0]) as original:
         assert not original.execute("PRAGMA foreign_key_check").fetchall()
         assert original.execute("SELECT followup_check_id FROM notifications WHERE id=?", (key,)).fetchone()[0]
@@ -95,6 +105,7 @@ def test_broken_references_are_isolated(broken_history, v10_history):
 async def test_bound_run_replay_and_delivery_claim(v10_history):
     path, _, _ = v10_history
     repository = SqlitePersonalTaskRepository(path, ZONE)
+    await repository.initialize()
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZONE, clock=lambda: NOW)
     check, = [item for item in await followups.list_recoverable() if item.state.value == "running"]
     decision = json.dumps({

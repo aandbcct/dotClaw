@@ -122,6 +122,8 @@ class SqlitePersonalTaskRepository:
         return Notification(row["id"], row["kind"], row["occurrence_id"], self._date(row["created_at"]), self._date(row["read_at"]), row["title"], body, tuple(members), deliveries, row["followup_check_id"], contact_keys, self._date(row["superseded_at"]), row["background_execution_id"], self._date(row["deliver_after"]), background_job_id)
 
     def _background_delivery_due(self, connection: sqlite3.Connection, notification: sqlite3.Row, now: datetime) -> bool:
+        if notification["kind"] == "followup":
+            return notification["followup_check_id"] is not None
         if notification["kind"] != "background":
             return True
         if notification["deliver_after"] is None:
@@ -186,6 +188,19 @@ class SqlitePersonalTaskRepository:
         await asyncio.to_thread(self._initialize_sync)
 
     def _initialize_sync(self) -> None:
+        from ..awareness.schema import migrate_v11
+
+        self._initialize_to_v10_sync()
+        connection = self._connect()
+        try:
+            migrate_v11(connection, self._db_path)
+        except sqlite3.Error as error:
+            raise PersonalTaskStorageError(f"初始化 v11 事务数据库失败：{error}") from error
+        finally:
+            connection.close()
+
+    def _initialize_to_v10_sync(self) -> None:
+        """早期迁移独立提交，v11 失败可从已提交的 v10 重试。"""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
         initial_version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -327,7 +342,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9, 10):
+            elif version not in (8, 9, 10, 11):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -356,13 +371,13 @@ class SqlitePersonalTaskRepository:
                 connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
                 connection.execute("PRAGMA user_version=10")
                 version = 10
-            if version == 10:
+            if version in (10, 11):
                 connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
                 connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
                 connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")
                 from ..assistant.history.schema import validate_history_schema
                 validate_history_schema(connection)
-                if connection.execute("PRAGMA foreign_key_check").fetchall():
+                if initial_version < 10 and connection.execute("PRAGMA foreign_key_check").fetchone():
                     raise PersonalTaskStorageError("版本 10 数据库存在外键错误")
             connection.execute("COMMIT")
             if foreign_keys_disabled:
@@ -586,6 +601,8 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            from .attention_repository import detach_task
+            detach_task(connection, task_id, datetime.now(UTC))
             cursor = connection.execute("DELETE FROM personal_tasks WHERE id=? AND version=?", (task_id, expected_version))
             if cursor.rowcount == 0:
                 exists = connection.execute("SELECT 1 FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
@@ -970,7 +987,7 @@ class SqlitePersonalTaskRepository:
             if notification["deliver_after"] is None:
                 return "silent"
         if notification["kind"] == "followup":
-            row = connection.execute("SELECT t.status AS task_status,f.status AS followup_status FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id LEFT JOIN task_followups f ON f.task_id=t.id WHERE m.notification_id=?", (notification["id"],)).fetchone()
+            row = connection.execute("SELECT t.status AS task_status,f.status AS followup_status FROM notification_members m JOIN personal_tasks t ON t.id=m.task_id LEFT JOIN attentions f ON f.task_id=t.id AND f.kind='task_progress' WHERE m.notification_id=?", (notification["id"],)).fetchone()
             if row is None or row["task_status"] not in ("pending", "in_progress") or row["followup_status"] != "active":
                 return "superseded"
         return None
@@ -1124,8 +1141,8 @@ class SqlitePersonalTaskRepository:
                 "SELECT n.* FROM notifications n WHERE n.kind='followup' AND n.superseded_at IS NULL "
                 "AND n.created_at>=? AND EXISTS ("
                 "SELECT 1 FROM followup_checks q JOIN notification_members m ON m.notification_id=n.id AND m.task_id=q.task_id "
-                "JOIN personal_tasks t ON t.id=m.task_id JOIN task_followups f ON f.task_id=t.id "
-                "WHERE q.id=n.followup_check_id "
+                "JOIN personal_tasks t ON t.id=m.task_id JOIN attentions f ON f.task_id=t.id AND f.kind='task_progress' "
+                "WHERE q.id=n.followup_check_id AND q.strategy='task' AND q.attention_id=f.id "
                 "AND t.status IN ('pending','in_progress') AND f.status='active' "
                 "AND coalesce((SELECT max(p.sequence) FROM task_progress p WHERE p.task_id=t.id),0)=q.progress_sequence"
                 ") ORDER BY n.created_at DESC,n.id DESC LIMIT ?",
@@ -1138,8 +1155,8 @@ class SqlitePersonalTaskRepository:
                     item[0]
                     for item in connection.execute(
                         "SELECT m.task_id FROM followup_checks q JOIN notification_members m ON m.notification_id=? AND m.task_id=q.task_id "
-                        "JOIN personal_tasks t ON t.id=m.task_id JOIN task_followups f ON f.task_id=t.id "
-                        "WHERE q.id=? "
+                        "JOIN personal_tasks t ON t.id=m.task_id JOIN attentions f ON f.task_id=t.id AND f.kind='task_progress' "
+                        "WHERE q.id=? AND q.strategy='task' AND q.attention_id=f.id "
                         "AND t.status IN ('pending','in_progress') AND f.status='active' "
                         "AND coalesce((SELECT max(p.sequence) FROM task_progress p WHERE p.task_id=t.id),0)=q.progress_sequence",
                         (row["id"], row["followup_check_id"]),

@@ -901,6 +901,11 @@ class AssistantService:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
                 detail = await service.stop(plain, source, context.idempotency_key)
             resolved_id = await self._resolve_request(connection, request, (value.task_id,), now)
+            await asyncio.to_thread(
+                connection.execute,
+                "INSERT INTO attention_inputs(attention_id,input_message_id,operation_key) VALUES(?,?,?)",
+                (f"task:{value.task_id}", source.input_message_id, context.idempotency_key),
+            )
             return self._result(
                 f"followups.{operation}",
                 data=FollowupDetailData(kind="followup_detail", detail=detail),

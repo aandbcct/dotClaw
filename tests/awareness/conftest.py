@@ -94,8 +94,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
             await repository.report_notification_delivery(
                 notification, claim_id="old-delivery", status="accepted", error=None, now=NOW)
             await repository.mark_notification_read(notification, now=NOW)
-            await tasks.delete(task.id, expected_version=task.version)
-            assert (await repository.get_notification(notification)).body == "结果怎么样？"
+            ids["delete_task"] = task.id
 
     event = await tasks.create(title="面试", planning=TaskPlanning(
         PersonalTaskKind.EVENT, event_time=TaskDeadline("date", date(2030, 1, 1))))
@@ -154,9 +153,12 @@ def snapshot(path: Path):
     """按稳定顺序保留原行和请求摘要，重开与升级后比较公共列。"""
     with sqlite3.connect(path) as db:
         rows = {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in (
-            "personal_tasks", "task_progress", "notifications", "notification_members", "notification_deliveries",
+            "personal_tasks", "task_progress", "notification_members", "notification_deliveries",
             "assistant_input_links", "background_executions", "background_control_requests",
         )}
+        rows["notifications"] = db.execute("""SELECT id,kind,occurrence_id,followup_check_id,contact_keys_json,
+            superseded_at,created_at,read_at,title,body,background_execution_id,deliver_after,background_event_key
+            FROM notifications ORDER BY id""").fetchall()
         rows["checks"] = db.execute("""SELECT id,task_id,state,attempt,run_id,input_json,attempts_json,
             decision_json,notification_id,retry_at,error_code FROM followup_checks ORDER BY id""").fetchall()
         rows["requests"] = [(key, sha256(raw.encode()).hexdigest()) for key, raw in db.execute(
@@ -176,8 +178,30 @@ async def v10_history(tmp_path):
             VALUES('legacy-check','legacy-task','progress-legacy-task','["progress-legacy-task"]',
             ?,4,4,0,'stale',1,?,'[]',?,?)""", (NOW.isoformat(), frozen, NOW.isoformat(), NOW.isoformat()))
     repository = SqlitePersonalTaskRepository(path, ZONE)
-    await repository.initialize()
-    ids = await populate_tasks(path, repository)
+    repository._initialize_to_v10_sync()
+    # 先走真实 PA4 服务生成合法快照，再按旧列投影到真实 v10 表，保留 v10 的外键动作。
+    seed = tmp_path / "pa4.sqlite3"
+    current = SqlitePersonalTaskRepository(seed, ZONE)
+    await current.initialize()
+    ids = await populate_tasks(seed, current)
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("ATTACH DATABASE ? AS seed", (str(seed),))
+        db.execute("BEGIN")
+        db.execute("PRAGMA defer_foreign_keys=ON")
+        for table in ("personal_tasks", "task_reminders", "task_progress", "task_followups", "followup_checks",
+                      "notifications", "notification_members", "notification_deliveries", "assistant_input_links"):
+            source = "attentions" if table == "task_followups" else table
+            columns = ",".join(row[1] for row in db.execute(f"PRAGMA main.table_info({table})"))
+            db.execute(f"INSERT INTO main.{table}({columns}) SELECT {columns} FROM seed.{source}")
+        db.commit()
+        # 与 v10 的版本条件删除完全相同，不能用 UPDATE 通知模拟合法空引用。
+        assert db.execute("DELETE FROM personal_tasks WHERE id=? AND version=?", (ids["delete_task"], 1)).rowcount == 1
+        assert db.execute("SELECT followup_check_id,body FROM notifications WHERE id=?",
+                          (ids["deleted"],)).fetchone() == (None, "结果怎么样？")
+    await PersonalTaskService(current, timezone=ZONE, clock=lambda: NOW).delete(ids["delete_task"], expected_version=1)
+    detached = await current.get_notification(ids["deleted"])
+    assert detached.followup_check_id is not None and not detached.members
     jobs = await populate_jobs(repository, tmp_path)
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (10,)

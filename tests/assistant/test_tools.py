@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -363,6 +364,12 @@ async def test_feedback_update_mask_ignores_provider_nulls_and_applies_explicit_
         "builtin.assistant.followups.feedback", next_contact_input, next_contact_context
     )
     assert not replay.is_error and replay.output == feedback.output
+    with sqlite3.connect(service._db_path) as connection:
+        assert connection.execute(
+            "SELECT a.input_message_id,o.operation_key FROM attention_inputs a "
+            "JOIN assistant_operations o ON o.operation_key=a.operation_key "
+            "WHERE a.attention_id=? ORDER BY a.input_message_id", (f"task:{task_id}",),
+        ).fetchall() == [("input-next-contact", "feedback-next-contact"), ("input-set", "set-mask")]
     after_replay = await followups.get(task_id)
     assert after_replay.progress.sequence == first_sequence
     assert len([node for node in after_replay.arrangement.checkpoints if node.basis_ref.startswith(f"next-contact:{task_id}:")]) == 1

@@ -194,10 +194,10 @@ async def test_v6_migration_preserves_stopped_state_notifications_and_receipts(t
         assert not {"mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"} & old_columns
     await tasks.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(task_followups)")}
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(attentions)")}
         assert {"mode", "discovery_basis", "next_action_reason", "review_basis", "review_count"} <= columns
-        row = connection.execute("SELECT status,stop_reason,waiting,checkpoints_json,mode,discovery_basis,review_count FROM task_followups WHERE task_id='legacy-task'").fetchone()
+        row = connection.execute("SELECT status,stop_reason,waiting,checkpoints_json,mode,discovery_basis,review_count FROM attentions WHERE task_id='legacy-task'").fetchone()
         assert row == ("stopped", "user_stopped", "none", "[]", "explicit", None, 0)
         assert connection.execute("SELECT id,title,body FROM notifications WHERE id=77").fetchone() == (77, "历史通知", "正文")
         assert connection.execute("SELECT notification_id,channel,claim_id,status FROM notification_deliveries WHERE notification_id=77").fetchone() == (77, "browser", "claim-old", "accepted")
@@ -257,7 +257,7 @@ async def test_v6_migration_preserves_and_recovers_frozen_v1_checks(tmp_path):
             "2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z",
         ))
         for check_id, task_id, input_json, request_json in (
-            ("check-running", "legacy-task", running_input, '{"run_id":"frozen-running-run","model":"old"}'),
+            ("check-running", "legacy-task", running_input, '{"run_id":"followup-check-running-1","model":"old"}'),
             ("check-retrying", "retry-task", retry_input, None),
         ):
             run_id = f"followup-{check_id}-1"
@@ -294,7 +294,7 @@ async def test_v6_migration_preserves_and_recovers_frozen_v1_checks(tmp_path):
     assert pending_input.input.schema_version == 1
     assert pending_input.request is None
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
         migrated = {row[0]: (row[1], row[2]) for row in connection.execute(
             "SELECT id,input_json,request_json FROM followup_checks")}
     assert migrated["check-running"] == frozen["check-running"]

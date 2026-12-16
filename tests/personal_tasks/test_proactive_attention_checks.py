@@ -216,7 +216,7 @@ async def test_duplicate_contact_and_explicit_next_contact_constraints(tmp_path)
     node = {"id":str(uuid4()), "kind":"review", "at":repo._stamp(next_at), "purpose":"再次确认",
         "basis_ref":basis, "explicit_time":False}
     with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE task_followups SET checkpoints_json=?,next_check_at=?,waiting='checkpoint',version=version+1 WHERE task_id=?",
+        connection.execute("UPDATE attentions SET checkpoints_json=?,next_check_at=?,waiting='checkpoint',version=version+1 WHERE kind='task_progress' AND task_id=?",
             (json.dumps([node]), repo._stamp(next_at), task.task.id))
     second_check = await followups.prepare_check(task.task.id, next_at)
     bound = await followups.bind_request(second_check.id, second_check.attempt,

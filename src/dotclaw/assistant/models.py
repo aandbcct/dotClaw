@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..awareness.models import AttentionReceipt
 from ..personal_tasks.followup_models import FollowupCheck, FollowupContactPreferenceSnapshot, FollowupDetail
 
 
@@ -424,7 +425,7 @@ class FollowupCheckData(StrictModel):
 
 
 AssistantOperationData = Annotated[
-    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData,
+    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt,
     Field(discriminator="kind"),
 ]
 
@@ -451,6 +452,7 @@ class AssistantOperationResult(StrictModel):
         "batch.prepare", "batch.apply", "plans.save", "plans.apply",
         "followups.get", "followups.set", "followups.feedback", "followups.stop",
         "followups.preferences.get", "followups.preferences.update", "followups.retry",
+        "attention.create", "attention.update", "attention.close",
     ]
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None
