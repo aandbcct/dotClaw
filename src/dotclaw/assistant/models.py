@@ -440,8 +440,19 @@ class SourceReceipt(StrictModel):
     summary: str
 
 
+class WorkReceipt(StrictModel):
+    """只保留本次操作的作用范围，不保存可变的来源内容。"""
+
+    kind: Literal["work"] = "work"
+    id: str
+    action: Literal["stop", "retry", "close"]
+    status: str
+    affected_ids: list[str]
+    new_check_id: str | None = None
+
+
 AssistantOperationData = Annotated[
-    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt | SourceReceipt,
+    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt | SourceReceipt | WorkReceipt,
     Field(discriminator="kind"),
 ]
 
@@ -470,6 +481,7 @@ class AssistantOperationResult(StrictModel):
         "followups.preferences.get", "followups.preferences.update", "followups.retry",
         "attention.create", "attention.update", "attention.close",
         "sources.preview", "sources.create", "sources.update", "sources.stop",
+        "sources.retry", "checks.retry",
     ]
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None

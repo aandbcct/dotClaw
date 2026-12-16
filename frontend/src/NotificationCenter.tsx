@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getNotification, listNotifications, markNotificationRead, retryNativeNotification } from "./api";
+import { ApiError, getNotification, listNotifications, markNotificationRead, retryNativeNotification } from "./api";
 import { FollowupEvidence } from "./FollowupEvidence";
 import "./notification-workspace.css";
-import type { NotificationCapabilities, NotificationItem } from "./types";
+import type { NotificationCapabilities, NotificationItem, WorkTarget } from "./types";
 
 type Permission = "unsupported" | "default" | "denied" | "granted";
 
@@ -38,9 +38,10 @@ function taskStatus(status: string | null) {
   return "事务已删除";
 }
 
-export function NotificationCenter({ onHandleBackground, onOpenTask, onOpenBackground = () => undefined, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
+export function NotificationCenter({ onNavigateWork, onHandleBackground, onOpenTask, onOpenBackground = () => undefined, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
   onOpenNavigation: () => void;
   onOpenTask: (taskId: string) => void;
+  onNavigateWork?: (ref: WorkTarget) => void;
   onHandleBackground?: (executionId: string) => void;
   onOpenBackground?: (jobId: string, executionId: string | null) => void;
   onOpenSummary: (notificationId: number) => void;
@@ -70,6 +71,11 @@ export function NotificationCenter({ onHandleBackground, onOpenTask, onOpenBackg
   const filterRef = useRef(unreadOnly);
   filterRef.current = unreadOnly;
 
+  function discardDenied(id: number) {
+    setItems((current) => current.filter((item) => item.id !== id));
+    setSelected((current) => current?.id === id ? null : current);
+  }
+
   const loadLatest = useCallback(async (showLoading: boolean) => {
     const id = ++requestId.current;
     const selection = selectedRequestId.current;
@@ -96,6 +102,7 @@ export function NotificationCenter({ onHandleBackground, onOpenTask, onOpenBackg
       setNext((current) => current ?? page.next_before_id);
       setError("");
     } catch (reason) {
+      if (id === requestId.current && detail && reason instanceof ApiError && reason.status === 403) discardDenied(detail.id);
       if (id === requestId.current) setError(reason instanceof Error ? reason.message : "读取通知失败");
     } finally {
       if (id === requestId.current) setLoading(false);
@@ -155,7 +162,11 @@ export function NotificationCenter({ onHandleBackground, onOpenTask, onOpenBackg
         setItems((current) => unreadOnly ? current.filter((entry) => entry.id !== read.id) : current.map((entry) => entry.id === read.id ? read : entry));
         await onRefresh();
       }
-    } catch (reason) { if (id === selectedRequestId.current) setError(reason instanceof Error ? reason.message : "读取通知失败"); }
+    } catch (reason) {
+      if (id !== selectedRequestId.current) return;
+      if (reason instanceof ApiError && reason.status === 403) discardDenied(notificationId);
+      setError(reason instanceof Error ? reason.message : "读取通知失败");
+    }
     finally { if (id === selectedRequestId.current) setActionPending(null); }
   }
 
@@ -221,7 +232,7 @@ export function NotificationCenter({ onHandleBackground, onOpenTask, onOpenBackg
           {selected.read_at && <p className="notification-workspace__read-status" role="status">已标记为已读</p>}
           {selected.kind === "recovery_summary" && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenSummary(selected.id)}>查看摘要事务</button>}
           {selected.kind === "followup" && <>
-            <FollowupEvidence key={selected.id} message={selected} onOpen={(id) => void open(id)} />
+            <FollowupEvidence onNavigateWork={onNavigateWork} key={selected.id} message={selected} onOpen={(id) => void open(id)} />
             {(selected.can_reply ?? selected.members.length > 0) && <button className="notification-workspace__primary-action" type="button"
               disabled={actionPending !== null} onClick={() => onReplyToFollowup(selected.id)}>
               {selected.basis_status === "unavailable" ? "在助理中询问原文" : "在助理中查看并回复"}

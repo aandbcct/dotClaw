@@ -70,6 +70,7 @@ rbac:
         - builtin.background.jobs.get
         - builtin.background.executions.list
         - builtin.background.executions.get
+        - builtin.background.executions.link
       rules: {}
     assistant:
       tools:
@@ -80,6 +81,20 @@ rbac:
         - builtin.assistant.history_read
         - builtin.assistant.history_focus
         - builtin.assistant.history_correct
+        - builtin.awareness.sources.list
+        - builtin.awareness.sources.preview
+        - builtin.awareness.sources.create
+        - builtin.awareness.sources.update
+        - builtin.awareness.sources.stop
+        - builtin.awareness.attention.list
+        - builtin.awareness.attention.get
+        - builtin.awareness.attention.create
+        - builtin.awareness.attention.update
+        - builtin.awareness.attention.close
+        - builtin.awareness.reports.search
+        - builtin.awareness.reports.get
+        - builtin.awareness.events.list
+        - builtin.awareness.events.get
         - builtin.assistant.tasks.query
         - builtin.assistant.tasks.get
         - builtin.assistant.tasks.create
@@ -112,6 +127,7 @@ rbac:
         - builtin.background.jobs.get
         - builtin.background.executions.list
         - builtin.background.executions.get
+        - builtin.background.executions.link
         - builtin.background.executions.resume
       rules: {}
     worker:

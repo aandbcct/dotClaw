@@ -4,7 +4,7 @@ from datetime import datetime
 import re
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -74,7 +74,46 @@ class InputRefInput(StrictModel):
         return self
 
 
-class CreateJobInput(StrictModel):
+WorkId = Annotated[str, Field(pattern=r"\S")]
+
+
+class WorkLinks(StrictModel):
+    attention_ids: list[WorkId] = Field(default_factory=list, description="明确引用的关注 ID，可省略。")
+    origin_check_id: WorkId | None = Field(default=None, description="触发委托的判断 ID，不能使用事件或采集 ID。")
+
+    @model_validator(mode="after")
+    def normalize_links(self):
+        self.attention_ids = sorted(set(self.attention_ids))
+        return self
+
+
+class LinkExecutionInput(WorkLinks):
+    job_id: WorkId
+    execution_id: WorkId
+
+    @model_validator(mode="after")
+    def require_link(self):
+        if not self.attention_ids and self.origin_check_id is None:
+            raise ValueError("单轮绑定至少需要一个关注或判断")
+        return self
+
+
+class LinkExecutionReceipt(StrictModel):
+    job_id: WorkId
+    execution_id: WorkId
+    attention_ids: list[WorkId]
+    origin_check_id: WorkId | None
+    added_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_receipt(self):
+        count = len(self.attention_ids) + int(self.origin_check_id is not None)
+        if not count or self.added_count > count or self.attention_ids != sorted(set(self.attention_ids)):
+            raise ValueError("单轮绑定幂等回执无效")
+        return self
+
+
+class CreateJobFields(StrictModel):
     title: Annotated[str, Field(min_length=1, max_length=200, description="后台任务标题。")]
     objective: Annotated[str, Field(min_length=1, max_length=4000, description="希望任务达成的目标。")]
     instructions: Annotated[str, Field(min_length=1, max_length=32000, description="每次执行使用的具体操作指令。")]
@@ -93,6 +132,19 @@ class CreateJobInput(StrictModel):
         if self.valid_until is not None and self.valid_until.tzinfo is None:
             raise ValueError("valid_until 必须包含时区偏移")
         return self
+
+
+class CreateJobInput(CreateJobFields, WorkLinks):
+    """只有前台工具可以在创建时指定工作归属。"""
+
+    @field_validator("attention_ids", "origin_check_id", mode="before")
+    @classmethod
+    def empty_link(cls, value, info):
+        if info.field_name == "attention_ids" and value is None:
+            return []
+        if info.field_name == "origin_check_id" and value == "":
+            return None
+        return value
 
 
 class UpdateJobInput(StrictModel):

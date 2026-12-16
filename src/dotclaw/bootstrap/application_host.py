@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
     from dotclaw.awareness.reports import ReportService
+    from dotclaw.awareness.work_service import WorkService
     from dotclaw.config.settings import Config
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
@@ -122,6 +123,7 @@ class ApplicationHost:
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
         self._report_service: ReportService | None = None
+        self._work_service: WorkService | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
         self._assistant_history_service: AssistantHistoryService | None = None
@@ -340,11 +342,13 @@ class ApplicationHost:
         from ..awareness.sources import SourceService
         from ..awareness.review_store import ReviewStore
         from ..awareness.reports import ReportService
+        from ..awareness.work_service import WorkService
         from ..tools.awareness_tools import register_awareness_tools
 
         reader = AwarenessReader(config, self._tool_executor)
         self._report_service = ReportService(task_path, reader)
         task_repository.bind_visibility(self._report_service.visible)
+        background_repository.bind_visibility(self._report_service.visible_for)
         history_service.source_visible = self._report_service.visible
         assistant_context_reader = AssistantContextReader(
             assistant_repository, timezone=task_timezone, scheduler_enabled=config.scheduler.enabled,
@@ -356,8 +360,9 @@ class ApplicationHost:
         self._followup_service = FollowupService(
             SqliteFollowupRepository(task_path, review_store=review_store), timezone=task_timezone,
         )
-        register_awareness_tools(self._tool_executor.registry, SourceService(task_path, reader),
-                                 set(config.tools.disabled_tools))
+        sources = SourceService(task_path, reader)
+        self._work_service = WorkService(sources, self._report_service, review_store, collector)
+        register_awareness_tools(self._tool_executor.registry, sources, set(config.tools.disabled_tools))
         registered = {*self._tool_executor.registry.all_names(), "delegate"}
         for role_name, role in config.rbac.roles.items():
             unknown = set(role.tools) - registered - set(config.tools.disabled_tools)
@@ -637,6 +642,12 @@ class ApplicationHost:
         if self._personal_task_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._personal_task_service
+
+    @property
+    def work_service(self) -> WorkService:
+        if self._work_service is None:
+            raise RuntimeError("后台工作服务尚未初始化")
+        return self._work_service
 
     @property
     def report_service(self) -> ReportService:

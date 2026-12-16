@@ -1,82 +1,75 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listBackgroundJobs } from "./api";
-import type { BackgroundJobListItem, BackgroundLifecycle } from "./types";
+import { ApiError, listWork } from "./api";
+import type { WorkFilter, WorkPage } from "./types";
 
-export function useBackgroundTasks(active: boolean) {
-  const [jobs, setJobs] = useState<BackgroundJobListItem[]>([]);
-  const [nextBeforeId, setNextBeforeId] = useState<string | null>(null);
-  const [lifecycle, setLifecycle] = useState<BackgroundLifecycle | "all">("all");
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
+type PageReader<T> = (cursor: string | undefined, signal: AbortSignal) => Promise<WorkPage<T>>;
+
+/** 每次筛选独享游标。刷新时重读已经展开的页，翻页期间不插入轮询。 */
+export function useWorkPages<T extends { id: string }>(read: PageReader<T>, active = true, poll = false) {
+  const [items, setItems] = useState<T[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [pending, setPending] = useState<"refresh" | "more" | null>("refresh");
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
-  const loadingMoreRef = useRef(false);
-  const pagesLoaded = useRef(1);
-
-  const load = useCallback(async () => {
-    if (loadingMoreRef.current) return;
-    request.current?.abort();
+  const depth = useRef(1);
+  const load = useCallback(async (cursor?: string) => {
+    if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true); setLoadingMore(false);
+    setPending(cursor ? "more" : "refresh");
     try {
-      const items: BackgroundJobListItem[] = [];
-      let cursor: string | undefined;
-      let nextCursor: string | null = null;
-      for (let pageIndex = 0; pageIndex < pagesLoaded.current; pageIndex += 1) {
-        const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, before_id: cursor, limit: 30 }, controller.signal);
+      let after = cursor;
+      const rows: T[] = [];
+      for (let i = 0; i < (cursor ? 1 : depth.current); i++) {
+        const page = await read(after, controller.signal);
         if (controller.signal.aborted) return;
-        for (const item of page.items) if (!items.some((entry) => entry.id === item.id)) items.push(item);
-        nextCursor = page.next_before_id;
-        if (!nextCursor) break;
-        cursor = nextCursor;
+        rows.push(...page.items);
+        after = page.next_cursor ?? undefined;
+        if (!after) break;
       }
-      if (request.current !== controller) return;
-      setJobs(items);
-      setNextBeforeId(nextCursor);
+      if (cursor) depth.current++;
+      setItems((old) => {
+        const merged = new Map<string, T>();
+        for (const item of cursor ? [...old, ...rows] : rows) {
+          const kind = "group_kind" in item ? item.group_kind : "kind" in item ? item.kind : "";
+          merged.set(`${kind}:${item.id}`, item);
+        }
+        return Array.from(merged.values());
+      });
+      setNext(after ?? null);
       setError("");
     } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "读取后台任务失败");
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        setLoading(false);
+      if (controller.signal.aborted) return;
+      if (reason instanceof ApiError && reason.status === 403) {
+        setItems([]); setNext(null);
       }
+      setError(reason instanceof Error ? reason.message : "读取工作记录失败");
+    } finally {
+      if (request.current === controller) { request.current = null; setPending(null); }
     }
-  }, [lifecycle]);
-
+  }, [read]);
+  useEffect(() => {
+    depth.current = 1;
+    setItems([]); setNext(null); setError("");
+  }, [read]);
   useEffect(() => {
     if (!active) return;
-    pagesLoaded.current = 1;
     const refresh = () => void load();
-    void refresh();
-    const timer = window.setInterval(refresh, 5000);
-    const onFocus = () => void refresh();
-    window.addEventListener("focus", onFocus);
-    return () => { window.clearInterval(timer); window.removeEventListener("focus", onFocus); request.current?.abort(); loadingMoreRef.current = false; };
-  }, [active, load]);
+    refresh();
+    const timer = poll ? window.setInterval(refresh, 5000) : undefined;
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [active, load, poll]);
+  return { items, next, pending, error, refresh: () => load(), loadMore: () => next && load(next) };
+}
 
-  const loadMore = useCallback(async () => {
-    if (!nextBeforeId || loadingMore) return;
-    const cursor = nextBeforeId;
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
-    try {
-      const page = await listBackgroundJobs({ lifecycle: lifecycle === "all" ? undefined : lifecycle, before_id: cursor, limit: 30 }, controller.signal);
-      if (controller.signal.aborted || request.current !== controller) return;
-      setJobs((current) => [...current, ...page.items.filter((item) => !current.some((entry) => entry.id === item.id))]);
-      pagesLoaded.current += 1;
-      setNextBeforeId(page.next_before_id);
-      setError("");
-    } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "读取更早后台任务失败");
-    } finally {
-      if (request.current === controller) { request.current = null; loadingMoreRef.current = false; setLoadingMore(false); }
-    }
-  }, [lifecycle, loadingMore, nextBeforeId]);
-
-  return { jobs, loading, loadingMore, error, lifecycle, setLifecycle, nextBeforeId, refresh: () => load(), loadMore };
+export function useBackgroundTasks(active: boolean, filter: WorkFilter) {
+  const read = useCallback((cursor: string | undefined, signal: AbortSignal) =>
+    listWork(filter, cursor, signal), [filter]);
+  return useWorkPages(read, active, true);
 }

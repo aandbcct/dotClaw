@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import TypeAdapter
 
 from ...background.models import BackgroundJob, CancelExecutionReceipt, ControlReceipt, ExecutionDetail, ExecutionPage, JobDetail, JobPage, JobReceipt
+from ...background.schemas import LinkExecutionReceipt
 from ...background.sqlite_repository import SqliteBackgroundRepository
 from ...runtime.application.ports import RunRepository
 from ...runtime.domain.facts import AgentRun
@@ -69,6 +70,9 @@ class AssistantHistoryWorkRefs:
                         if execution.result:
                             for artifact_id in execution.result.artifact_ids:
                                 add("artifact", artifact_id)
+                elif name == "builtin.background.executions.link":
+                    receipt = LinkExecutionReceipt.model_validate_json(record.result.output)
+                    add("background_execution", receipt.execution_id, "updated")
                 elif name in {"builtin.background.jobs.cancel_execution", "builtin.background.executions.resume"}:
                     result = TypeAdapter(ControlReceipt if name.endswith(".resume") else CancelExecutionReceipt).validate_json(record.result.output)
                     add("background_execution", result.execution_id, "updated")

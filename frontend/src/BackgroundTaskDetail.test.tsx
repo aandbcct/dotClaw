@@ -147,3 +147,23 @@ describe("后台执行详情契约", () => {
     expect(screen.queryByRole("button", { name: /恢复|续跑/ })).toBeNull();
   });
 });
+
+it("直接打开旧执行时按轮次查询关联，审批仍由真实执行提供", async () => {
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/awareness/work/job/job-1/history?execution_id=execution-1")) return json({
+      items: [{ ...base, execution_id: base.id, task_ids: [], source_ids: [], attention_ids: [], unlinked: false,
+        links: [{ scope: "execution", execution_id: base.id, job_id: job.id, check_id: "check-1" }] }], next_cursor: null,
+    });
+    if (url.includes("/executions?")) return json({ items: [base], next_before_id: null });
+    if (url.includes("/background/executions/")) return json({ ...base, controls: [] });
+    if (url.endsWith("/jobs/job-1")) return json({ job, latest_execution: base, task_title: null });
+    throw new Error(url);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const onWork = vi.fn();
+  render(<BackgroundTaskDetail {...props} executionId={base.id} onWork={onWork} />);
+  fireEvent.click(await screen.findByRole("button", { name: "关联判断" }));
+  expect(onWork).toHaveBeenCalledWith({ kind: "check", id: "check-1" });
+  expect(screen.queryByRole("button", { name: "批准本次" })).toBeNull();
+});

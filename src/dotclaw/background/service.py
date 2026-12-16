@@ -13,9 +13,10 @@ from uuid import uuid4
 
 from ..scheduler.calendar_rules import next_after, validate_schedule
 from .models import BackgroundJob, BackgroundNotFound, BackgroundInvalidTransition, JobLifecycle, Continuity, NotificationMode, InputRefKind, InputRef, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, ExecutionSummary, ExecutionDetail, ExecutionPage, CancelExecutionReceipt, schedule_from_dict, schedule_to_dict
-from .schemas import CreateJobInput, UpdateJobInput, InputRefInput
+from .schemas import LinkExecutionInput, LinkExecutionReceipt, CreateJobInput, UpdateJobInput, InputRefInput
 from .repository import BackgroundRepository
-from .models import BackgroundConflict, ControlReceipt, ControlRequest, ExecutionState
+from .models import BackgroundConflict, ControlReceipt, ControlRequest, ExecutionState, SourceEntry
+from .work_links import BackgroundAccessDenied
 
 if TYPE_CHECKING:
     from .runtime_adapter import BackgroundRuntimeAdapter
@@ -63,12 +64,20 @@ class BackgroundService:
         encoded = json.dumps({"action": action, "target": target, "expected_version": expected_version, "body": body}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
-    async def create_job(self, command: CreateJobInput, source: SourceRef, operation_key: str) -> JobReceipt:
+    async def create_job(self, command: CreateJobInput, source: SourceRef, operation_key: str, *,
+                         actor: str | None = None) -> JobReceipt:
         if not self._enabled:
             raise BackgroundInvalidTransition("后台任务功能已关闭")
         body = command.model_dump(mode="json")
+        # 仅剔除新增空字段，旧任务的其他空值仍参与原摘要。
+        for key in ("attention_ids", "origin_check_id"):
+            if not body[key]:
+                del body[key]
+        links = command if command.attention_ids or command.origin_check_id else None
+        if links and source.entry == SourceEntry.WEB:
+            raise BackgroundAccessDenied("网页创建不接受工作关联")
         digest = self._canonical_hash("create", None, None, body)
-        replay = await self._repository.replay_operation(operation_key, "create", digest)
+        replay = await self._repository.replay_operation(operation_key, "create", digest, links=links, actor=actor)
         if replay is not None:
             assert isinstance(replay, JobReceipt)
             return replay
@@ -95,8 +104,14 @@ class BackgroundService:
         )
         await self._validate_artifact_refs(command.input_refs)
         async with self.job_lock(job.id):
-            stored, replay = await self._repository.create_job(job, operation_key, digest)
+            stored, replay = await self._repository.create_job(job, operation_key, digest, links=links, actor=actor)
         return stored
+
+    async def link_execution(self, command: LinkExecutionInput, operation_key: str, *, actor: str) -> LinkExecutionReceipt:
+        if not self._enabled:
+            raise BackgroundInvalidTransition("后台任务功能已关闭")
+        digest = self._canonical_hash("link_execution", command.execution_id, None, command.model_dump(mode="json"))
+        return await self._repository.link_execution(command, operation_key, digest, actor=actor)
 
     async def get_job(self, job_id: str) -> JobDetail:
         job = await self._load_job(job_id)

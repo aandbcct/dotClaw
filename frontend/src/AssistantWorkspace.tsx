@@ -9,11 +9,12 @@ import { SearchSources } from "./SearchSources";
 import { useDraft } from "./useDraft";
 import { useAssistantResults } from "./useAssistantResults";
 import { useAssistantWorkspace } from "./useAssistantWorkspace";
-import type { AssistantHistoryTarget, AssistantWorkRef, FollowupContactPreferences, FollowupMessage, FollowupPreferencesRequest } from "./types";
+import type { WorkTarget, AssistantHistoryTarget, AssistantWorkRef, FollowupContactPreferences, FollowupMessage, FollowupPreferencesRequest } from "./types";
 import "./assistant-workspace.css";
 
 /** 助理入口持续观察运行，交谈段变化不会切换草稿归属。 */
-export function AssistantWorkspace({ controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+  onNavigateWork?: (ref: WorkTarget) => void;
   controlExecutionId?: string | null; onControlExecution?: (id: string | null) => void;
   active: boolean; theme: "light" | "dark"; onToggleTheme: () => void; onOpenNavigation: () => void;
   onFocusTask: (taskId: string) => void; onOpenWork: (ref: AssistantWorkRef) => void; onOperationsCommitted: () => void;
@@ -45,6 +46,11 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
   const [targetMessageRevision, setTargetMessageRevision] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
+  function discardDenied(id: number, reason: unknown) {
+    if (!(reason instanceof ApiError && reason.status === 403)) return;
+    setFollowupMessages((items) => items.filter((item) => item.id !== id));
+    setReplyReference((current) => current?.notificationId === id ? null : current);
+  }
   useEffect(() => {
     if (!replyReference) return;
     const message = followupMessages.find((item) => item.id === replyReference.notificationId);
@@ -99,7 +105,10 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
         const focused = viewedFollowup.current;
         if (focused && followupMessagesRef.current.some((message) => message.id === focused)
             && !latest.items.some((message) => message.id === focused)) {
-          const selected = await getAssistantFollowupMessage(focused);
+          const selected = await getAssistantFollowupMessage(focused).catch((reason) => {
+            if (current) discardDenied(focused, reason);
+            throw reason;
+          });
           if (!current) return;
           if (viewedFollowup.current === focused) {
             setFollowupMessages((items) => items.map((old) => old.id === focused ? selected : old));
@@ -130,7 +139,12 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
         setReplyReference(null);
         setFollowupError("这条消息当前不可引用。");
       }
-    }).catch((error) => { if (current && version === followupTargetRequest.current) { setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进"); setTargetMessage(null); } })
+    }).catch((error) => {
+      if (!current || version !== followupTargetRequest.current) return;
+      discardDenied(id, error);
+      setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进");
+      setTargetMessage(null);
+    })
       .finally(() => { if (current) onTargetNotificationHandled?.(); });
     return () => { current = false; };
   }, [targetNotificationId]);
@@ -164,6 +178,7 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
       setFollowupError("");
     } catch (error) {
       if (version !== followupTargetRequest.current) return;
+      discardDenied(notificationId, error);
       setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进");
       setTargetMessage(null);
     }
@@ -212,7 +227,7 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   const organizing = workspace.state?.organizing;
   const batchIds = Array.from(new Set([...(organizing?.failed_batch_ids || []), ...(organizing?.blocked_batch_id ? [organizing.blocked_batch_id] : [])]));
   return <>
-    <ConversationPanel assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
+    <ConversationPanel onNavigateWork={onNavigateWork} assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
       messages={workspace.messages} phase={workspace.phase} activity={workspace.activity} activitiesByRunId={workspace.activities}
       activeMessageId={workspace.activeMessageId} abandoningRunId={workspace.abandoningRunId} loading={workspace.loading}
       error={workspace.error} detached={workspace.detached} busy={workspace.busy} streaming={workspace.streaming}

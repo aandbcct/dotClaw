@@ -227,3 +227,15 @@ it("合法历史空引用保留问原文入口，不允许重试原生通知", a
   await user.click(screen.getByRole("button", { name: "在助理中询问原文" }));
   expect(onReplyToFollowup).toHaveBeenCalledExactlyOnceWith(12);
 });
+
+it("单条通知复读失权时移除之前可见的正文和跳转目标", async () => {
+  const old = { ...notification, kind: "followup", title: "旧消息", body: "只在授权期可见的结果", check_id: "c1", members: [], can_reply: true };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    String(input).includes("?") ? json(page([old])) : json({ error: { code: "forbidden", message: "来源已撤权" } }, 403)));
+  const user = userEvent.setup();
+  render(<NotificationCenter {...props} onNavigateWork={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: /旧消息/ }));
+  expect((await screen.findByRole("alert")).textContent).toContain("来源已撤权");
+  expect(screen.queryByText(old.body)).toBeNull();
+  expect(screen.queryByRole("button", { name: "查看关联工作" })).toBeNull();
+});

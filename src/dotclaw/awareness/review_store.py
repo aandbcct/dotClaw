@@ -267,16 +267,18 @@ class ReviewStore:
         return await asyncio.to_thread(self._transaction, True, fail)
 
     async def retry_check(self, check_id: str, now: datetime) -> AwarenessCheck:
-        def retry(c):
-            prior = _load(c, check_id)
-            if prior.state != FollowupCheckState.FAILED or prior.retry_at is not None:
-                raise ValueError("只有自动重试已停止的失败检查可人工重试")
-            _stale(c, prior, now)
-            check = self._new(c, now, prior.event_id, prior.attention_id, prior.input.scheduled_at, prior.id)
-            if not check:
-                raise ValueError("当前依据不可重试")
-            return check
-        return await asyncio.to_thread(self._transaction, True, retry)
+        return await asyncio.to_thread(self._transaction, True, self.retry_in_connection, check_id, now)
+
+    def retry_in_connection(self, c: sqlite3.Connection, check_id: str, now: datetime) -> AwarenessCheck:
+        """Web 操作必须在同一次写事务内同时保留原检查和请求回执。"""
+        prior = _load(c, check_id)
+        if prior.state != FollowupCheckState.FAILED or prior.retry_at is not None:
+            raise ValueError("只有自动重试已停止的失败检查可人工重试")
+        _stale(c, prior, now)
+        check = self._new(c, now, prior.event_id, prior.attention_id, prior.input.scheduled_at, prior.id)
+        if not check:
+            raise ValueError("当前依据不可重试")
+        return check
 
     async def apply_check(self, check_id: str, decision, now: datetime, *, attempt: int) -> ReviewResult:
         from .review import ReviewStale, commit_review

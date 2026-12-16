@@ -1,26 +1,95 @@
-import { useState } from "react";
-import { listBackgroundJobs } from "./api";
+import { useEffect, useState } from "react";
+import { getBackgroundExecution, listBackgroundJobs } from "./api";
 import { BackgroundTaskDetail } from "./BackgroundTaskDetail";
+import { WorkDetail, workStatus, workTime } from "./WorkDetail";
 import { useBackgroundTasks } from "./useBackgroundTasks";
-import type { BackgroundJobListItem, BackgroundLifecycle } from "./types";
+import type { BackgroundJobListItem, BackgroundLifecycle, GroupKind, WorkFilter, WorkKind, WorkTarget } from "./types";
 import "./background-workspace.css";
 
 const lifecycleLabels: Record<BackgroundLifecycle | "all", string> = { all: "未归档", active: "安排中", stopped: "已停止", finished: "已完成", expired: "已过期", archived: "已归档" };
-const outcomeLabels: Record<string, string> = { completed: "已完成", partial: "部分完成", failed: "失败", cancelled: "已取消", expired: "已过期", interrupted: "已中断", superseded: "已替代", needs_attention: "需要关注", queued: "排队中", preparing: "准备中", dispatched: "运行中" };
+const groupLabels = { source: "来源采集", attention: "持续关注", job: "后台委托" };
+const tabs = { all: "全部工作", collection: "来源采集", task_review: "事务判断", event_review: "感知判断", delegation: "后台委托" };
 
-export function BackgroundTasks({ jobId, executionId, onSelect, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
-  jobId: string | null; executionId: string | null; onSelect: (jobId: string | null, executionId: string | null) => void; onOpenTask: (id: string) => void; onOpenNavigation: () => void; onOpenSourceSession: (id: string) => void;
+export function BackgroundTasks({ jobId, executionId, target, onSelect, onWork, onBack, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
+  jobId: string | null; executionId: string | null; target: WorkTarget | null;
+  onSelect: (jobId: string | null, executionId: string | null) => void; onWork: (ref: WorkTarget) => void;
+  onBack: () => void; onOpenTask: (id: string) => void; onOpenNavigation: () => void; onOpenSourceSession: (id: string) => void;
 }) {
-  const { jobs, loading, loadingMore, error, lifecycle, setLifecycle, nextBeforeId, refresh, loadMore } = useBackgroundTasks(!jobId);
-  if (jobId) return <BackgroundTaskDetail key={jobId} jobId={jobId} executionId={executionId} onBack={() => onSelect(null, null)} onSelectExecution={(id) => onSelect(jobId, id)} onOpenTask={onOpenTask} onOpenNavigation={onOpenNavigation} onOpenSourceSession={onOpenSourceSession} />;
+  const [filter, setFilter] = useState<WorkFilter>({});
+  const [ownerName, setOwnerName] = useState("");
+  const page = useBackgroundTasks(!jobId && !executionId && !target, filter);
+  const [lookupError, setLookupError] = useState("");
+  const [lookup, setLookup] = useState(0);
+  useEffect(() => {
+    if (!executionId || jobId) return;
+    const controller = new AbortController();
+    setLookupError("");
+    void getBackgroundExecution(executionId, controller.signal).then((item) => {
+      if (controller.signal.aborted) return;
+      if (item.id !== executionId) throw new Error("执行与当前链接不匹配");
+      onSelect(item.job_id, executionId);
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setLookupError(reason instanceof Error ? reason.message : "读取执行失败");
+    });
+    return () => controller.abort();
+  }, [jobId, executionId, lookup]);
+
+  if (jobId) return <BackgroundTaskDetail key={jobId} jobId={jobId} executionId={executionId} onBack={onBack}
+    onSelectExecution={(id) => onSelect(jobId, id)} onOpenTask={onOpenTask} onOpenNavigation={onOpenNavigation}
+    onOpenSourceSession={onOpenSourceSession} onWork={onWork} />;
+  if (executionId) return <section className="background-detail"><header><button type="button" onClick={onBack}>返回后台任务</button></header>
+    {lookupError ? <p role="alert">{lookupError}<button type="button" onClick={() => setLookup((n) => n+1)}>重新读取</button></p>
+      : <p role="status">正在定位执行…</p>}</section>;
+  if (target) return <WorkDetail key={`${target.kind}:${target.id}`} target={target} filter={filter}
+    group={page.items.find((item) => item.group_kind === target.kind && item.id === target.id)}
+    onWork={onWork} onSelect={onSelect} onBack={onBack} onOpenTask={onOpenTask} onOpenNavigation={onOpenNavigation}
+    onFilter={(value, name) => { setFilter(value); setOwnerName(name); onSelect(null, null); }} />;
+
+  const owner = filter.source_id ? "来源" : filter.attention_id ? "关注" : filter.task_id ? "事务" : "";
+  const activeTab = filter.type || "all";
   return <section className="background-workspace">
-    <header className="background-workspace__header"><button className="menu-button" type="button" onClick={onOpenNavigation}>☰</button><div><h1>后台任务</h1><p>独立安排、执行记录与结果</p></div><button type="button" onClick={() => void refresh()} disabled={loading}>{loading ? "正在刷新…" : "刷新"}</button></header>
-    <nav aria-label="后台任务筛选">{(Object.keys(lifecycleLabels) as Array<BackgroundLifecycle | "all">).map((value) => <button key={value} type="button" aria-pressed={lifecycle === value} onClick={() => setLifecycle(value)}>{lifecycleLabels[value]}</button>)}</nav>
-    {error && <p className="background-workspace__error" role="alert">{error}<button type="button" onClick={() => void refresh()}>重试</button></p>}
-    {loading && !jobs.length && <p role="status">正在读取后台任务…</p>}
-    {!loading && !jobs.length && !error && <p>没有符合条件的后台任务。可在工作台或个人助理中交代新工作。</p>}
-    <ul className="background-workspace__list">{jobs.map((job) => <li key={job.id}><button type="button" className="background-workspace__job" onClick={() => onSelect(job.id, job.latest_execution?.id || null)}><span className="background-workspace__job-heading"><strong>{job.title}</strong><span>{lifecycleLabels[job.lifecycle]}</span></span><span>{job.next_fire_at ? `下次执行：${new Date(job.next_fire_at).toLocaleString("zh-CN")}` : "暂无后续安排"}</span><span>{job.latest_execution ? `最近执行：${outcomeLabels[job.latest_execution.outcome || job.latest_execution.state]} · ${new Date(job.latest_execution.created_at).toLocaleString("zh-CN")}` : "尚无执行记录"}</span></button>{job.task_id && <button type="button" className="background-workspace__task" onClick={() => onOpenTask(job.task_id!)}>打开关联事务</button>}</li>)}</ul>
-    {nextBeforeId && <button type="button" onClick={() => void loadMore()} disabled={loadingMore}>{loadingMore ? "正在加载…" : "加载更多"}</button>}
+    <header className="background-workspace__header">
+      <button className="menu-button" type="button" onClick={onOpenNavigation}>☰</button>
+      <div><h1>后台任务</h1><p>来源采集、持续关注与后台委托</p></div>
+      <button type="button" onClick={() => void page.refresh()} disabled={!!page.pending}>刷新</button>
+    </header>
+    <nav aria-label="工作类型">{Object.entries(tabs).map(([key, label]) => <button key={key} type="button"
+      aria-pressed={activeTab === key} onClick={() => setFilter({ ...filter, type: key === "all" ? undefined : key as WorkKind,
+        status: undefined, unlinked: undefined })}>{label}</button>)}</nav>
+    <div className="work-filter">
+      <label>状态 <select value={filter.status || ""} onChange={(event) => setFilter({ ...filter, status: event.target.value || undefined })}>
+        <option value="">全部状态</option>
+        {["active", "blocked", "baselining", "stopped", "finished", "expired", "archived"].map((value) =>
+          <option key={value} value={value}>{workStatus(value)}</option>)}
+      </select></label>
+      <label><input type="checkbox" checked={!!filter.unlinked} onChange={(event) =>
+        setFilter(event.target.checked ? { type: "delegation", unlinked: true } : { type: "delegation" })} /> 仅无关联委托</label>
+      {owner && <button type="button" onClick={() => setFilter({ type: filter.type, status: filter.status })}>
+        {owner} · {ownerName} ×
+      </button>}
+    </div>
+    {page.error && <p className="background-workspace__error" role="alert">{page.error}<button type="button" onClick={() => void page.refresh()}>重试</button></p>}
+    {page.pending && !page.items.length && <p role="status">正在读取后台工作…</p>}
+    {!page.pending && !page.items.length && !page.error && <p>没有符合条件的工作。<button type="button" onClick={() => setFilter({})}>查看全部</button></p>}
+    {(Object.keys(groupLabels) as GroupKind[]).map((kind) => {
+      const rows = page.items.filter((item) => item.group_kind === kind);
+      if (!rows.length) return null;
+      return <section key={kind} className="work-group"><h2>{groupLabels[kind]}</h2>
+        <ul className="background-workspace__list">{rows.map((group) => <li key={group.id}>
+          <button type="button" className="background-workspace__job" onClick={() => onWork({ kind: group.group_kind, id: group.id })}>
+            <span className="background-workspace__job-heading"><strong>{group.title}</strong><span>{workStatus(group.status)}</span></span>
+            <span>{group.unlinked ? "无关联" : [group.source_ids.length && `${group.source_ids.length} 个来源`,
+                group.attention_ids.length && `${group.attention_ids.length} 项关注`, group.task_ids.length && `${group.task_ids.length} 个事务`].filter(Boolean).join(" · ")}
+            </span>
+            <span>最近 {workTime(group.last_at)}{group.next_at && ` · 下次 ${workTime(group.next_at)}`}</span>
+            <span>采集 {group.collection_count} · 判断 {group.review_count} · 运行 {group.run_count}</span>
+            {group.error_code && <span className="work-warning">异常 · {group.error_code}</span>}
+          </button>
+          {group.group_kind === "job" && !owner && <button className="background-workspace__task" type="button"
+            onClick={() => onSelect(group.id, null)}>管理委托</button>}
+        </li>)}</ul></section>;
+    })}
+    {page.next && <button type="button" onClick={() => void page.loadMore()} disabled={!!page.pending}>加载更多</button>}
   </section>;
 }
 

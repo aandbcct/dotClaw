@@ -1,4 +1,4 @@
-import type { FollowupMessage } from "./types";
+import type { FollowupMessage, WorkTarget } from "./types";
 import { FollowupEvidence } from "./FollowupEvidence";
 
 export function followupTitle(message: FollowupMessage) {
@@ -12,11 +12,12 @@ export function AssistantFollowupMessage({
   message,
   onReply,
   onOpenTask,
-  onOpenMessage,
+  onOpenMessage, onNavigateWork,
 }: {
   message: FollowupMessage;
   onReply: (notificationId: number, title: string) => void;
   onOpenTask: (taskId: string) => void;
+  onNavigateWork?: (ref: WorkTarget) => void;
   onOpenMessage?: (notificationId: number) => void;
 }) {
   const delivery = message.delivery_summary;
@@ -40,7 +41,7 @@ export function AssistantFollowupMessage({
       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time>
     </div>
     <div className="message-content">{message.body}</div>
-    <FollowupEvidence message={message} onOpen={onOpenMessage} />
+    <FollowupEvidence onNavigateWork={onNavigateWork} message={message} onOpen={onOpenMessage} />
     {message.task_refs.length ? <div className="followup-message__tasks">
       {message.task_refs.map((task) => <button key={task.id} type="button" onClick={() => onOpenTask(task.id)}>查看事务：{task.title}</button>)}
     </div> : null}

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, archiveBackgroundJob, getBackgroundExecution, getBackgroundJob, getSession, listBackgroundExecutions, stopBackgroundJob, updateBackgroundJob } from "./api";
+import { ApiError, archiveBackgroundJob, getBackgroundExecution, getBackgroundJob, getSession, listBackgroundExecutions, listWorkHistory, stopBackgroundJob, updateBackgroundJob } from "./api";
+import { WorkReferences } from "./WorkDetail";
 import { BackgroundExecutionControls, executionStatus } from "./BackgroundExecutionControls";
-import type { BackgroundExecution, BackgroundJobDetail as JobDetail } from "./types";
+import type { BackgroundExecution, BackgroundJobDetail as JobDetail, WorkTarget, WorkRecord } from "./types";
 
 const lifecycleLabels = { active: "安排中", stopped: "已停止安排", finished: "已完成", expired: "已过期", archived: "已归档" } as const;
 function scheduleLabel(schedule: JobDetail["job"]["schedule"]): string {
@@ -13,7 +14,8 @@ function scheduleLabel(schedule: JobDetail["job"]["schedule"]): string {
   return `每年 ${schedule.month} 月 ${schedule.day} 日 ${schedule.local_time} · ${schedule.timezone}`;
 }
 
-export function BackgroundTaskDetail({ jobId, executionId, onBack, onSelectExecution, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
+export function BackgroundTaskDetail({ jobId, executionId, onBack, onSelectExecution, onOpenTask, onOpenNavigation, onOpenSourceSession, onWork }: {
+  onWork?: (ref: WorkTarget) => void;
   jobId: string; executionId: string | null; onBack: () => void; onSelectExecution: (id: string | null) => void; onOpenTask: (id: string) => void; onOpenNavigation: () => void; onOpenSourceSession: (id: string) => void;
 }) {
   const [detail, setDetail] = useState<JobDetail | null>(null);
@@ -176,7 +178,38 @@ export function BackgroundTaskDetail({ jobId, executionId, onBack, onSelectExecu
     </section>
     <section><h2>来源与关联</h2><p>来源：{sourceLabel}{job.source.session_id ? ` · 会话 ${job.source.session_id}` : ""}{job.source.run_id ? ` · 运行 ${job.source.run_id}` : ""}{job.source.call_id ? ` · 调用 ${job.source.call_id}` : ""}</p>{job.source.session_id && <SourceSessionStatus sessionId={job.source.session_id} onOpen={() => onOpenSourceSession(job.source.session_id!)} />}{job.task_id ? detail.task_title ? <p>关联事务：<button type="button" onClick={() => onOpenTask(job.task_id!)}>{detail.task_title}</button></p> : <p>关联事务已删除</p> : <p>未关联事务</p>}</section>
     <section><h2>执行历史</h2>{history.map((item) => <button className="background-detail__history-item" type="button" key={item.id} aria-current={(executionId || detail.latest_execution?.id) === item.id} onClick={() => onSelectExecution(item.id)}><span>{item.created_at ? new Date(item.created_at).toLocaleString("zh-CN") : item.id}</span><span>{executionStatus(execution?.id === item.id && execution.job_id === jobId ? newerExecution(item, execution) : item)}</span></button>)}{historyCursor && <button type="button" disabled={loadingMoreHistory} onClick={() => void loadOlder()}>{loadingMoreHistory ? "正在加载…" : "加载更早执行"}</button>}{!history.length && <p>暂无执行记录</p>}</section>
-    {execution && execution.job_id === jobId && execution.id === selectedId && <BackgroundExecutionControls key={execution.id} execution={execution} disabled={controlsDisabled} refresh={() => refresh(undefined, true)} />}
+    {execution && execution.job_id === jobId && execution.id === selectedId && <>
+      {onWork && <ExecutionLinks key={execution.id} execution={execution} onWork={onWork} onOpenTask={onOpenTask} onSelectExecution={onSelectExecution} />}
+      <BackgroundExecutionControls key={execution.id} execution={execution} disabled={controlsDisabled} refresh={() => refresh(undefined, true)} />
+    </>}
+  </section>;
+}
+
+function ExecutionLinks({ execution, onWork, onOpenTask, onSelectExecution }: {
+  execution: BackgroundExecution; onWork: (ref: WorkTarget) => void;
+  onOpenTask: (id: string) => void; onSelectExecution: (id: string | null) => void;
+}) {
+  const [row, setRow] = useState<WorkRecord | null>(null);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const { id, job_id } = execution;
+  useEffect(() => {
+    const controller = new AbortController();
+    void listWorkHistory("job", job_id, { execution_id: id }, undefined, controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      const selected = page.items.find((item) => item.job_id === job_id && item.execution_id === id);
+      if (!selected) throw new Error("没有找到本轮的归属记录。");
+      setRow(selected); setError("");
+    }).catch((reason) => {
+      if (!controller.signal.aborted) { setRow(null); setError(reason instanceof Error ? reason.message : "读取归属失败"); }
+    });
+    return () => controller.abort();
+  }, [id, job_id, revision]);
+  return <section><div className="work-row"><h2>本轮归属</h2>
+    <button type="button" onClick={() => setRevision((value) => value + 1)}>刷新归属</button></div>
+    {error && <p role="alert">{error}</p>}
+    {row && <WorkReferences refs={row} current={{ kind: "job", id: job_id }} onOpenTask={onOpenTask}
+      onWork={onWork} onSelect={(_, executionId) => onSelectExecution(executionId)} />}
   </section>;
 }
 

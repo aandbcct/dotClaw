@@ -1,6 +1,6 @@
 import type { AssistantTurnPage, AssistantState, AssistantEpisode, AssistantPage, AssistantMessageRequest, AssistantTopic, AssistantTopicDetail, AssistantReadRecord, AssistantHistoryRead, AssistantHistorySearch, AssistantHistoryTarget, AssistantBatchStatus } from "./types";
 import type {
-  ErrorEnvelope, AwarenessEvent, AwarenessReport,
+  ErrorEnvelope, AwarenessEvent, AwarenessReport, GroupKind, WorkGroup, WorkRecord, WorkDetailMap, WorkPage, WorkFilter, WorkReceipt,
   SessionDetail,
   SessionSummary,
   StreamEvent,
@@ -446,3 +446,31 @@ export function getAssistantBatch(id: string): Promise<AssistantBatchStatus> { r
 export function retryAssistantBatch(id: string): Promise<AssistantBatchStatus> { return requestJson(`${API_ROOT}/assistant/history/batches/${encodeURIComponent(id)}/retry`, { method: "POST" }); }
 export function retryAssistantTurnIndex(id: string): Promise<{ id: string; fragment_state: string }> { return requestJson(`${API_ROOT}/assistant/history/turns/${encodeURIComponent(id)}/retry-index`, { method: "POST" }); }
 export function retryAssistantTopicIndex(id: string): Promise<{ topic_id: string; pending: boolean }> { return requestJson(`${API_ROOT}/assistant/history/topics/${encodeURIComponent(id)}/retry-index`, { method: "POST" }); }
+
+function workQuery(filter: WorkFilter, cursor?: string) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filter)) {
+    if (value !== undefined && value !== "" && value !== false) params.set(key, String(value));
+  }
+  if (cursor) params.set("cursor", cursor);
+  return params.toString();
+}
+export function listWork(filter: WorkFilter, cursor?: string, signal?: AbortSignal): Promise<WorkPage<WorkGroup>> {
+  return requestJson(`${API_ROOT}/awareness/work?${workQuery(filter, cursor)}`, { signal });
+}
+export function listWorkHistory(kind: GroupKind, id: string, filter: WorkFilter, cursor?: string, signal?: AbortSignal): Promise<WorkPage<WorkRecord>> {
+  return requestJson(`${API_ROOT}/awareness/work/${kind}/${encodeURIComponent(id)}/history?${workQuery(filter, cursor)}`, { signal });
+}
+export function listTaskAttentions(taskId: string, cursor?: string, signal?: AbortSignal): Promise<WorkPage<WorkDetailMap["attentions"]>> {
+  return requestJson(`${API_ROOT}/awareness/attentions?${workQuery({ task_id: taskId }, cursor)}`, { signal });
+}
+export function getWorkDetail<K extends keyof WorkDetailMap>(kind: K, id: string, signal?: AbortSignal): Promise<WorkDetailMap[K]> {
+  return requestJson(`${API_ROOT}/awareness/${kind}/${encodeURIComponent(id)}`, { signal });
+}
+export function changeWork(kind: "sources" | "attentions" | "checks", id: string, action: "retry" | "stop" | "close",
+  expected: number, requestId: string): Promise<WorkReceipt> {
+  return requestJson(`${API_ROOT}/awareness/${kind}/${encodeURIComponent(id)}/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, [kind === "checks" ? "expected_attempt" : "expected_version"]: expected }),
+  });
+}

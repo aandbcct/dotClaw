@@ -40,6 +40,7 @@ default_tools:
   - builtin.background.jobs.get
   - builtin.background.executions.list
   - builtin.background.executions.get
+  - builtin.background.executions.link
 
 # ── Skill 白名单 ──
 registered_skills: []      # 空 = 跟随 config.skills.enabled 使用全局 skill 列表

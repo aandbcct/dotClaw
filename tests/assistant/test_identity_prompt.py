@@ -1,11 +1,13 @@
 """真实前台身份配置的渲染与工具常驻契约。"""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotclaw.agent.identity import load_agent_config
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.config.settings import load_config
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
+from dotclaw.tools.awareness_tools import register_awareness_tools
 from dotclaw.tools.background_tools import register_background_tools
 from dotclaw.tools.registry import ToolRegistry
 
@@ -28,10 +30,13 @@ def test_personal_identity_prompt_renders_with_migrated_default_tools():
     assert "收到 loaded 或 already_loaded 回执后，直接调用当前已提供定义的工具继续任务" in prompt
     assert "不等待用户再发消息，不用最终答复代替调用" in prompt
     root = Path(__file__).resolve().parents[2]
+    registry = ToolRegistry()
+    register_awareness_tools(registry, SimpleNamespace(db_path=root / "test.sqlite3"), set())
+    awareness = {definition.name for definition in registry.get_definitions()}
     for config_path in (root / "config.example.yaml", root / "docker/config.example.yaml"):
         roles = load_config(config_path).rbac
         assert set(roles.role_for("personal-assistant").tools) == (
-            set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES
+            set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES | awareness
             | set(register_background_tools(ToolRegistry(), None)) | {"builtin.web.search"} | discovery
         )
         assert set(roles.role_for("background-default").tools) == discovery | {

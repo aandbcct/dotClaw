@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { ApiError, getAwarenessEvent, getAwarenessReport } from "./api";
-import type { AwarenessEvent, AwarenessReport, FollowupReference } from "./types";
+import type { AwarenessEvent, AwarenessReport, FollowupReference, WorkTarget } from "./types";
 import "./followup-evidence.css";
 
 function localTime(value: string) {
   return new Date(value).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 }
 
-function EventText({ event }: { event: AwarenessEvent }) {
+export function EventText({ event }: { event: AwarenessEvent }) {
   const { title, text, url } = event.fields;
   const time = event.occurred_at || event.observed_at;
   return <section className="followup-evidence__event">
@@ -18,9 +18,10 @@ function EventText({ event }: { event: AwarenessEvent }) {
   </section>;
 }
 
-export function FollowupEvidence({ message, onOpen }: {
+export function FollowupEvidence({ message, onOpen, onNavigateWork }: {
   message: FollowupReference & { id: number; superseded_at?: string | null };
   onOpen?: (id: number) => void;
+  onNavigateWork?: (ref: WorkTarget) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [report, setReport] = useState<AwarenessReport | null>(null);
@@ -61,6 +62,7 @@ export function FollowupEvidence({ message, onOpen }: {
     </p>}
     {unavailable ? <p className="followup-evidence__note">原始依据不可用。{message.can_reply ? "可以询问当时的原文。" : ""}</p>
       : message.check_id && <>
+        {onNavigateWork && <button type="button" onClick={() => onNavigateWork({ kind: "check", id: message.check_id! })}>查看关联工作</button>}
         <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起依据" : "查看依据与最新进展"}</button>
         {open && <div className="followup-evidence__body">
           {error ? <p role="alert">{error}</p> : !report ? <p role="status">正在读取依据…</p>

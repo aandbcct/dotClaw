@@ -433,3 +433,51 @@ export interface AssistantHistoryRead { target: AssistantHistoryTarget; summary:
 export interface AssistantSearchCandidate { kind: "topic" | "raw"; id: string; read_target: AssistantHistoryTarget; read_cursor: string | null; title: string | null; excerpt: string; source_refs: AssistantSourceRef[]; summary_version: number | null; summary_state: AssistantTopic["summary_state"] | null; updated_at: string; work_refs: AssistantWorkRef[]; organized: boolean; }
 export interface AssistantHistorySearch { items: AssistantSearchCandidate[]; truncated: boolean; retrieval_status: { mode: "hybrid" | "keyword_only"; embedding: "ready" | "not_configured" | "failed" | "not_used"; error_code: string | null; error_message: string | null }; }
 export interface AssistantBatchStatus { id: string; kind: string; state: string; attempt: number; run_id: string; failure_stage: string | null; error_code: string | null; error_message: string | null; }
+
+export type WorkKind = "collection" | "task_review" | "event_review" | "delegation";
+export type GroupKind = "source" | "attention" | "job";
+export interface WorkTarget { kind: GroupKind | "check" | "collection" | "event" | "report"; id: string }
+export interface WorkFilter {
+  type?: WorkKind; status?: string; source_id?: string; attention_id?: string; task_id?: string;
+  unlinked?: boolean; execution_id?: string;
+}
+export interface WorkPage<T> { items: T[]; next_cursor: string | null }
+export interface WorkLink {
+  scope: "job" | "execution"; job_id: string; execution_id: string | null;
+  attention_id: string | null; check_id: string | null;
+}
+export interface WorkRefs {
+  source_ids: string[]; attention_ids: string[]; task_ids: string[]; links: WorkLink[]; unlinked: boolean;
+}
+export interface WorkGroup extends WorkRefs {
+  group_kind: GroupKind; id: string; title: string; status: string; last_at: string; next_at: string | null;
+  collection_count: number; review_count: number; run_count: number; unchanged_count: number;
+  last_unchanged_at: string | null; error_code: string | null;
+}
+export interface WorkRecord extends WorkRefs {
+  kind: WorkKind; id: string; at: string; status: string; summary: string | null; error_code: string | null;
+  run_id: string | null; event_id: string | null; notification_id: number | null;
+  job_id: string | null; execution_id: string | null;
+}
+export interface WorkSource extends WorkGroup {
+  version: number; actions: string[]; interval: number; gap: boolean; last_success: string | null; coverage_from: string | null;
+}
+export interface WorkAttention extends WorkGroup {
+  version: number; actions: string[]; kind: "task_progress" | "watch"; goal: string; task_id: string | null;
+  progress_summary: string | null; report_at: string | null; next_check_at: string | null; end_condition: string | null;
+  expected_result: string | null; waiting_for: string | null; expected_at: string | null; latest_basis: string | null;
+}
+export interface WorkCollection extends WorkRecord {
+  due: string; current_coverage: { coverage_from: string | null; last_success: string | null; gap: number; status: string };
+  page_count: number; item_count: number; new_count: number; started: string; finished: string | null;
+  trigger: string; source_version: number; events: Array<{ id: string; fields: AwarenessEvent["fields"]; status: string }>;
+}
+export interface WorkCheck extends WorkRecord {
+  coverage: "covered" | "unavailable" | "unresolved" | null;
+  attempt: number; actions: string[]; attempts: Array<{ attempt: number; run_id: string; outcome: string | null }>;
+  trigger_kind: string; prior_check_id: string | null; relation_kind: string | null; retry_at: string | null;
+}
+export interface WorkReceipt { id: string; action: string; status: string; affected_ids: string[]; new_check_id: string | null }
+export interface WorkDetailMap {
+  sources: WorkSource; attentions: WorkAttention; collections: WorkCollection; checks: WorkCheck;
+}

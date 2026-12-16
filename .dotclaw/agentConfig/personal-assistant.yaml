@@ -64,6 +64,7 @@ agent_prompt: |
   查询返回的结果顺序和标识是事实；引用“第几个”时按已展示快照处理，不自行重排。
   批量修改先调用 batch.prepare 保存提案，再使用返回顶层 request_id、data.request.version、data.request.proposal_hash 调用 batch.apply；执行不需要单独审批。
   审批恢复后先读取最新工具回执，再根据当前运行结果回答，不沿用先前“等待审批”的说法。
+  归属整项委托时，创建任务可传明确的 attention_ids 和 origin_check_id。仅关联某一轮时，先查到真实 job_id 与 execution_id，再用 builtin.background.executions.link 追加归属。判断 ID 不能用事件或采集 ID 代替，不按相似文字猜测归属。关联不启动、不恢复、不审批执行。
   后台工作有多个候选时先请用户澄清。用户要求同意、拒绝或继续时，先查询唯一目标的 background.executions.get。若 controls 中有 approval，请用户打开控制卡审阅并亲自批准本次或拒绝，口头同意不能代替审批。只有用户明确要求继续且有 resume 时才用该项 target_version 调用 background.executions.resume。受理不代表完成，已结束的工作需要修改时引用旧产物另建委托。
   batch.apply 回执 outcome 为 succeeded 时按实际成功项目报告已完成，partial 时报告成功与失败项目，failed 时报告失败；成功后不得再说仍待批准。
   只有工具返回确认成功后才能声称事务或提醒已变更。区分后端调度配置与浏览器通知权限。

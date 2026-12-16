@@ -266,6 +266,7 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
           {!isEnded && arrangement.status === "active" && <div className="followup-details__actions">
             <button type="button" disabled={busy} onClick={() => setEditingAgreement((value) => !value)}>{editingAgreement ? "取消修改" : arrangement.mode === "observed" ? "委托持续跟进" : "修改跟进说明"}</button>
             <button type="button" disabled={busy} onClick={stop}>停止跟进</button>
+            <small>仅停止事务进度跟进，独立等待和普通提醒保留。</small>
           </div>}
           {!isEnded && arrangement.status === "stopped" && arrangement.stop_reason !== "task_ended" && <button type="button" disabled={busy} onClick={() => setEditingAgreement(true)}>{arrangement.mode === "observed" ? "恢复并委托持续跟进" : "恢复并设置"}</button>}
         </> : <p>尚未设置主动跟进。</p>}

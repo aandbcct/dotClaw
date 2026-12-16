@@ -38,3 +38,46 @@
   .background-detail__header { align-items:flex-start; flex-wrap:wrap; }
   .background-detail__header > div { flex-basis:calc(100% - 12px); order:-1; }
 }
+
+/* 工作列表和关联详情共用工作台已有的颜色、留白与窄屏导航。 */
+.background-workspace, .background-detail { min-width:0; grid-template-columns:minmax(0, 1fr); }
+.background-workspace__job, .background-detail button, .background-detail h1 { overflow-wrap:anywhere; }
+.background-workspace__job-heading strong { white-space:normal; }
+.background-workspace__list > li:hover { border-color:var(--accent); }
+.background-workspace__job-heading { align-items:baseline; }
+.background-workspace__job-heading strong { font-size:15px; }
+.work-group { min-width:0; }
+.work-group h2 { font-size:15px; margin:8px 0 10px; }
+.work-filter, .work-filter label, .work-row, .work-refs, .work-actions, .work-counts, .work-link {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+.work-filter { gap:14px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.work-filter label, .work-link > span, .work-muted, .work-row time { color:var(--muted); font-size:13px; }
+.work-filter select, .work-filter button, .task-attentions button, .background-workspace > button {
+  max-width:100%; padding:6px 10px; min-height:38px; background:var(--raised); border:1px solid var(--line);
+  border-radius:8px; color:var(--text); overflow-wrap:anywhere;
+}
+.work-filter button, .background-workspace > button { color:var(--accent); }
+.work-filter input { accent-color:var(--accent); }
+.work-row { justify-content:space-between; }
+.work-counts { gap:20px; color:var(--muted); font-size:13px; }
+.work-counts strong { color:var(--text); font-size:18px; }
+.work-history article, .task-attentions > section { min-width:0; display:grid; gap:6px; padding:14px 0; border-top:1px solid var(--line); }
+.work-refs:empty { display:none; }
+.work-refs button, .task-attentions button { color:var(--accent); justify-self:start; }
+.work-link { padding:2px 8px; border-left:2px solid var(--line); }
+.work-confirm { padding:12px; border-radius:8px; background:var(--accent-soft); }
+.work-confirm button { margin:8px 8px 0 0; }
+.work-confirm button:last-child, .background-workspace .work-warning, .background-detail .work-warning, .work-actions [role="alert"] { color:var(--danger); }
+.task-attentions { min-width:0; overflow-wrap:anywhere; }
+.task-attentions summary { min-height:40px; padding:10px 0; cursor:pointer; color:var(--accent); }
+.task-attentions p { margin:0; line-height:1.55; }
+.followup-evidence > button + button { margin-inline-start:12px; }
+@media (max-width:640px) {
+  .background-workspace, .background-detail { gap:12px; padding:12px; }
+  .background-detail > section { padding:12px; min-width:0; }
+  .background-workspace__header h1, .background-detail__header h1 { font-size:19px; }
+  .background-workspace__header p { font-size:13px; }
+  .background-workspace nav button, .background-detail button, .work-filter button, .task-attentions button { min-height:44px; }
+  .work-filter { gap:8px; }
+}

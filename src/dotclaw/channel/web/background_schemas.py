@@ -7,10 +7,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...background.schemas import CreateJobInput, UpdateJobInput
+from ...background.schemas import CreateJobFields, UpdateJobInput
 
 
-class CreateJobRequest(CreateJobInput):
+class CreateJobRequest(CreateJobFields):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(min_length=1)

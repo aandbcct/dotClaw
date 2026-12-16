@@ -152,6 +152,7 @@ rbac:
         - builtin.background.jobs.get
         - builtin.background.executions.list
         - builtin.background.executions.get
+        - builtin.background.executions.link
       rules: {}
     assistant:
       tools:
@@ -208,6 +209,7 @@ rbac:
         - builtin.background.jobs.get
         - builtin.background.executions.list
         - builtin.background.executions.get
+        - builtin.background.executions.link
         - builtin.background.executions.resume
       rules: {}
     worker:
