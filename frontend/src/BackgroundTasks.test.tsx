@@ -52,6 +52,7 @@ it("来源历史保留零变化计数、判断与运行引用，采集页没有�
   const user = userEvent.setup();
   render(<WorkDetail {...props} filter={{}} target={{ kind: "source", id: "mail" }} />);
   expect(await screen.findByText(/3 次没有变化/)).toBeTruthy();
+  expect(screen.getByText("来源采集 · 进行中")).toBeTruthy();
   expect(await screen.findByText("run-1")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "查看感知判断" }));
   expect(props.onWork).toHaveBeenCalledWith({ kind: "check", id: "c1" });
@@ -124,6 +125,8 @@ it("感知判断按原尝试号重试，返回新检查后按实际编号打开"
   });
   vi.stubGlobal("fetch", fetch);
   render(<WorkDetail {...props} filter={{}} target={{ kind: "check", id: "c1" }} />);
+  expect(await screen.findByRole("heading", { name: "感知判断 · 失败" })).toBeTruthy();
+  expect(screen.getAllByText("判断详情")).toHaveLength(1);
   fireEvent.click(await screen.findByRole("button", { name: "重试判断" }));
   fireEvent.click(await screen.findByRole("button", { name: "查看新判断" }));
   expect(props.onWork).toHaveBeenCalledWith({ kind: "check", id: "c2" });

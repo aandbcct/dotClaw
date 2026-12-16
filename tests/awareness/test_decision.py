@@ -92,6 +92,27 @@ async def test_prior_message_and_summary_require_all_original_visible_sources(re
             WorkView(c, reports).detail("attention", target["id"])
 
 
+@pytest.mark.parametrize("fact,notify", [
+    ("你的申请缺少签名，请在周二前补交。", True),
+    ("限时推广，周二前下单享折扣。", False),
+])
+async def test_unrelated_watch_does_not_constrain_standalone_contact(reviews, fact, notify):
+    db, _, _, store = reviews
+    with db._connection_scope(write=True) as c:
+        target, _ = create_watch(c, goal_key="message:m:0", goal="等快递", end_condition="已签收",
+                                 source_ids=["mail"], user=True, now=NOW)
+        c.execute("UPDATE awareness_events SET selected_fields=?", (json.dumps({"title": fact}),))
+    check = await store.prepare_next(NOW)
+    assert check.input.attentions["a1"]["id"] == target
+    contact = (_report() | {"targets": [], "message": fact}) if notify else None
+    decision = await _ready(store, check, _decision(contact=contact) | {"summary": fact})
+    result = await store.apply_check(check.id, decision, NOW, attempt=1)
+    assert (result.notification_id is not None) == notify
+    with db._connection_scope() as c:
+        assert [tuple(row) for row in c.execute("SELECT id,status,version FROM attentions")] == [(target, "active", 1)]
+        assert [row[0] for row in c.execute("SELECT body FROM notifications")] == ([fact] if notify else [])
+
+
 async def test_fulfilled_early_retains_promise_until_atomic_due_report(reviews):
     db, _, _, store = reviews
     due = WAITING["report_at"]

@@ -20,6 +20,7 @@ from dotclaw.bootstrap.runtime_factory import RuntimeServices
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
+from dotclaw.tools.registry import ToolRegistry
 from dotclaw.config.settings import ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
@@ -109,9 +110,9 @@ class _FakeTools:
     def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
         return tuple(_ASSISTANT_TOOL_NAMES) if agent_id == "personal-assistant" else ()
 
-    class _Registry:
+    class _Registry(ToolRegistry):
         def all_names(self) -> list[str]:
-            return list(_ASSISTANT_TOOL_NAMES)
+            return [*_ASSISTANT_TOOL_NAMES, *super().all_names()]
 
     def __init__(self) -> None:
         self.registry = self._Registry()
@@ -323,6 +324,8 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
         assert host._runtime_services.coordinator.recovered
         assert host.assistant_history_service is not None
         assert host.assistant_entry_service is not None
+        assert host.tool_executor is not None
+        assert host.tool_executor.registry.get("builtin.awareness.attention.create") is not None
         assert not (tmp_path / "sessions" / "personal-assistant").exists()
     finally:
         await host.shutdown()
@@ -356,7 +359,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
         _assistant_identity(), AgentIdentity(agent_id="default", agent_name="默认"),
     ]))
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="注入 Runtime 装配故障"):
         await ApplicationHost.build()
     assert fake_mcp.shutdown_called, "initialize 失败后应回收已构建的 MCP Provider"
 

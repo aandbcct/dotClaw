@@ -188,12 +188,13 @@ export function WorkDetail({ target, group, filter, onBack, onOpenNavigation, on
   }, [kind, id, revision]);
   const info = data?.kind === "attention" || data?.kind === "source" ? data.value : null;
   const job = data?.kind === "job" ? data.value.job : null;
+  const status = info?.status ?? job?.lifecycle;
   return <section className="background-detail">
     <header className="background-detail__header">
       <button className="menu-button" type="button" onClick={onOpenNavigation}>☰</button>
       <button type="button" onClick={onBack}>返回</button>
       <div><h1>{info?.title || job?.title || titles[kind]}</h1>
-        <p>{titles[kind]}{info && ` · ${workStatus(info.status)}`}{job && ` · ${workStatus(job.lifecycle)}`}</p>
+        {status && <p>{titles[kind]} · {workStatus(status)}</p>}
       </div>
       <button type="button" onClick={refresh}>刷新</button>
     </header>

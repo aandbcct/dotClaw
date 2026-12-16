@@ -29,11 +29,12 @@ class ReportService:
 
     def visible_for(self, c: sqlite3.Connection, actor: str, source_id: str) -> bool:
         source = c.execute("SELECT * FROM awareness_sources WHERE id=? AND owner='personal'", (source_id,)).fetchone()
-        return bool(source and any(_can_read(source, b) for b in self._reader.list_grants(actor)))
+        return bool(source and any(_can_read(source, b)
+                                   for b in self._reader.list_grants(actor, scope_key=source["scope_key"])))
 
     def can_manage(self, source: sqlite3.Row) -> bool:
         return any(b.grant.id == source["grant_id"] and _can_read(source, b)
-                   for b in self._reader.list_grants(self._actor))
+                   for b in self._reader.list_grants(self._actor, scope_key=source["scope_key"]))
 
     def _current(self, c: sqlite3.Connection, key: str) -> dict | None:
         # 禁止越过撤权的中间更正去读取更晚记录。

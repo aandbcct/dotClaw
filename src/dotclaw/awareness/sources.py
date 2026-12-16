@@ -174,7 +174,7 @@ class SourceService:
 
     def _check_replay(self, binding: GrantBinding, preview_ref: str) -> dict | None:
         with self._db._connection_scope() as c:
-            saved = c.execute("""SELECT result_json FROM awareness_previews WHERE id=? AND scope_key=?
+            saved = c.execute("""SELECT result_json FROM awareness_previews WHERE owner='personal' AND id=? AND scope_key=?
                     AND definition_hash=? AND grant_fingerprint=? AND actor=?""",
                     (preview_ref, binding.scope_key, binding.definition_hash, binding.grant_fingerprint,
                      binding.grant.agent_id)).fetchone()
@@ -232,9 +232,9 @@ class SourceService:
                 summary="试读失败" if error else "已验证一页，尚未建立监测" if count is not None else "仅探查结构，需完整试读")
             saved = receipt.model_dump() | {k: v for k, v in details.items() if k != "sample"}
             async with SqliteAssistantTransaction(self.db_path) as c:
-                await asyncio.to_thread(c.execute, """INSERT INTO awareness_previews(id,actor,scope_key,
+                await asyncio.to_thread(c.execute, """INSERT INTO awareness_previews(id,owner,actor,scope_key,
                     config_hash,definition_hash,grant_fingerprint,created_at,result_json,error_code)
-                    VALUES(?,?,?,?,?,?,?,?,?)""", (ref, actor, b.scope_key, _hash(config.model_dump(mode="json")),
+                    VALUES(?,'personal',?,?,?,?,?,?,?,?)""", (ref, actor, b.scope_key, _hash(config.model_dump(mode="json")),
                     b.definition_hash, b.grant_fingerprint, stamp(now), None if error else json.dumps(saved), error))
                 await self._record(c, ctx, "sources.preview", digest, receipt, now)
             return {**receipt.model_dump(), **details}
@@ -282,7 +282,7 @@ class SourceService:
                                or b.grant_fingerprint != row["grant_fingerprint"]
                                or _mapping(config) != _mapping(SourceConfig.model_validate_json(row["config_json"])))
         if replacement and isinstance(command, (SourceCreate, SourceUpdate)):
-            if not c.execute("""SELECT 1 FROM awareness_previews WHERE id=? AND actor=? AND scope_key=?
+            if not c.execute("""SELECT 1 FROM awareness_previews WHERE owner='personal' AND id=? AND actor=? AND scope_key=?
                     AND config_hash=? AND definition_hash=? AND grant_fingerprint=? AND created_at>?
                     AND error_code IS NULL AND json_extract(result_json,'$.preview_ref')=id""",
                     (command.preview_ref, actor, b.scope_key, _hash(config.model_dump(mode="json")),

@@ -41,8 +41,10 @@ class Reader(AwarenessReader):
         self.calls = 0
         self.data = {"messages": [{"id": 1, "rev": "1", "subject": "私密标题", "private": "私密正文"}]}
 
-    def list_grants(self, actor):
-        return (self.binding,) if actor == self.binding.grant.agent_id else ()
+    def list_grants(self, actor, *, scope_key=None):
+        if actor == self.binding.grant.agent_id and scope_key in (None, self.binding.scope_key):
+            return (self.binding,)
+        return ()
 
     def describe(self, actor, grant_id):
         if actor != self.binding.grant.agent_id or grant_id != self.binding.grant.id:
@@ -75,7 +77,9 @@ async def test_preview_receipt_and_same_scope(sources):
     assert operation is not None and isinstance(operation.result.data, SourceReceipt)
     assert operation.result.data.preview_ref == preview["preview_ref"]
     with db._connection_scope() as c:
-        assert "私密" not in c.execute("SELECT result_json FROM awareness_previews").fetchone()[0]
+        row = c.execute("SELECT owner,actor,result_json FROM awareness_previews").fetchone()
+        assert (row["owner"], row["actor"]) == ("personal", CTX.agent_id)
+        assert "私密" not in row["result_json"]
     request = SourceCreate(config=CONFIG, preview_ref=preview["preview_ref"])
     create = replace(CTX, tool_call_id="create", idempotency_key="create")
     source = await service.write(request, create)
@@ -104,6 +108,19 @@ async def test_preview_receipt_and_same_scope(sources):
         await service.write(request, create)
     with pytest.raises(ValueError, match="重新试读"):
         await service.write(request, replace(create, idempotency_key="new"))
+
+
+async def test_preview_cannot_be_replayed_or_applied_by_another_owner(sources):
+    service, _, db = sources
+    preview = await service.preview(SourcePreview(config=CONFIG), CTX)
+    with db._connection_scope(write=True) as c:
+        c.execute("UPDATE awareness_previews SET owner='other' WHERE id=?", (preview["preview_ref"],))
+    with pytest.raises(SourceReadError, match="binding_changed"):
+        await service.preview(SourcePreview(config=CONFIG), CTX)
+    with pytest.raises(ValueError, match="重新试读"):
+        await service.write(SourceCreate(config=CONFIG, preview_ref=preview["preview_ref"]),
+                            replace(CTX, tool_call_id="create", idempotency_key="create"))
+    assert service.list(CTX.agent_id, SourceList())["items"] == []
 
 
 async def test_invalid_probe_expiry_and_changed_args(sources):
@@ -174,6 +191,26 @@ async def test_invalid_cursor_requires_explicit_resync(sources):
     with db._connection_scope() as c:
         assert tuple(c.execute("SELECT status,gap,sync_position FROM awareness_sources").fetchone()) == (
             "active", 1, None)
+
+
+async def test_list_guides_loading_authorized_preview_then_create(sources):
+    service, reader, _ = sources
+    registry = ToolRegistry()
+    register_awareness_tools(registry, service, set())
+    listing = registry.get("builtin.awareness.sources.list")
+    assert listing is not None
+    description = listing.definition().description
+    steps = ["builtin.awareness.sources.preview", "builtin.awareness.sources.create"]
+    assert description.index(steps[0]) < description.index(steps[1])
+    grants = {}
+    for step in steps:
+        handler = registry.get(step)
+        assert handler is not None
+        grants[step] = handler.definition().description
+    ctx = replace(CTX, granted_tool_descriptions=grants)
+    receipt = json.loads(await _load([*steps, CONFIG.tool], context=ctx))
+    assert receipt["loaded"] == steps and receipt["unavailable"] == [CONFIG.tool]
+    assert reader.calls == 0
 
 
 async def test_dynamic_tools_and_current_turn_binding(sources):

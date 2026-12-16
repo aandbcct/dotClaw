@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { AssistantFollowupMessage } from "./AssistantFollowupMessage";
+import { EventText } from "./FollowupEvidence";
 import type { FollowupMessage } from "./types";
 
 it("将投递诊断折叠起来，正文保持聚焦跟进内容", () => {
@@ -29,6 +30,33 @@ const report: FollowupMessage = {
   check_id: "check-1", basis_status: "available", can_reply: true,
   delivery_summary: { attempted: 0, accepted: 1, failed: 0, skipped: 0 },
 };
+
+it("事件标题和正文完全相同时只显示一次，正文含额外信息时完整保留", () => {
+  const event = {
+    id: "e1", source_id: "mail", observed_at: report.created_at, occurred_at: null,
+    fields: { title: "材料提交时间有变", text: "材料提交时间有变" }, status: "applied",
+    previous_event_id: null, revision: 1, check_id: "check-1", notification_id: 31, current: null,
+  };
+  const view = render(<EventText event={event} />);
+  expect(screen.getAllByText(event.fields.title)).toHaveLength(1);
+  const text = "材料提交时间有变，请于周一前提交。";
+  view.rerender(<EventText event={{ ...event, fields: { ...event.fields, text } }} />);
+  expect(screen.getByText(event.fields.title)).toBeTruthy();
+  expect(screen.getByText(text)).toBeTruthy();
+  expect(event.fields.text).toBe(event.fields.title);
+});
+
+it.each(["https://user:password@example.org/news", "https://[", "javascript:alert(1)"])(
+  "依据的原文地址无效或含凭据时仍展示文字，隐藏链接 %s", (url) => {
+    render(<EventText event={{
+      id: "e1", source_id: "mail", observed_at: report.created_at, occurred_at: null,
+      fields: { text: "报名通过", url }, status: "applied", previous_event_id: null, revision: 1,
+      check_id: "check-1", notification_id: 31, current: null,
+    }} />);
+    expect(screen.getByText("报名通过")).toBeTruthy();
+    expect(screen.queryByRole("link")).toBeNull();
+  },
+);
 
 it("无事务的汇报可引用，保留原文并按需读取更正依据", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {

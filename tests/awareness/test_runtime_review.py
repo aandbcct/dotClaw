@@ -126,6 +126,11 @@ async def test_recover_bound_review_without_second_model_or_projection(tmp_path,
     assert check.input is not None and check.run_id is not None
     request = await runner._prepare_and_bind(check.input, check.run_id)
     assert request is not None and request.run_id == check.run_id
+    if not task:
+        instructions = request.profile.system_instructions
+        assert "独立判断新事件对用户的影响" in instructions and "targets=[]" in instructions
+        assert "仅有日期或倒计时不足以证明重要" in instructions
+        assert "只有 contact.message 会送达用户" in instructions
     assert request.input_snapshot == InputSnapshot((), 0)
     assert request.execution_binding == ExecutionBinding(None, None, (), (), False)
     assert request.projection_session_id is None

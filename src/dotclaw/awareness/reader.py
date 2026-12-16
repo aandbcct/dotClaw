@@ -36,6 +36,10 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _scope_key(grant: ReadGrant) -> str:
+    return _digest(["personal", grant.server, grant.account_binding, grant.original_tool, grant.fixed_args])
+
+
 class AwarenessReader:
     def __init__(self, config: Config, tool_executor: ToolExecutor):
         self._config = config
@@ -50,10 +54,11 @@ class AwarenessReader:
     def actor_for(self, grant_id: str) -> str:
         return self._grant(grant_id).agent_id
 
-    def list_grants(self, actor: str) -> tuple[GrantBinding, ...]:
+    def list_grants(self, actor: str, *, scope_key: str | None = None) -> tuple[GrantBinding, ...]:
         available = []
         for grant in self._config.awareness.read_grants:
-            if grant.agent_id == actor:
+            # 先按业务范围筛选，避免在通知和会话快照内构造无关工具的定义。
+            if grant.agent_id == actor and (scope_key is None or _scope_key(grant) == scope_key):
                 try:
                     available.append(self.describe(actor, grant.id))
                 except SourceReadError:
@@ -96,7 +101,7 @@ class AwarenessReader:
             sorted(tool for tool in config.rbac.role_for(actor).tools if tool.startswith("builtin.awareness.sources.")),
             tools.policy.rules.get("mcp.call", "ask"), tools.policy.rules.get("mcp.connect", "ask"),
         ])
-        scope_key = _digest(["personal", grant.server, grant.account_binding, grant.original_tool, grant.fixed_args])
+        scope_key = _scope_key(grant)
         definition_hash = _digest([
             name, grant.original_tool, definition.description, definition.parameters, handler.output_schema,
         ])

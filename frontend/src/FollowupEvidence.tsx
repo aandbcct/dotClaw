@@ -10,11 +10,13 @@ function localTime(value: string) {
 export function EventText({ event }: { event: AwarenessEvent }) {
   const { title, text, url } = event.fields;
   const time = event.occurred_at || event.observed_at;
+  const source = url && /^https?:\/\//i.test(url) && URL.canParse(url) ? new URL(url) : null;
   return <section className="followup-evidence__event">
     {title && <strong>{title}</strong>}
     <p className="followup-evidence__note">{event.occurred_at ? "发生于" : "采集于"} <time dateTime={time}>{localTime(time)}</time></p>
-    {text && <p>{text}</p>}
-    {url && /^https?:\/\//i.test(url) && <a href={url} target="_blank" rel="noopener noreferrer">打开来源原文 ↗</a>}
+    {text && text !== title && <p>{text}</p>}
+    {source && !source.username && !source.password &&
+      <a href={source.href} target="_blank" rel="noopener noreferrer">打开来源原文 ↗</a>}
   </section>;
 }
 

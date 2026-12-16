@@ -1,6 +1,6 @@
 """授权读取的边界、错误分类及普通 MCP 调用兼容性。"""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 import sys
 
 import pytest
@@ -8,6 +8,8 @@ from mcp.types import CallToolResult, Tool
 from pydantic import ValidationError
 
 from dotclaw.awareness.reader import AwarenessReader, SourceReadError
+from dotclaw.awareness.reports import ReportService
+from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.bootstrap._host_components import _build_tools
 from dotclaw.config.settings import _raw_to_config
 from dotclaw.mcp import McpClient, McpToolAdapter, McpToolInfo, McpToolResult, MCPToolProvider
@@ -57,6 +59,35 @@ def _reader(*, forced=False, original="list-changes", **options):
 async def _read(reader, binding, **positions):
     return await reader.read("pa", "mail-read", definition_hash=binding.definition_hash,
                              grant_fingerprint=binding.grant_fingerprint, **positions)
+
+
+@pytest.mark.asyncio
+async def test_source_visibility_and_polling_resolve_only_the_requested_tool(tmp_path):
+    config, executor, _, call_tool, reader = _reader(tools=(TOOL, "builtin.assistant.tasks.list"))
+    binding = reader.describe("pa", "mail-read")
+    other = binding.grant.model_copy(update={"id": "archive", "account_binding": "archive"})
+    config.awareness.read_grants.insert(0, other)
+    path = tmp_path / "scope.sqlite"
+    db = SqlitePersonalTaskRepository(path)
+    await db.initialize()
+    with db._connection_scope(write=True) as c:
+        c.execute("""INSERT INTO awareness_sources(id,owner,grant_id,scope_key,config_json,
+            definition_hash,grant_fingerprint,status,interval)
+            VALUES('mail','personal','mail-read',?,'{}',?,?,'active',600)""",
+            (binding.scope_key, binding.definition_hash, binding.grant_fingerprint))
+    reports = ReportService(path, reader, "pa")
+    # 同一角色另有来源与工具。检查通知和采集都不能在锁内为无关工具重建定义。
+    with patch.object(executor.registry, "get", wraps=executor.registry.get) as lookup, \
+            patch.object(reader, "describe", wraps=reader.describe) as describe:
+        with db._connection_scope(snapshot=True) as c:
+            assert reports.visible(c, "mail")
+            describe.assert_called_once_with("pa", "mail-read")
+        assert await _read(reader, binding) == {"items": []}
+        call_tool.assert_awaited_once()
+        assert {call.args[0] for call in lookup.call_args_list} == {TOOL}
+        config.tools.disabled_tools.append(TOOL)
+        with db._connection_scope(snapshot=True) as c:
+            assert not reports.visible(c, "mail")
 
 
 @pytest.mark.asyncio

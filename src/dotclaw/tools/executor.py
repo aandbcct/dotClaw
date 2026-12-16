@@ -231,7 +231,7 @@ class ToolExecutor:
         definition = handler.definition()
         if definition.needs_approval and not handler.global_approval:
             return None
-        if self._agent_tools_resolver is None or name not in self.granted_tool_names(grant.agent_id):
+        if not self._tool_granted(grant.agent_id, name):
             return None
         scope = self._agent_scope(grant.agent_id)
         request, = self._broker.resolve(definition, {}, scope.workspace_root)
@@ -419,8 +419,8 @@ class ToolExecutor:
         if (
             (self._agent_tools_resolver is not None and (
                 not execution_context or not execution_context.agent_id
-                or name not in self.granted_tool_names(execution_context.agent_id)
-                or any(name not in self.granted_tool_names(parent["agent_id"]) for parent in parents)
+                or not self._tool_granted(execution_context.agent_id, name)
+                or any(not self._tool_granted(parent["agent_id"], name) for parent in parents)
             ))
             or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
             or (binding and name not in binding.allowed_tool_names)
@@ -635,6 +635,11 @@ class ToolExecutor:
         return dataclasses.replace(
             self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()}
         )
+
+    def _tool_granted(self, agent_id: str, name: str) -> bool:
+        # 逐次鉴权只解析目标工具，沿用工具列表的角色和静态资源限制。
+        return (self._agent_tools_resolver is not None and name in self._agent_tools_resolver(agent_id)
+                and self._static_allowed(name, [self._agent_scope(agent_id)]))
 
     def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
         """身份只能获得已启用且未被静态资源策略禁止的工具。委派由运行内核处理。"""
