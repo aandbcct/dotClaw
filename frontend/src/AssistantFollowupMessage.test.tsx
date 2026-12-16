@@ -22,3 +22,53 @@ it("将投递诊断折叠起来，正文保持聚焦跟进内容", () => {
   expect(details?.open).toBe(true);
   expect(screen.getByText(/尝试 1 · 已接受 0 · 失败 1 · 跳过 0/)).toBeTruthy();
 });
+
+const report: FollowupMessage = {
+  id: 31, kind: "followup", strategy: "awareness", purpose: "report", created_at: "2030-01-02T10:00:00Z",
+  body: "周五入职", task_refs: [], read_at: null, superseded_at: "2030-01-03T10:00:00Z", superseded_by_id: 32,
+  check_id: "check-1", basis_status: "available", can_reply: true,
+  delivery_summary: { attempted: 0, accepted: 1, failed: 0, skipped: 0 },
+};
+
+it("无事务的汇报可引用，保留原文并按需读取更正依据", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const event = { id: "event", fields: { text: "通知原文", url: "javascript:alert(1)" }, observed_at: report.created_at };
+    if (String(input) === "/api/v1/awareness/reports/31") return Response.json({
+      ...report, notification_id: 31, events: [event], attentions: [],
+      current: { check_id: "check-2", event_id: "event/2", summary: "已改为周一入职" },
+    });
+    if (String(input) === "/api/v1/awareness/events/event%2F2") return Response.json({
+      ...event, id: "event/2", fields: { text: "更正通知", url: "https://example.org/news" },
+    });
+    throw new Error(String(input));
+  });
+  try {
+    const reply = vi.fn(), open = vi.fn();
+    render(<AssistantFollowupMessage message={report} onReply={reply} onOpenTask={vi.fn()} onOpenMessage={open} />);
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "查看依据与最新进展" }));
+    expect(await screen.findByText("已改为周一入职")).toBeTruthy();
+    expect(screen.getByText("周五入职")).toBeTruthy();
+    expect(screen.getByText("通知原文")).toBeTruthy();
+    expect(screen.getByText("更正通知")).toBeTruthy();
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    expect(screen.getByRole("link").getAttribute("href")).toBe("https://example.org/news");
+    fireEvent.click(screen.getByRole("button", { name: "查看替代消息" }));
+    expect(open).toHaveBeenCalledWith(32);
+    fireEvent.click(screen.getByRole("button", { name: "回复这条跟进" }));
+    expect(reply).toHaveBeenCalledWith(31, "助理汇报");
+  } finally { fetch.mockRestore(); }
+});
+
+it("合法空引用只问历史原文，权限撤回则不再提供回复", () => {
+  const old = { ...report, strategy: null, purpose: null, superseded_at: null, superseded_by_id: null,
+    check_id: null, basis_status: "unavailable" as const };
+  const reply = vi.fn();
+  const view = render(<AssistantFollowupMessage message={old} onReply={reply} onOpenTask={vi.fn()} />);
+  expect(screen.getByText(/原始依据不可用/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "询问原文" }));
+  expect(reply).toHaveBeenCalledWith(31, "历史跟进");
+  view.rerender(<AssistantFollowupMessage message={{ ...old, can_reply: false, body: "无权读取" }} onReply={reply} onOpenTask={vi.fn()} />);
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.queryByText("周五入职")).toBeNull();
+});

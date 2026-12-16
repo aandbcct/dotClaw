@@ -172,6 +172,10 @@ rbac:
         - builtin.awareness.attention.create
         - builtin.awareness.attention.update
         - builtin.awareness.attention.close
+        - builtin.awareness.reports.search
+        - builtin.awareness.reports.get
+        - builtin.awareness.events.list
+        - builtin.awareness.events.get
         - builtin.assistant.tasks.query
         - builtin.assistant.tasks.get
         - builtin.assistant.tasks.create

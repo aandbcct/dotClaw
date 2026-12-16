@@ -183,7 +183,16 @@ export function useAssistantWorkspace(active = true) {
     streamingRef.current = true; setStreaming(true); setError(""); setDetached(false);
     const controller = new AbortController(); stream.current = controller;
     try { await operation((event) => receive(event, request, onAccepted), controller.signal); }
-    catch (failure) { if (!controller.signal.aborted) { setError(textOf(failure)); setDetached(!(failure instanceof ApiError && failure.status >= 400 && failure.status < 500)); if (request && failure instanceof ApiError && [400, 404].includes(failure.status)) savePending(null); } }
+    catch (failure) {
+      if (!controller.signal.aborted) {
+        setError(textOf(failure));
+        setDetached(!(failure instanceof ApiError && failure.status >= 400 && failure.status < 500));
+        if (request && failure instanceof ApiError) {
+          const rejectedReference = request.reply_to_notification_id !== undefined && [403, 422].includes(failure.status);
+          if ([400, 404].includes(failure.status) || rejectedReference) savePending(null);
+        }
+      }
+    }
     finally {
       if (stream.current === controller) stream.current = null;
       streamingRef.current = false;

@@ -118,3 +118,14 @@ it("旧跟进读取失败不会清除后来通知的定位与回复引用", asyn
   await waitFor(() => expect(screen.getByTestId("target-message").textContent).toBe("followup-message-51"));
   expect(screen.queryByText("旧请求失败")).toBeNull();
 });
+
+it.each(["available", "unavailable"] as const)("深链引用不依赖事务成员，原始依据为 %s", async (basis) => {
+  const direct = { ...item(7), task_refs: [], can_reply: true, basis_status: basis, check_id: basis === "available" ? "check" : null };
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([], null));
+  mocks.getAssistantFollowupMessage.mockResolvedValue(direct);
+  const props = { onOpenWork: vi.fn(), active: false, theme: "light" as const, onToggleTheme: vi.fn(),
+    onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  render(<AssistantWorkspace {...props} targetNotificationId={7} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("7"));
+  expect(screen.queryByRole("alert")).toBeNull();
+});

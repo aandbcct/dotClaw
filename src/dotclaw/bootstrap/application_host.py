@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from dotclaw.assistant.entry_service import AssistantEntryService
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
+    from dotclaw.awareness.reports import ReportService
     from dotclaw.config.settings import Config
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
@@ -120,6 +121,7 @@ class ApplicationHost:
         self._background_artifact_service: BackgroundArtifactService | None = None
         self._http_client: "HttpClient | None" = None
         self._assistant_repository: SqliteAssistantRepository | None = None
+        self._report_service: ReportService | None = None
         self._assistant_service: AssistantService | None = None
         self._assistant_entry_service: AssistantEntryService | None = None
         self._assistant_history_service: AssistantHistoryService | None = None
@@ -248,12 +250,6 @@ class ApplicationHost:
             embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
-        assistant_context_reader = AssistantContextReader(
-            assistant_repository,
-            timezone=task_timezone,
-            scheduler_enabled=config.scheduler.enabled,
-            notification_service=self._notification_service,
-        )
 
         # ── 可降级组件 ──
         self._skill_registry = _init_sync("技能", lambda: _build_skills(config, root))
@@ -343,9 +339,17 @@ class ApplicationHost:
         from ..awareness.reader import AwarenessReader
         from ..awareness.sources import SourceService
         from ..awareness.review_store import ReviewStore
+        from ..awareness.reports import ReportService
         from ..tools.awareness_tools import register_awareness_tools
 
         reader = AwarenessReader(config, self._tool_executor)
+        self._report_service = ReportService(task_path, reader)
+        task_repository.bind_visibility(self._report_service.visible)
+        history_service.source_visible = self._report_service.visible
+        assistant_context_reader = AssistantContextReader(
+            assistant_repository, timezone=task_timezone, scheduler_enabled=config.scheduler.enabled,
+            notification_service=self._notification_service, reports=self._report_service,
+        )
         collector = Collector(task_path, reader)
         review_store = ReviewStore(task_path, reader, collector, timezone=task_timezone)
         assistant_service.bind_review_store(review_store)
@@ -633,6 +637,12 @@ class ApplicationHost:
         if self._personal_task_service is None:
             raise RuntimeError("ApplicationHost 尚未初始化")
         return self._personal_task_service
+
+    @property
+    def report_service(self) -> ReportService:
+        if self._report_service is None:
+            raise RuntimeError("汇报查询服务尚未初始化")
+        return self._report_service
 
     @property
     def assistant_service(self) -> AssistantService:

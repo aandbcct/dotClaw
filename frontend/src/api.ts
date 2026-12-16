@@ -1,6 +1,6 @@
 import type { AssistantTurnPage, AssistantState, AssistantEpisode, AssistantPage, AssistantMessageRequest, AssistantTopic, AssistantTopicDetail, AssistantReadRecord, AssistantHistoryRead, AssistantHistorySearch, AssistantHistoryTarget, AssistantBatchStatus } from "./types";
 import type {
-  ErrorEnvelope,
+  ErrorEnvelope, AwarenessEvent, AwarenessReport,
   SessionDetail,
   SessionSummary,
   StreamEvent,
@@ -74,6 +74,20 @@ export function listNotifications(options: { unread_only?: boolean; before_id?: 
 export function getNotificationChanges(afterId: number, signal?: AbortSignal): Promise<NotificationChanges> { return requestJson(`${API_ROOT}/notifications/changes?${new URLSearchParams({ after_id: String(afterId) })}`, { signal }); }
 export function getNotification(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}`); }
 export function listPendingBackgroundNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: NotificationItem[] }> { return requestJson(`${API_ROOT}/notifications/background-pending?${new URLSearchParams({ limit: String(limit) })}`, { signal }); }
+export function listPendingFollowupNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: NotificationItem[] }> {
+  return requestJson(`${API_ROOT}/notifications/followup-pending?limit=${limit}`, { signal });
+}
+export function verifyFollowupDelivery(id: number, claimId: string): Promise<{ can_deliver: boolean }> {
+  return requestJson(`${API_ROOT}/notifications/${id}/deliveries/verify`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claim_id: claimId }),
+  });
+}
+export function getAwarenessReport(id: number, signal?: AbortSignal): Promise<AwarenessReport> {
+  return requestJson(`${API_ROOT}/awareness/reports/${id}`, { signal });
+}
+export function getAwarenessEvent(id: string, signal?: AbortSignal): Promise<AwarenessEvent> {
+  return requestJson(`${API_ROOT}/awareness/events/${encodeURIComponent(id)}`, { signal });
+}
 export function getNotificationCapabilities(): Promise<NotificationCapabilities> { return requestJson(`${API_ROOT}/notifications/capabilities`); }
 export function retryNativeNotification(id: number): Promise<NotificationDelivery> { return requestJson(`${API_ROOT}/notifications/${id}/retry-native`, { method: "POST" }); }
 export function markNotificationRead(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}/read`, { method: "POST" }); }

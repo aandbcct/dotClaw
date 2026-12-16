@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import TYPE_CHECKING
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -14,6 +16,9 @@ from ..personal_tasks.followup_repository import SqliteFollowupRepository
 from ..personal_tasks.repository import PersonalTaskNotFound
 from ..personal_tasks.notification_service import NotificationService
 
+if TYPE_CHECKING:
+    from ..awareness.reports import ReportService
+
 
 class AssistantContextReader:
     """读取当前输入时间、未结请求、跟进事实和最近展示快照。"""
@@ -24,13 +29,16 @@ class AssistantContextReader:
         timezone: ZoneInfo,
         scheduler_enabled: bool,
         notification_service: NotificationService | None = None,
+        reports: ReportService | None = None,
     ) -> None:
         self._repository = repository
         self._timezone = timezone
         self._scheduler_enabled = scheduler_enabled
         self._notification_service = notification_service
+        self._reports = reports
 
-    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime, *, reply_notification: Notification | None = None) -> str:
+    async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime, *,
+                   reply_notification: Notification | None = None, user_text: str = "") -> str:
         """返回版本化 JSON；数量和页内顺序严格保持有界。"""
         input_ref = AssistantInputRef(run_id=run_id, message_id=message_id, created_at=created_at)
         if assistant_id != ASSISTANT_ID:
@@ -44,6 +52,13 @@ class AssistantContextReader:
         )
         result_sets = await self._repository.list_recent_result_sets(assistant_id, limit=3)
         input_notification = reply_notification
+        reports = None
+        if self._reports:
+            explicit = reply_notification.id if reply_notification and reply_notification.kind == "followup" else None
+            reports = await asyncio.to_thread(self._reports.context, user_text, created_at, explicit)
+            # 事件汇报和失联的历史原文不能被旧跟进工具当成事务反馈。
+            if explicit and reports["explicit"]["strategy"] != "task":
+                input_notification = None
         pending_contacts = ()
         if self._notification_service is not None:
             pending_contacts = await self._notification_service.list_pending_followup_contacts(
@@ -172,6 +187,8 @@ class AssistantContextReader:
             ],
             "scheduler": {"enabled": self._scheduler_enabled},
         }
+        if reports and (reports["explicit"] or reports["recent"]):
+            payload["reports"] = reports
         return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 

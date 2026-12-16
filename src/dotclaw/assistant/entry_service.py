@@ -124,7 +124,8 @@ class AssistantEntryService:
                 raise ValueError(f"助理模型不存在或未启用: {model}")
             encoding, window = self._model_settings(model)
             notification = await self._notifications.get(reply_to_notification_id) if reply_to_notification_id is not None else None
-            business = await self._reader.read(self._assistant_id, run_id, message_id, now, reply_notification=notification)
+            business = await self._reader.read(self._assistant_id, run_id, message_id, now,
+                                               reply_notification=notification, user_text=content)
             prepared = await self._context.build(
                 self._assistant_id, episode.id, user_text=content, business_context=business,
                 tokenizer_encoding=encoding, context_window=window,

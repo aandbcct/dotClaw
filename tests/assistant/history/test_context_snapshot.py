@@ -45,10 +45,15 @@ async def test_notification_reply_reaches_model_as_frozen_input_after_source_cha
     """真实宿主接入通知回复，仅模型端口受控，直接取证实际输入消息。"""
     import asyncio
     import hashlib
+    from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
+    from dotclaw.personal_tasks.followup_models import (
+        FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupSourceKind,
+    )
+    from tests.personal_tasks.test_proactive_attention_checks import _run_check
     from .process_recovery_support import boot
 
     root = tmp_path / "notification-frozen-model-input"
@@ -66,10 +71,16 @@ async def test_notification_reply_reaches_model_as_frozen_input_after_source_cha
         entry = host.assistant_entry_service
         history = host.assistant_history_service.repository
         task = (await host.personal_task_service.create(title="接受前的季度报告")).task
-        with history.connection_scope(write=True) as connection:
-            cursor = connection.execute("INSERT INTO notifications(kind,contact_keys_json,created_at,title,body) VALUES('followup','[]',?,'接受前通知','报告结果请确认')", ("2026-12-08T01:00:00Z",))
-            notification_id = cursor.lastrowid
-            connection.execute("INSERT INTO notification_members VALUES(?,?,?,0,0)", (notification_id, task.id, task.title))
+        # 有事务反馈语义的通知须来自真实进度检查，历史空引用只能回看原文。
+        now = datetime(2030, 1, 2, 10, tzinfo=UTC)
+        await host.followup_service.set(FollowupSetInput(
+            task_id=task.id, expected_task_version=task.version, expected_followup_version=None,
+            agreement="季度报告", source_quote="请跟进", first_checkpoint=FollowupCheckpointInput(
+                kind=FollowupNodeKind.PROGRESS, at=now-timedelta(minutes=1), purpose="确认结果", explicit_time=False)),
+            FollowupSource(FollowupSourceKind.WEB_INPUT, now, input_message_id="source"), "set")
+        check = await host.followup_service.prepare_check(task.id, now)
+        notification_id = (await _run_check(host.followup_service, check, now, contact=True)).notification_id
+        before = await host.notification_service.get(notification_id)
         entry._notifications.get = AsyncMock(wraps=entry._notifications.get)
         entry._reader.read = AsyncMock(wraps=entry._reader.read)
         accepted = await entry.accept("这件事已经完成，不用再跟进了。", "frozen-notification-reply", notification_id)
@@ -92,7 +103,7 @@ async def test_notification_reply_reaches_model_as_frozen_input_after_source_cha
             notification = payload["business"]["input_notification"]
             linked = payload["business"]["followups"]["items"]
             assert notification["id"] == notification_id and notification["task_ids"] == [task.id]
-            assert notification["title"] == "接受前通知" and notification["body"] == "报告结果请确认"
+            assert notification["title"] == before.title and notification["body"] == before.body
             assert len(linked) == 1
             assert linked[0]["task_id"] == task.id and linked[0]["title"] == task.title and linked[0]["task_version"] == task.version
             assert linked[0]["status"] == "pending"

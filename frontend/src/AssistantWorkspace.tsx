@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, getAssistantBatch, getAssistantContactPreferences, getAssistantFollowupMessage, getRuntimeSettings, getWorkspaceOptions, listAssistantFollowupMessages, retryAssistantBatch, retryAssistantTurnIndex, updateAssistantContactPreferences } from "./api";
 import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
 import { ConversationPanel } from "./ConversationPanel";
+import { followupTitle } from "./AssistantFollowupMessage";
 import { AssistantHistory } from "./AssistantHistory";
 import { Dialog } from "./Dialog";
 import { SearchSources } from "./SearchSources";
@@ -40,9 +41,18 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   const [followupError, setFollowupError] = useState("");
   const [replyReference, setReplyReference] = useState<{ notificationId: number; title: string; body: string } | null>(null);
   const followupTargetRequest = useRef(0);
+  const viewedFollowup = useRef<number | null>(null);
   const [targetMessage, setTargetMessage] = useState<string | null>(null);
   const [targetMessageRevision, setTargetMessageRevision] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
+  useEffect(() => {
+    if (!replyReference) return;
+    const message = followupMessages.find((item) => item.id === replyReference.notificationId);
+    if (message?.can_reply === false) {
+      setReplyReference(null);
+      setFollowupError("这条消息已不可引用，请核对后再发送。");
+    }
+  }, [followupMessages, replyReference]);
   useEffect(() => {
     let current = true;
     setFollowupLoading(true);
@@ -85,6 +95,16 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
           followupMaxId.current = Math.max(followupMaxId.current, after);
           more = page.items.length === 50 && after > 0;
         }
+        // 从历史深链打开的消息可能不在最近一页，仍须刷新其权限和取代状态。
+        const focused = viewedFollowup.current;
+        if (focused && followupMessagesRef.current.some((message) => message.id === focused)
+            && !latest.items.some((message) => message.id === focused)) {
+          const selected = await getAssistantFollowupMessage(focused);
+          if (!current) return;
+          if (viewedFollowup.current === focused) {
+            setFollowupMessages((items) => items.map((old) => old.id === focused ? selected : old));
+          }
+        }
       } catch (error) { if (current) setFollowupError(error instanceof Error ? error.message : "同步跟进消息失败"); }
     })();
     return () => { current = false; };
@@ -94,20 +114,21 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
     if (!targetNotificationId) return;
     let current = true;
     const id = targetNotificationId;
+    viewedFollowup.current = id;
     const version = ++followupTargetRequest.current;
     setReplyReference(null);
     setTargetMessage(`followup-message-${id}`);
     setTargetMessageRevision((revision) => revision + 1);
     const loaded = followupMessagesRef.current.find((item) => item.id === id);
-    void (loaded ? Promise.resolve(loaded) : getAssistantFollowupMessage(id)).then((item) => {
+    void (loaded && loaded.can_reply === undefined ? Promise.resolve(loaded) : getAssistantFollowupMessage(id)).then((item) => {
       if (!current || version !== followupTargetRequest.current) return;
       setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
-      if (item.task_refs.length) {
-        setReplyReference({ notificationId: item.id, title: item.task_refs[0].title, body: item.body });
+      if (item.can_reply ?? item.task_refs.length > 0) {
+        setReplyReference({ notificationId: item.id, title: followupTitle(item), body: item.body });
         setFollowupError("");
       } else {
         setReplyReference(null);
-        setFollowupError("这条跟进关联的事务已删除或不可用。");
+        setFollowupError("这条消息当前不可引用。");
       }
     }).catch((error) => { if (current && version === followupTargetRequest.current) { setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进"); setTargetMessage(null); } })
       .finally(() => { if (current) onTargetNotificationHandled?.(); });
@@ -129,17 +150,18 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   }
 
   async function jumpToFollowup(notificationId: number) {
+    viewedFollowup.current = notificationId;
     const version = ++followupTargetRequest.current;
     setTargetMessage(`followup-message-${notificationId}`);
     setTargetMessageRevision((revision) => revision + 1);
     setFollowupError("");
-    if (followupMessagesRef.current.some((item) => item.id === notificationId)) return;
+    if (followupMessagesRef.current.some((item) => item.id === notificationId && item.can_reply === undefined)) return;
     setFollowupError("正在读取这条跟进…");
     try {
       const item = await getAssistantFollowupMessage(notificationId);
-      setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
       if (version !== followupTargetRequest.current) return;
-      setFollowupError(item.task_refs.length ? "" : "这条跟进关联的事务已删除或不可用。");
+      setFollowupMessages((existing) => [...new Map([...existing, item].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id));
+      setFollowupError("");
     } catch (error) {
       if (version !== followupTargetRequest.current) return;
       setFollowupError(error instanceof ApiError && error.status === 404 ? "这条跟进已删除或不可用。" : error instanceof Error ? error.message : "无法读取目标跟进");
@@ -154,7 +176,7 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   }, []);
   async function send(): Promise<void> {
     const content = draft.trim();
-    if (!content || workspace.busy) return;
+    if (!content || workspace.busy || targetNotificationId) return;
     const reply = replyReference; const reference = continueReference;
     await workspace.send(content, reply?.notificationId, reference?.target, () => {
       setDraft(""); setReplyReference((current) => current === reply ? null : current); setContinueReference((current) => current === reference ? null : current);
@@ -190,7 +212,7 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
   const organizing = workspace.state?.organizing;
   const batchIds = Array.from(new Set([...(organizing?.failed_batch_ids || []), ...(organizing?.blocked_batch_id ? [organizing.blocked_batch_id] : [])]));
   return <>
-    <ConversationPanel assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending}
+    <ConversationPanel assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
       messages={workspace.messages} phase={workspace.phase} activity={workspace.activity} activitiesByRunId={workspace.activities}
       activeMessageId={workspace.activeMessageId} abandoningRunId={workspace.abandoningRunId} loading={workspace.loading}
       error={workspace.error} detached={workspace.detached} busy={workspace.busy} streaming={workspace.streaming}
@@ -225,7 +247,12 @@ export function AssistantWorkspace({ controlExecutionId, onControlExecution, act
         {message.run_ids?.length ? <SearchSources sessionId={null} runIds={message.run_ids} /> : null}
       </>}
       followupMessages={followupMessages} replyReference={replyReference} targetMessage={targetMessage} targetMessageRevision={targetMessageRevision} onTargetMessageHandled={() => setTargetMessage(null)}
-      onReplyToFollowup={(notificationId, title) => { const message = followupMessages.find((item) => item.id === notificationId); if (message) setReplyReference({ notificationId, title, body: message.body }); }}
+      onReplyToFollowup={(notificationId, title) => {
+        followupTargetRequest.current += 1;
+        viewedFollowup.current = notificationId;
+        const message = followupMessages.find((item) => item.id === notificationId);
+        if (message) setReplyReference({ notificationId, title, body: message.body });
+      }}
       onJumpToFollowup={(notificationId) => void jumpToFollowup(notificationId)} onClearReplyReference={() => setReplyReference(null)} onOpenFollowupSettings={() => setPreferencesOpen(true)} onLoadOlderFollowups={() => void loadOlderFollowups()} canLoadOlderFollowups={followupBefore !== null} loadingFollowups={followupLoading} externalError={followupError}
     />
     {enabled && controlExecutionId && <BackgroundExecutionDialog key={controlExecutionId} executionId={controlExecutionId} onClose={() => onControlExecution?.(null)} />}

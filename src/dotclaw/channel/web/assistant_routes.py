@@ -20,6 +20,7 @@ from ...assistant.history.views import AssistantHistoryViews
 from ...assistant.service import AssistantConfigurationError, AssistantRequestNotFound, AssistantRequestSourceError
 from ...assistant.sqlite_repository import AssistantRequestConflict
 from ...personal_tasks.repository import NotificationNotFound, PersonalTaskStorageError
+from ...personal_tasks.notification_access import FollowupAccessDenied
 from ...runtime.application.dto import RunAcceptedEvent
 from ...runtime.application.ports import RunPersistenceError
 from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
@@ -55,7 +56,9 @@ def _error(error: Exception) -> JSONResponse:
     """按业务边界映射错误；不把存储故障伪装成无历史或请求未执行。"""
     if isinstance(error, HistoryBudgetTooSmall):
         return JSONResponse({"error": {"code": error.code, "message": str(error), "min_tokens": error.min_tokens}}, status_code=400)
-    if isinstance(error, (HistoryNotFound, AssistantRequestNotFound, AssistantRequestSourceError, NotificationNotFound)):
+    if isinstance(error, FollowupAccessDenied):
+        code, message, status = "forbidden", "无权引用该主动消息", 403
+    elif isinstance(error, (HistoryNotFound, AssistantRequestNotFound, AssistantRequestSourceError, NotificationNotFound)):
         code, message, status = "not_found", "引用的历史、通知或运行不存在", 404
     elif isinstance(error, (HistoryConflict, AssistantRequestConflict, SessionBusyError, RunNotRecoverableError)):
         code, message, status = "request_conflict", str(error), 409

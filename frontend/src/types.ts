@@ -19,7 +19,7 @@ export interface Reminder { id: string; task_id: string; rule: ReminderRule; tim
 export interface ReminderList { items: Reminder[]; timezone: string; scheduler_enabled: boolean; last_scan_at: string | null; scan_lag_seconds: number | null; }
 export interface NotificationMember { task_id: string; title_snapshot: string; missed: boolean; overdue: boolean; current_status: string | null; current_is_overdue: boolean | null; }
 export interface NotificationDelivery { notification_id: number; channel: string; claim_id: string; status: "attempted" | "accepted" | "failed" | "skipped"; attempted_at: string; reported_at: string | null; error: string | null; attempt_count?: number; }
-export interface NotificationItem { id: number; kind: "reminder" | "recovery_summary" | "followup" | "background"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; background_job_id?: string | null; background_execution_id?: string | null; deliver_after?: string | null; }
+export interface NotificationItem extends FollowupReference { id: number; kind: "reminder" | "recovery_summary" | "followup" | "background"; occurrence_id: string | null; created_at: string; read_at: string | null; title: string; body: string; members: NotificationMember[]; deliveries: NotificationDelivery[]; followup_check_id?: string | null; contact_keys?: Array<[string, string]>; superseded_at?: string | null; background_job_id?: string | null; background_execution_id?: string | null; deliver_after?: string | null; }
 export interface NotificationList { items: NotificationItem[]; next_before_id: number | null; unread_count: number; watermark: number; }
 export interface NotificationChanges { items: NotificationItem[]; next_after_id: number; has_more: boolean; unread_count: number; watermark: number; }
 export interface NotificationCapabilities { system_channel: "windows" | "browser"; native_enabled: boolean; native_error: string | null; }
@@ -35,8 +35,38 @@ export interface FollowupContact { notification_id: number; created_at: string; 
 export interface FollowupDetail { task: FollowupTaskSnapshot; progress: FollowupProgress | null; arrangement: FollowupArrangement | null; recent_contacts: FollowupContact[]; recent_error: [string, string] | null; }
 export interface FollowupDetailResponse { followup: FollowupDetail | null; }
 export interface FollowupContactPreferences { window_start: string; window_end: string; version: number; }
+export interface FollowupReference {
+  check_id?: string | null;
+  strategy?: "task" | "awareness" | null;
+  purpose?: "question" | "report" | "correction" | null;
+  attention_ids?: string[];
+  event_ids?: string[];
+  basis_status?: "available" | "unavailable" | null;
+  superseded_by_id?: number | null;
+  can_reply?: boolean;
+  deliver_after?: string | null;
+}
+export interface AwarenessConclusion {
+  check_id: string; summary: string | null; relation_kind: string | null;
+  event_id: string | null; notification_id: number | null; created_at: string;
+}
+export interface AwarenessEvent {
+  id: string; source_id: string; observed_at: string; occurred_at: string | null;
+  fields: { title?: string; text?: string; occurred_at?: string; url?: string };
+  status: string; previous_event_id: string | null; revision: string | number;
+  check_id: string | null; notification_id: number | null; current: AwarenessConclusion | null;
+}
+export interface AwarenessReport extends FollowupReference {
+  notification_id: number; title: string; body: string; created_at: string; read_at: string | null;
+  superseded_at: string | null; summary: string | null; suggestion: string | null;
+  events: AwarenessEvent[]; current: AwarenessConclusion | null;
+  attentions: Array<{ id: string; kind: "task_progress" | "watch"; goal: string | null; version: number;
+    status: "active" | "stopped"; task_id: string | null; progress_summary: string | null;
+    next_check_at: string | null; report_at: string | null }>;
+  delivery_summary: FollowupMessage["delivery_summary"];
+}
 export interface FollowupMessageTaskRef { id: string; title: string; }
-export interface FollowupMessage { id: number; kind: "followup"; created_at: string; body: string; task_refs: FollowupMessageTaskRef[]; read_at: string | null; superseded_at: string | null; delivery_summary: { attempted: number; accepted: number; failed: number; skipped: number }; }
+export interface FollowupMessage extends FollowupReference { id: number; kind: "followup"; created_at: string; body: string; task_refs: FollowupMessageTaskRef[]; read_at: string | null; superseded_at: string | null; delivery_summary: { attempted: number; accepted: number; failed: number; skipped: number }; }
 export interface FollowupMessagesPage { items: FollowupMessage[]; next_after_id: number | null; next_before_id: number | null; }
 export interface FollowupCheckpointInput { kind: FollowupNodeKind; at: string; purpose: string; explicit_time: boolean; }
 export interface FollowupSetRequest { task_id: string; expected_task_version: number; expected_followup_version: number | null; agreement: string; first_checkpoint?: FollowupCheckpointInput | null; remove_checkpoint_ids?: string[]; min_contact_interval_minutes?: number | null; source_quote: string; request_id: string; }

@@ -8,6 +8,7 @@ import sqlite3
 from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary, episode_idle_deadline
 from .repository import HistoryConflict, HistoryNotFound
 from .service import AssistantHistoryService, decode_cursor, encode_cursor
+from ...personal_tasks.notification_access import followup_visible
 
 
 class AssistantHistoryViews:
@@ -94,9 +95,12 @@ class AssistantHistoryViews:
     def _turn(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
         result = {key: row[key] for key in ("id", "seq", "episode_id", "user_message_id", "user_text", "assistant_text", "accepted_at", "finished_at", "run_id", "phase", "outcome", "error_code", "error_message", "fragment_state")}
         notification = connection.execute(
-            "SELECT n.id,n.title,n.body FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id WHERE l.assistant_id=? AND l.input_message_id=?",
+            "SELECT n.id,n.title,n.body,n.kind FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id WHERE l.assistant_id=? AND l.input_message_id=?",
             (self._assistant_id, row["user_message_id"]),
         ).fetchone()
+        if notification and notification["kind"] == "followup" and not followup_visible(
+                connection, notification["id"], self._history.source_visible):
+            notification = None
         result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
         result["work_refs"] = self._work_links(connection, self._turn_refs(connection, row["id"]))
         if execution_id := self._unique_execution(result["work_refs"]):

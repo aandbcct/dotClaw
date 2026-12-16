@@ -87,7 +87,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
             with sqlite3.connect(path) as db:
                 assert db.execute("SELECT count(*) FROM task_reminders WHERE task_id=?", (task.id,)).fetchone() == (1,)
         else:
-            await repository.bind_input_link("old-reply", "owner", notification, now=NOW)
+            await repository.bind_input_link("old-reply", "personal", notification, now=NOW)
             delivery = await repository.claim_notification_delivery(
                 notification, channel="browser", claim_id="old-delivery", now=NOW)
             assert delivery is not None

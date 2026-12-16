@@ -1,13 +1,23 @@
 import type { FollowupMessage } from "./types";
+import { FollowupEvidence } from "./FollowupEvidence";
+
+export function followupTitle(message: FollowupMessage) {
+  if (message.purpose === "correction") return "汇报更正";
+  if (message.purpose === "report") return "助理汇报";
+  if (message.strategy === "awareness") return "助理询问";
+  return message.task_refs[0]?.title || "历史跟进";
+}
 
 export function AssistantFollowupMessage({
   message,
   onReply,
   onOpenTask,
+  onOpenMessage,
 }: {
   message: FollowupMessage;
   onReply: (notificationId: number, title: string) => void;
   onOpenTask: (taskId: string) => void;
+  onOpenMessage?: (notificationId: number) => void;
 }) {
   const delivery = message.delivery_summary;
   const deliveryText = delivery.failed > 0
@@ -19,24 +29,28 @@ export function AssistantFollowupMessage({
         : delivery.skipped > 0
           ? "通知已跳过，站内消息仍可查看。"
           : "";
-  const title = message.task_refs[0]?.title || "事务跟进";
+  const title = followupTitle(message);
+  const allowed = message.can_reply ?? message.task_refs.length > 0;
+  const heading = message.strategy === "awareness" || message.purpose === "report" ? title : "事务跟进";
 
-  return <article id={`followup-message-${message.id}`} className="message followup-message" aria-label="事务跟进消息">
+  return <article id={`followup-message-${message.id}`} className="message followup-message" aria-label={`${heading}消息`}>
     <span className="sr-only">dotClaw 跟进</span>
     <div className="followup-message__heading">
-      <strong>事务跟进</strong>
+      <strong>{heading}</strong>
       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time>
     </div>
-    {message.superseded_at && <p className="followup-message__stale">这条跟进已被后续反馈或安排替代，内容保留供查看。</p>}
     <div className="message-content">{message.body}</div>
+    <FollowupEvidence message={message} onOpen={onOpenMessage} />
     {message.task_refs.length ? <div className="followup-message__tasks">
       {message.task_refs.map((task) => <button key={task.id} type="button" onClick={() => onOpenTask(task.id)}>查看事务：{task.title}</button>)}
-    </div> : <p className="followup-message__unavailable">关联事务已删除或不可用。</p>}
+    </div> : null}
     <details className="followup-message__delivery-details">
       <summary>投递详情</summary>
       <p>尝试 {delivery.attempted} · 已接受 {delivery.accepted} · 失败 {delivery.failed} · 跳过 {delivery.skipped}</p>
       {deliveryText && <p className="followup-message__delivery">{deliveryText}</p>}
     </details>
-    <div className="message-actions"><button type="button" disabled={!message.task_refs.length} onClick={() => onReply(message.id, title)}>回复这条跟进</button></div>
+    {allowed && <div className="message-actions"><button type="button" onClick={() => onReply(message.id, title)}>
+      {message.basis_status === "unavailable" ? "询问原文" : "回复这条跟进"}
+    </button></div>}
   </article>;
 }
