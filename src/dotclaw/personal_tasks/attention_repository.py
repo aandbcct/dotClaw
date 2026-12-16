@@ -185,6 +185,8 @@ def change_watch(c: sqlite3.Connection, row: sqlite3.Row, patch: AttentionPatch,
     sources = fields.pop("source_ids", None)
     if sources is not None:
         _links(c, row["id"], sources)
+    if input_message_id and ("next_check_at" in fields or patch.progress_summary):
+        fields.update(review_count=0, review_basis=None)
     if patch.progress_summary:
         _supersede(c, row["id"], now, stopped=False)
     return _save(c, row, fields, now)
@@ -199,7 +201,8 @@ def close_watch(c: sqlite3.Connection, row: sqlite3.Row, now: datetime, input_me
 
 def apply_watch_review(c: sqlite3.Connection, target: str, version: int, evidence: AttentionEvidence,
                        *, patch: AttentionPatch | None = None, fulfilled: bool | None = None,
-                       expired: bool = False, report_notification_id: int | None = None) -> int:
+                       expired: bool = False, report_notification_id: int | None = None,
+                       unverified: bool = False) -> int:
     """判断提交只写一次版本。调用方先写本次必达通知，并在同一事务中保存检查关联。"""
     row = require_attention(c, target, version, "watch")
     if row["status"] != "active":
@@ -209,14 +212,19 @@ def apply_watch_review(c: sqlite3.Connection, target: str, version: int, evidenc
         raise ValueError("判断无权修改该字段")
     _times(fields, evidence.now, user=False)
     if evidence.event_id:
-        fields.update(latest_basis=evidence.event_id)
+        fields.update(latest_basis=evidence.event_id, review_basis=evidence.event_id, review_count=0)
         fields.setdefault("progress_summary", evidence.summary)
+    elif fields.get("next_check_at"):
+        fields.update(review_basis=row["latest_basis"] or evidence.check_id, review_count=row["review_count"] + 1)
+    if unverified and report_notification_id is not None:
+        # 未决冲突下保留已核实历史，不能凭旧达成标记自动结束等待。
+        fields["fulfilled_event_id"] = None
     if fulfilled is not None:
         if not evidence.event_id or (not fulfilled and not row["fulfilled_event_id"]):
             raise ValueError("达成或更正需有对应事件")
         fields["fulfilled_event_id"] = evidence.event_id if fulfilled else None
     result = fields.get("fulfilled_event_id", row["fulfilled_event_id"])
-    if row["next_check_at"] and row["next_check_at"] <= stamp(evidence.now):
+    if not evidence.event_id and row["next_check_at"] and row["next_check_at"] <= stamp(evidence.now):
         fields.setdefault("next_check_at", None)
     if result:
         fields["next_check_at"] = None

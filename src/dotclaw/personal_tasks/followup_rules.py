@@ -78,7 +78,10 @@ def earliest_contact_at(
 
 def followup_evidence_ids(context: FollowupCheckContext) -> set[str]:
     """返回模型可引用的冻结依据标识白名单。"""
+    from .followup_models import FollowupCheckContextV3
     values = {context.check_id, context.task.id}
+    if isinstance(context, FollowupCheckContextV3):
+        values.update(fact.event_id for fact in context.external_facts if fact.visible and fact.event_id)
     values.update(value for value in (context.arrangement.discovery_basis, context.arrangement.review_basis) if value is not None)
     for node in (*context.due_checkpoints, *context.arrangement.checkpoints):
         values.update((node.id, node.basis_ref))

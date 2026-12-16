@@ -1,16 +1,18 @@
 """前台关注命令与查询。外部调用方负责核准可见范围。"""
 
 import asyncio
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Literal
 
 from ..assistant.models import AssistantOperation, AssistantOperationResult
 from ..assistant.sqlite_repository import SqliteAssistantRepository, SqliteAssistantTransaction
 from ..personal_tasks.attention_repository import (
-    AttentionConflict, apply_watch_review, change_watch, close_watch, create_watch, require_attention,
+    AttentionConflict, apply_watch_review, change_watch, close_watch, create_watch, require_attention, stamp,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .models import (
@@ -20,6 +22,59 @@ from .models import (
 
 def object_key(source_id: str, item_key: str, category: str) -> str:
     return "object:" + json.dumps([source_id, item_key, category], separators=(",", ":"))
+
+
+def keywords(text: str) -> set[str]:
+    terms = set(re.findall(r"[a-z0-9]+", text.casefold()))
+    for phrase in re.findall(r"[\u3400-\u9fff]+", text):
+        terms.update(phrase[i:i+2] for i in range(len(phrase)-1))
+    return terms
+
+
+def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row, owner: str, as_of: datetime,
+                        visible: set[str], targets: set[str]) -> tuple[dict[str, dict], bool]:
+    """用冻结的时间下界重查。提交后才出现的同义候选也能令旧决定过期。"""
+    fields = json.loads(event["selected_fields"])
+    title = "".join(fields.get("title", "").casefold().split())
+    terms = keywords(title + " " + fields.get("text", ""))
+    candidates = []
+    recent = 0
+    rows = c.execute("""SELECT f.id,f.event_id,f.relation_kind,f.decision_json,f.notification_id,
+        f.updated_at AS created_at,e.source_id,e.item_key,e.selected_fields,n.superseded_at,n.body AS message,
+        json_extract(f.contact_meta_json,'$.purpose') AS purpose,
+        NOT EXISTS(SELECT 1 FROM followup_checks x WHERE x.prior_check_id=f.id AND x.state='applied'
+                   AND x.relation_kind IN ('update','correction')) AS current
+        FROM followup_checks f JOIN awareness_events e ON e.id=f.event_id
+        JOIN awareness_sources s ON s.id=e.source_id LEFT JOIN notifications n ON n.id=f.notification_id
+        WHERE f.strategy='awareness' AND f.state='applied' AND f.trigger_kind='event' AND e.id<>?
+          AND s.owner=? AND (f.updated_at>=? OR (e.source_id=? AND e.item_key=?) OR EXISTS(
+              SELECT 1 FROM check_attentions ca JOIN json_each(?) j ON j.value=ca.attention_id
+              WHERE ca.check_id=f.id))
+        ORDER BY f.updated_at DESC,f.id""",
+        (event["id"], owner, stamp(as_of-timedelta(days=7)), event["source_id"], event["item_key"],
+         json.dumps(sorted(targets))))
+    for row in rows:
+        if row["source_id"] not in visible:
+            continue
+        item = dict(row)
+        prior = item["fields"] = json.loads(item.pop("selected_fields"))
+        item["summary"] = json.loads(item.pop("decision_json"))["summary"]
+        item["current"] = bool(item["current"]) and row["relation_kind"] not in ("same", "older", "conflict")
+        item["targets"] = [r[0] for r in c.execute(
+            "SELECT attention_id FROM check_attentions WHERE check_id=? ORDER BY attention_id", (row["id"],))]
+        direct = event["previous_event_id"] == row["event_id"]
+        same = (event["source_id"], event["item_key"]) == (row["source_id"], row["item_key"])
+        linked = item["current"] and not targets.isdisjoint(item["targets"])
+        url = bool(fields.get("url")) and fields["url"] == prior.get("url")
+        same_title = bool(title) and title == "".join(prior.get("title", "").casefold().split())
+        overlap = len(terms & keywords(prior.get("title", "") + " " + prior.get("text", "")))
+        if not (same or linked or url or same_title or overlap):
+            if recent >= 3:
+                continue
+            recent += 1
+        candidates.append(((direct, same, linked, url, same_title, overlap), item))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return {f"c{i}": item for i, (_, item) in enumerate(candidates[:10], 1)}, len(candidates) > 10
 
 
 class AttentionRepository:

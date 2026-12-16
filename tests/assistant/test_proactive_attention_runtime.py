@@ -99,7 +99,7 @@ async def test_apply_failure_classifies_only_invalid_business_decisions(
 
     class Service:
         async def load_check(self, check_id):
-            return SimpleNamespace(attempts=())
+            return SimpleNamespace(attempts=(), state=FollowupCheckState.RUNNING, attempt=1)
 
         async def apply_check(self, check_id, decision, now):
             raise error

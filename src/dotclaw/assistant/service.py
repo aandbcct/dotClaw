@@ -7,7 +7,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
-from typing import Awaitable, Callable, Literal, TypeVar
+from typing import Awaitable, Callable, Literal, TypeVar, TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
@@ -197,6 +197,10 @@ _DOMAIN_ERRORS = (
 )
 
 
+if TYPE_CHECKING:
+    from ..awareness.review_store import ReviewStore
+
+
 class AssistantService:
     def __init__(
         self,
@@ -211,6 +215,10 @@ class AssistantService:
         self._repository = repository
         self._clock = clock or (lambda: datetime.now(UTC))
         self._run_repository: RunRepository | None = None
+        self._review_store: "ReviewStore | None" = None
+
+    def bind_review_store(self, store: "ReviewStore") -> None:
+        self._review_store = store
 
     def bind_run_repository(self, repository: RunRepository) -> None:
         if self._run_repository is not None:
@@ -331,7 +339,7 @@ class AssistantService:
         return context.idempotency_key
 
     def _followup_service(self, connection: sqlite3.Connection, now: datetime) -> FollowupService:
-        repository = SqliteFollowupRepository(self._db_path, connection=connection)
+        repository = SqliteFollowupRepository(self._db_path, connection=connection, review_store=self._review_store)
         return FollowupService(repository, timezone=self._timezone, clock=lambda: now)
 
     async def _followup_source(

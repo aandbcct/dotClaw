@@ -11,6 +11,8 @@ import pytest
 from dotclaw.awareness.collector import Collector
 from dotclaw.awareness.mapping import SourceConfig, parse_page
 from dotclaw.awareness.reader import AwarenessReader, GrantBinding, SourceReadError
+from dotclaw.awareness.review import parse_awareness_decision
+from dotclaw.awareness.review_store import ReviewStore
 from dotclaw.config.settings import ReadGrant
 from dotclaw.personal_tasks.attention_repository import stamp
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
@@ -230,7 +232,7 @@ def test_mapping_rejects_unauthorized_fields_and_non_boolean_boundary():
         parse_page(config, binding, PAGES["board", 1] | {"has_more": 1})
 
 
-async def test_unwatched_sources_freeze_same_fact_before_correction(store):
+async def test_unwatched_sources_freeze_same_fact_before_correction(store, tmp_path):
     db, reader, clock, collector = store
     db.execute("UPDATE awareness_sources SET status='active',last_success=?", (stamp(NOW - timedelta(hours=1)),))
     reader.read.side_effect = [PAGES["mail", None], PAGES["mail", "p2"], PAGES["board", 1],
@@ -238,27 +240,43 @@ async def test_unwatched_sources_freeze_same_fact_before_correction(store):
     for source in ("mail", "board"):
         assert await collector.collect(source, NOW) == 1
     assert not db.execute("SELECT 1 FROM attentions").fetchall()
-    frozen = asyncio.Queue()
-    resume = asyncio.Event()
+    reviews = ReviewStore(tmp_path / "collection.sqlite3", reader, collector)
+    events = dict(db.execute("SELECT source_id,id FROM awareness_events"))
+    # 两次真实检查都先冻结并完成运行，暂停在提交前，后提交者必须发现新增前件。
+    first = await reviews.prepare_event(events["mail"], NOW)
+    second = await reviews.prepare_event(events["board"], NOW)
+    output = {"schema": "awareness_v1", "summary": FACT, "evidence": ["e1"],
+              "relation": {"kind": "new", "prior": None}, "changes": [], "suggestion": None,
+              "contact": {"purpose": "report", "targets": [], "message": FACT, "evidence": ["e1"], "replaces": []}}
 
-    async def review(source):
-        row = db.execute("""SELECT id,selected_fields FROM awareness_events
-            WHERE source_id=? AND status='pending'""", (source,)).fetchone()
-        await frozen.put(source)
-        await resume.wait()
-        return row
+    async def finish(check, decision):
+        await reviews.bind_request(check.id, 1, {"run_id": check.run_id}, clock())
+        await reviews.mark_run_completed(check.id, 1, clock())
+        return parse_awareness_decision(json.dumps(decision), check.input)
 
-    async with asyncio.TaskGroup() as group:
-        reviews = [group.create_task(review(source)) for source in ("mail", "board")]
-        try:
-            assert {await frozen.get(), await frozen.get()} == {"mail", "board"}
-            clock.return_value += timedelta(minutes=10)
-            assert await collector.collect("mail", clock()) == 1
-        finally:
-            resume.set()
-    assert all(json.loads(task.result()[1])["text"] == FACT for task in reviews)
-    assert db.execute("SELECT previous_event_id FROM awareness_events WHERE revision=?", ('"2"',)).fetchone() == (
-        reviews[0].result()[0],)
+    first_decision = await finish(first, output)
+    second_decision = await finish(second, output)
+    original = await reviews.apply_check(first.id, first_decision, NOW, attempt=1)
+    stale = await reviews.apply_check(second.id, second_decision, NOW, attempt=1)
+    assert original.notification_id is not None and stale.check.state.value == "stale"
+    fresh = await reviews.prepare_event(events["board"], NOW)
+    assert fresh.input.related["c1"]["id"] == first.id
+    same = await finish(fresh, {**output, "relation": {"kind": "same", "prior": "c1"}, "contact": None})
+    assert (await reviews.apply_check(fresh.id, same, NOW, attempt=1)).notification_id is None
+
+    clock.return_value += timedelta(minutes=10)
+    assert await collector.collect("mail", clock()) == 1
+    corrected = await reviews.prepare_next(clock())
+    assert corrected.input.events["e1"]["previous_event_id"] == first.event_id
+    assert corrected.input.related["c1"]["id"] == first.id
+    correction = await finish(corrected, {**output, "summary": CORRECTION,
+        "relation": {"kind": "correction", "prior": "c1"},
+        "contact": {**output["contact"], "message": CORRECTION, "purpose": "correction", "replaces": ["r1"]}})
+    latest = await reviews.apply_check(corrected.id, correction, clock(), attempt=1)
+    assert db.execute("SELECT body,superseded_by_id FROM notifications ORDER BY id").fetchall() == [
+        (FACT, latest.notification_id), (CORRECTION, None)]
+    assert db.execute("SELECT count(*) FROM awareness_events WHERE status='applied'").fetchone() == (3,)
+    assert not db.execute("SELECT * FROM notification_members").fetchall()
 
 
 async def test_coverage_request_respects_throttle_and_inflight_work(store):

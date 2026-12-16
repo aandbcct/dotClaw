@@ -80,12 +80,6 @@ class ReminderScheduler:
         self._stopping = True
         parked = frozenset()
         shutdown_error: Exception | None = None
-        if self._collector is not None:
-            try:
-                await self._collector.stop()
-            except Exception as error:
-                shutdown_error = error
-                logger.exception("来源采集器停止失败")
         try:
             if self._scheduler.running:
                 self._scheduler.pause()
@@ -103,6 +97,12 @@ class ReminderScheduler:
             except Exception as error:
                 shutdown_error = shutdown_error or error
                 logger.exception("跟进协调器停止失败")
+        if self._collector is not None:
+            try:
+                await self._collector.stop()
+            except Exception as error:
+                shutdown_error = shutdown_error or error
+                logger.exception("来源采集器停止失败")
         if self._native_dispatcher is not None:
             try:
                 await self._native_dispatcher.stop()

@@ -231,7 +231,6 @@ class ApplicationHost:
         self._background_artifact_service = background_artifact_service
         self._personal_task_service = PersonalTaskService(task_repository, timezone=task_timezone)
         self._reminder_service = ReminderService(task_repository, timezone=task_timezone)
-        self._followup_service = FollowupService(SqliteFollowupRepository(task_path), timezone=task_timezone)
         native_enabled = config.personal_tasks.native_notifications_enabled
         followup_enabled = config.personal_tasks.followup_enabled
         web_origin = config.personal_tasks.web_origin
@@ -343,9 +342,16 @@ class ApplicationHost:
         from ..awareness.collector import Collector
         from ..awareness.reader import AwarenessReader
         from ..awareness.sources import SourceService
+        from ..awareness.review_store import ReviewStore
         from ..tools.awareness_tools import register_awareness_tools
 
         reader = AwarenessReader(config, self._tool_executor)
+        collector = Collector(task_path, reader)
+        review_store = ReviewStore(task_path, reader, collector, timezone=task_timezone)
+        assistant_service.bind_review_store(review_store)
+        self._followup_service = FollowupService(
+            SqliteFollowupRepository(task_path, review_store=review_store), timezone=task_timezone,
+        )
         register_awareness_tools(self._tool_executor.registry, SourceService(task_path, reader),
                                  set(config.tools.disabled_tools))
         registered = {*self._tool_executor.registry.all_names(), "delegate"}
@@ -492,12 +498,16 @@ class ApplicationHost:
         self._eval_draft_service = EvalCaseDraftService(dataset_root)
         self._trace_service = TraceService(self._runtime_services.run_repository)
 
-        if followup_enabled:
-            from ..assistant.followup_coordinator import FollowupCoordinator
-            from ..assistant.followup_runner import RuntimeFollowupRunner
+        from ..assistant.followup_coordinator import FollowupCoordinator
+        from ..assistant.followup_runner import RuntimeFollowupRunner
 
-            runner = RuntimeFollowupRunner(self._runtime_services.coordinator, self._followup_service, preferred_model)
-            self._followup_coordinator = FollowupCoordinator(self._followup_service, runner)
+        runner = RuntimeFollowupRunner(
+            self._runtime_services.coordinator, self._followup_service, preferred_model, review_store=review_store,
+        )
+        # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。
+        self._followup_coordinator = FollowupCoordinator(
+            self._followup_service, runner, review_store=review_store, task_enabled=followup_enabled,
+        )
         if native_enabled:
             from ..channel.windows_notifications import WindowsNotificationDelivery
 
@@ -508,11 +518,10 @@ class ApplicationHost:
             self._native_dispatcher = NativeNotificationDispatcher(self._notification_service, self._native_delivery, web_origin)
         self._reminder_scheduler = ReminderScheduler(
             self._reminder_service,
-            collector=Collector(task_path, reader),
+            collector=collector,
             followup_coordinator=self._followup_coordinator,
             background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,
-            followup_enabled=followup_enabled,
         )
 
         if config.scheduler.enabled:
