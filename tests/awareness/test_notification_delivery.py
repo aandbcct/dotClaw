@@ -59,8 +59,9 @@ async def test_zero_member_message_permissions_and_atomic_reply(reviews):
             raise RuntimeError("接入轮次失败")
     assert await service.get_input_link("rollback", "personal") is None
     reader.describe.side_effect = SourceReadError("grant_unavailable")
-    for hidden in ((await service.get(key)), (await service.query_followup_messages()).items[0],
-                   (await service.get_input_link("reply", "personal")).notification):
+    linked = await service.get_input_link("reply", "personal")
+    assert linked is not None and linked.notification is not None and linked.notification.id == key
+    for hidden in (await service.get(key), (await service.query_followup_messages()).items[0], linked.notification):
         assert not hidden.can_reply and not hidden.event_ids and hidden.check_id is None
         assert "甲公司" not in hidden.body
     assert not await service.list_followup_pending()
@@ -78,7 +79,9 @@ async def test_old_null_link_allows_original_but_no_delivery_or_feedback(v10_his
     item = await service.get_followup_message(ids["deleted"])
     assert item.can_reply and item.basis_status == "unavailable" and item.check_id is None
     assert not item.members and not item.event_ids and not item.attention_ids
-    assert (await service.bind_input_link("history", "personal", item.id)).notification.body == "结果怎么样？"
+    bound = await service.bind_input_link("history", "personal", item.id)
+    assert bound.notification is not None and bound.notification.id == item.id
+    assert bound.notification.body == "结果怎么样？"
     with pytest.raises(NotificationInputLinkConflict):
         await service.bind_input_link("history", "personal", ids["feedback"])
     assert all(n.id != item.id for n in await service.list_pending_followup_contacts(
@@ -148,6 +151,7 @@ async def test_question_waits_for_related_evidence_and_rechecks_before_native_se
     port = RecordingNativePort()
     dispatcher = NativeNotificationDispatcher(native, port, "http://test")
     claim = await native.claim_native_delivery(key)
+    assert claim is not None and claim.notification_id == key and claim.status == "attempted"
     with db._connection_scope(write=True) as c:
         c.execute("""INSERT INTO awareness_events(id,source_id,collection_id,item_key,revision,observed_at,
             selected_fields,status) VALUES('new','mail','batch','"item"','2',?,?,'pending')""",
@@ -157,6 +161,7 @@ async def test_question_waits_for_related_evidence_and_rechecks_before_native_se
     with db._connection_scope(write=True) as c:
         c.execute("UPDATE awareness_events SET status='applied' WHERE id='new'")
     claim = await native.claim_native_delivery(key)
+    assert claim is not None and claim.notification_id == key and claim.status == "attempted"
     await dispatcher._deliver_claim(key, claim.claim_id)
     assert len(port.calls) == 1
     assert not await native.verify_followup_delivery(key, channel="windows", claim_id=claim.claim_id)
@@ -175,7 +180,7 @@ async def test_late_native_window_keeps_fulfilled_report_despite_unrelated_chang
     assert await service.reconcile_native_startup() == 0
     assert (await service.list_native_pending())[0].id == key
     claim = await service.claim_native_delivery(key)
-    assert claim.status == "attempted"
+    assert claim is not None and claim.notification_id == key and claim.status == "attempted"
     assert not await service.list_native_pending()
     assert not await NotificationService(db, clock=lambda: now).list_followup_pending()
 

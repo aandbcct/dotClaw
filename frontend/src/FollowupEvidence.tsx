@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { ApiError, getAwarenessEvent, getAwarenessReport } from "./api";
 import type { AwarenessEvent, AwarenessReport, FollowupReference, WorkTarget } from "./types";
 import "./followup-evidence.css";
@@ -18,16 +18,19 @@ export function EventText({ event }: { event: AwarenessEvent }) {
   </section>;
 }
 
-export function FollowupEvidence({ message, onOpen, onNavigateWork }: {
+export function FollowupEvidence({ message, onOpen, onNavigateWork, onDenied, revision }: {
   message: FollowupReference & { id: number; superseded_at?: string | null };
   onOpen?: (id: number) => void;
   onNavigateWork?: (ref: WorkTarget) => void;
+  onDenied?: (id: number, error: ApiError) => void;
+  revision?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [report, setReport] = useState<AwarenessReport | null>(null);
   const [latest, setLatest] = useState<AwarenessEvent | null>(null);
   const [error, setError] = useState("");
   const unavailable = message.basis_status === "unavailable" || message.can_reply === false;
+  const deny = useEffectEvent((id: number, reason: ApiError) => onDenied?.(id, reason));
   useEffect(() => {
     if (!open || unavailable) {
       setReport(null); setLatest(null); setError("");
@@ -36,8 +39,9 @@ export function FollowupEvidence({ message, onOpen, onNavigateWork }: {
     const controller = new AbortController();
     const { signal } = controller;
     void (async () => {
+      let data: AwarenessReport | undefined;
       try {
-        const data = await getAwarenessReport(message.id, signal);
+        data = await getAwarenessReport(message.id, signal);
         if (signal.aborted) return;
         const currentId = data.current?.event_id;
         const current = currentId && !data.events.some((item) => item.id === currentId)
@@ -46,13 +50,25 @@ export function FollowupEvidence({ message, onOpen, onNavigateWork }: {
         setReport(data); setLatest(current); setError("");
       } catch (reason) {
         if (signal.aborted) return;
-        setReport(null); setLatest(null);
-        setError(reason instanceof ApiError && reason.status === 403 ? "当前无权查看依据。"
-          : reason instanceof Error ? reason.message : "读取依据失败");
+        setLatest(null);
+        if (reason instanceof ApiError && reason.status === 403) {
+          // 最新事件和历史汇报分别授权，不能因前者失权而隐藏仍获准查阅的原话。
+          if (data) {
+            setReport({ ...data, current: null, superseded_by_id: null });
+            setError("");
+          } else {
+            setReport(null);
+            setError("当前无权查看依据。");
+            deny(message.id, reason);
+          }
+          return;
+        }
+        setReport(null);
+        setError(reason instanceof Error ? reason.message : "读取依据失败");
       }
     })();
     return () => controller.abort();
-  }, [message, open, unavailable]);
+  }, [message.id, message.superseded_by_id, open, unavailable, revision]);
 
   const next = report ? report.superseded_by_id : message.superseded_by_id;
   const superseded = message.superseded_at || report?.superseded_at;

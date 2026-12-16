@@ -70,7 +70,9 @@ class _BackgroundToolHandler(ToolHandler):
             return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="后台任务及子运行不能创建或管理后台任务")
         try:
             args = arguments if isinstance(arguments, self._args_model) else validate_args(self._args_model, arguments)
-            if self._operation == "link" or (self._operation == "create" and (args.attention_ids or args.origin_check_id)):
+            if isinstance(args, LinkExecutionInput) or (
+                isinstance(args, CreateJobInput) and (args.attention_ids or args.origin_check_id)
+            ):
                 if not context.agent_id or (context.scope.kind is RunScopeKind.ASSISTANT and
                         (context.scope.owner_id != "personal" or context.scope.context_id != "foreground")):
                     raise BackgroundAccessDenied("工作关联需要前台工具身份")
@@ -79,9 +81,9 @@ class _BackgroundToolHandler(ToolHandler):
                 context.session_id, context.agentrun_id, context.tool_call_id,
             )
             operation_key = f"{context.agentrun_id}:{context.tool_call_id}"
-            if self._operation == "create":
+            if isinstance(args, CreateJobInput):
                 result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ControlReceipt | ExecutionPage | ExecutionDetail | dict = await self._service.create_job(args, source, operation_key, actor=context.agent_id)
-            elif self._operation == "link":
+            elif isinstance(args, LinkExecutionInput):
                 receipt = await self._service.link_execution(args, operation_key, actor=context.agent_id)
                 result = receipt.model_dump(mode="json")
             elif self._operation == "update":

@@ -72,7 +72,7 @@ class SourceConfig(_Template):
             raise ValueError("必须选择标题或正文")
         if not all(self.item_paths()):
             raise ValueError("条目映射必须选择授权字段")
-        args = [part.arg for part in (self.page, self.sync) if hasattr(part, "arg")]
+        args = [part.arg for part in (self.page, self.sync) if isinstance(part, (_TokenPage, _NumberPage, _Cursor))]
         if len(set(args)) != len(args) or set(args).intersection(self.fixed_args):
             raise ValueError("分页、同步与固定参数不能重叠")
         return self
@@ -180,10 +180,12 @@ def parse_page(config: SourceConfig, binding: GrantBinding, payload: dict, *,
             more = _value(payload, page.has_more)
             if not isinstance(more, bool):
                 raise SourceReadError("invalid_boundary")
-        else:
+        elif page.page_size is not None:
             if len(raw) > page.page_size:
                 raise SourceReadError("invalid_boundary")
             more = len(raw) == page.page_size
+        else:
+            raise SourceReadError("invalid_boundary")
         if more:
             next_page = current + 1
     next_sync = None

@@ -403,7 +403,8 @@ resume_delegation(child_run_id)
 | 多 Agent 委派 | 已接入主链 | 异步 child Run、`Suspended(DELEGATION)` 与结果回灌；Task 和等待映射当前主要在内存 |
 | Trace 与 Eval | 按需入口已装配 | 动态 Trace、人工确认 Dataset、9 类确定性评分、Playback Gate、失败归因与显式 OTLP 导出 |
 | Journal | 未接入主链 | 代码和配置存在，不作为 Runtime 恢复事实源 |
-| Scheduler | 已接入 Web 宿主 | APScheduler 每秒扫描 SQLite 提醒并驱动后台任务；启动与长间隔恢复生成汇总 |
+| Scheduler | 已接入 Web 宿主 | APScheduler 扫描提醒，驱动来源采集、到期判断和后台任务。启动与长间隔恢复时生成汇总 |
+| 主动感知与持续关注 | 助理、通知与后台任务 | 可委托等待结果、按条件复查或约定汇报，回查当时依据和更正。默认没有外部持续读取授权 |
 | 个人事务与提醒 | 已接入 Web 工作区 | 独立 SQLite 持久化；事务操作不依赖会话或模型 |
 | 后台任务 | 已接入助理、工作台和 Web 工作区 | 支持立即、指定时刻和周期安排；详见[后台任务使用指南](docs/background-tasks.md) |
 | 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；后台结果按联系时段投递。本分支只做静态核对，未动态验证浏览器或系统弹窗 |
@@ -560,7 +561,17 @@ Web 工作区提供固定的“个人助理”入口，用于通过对话查询�
 
 默认 `personal_tasks.followup_enabled: true`、`personal_tasks.native_notifications_enabled: false`，主动扫描仍受 `scheduler.enabled` 总开关控制。Windows 原生后端可用项目解释器安装可选依赖：`.venv\Scripts\python.exe -m pip install -e ".[windows]"`，并在配置中明确开启原生投递，设置可信本机 `personal_tasks.web_origin`（默认 `http://127.0.0.1:8765`）。原生开启后浏览器停止认领系统弹窗；原生关闭时，浏览器系统通知仍要求网页打开且已授权。Docker/Linux 可继续运行普通功能，不提供宿主通知桥。
 
-原生后端须在当前 Windows 用户环境中保持运行；本期没有安装器、托盘或开机自启。系统接受通知不等于用户已看到；崩溃留下的投递未知记录不自动重发，明确失败可手动重试。个人助理 SQLite 当前模式为 v6，升级前应保留一致性备份；旧程序不能直接读取新模式，回退需恢复备份。
+原生后端须在当前 Windows 用户环境中保持运行。本期没有安装器、托盘或开机自启。系统接受通知不等于用户已看到。崩溃留下的投递未知记录不自动重发，明确失败可手动重试。
+
+### 主动感知与持续关注
+
+在助理中可以说“帮我等报销结果，周五 15 点还没收到再问我”，也可以明确要求“周五 15 点无论有没有结果都汇报”。前者到时复查，后者保留汇报约定。独立关注可以关联事务，事务完成不代表报销结果已经收到。
+
+默认 `awareness.read_grants: []`，不会自动读取邮箱等外部来源。需要外部信息时，先按[后台任务指南](docs/background-tasks.md#持续读取授权)配置只读范围，再让助理试读和登记。首次完整采集建立基线，此前的内容不会作为新消息主动汇报。覆盖有缺口时，“未查到”不能证明没有发生。
+
+从通知或助理“事务跟进”栏查看原话、当时依据和最新进展，也可以直接追问“你上次说报销有什么进展，依据是什么？”旧消息被更正后仍保留原文，当前授权决定可见范围。“后台任务”页面可查来源采集、持续关注和后台委托，分别停止采集、停止某项关注或停止任务安排。
+
+自动采集和判断依赖 `scheduler.enabled`。关闭 `personal_tasks.followup_enabled` 只关闭事务进度判断。升级前请先[离线备份并确认 v11 回退条件](docs/background-tasks.md#个人助理数据库升级和回退)。以下旧阶段的验证记录不覆盖此次升级。
 
 已在独立数据中动态验证真实模型的授权跟进、主动联系、引用反馈、延后联系、改期与完成停止；Windows 通知的实际显示与点击由用户确认。第一阶段收尾重新核对了此前 31 项 Runtime 失败，维护当前接口测试并修复委派未知结果恢复，相关 Runtime 回归已通过；不据此宣称全仓库测试全绿。详细范围见 [第一阶段收尾验收](docs/Development/personal-assistant/phase-one-closing-verification.md)、[PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [原验收记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
 
@@ -761,7 +772,7 @@ data/
 - `events.jsonl` 保存追加式 RunEvent 审计事实；
 - `checkpoint.json` 保存当前 `AgentAction`、事件/消息游标、活动 ContextVersion，以及 Tool、审批或 Delegation 的 pending 恢复引用。
 - Dataset 中的 Draft 是待人工审核资产；只有确认后的 Case 会被 Playback / CI 加载。
-- 个人事务、提醒和后台任务共用 `personal-assistant.sqlite3`，当前 SQLite `user_version` 为 7；Runtime 文件容器版本为 5。
+- 个人事务、提醒、关注、采集和后台任务共用 `personal-assistant.sqlite3`，当前 SQLite `user_version` 为 11。
 - 后台任务的配置、权限、文件产物和旧数据迁移说明见[后台任务使用指南](docs/background-tasks.md)。
 
 状态与 Checkpoint 的关系是：

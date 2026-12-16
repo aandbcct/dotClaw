@@ -16,7 +16,7 @@ from .followup_models import (ExternalFact, FollowupCheckContextV3, AppliedFollo
     FollowupCheckAttempt, FollowupCheckContext, FollowupCheckState, FollowupContactPreferenceSnapshot,
     FollowupContactSnapshot, FollowupDecision, FollowupDecisionV2, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
     FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, FollowupMode, FollowupNextContact, JSONValue)
-from .notification_access import followup_visible
+from .notification_access import Visibility, followup_visible
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
@@ -89,23 +89,44 @@ def validate_followup_schema(connection: sqlite3.Connection, *, schema_version: 
         connection.execute(f"SELECT {columns} FROM {table} LIMIT 0")
 
 
+def visible_detail(c: sqlite3.Connection, detail: FollowupDetail, visible: Visibility | None) -> FollowupDetail:
+    """按当前读者过滤回执快照，不用今天的业务状态替代当时的跟进事实。"""
+    from ..background.work_links import attention_visible
+
+    contacts = tuple(item for item in detail.recent_contacts if followup_visible(c, item.notification_id, visible))
+    arrangement = detail.arrangement
+    error = detail.recent_error
+    if arrangement and (len(contacts) != len(detail.recent_contacts)
+                        or not attention_visible(c, f"task:{detail.task.id}", visible or (lambda *_: False))):
+        # 模型生成的等待理由、复查目的和异常详情也可能复述来源内容。
+        nodes = tuple(replace(n, purpose="复查进展") if n.kind == FollowupNodeKind.REVIEW else n
+                      for n in arrangement.checkpoints)
+        arrangement = replace(arrangement, next_action_reason=None, checkpoints=nodes)
+        if error:
+            error = (error[0], "检查失败，当前无权查看详细依据")
+    return replace(detail, recent_contacts=contacts, arrangement=arrangement, recent_error=error)
+
+
 class SqliteFollowupRepository:
     def __init__(self, db_path: Path, *, connection: sqlite3.Connection | None = None,
-                 review_store: "ReviewStore | None" = None):
+                 review_store: "ReviewStore | None" = None, visible: Visibility | None = None):
         self._review_store = review_store
+        self._visible = visible
         self._db_path = db_path
         self._connection = connection
 
     @contextmanager
     def _scope(self, write: bool = False):
-        owned = self._connection is None
-        connection = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None) if owned else self._connection
+        connection = self._connection
+        owned = connection is None
+        if connection is None:
+            connection = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
         connection.row_factory = sqlite3.Row
         if owned:
             connection.execute("PRAGMA foreign_keys=ON")
         try:
-            if owned and write:
-                connection.execute("BEGIN IMMEDIATE")
+            if owned:
+                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield connection
             if owned and connection.in_transaction:
                 connection.execute("COMMIT")
@@ -349,7 +370,7 @@ class SqliteFollowupRepository:
             nodes=json.loads(f["checkpoints_json"]) if f else []
             node_ids={node["id"] for node in nodes if self._dt(node["at"]) <= now}
             valid=(task is not None and f is not None and f["status"] == "active" and task["version"] == check["task_version"] and f["version"] == check["followup_version"] and progress == check["progress_sequence"] and prefs.version == json.loads(check["input_json"])["preference_version"] and set(json.loads(check["due_node_ids_json"])).issubset(node_ids))
-            if valid and not self._facts_current(c, f, check):
+            if valid and f is not None and not self._facts_current(c, f, check):
                 self._stale_check(c, check, now, "evidence_changed")
                 return FollowupSkip("stale")
             if not valid:
@@ -453,7 +474,7 @@ class SqliteFollowupRepository:
         linked = c.execute("SELECT 1 FROM attention_sources WHERE attention_id=?", (f["id"],)).fetchone()
         if not linked and not event_id:
             return []
-        due_at = max(self._dt(node["at"]) for node in due)
+        due_at = max(datetime.fromisoformat(node["at"]) for node in due)
         coverage = self._review_store.coverage(c, f["id"], due_at) if self._review_store else "unavailable"
         if coverage == "pending":
             return None
@@ -464,8 +485,9 @@ class SqliteFollowupRepository:
                    WHERE prior.strategy='awareness' AND next.strategy='awareness' AND prior.event_id=e.id AND next.state='applied' AND next.relation_kind IN ('update','correction'))""",
             (event_id,),
         ).fetchone()
+        from ..background.work_links import attention_visible
         visible = bool(event and coverage == "covered" and self._review_store
-                       and self._review_store.visible(c, event["source_id"]))
+                       and attention_visible(c, f["id"], self._review_store.visible))
         return [{
             "attention_id": f["id"], "version": f["version"],
             "event_id": event_id if visible else None,
@@ -483,6 +505,11 @@ class SqliteFollowupRepository:
 
     def _facts_current(self, c: sqlite3.Connection, f: sqlite3.Row, row: sqlite3.Row) -> bool:
         snapshot = json.loads(row["input_json"])
+        if snapshot.get("schema_version") == 3:
+            visible = self._review_store.visible if self._review_store else None
+            if any(not followup_visible(c, contact["notification_id"], visible)
+                   for contact in snapshot["recent_contacts"]):
+                return False
         if row["basis_versions_json"] and json.loads(row["basis_versions_json"]) != self._source_versions(c, f["id"]):
             return False
         return self._external_snapshot(c, f, snapshot["due_checkpoints"]) == snapshot.get("external_facts", [])
@@ -490,6 +517,7 @@ class SqliteFollowupRepository:
     async def prepare_check(self, task_id: str, now: datetime, timezone: str = "UTC") -> FollowupCheck | FollowupSkip:
         result = await asyncio.to_thread(self._prepare_check, task_id, now, timezone)
         if isinstance(result, FollowupSkip) and result.reason == "awaiting_evidence" and self._review_store:
+            assert result.due_at is not None
             await self._review_store.ensure_coverage(f"task:{task_id}", result.due_at)
         return result
 
@@ -608,7 +636,7 @@ class SqliteFollowupRepository:
             contact_allowed = earliest_contact_at(now, timezone=zone, preferences=prefs, contact_after=self._dt(f["contact_after"]), last_contact=self._dt(contact) if contact else None, min_contact_interval_minutes=f["min_contact_interval_minutes"], explicit_user_time_due=any(n["kind"] == FollowupNodeKind.USER_TIME.value for n in due))
             facts = self._external_snapshot(c, f, due)
             if facts is None:
-                return FollowupSkip("awaiting_evidence", max(self._dt(node["at"]) for node in due))
+                return FollowupSkip("awaiting_evidence", max(datetime.fromisoformat(node["at"]) for node in due))
             if retry and not self._facts_current(c, f, retry):
                 self._stale_check(c, retry, now, "evidence_changed")
                 return FollowupSkip("stale")
@@ -624,6 +652,11 @@ class SqliteFollowupRepository:
                 context["external_facts"] = facts
                 if not facts[0]["visible"]:
                     context["recent_contacts"] = []
+                    context["arrangement"]["next_action_reason"] = None
+                    # due 和 arrangement 使用同一批节点，清除前次模型计划中的外部摘要。
+                    for node in nodes:
+                        if node["kind"] == FollowupNodeKind.REVIEW.value:
+                            node["purpose"] = "复查进展"
             encoded = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             if len(encoded.encode("utf-8")) > 32 * 1024:
                 raise ValueError("跟进检查快照超过 32 KiB")
@@ -851,6 +884,7 @@ class SqliteFollowupRepository:
         metadata = None
         if notification_id is not None:
             context = self._check(row).input
+            assert context is not None
             contacted = {r.node_id for r in decision.node_results if r.outcome.value == "contact"}
             nodes = [node for node in context.due_checkpoints if node.id in contacted]
             promised = min((node.at for node in nodes if node.kind == FollowupNodeKind.USER_TIME), default=None)
@@ -907,10 +941,10 @@ class SqliteFollowupRepository:
         from .followup_rules import followup_evidence_ids
         return followup_evidence_ids(context)
 
-    async def get(self, task_id: str) -> FollowupDetail:
-        return await asyncio.to_thread(self._get, task_id)
+    async def get(self, task_id: str, *, for_update: bool = False) -> FollowupDetail:
+        return await asyncio.to_thread(self._get, task_id, for_update)
 
-    def _get(self, task_id):
+    def _get(self, task_id, for_update):
         with self._scope() as c:
             task_row = c.execute("SELECT * FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
             if task_row is None:
@@ -936,14 +970,13 @@ class SqliteFollowupRepository:
                 source=self._source(json.loads(f["source_json"]))
                 arrangement=FollowupArrangementSnapshot(FollowupStatus(f["status"]),FollowupStopReason(f["stop_reason"]) if f["stop_reason"] else None,f["agreement"],source,FollowupWaiting(f["waiting"]),checkpoints,self._dt(f["next_check_at"]),self._dt(f["contact_after"]),f["min_contact_interval_minutes"],f["consecutive_not_done"],f["version"],FollowupMode(f["mode"]),f["discovery_basis"],f["next_action_reason"],f["review_basis"],f["review_count"])
             contacts=[]
-            visible = self._review_store.visible if self._review_store else None
             for n in c.execute("SELECT * FROM notifications WHERE followup_check_id IN (SELECT id FROM followup_checks WHERE strategy='task' AND task_id=?) AND kind='followup' ORDER BY id DESC LIMIT 10",(task_id,)).fetchall():
-                if not followup_visible(c, n["id"], visible):
-                    continue
                 keys=tuple((FollowupNodeKind(k["kind"]),k["basis_ref"]) for k in json.loads(n["contact_keys_json"]))
                 contacts.append(FollowupContactSnapshot(n["id"],self._dt(n["created_at"]),n["title"],n["body"],keys,self._dt(n["read_at"])))
             error=c.execute("SELECT error_code,error_message FROM followup_checks WHERE strategy='task' AND task_id=? AND error_code IS NOT NULL ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
-            return FollowupDetail(task_snapshot,progress,arrangement,tuple(contacts),tuple(error) if error else None)
+            detail = FollowupDetail(task_snapshot,progress,arrangement,tuple(contacts),tuple(error) if error else None)
+            # 编辑安排使用原始节点，不能把只读投影的占位说明回写成业务事实。
+            return detail if for_update else visible_detail(c, detail, self._visible)
 
     async def append_progress(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int | None) -> None:
         return await asyncio.to_thread(self._append_progress, task_id, progress, expected_task_version, expected_followup_version)
@@ -1145,7 +1178,7 @@ class SqliteFollowupRepository:
             c.execute("UPDATE followup_checks SET state='stale',error_code='followup_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')",(now,task_id))
             if arrangement.status == FollowupStatus.STOPPED:
                 from .attention_repository import _supersede
-                _supersede(c, attention_id, self._dt(now), stopped=True)
+                _supersede(c, attention_id, arrangement.source.recorded_at, stopped=True)
 
     async def apply_task_change(self, connection: sqlite3.Connection, before: PersonalTask, after: PersonalTask, source: FollowupSource, *, now: datetime, timezone: ZoneInfo) -> None:
         await asyncio.to_thread(apply_task_change_sync, connection, before, after, source, now=now, timezone=timezone)

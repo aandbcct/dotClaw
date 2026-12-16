@@ -16,12 +16,13 @@ from dotclaw.personal_tasks.attention_repository import (
     AttentionConflict, apply_node_resolution, apply_watch_review, stamp,
 )
 from dotclaw.personal_tasks.followup_models import (
-    FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupSourceKind,
+    FollowupCheck, FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupSourceKind,
 )
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from dotclaw.personal_tasks.notification_access import FollowupAccessDenied
 from .conftest import NOW, ZONE
 
 
@@ -59,6 +60,8 @@ async def test_receipt_same_goal_and_user_stop(store):
     tasks, repo, operations = store
     first = await repo.create(REQUEST, CONTEXT)
     assert (await operations.get_operation("create")).result.data == first
+    with pytest.raises(FollowupAccessDenied):
+        await repo.create(REQUEST, replace(CONTEXT, visible_source_ids=frozenset()))
     assert repo.list(source_id="s", visible_source_ids=CONTEXT.visible_source_ids)["items"][0]["id"] == first.id
     with pytest.raises(AttentionConflict):
         await repo.create(REQUEST.model_copy(update={"goal": "不同"}), CONTEXT)
@@ -149,6 +152,7 @@ async def test_progress_and_two_independent_goals(store):
                                                 purpose="等结果", explicit_time=False)),
         FollowupSource(FollowupSourceKind.WEB_INPUT, NOW, input_message_id="input"), "set")
     check = await followups.prepare_check(task.id, NOW)
+    assert isinstance(check, FollowupCheck)
     target = "task:" + task.id
     first = await repo.create(REQUEST.model_copy(update={"task_id": task.id}), CONTEXT)
     second = await repo.create(REQUEST.model_copy(update={"goal": "报销", "task_id": task.id}),

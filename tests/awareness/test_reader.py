@@ -1,10 +1,10 @@
 """授权读取的边界、错误分类及普通 MCP 调用兼容性。"""
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import sys
 
 import pytest
+from mcp.types import CallToolResult, Tool
 from pydantic import ValidationError
 
 from dotclaw.awareness.reader import AwarenessReader, SourceReadError
@@ -46,11 +46,12 @@ def _reader(*, forced=False, original="list-changes", **options):
     executor = _build_tools(config, None)
     client = McpClient(config.tools.mcp_servers[0], config.tools.mcp_global)
     client._tools = [McpToolInfo(original, "读取变化", INPUT, OUTPUT)]
-    client.call_tool = AsyncMock(return_value=McpToolResult("兼容文本", structured_content={"items": []}))
+    call_tool = AsyncMock(spec=client.call_tool, return_value=McpToolResult("兼容文本", structured_content={"items": []}))
+    client.call_tool = call_tool
     executor.registry.register(McpToolAdapter(
         client, original, "读取变化", INPUT, output_schema=OUTPUT, needs_approval=forced, global_approval=True,
     ))
-    return config, executor, client, AwarenessReader(config, executor)
+    return config, executor, client, call_tool, AwarenessReader(config, executor)
 
 
 async def _read(reader, binding, **positions):
@@ -60,17 +61,17 @@ async def _read(reader, binding, **positions):
 
 @pytest.mark.asyncio
 async def test_exact_binding_preserves_ordinary_approval_and_text(caplog):
-    config, executor, client, reader = _reader()
+    config, executor, _, call_tool, reader = _reader()
     binding, = reader.list_grants("pa")
     assert binding.output_schema == OUTPUT
     assert reader.actor_for("mail-read") == "pa"
-    client.call_tool.assert_not_awaited()
+    call_tool.assert_not_awaited()
     context = ToolExecutionContext(agent_id="pa", available_tool_names=(TOOL,))
     pending = await executor.execute_for_runtime(TOOL, {"folder": "inbox"}, context, approved=False)
     assert pending.approval_required
-    client.call_tool.assert_not_awaited()
+    call_tool.assert_not_awaited()
     assert await _read(reader, binding, page_position=1, sync_position="private-token") == {"items": []}
-    client.call_tool.assert_awaited_once_with(
+    call_tool.assert_awaited_once_with(
         "list-changes", {"folder": "inbox", "page": 1, "since": "private-token"}, timeout=60.0,
     )
     assert "private-token" not in caplog.text
@@ -79,11 +80,11 @@ async def test_exact_binding_preserves_ordinary_approval_and_text(caplog):
     assert executor.requires_approval(TOOL, context)
     with pytest.raises(SourceReadError, match="invalid_arguments"):
         await _read(reader, binding, page_position="不是数字")
-    assert client.call_tool.await_count == 2
+    assert call_tool.await_count == 2
     config.awareness.read_grants.clear()
     with pytest.raises(SourceReadError, match="grant_unavailable"):
         await _read(reader, binding)
-    assert client.call_tool.await_count == 2
+    assert call_tool.await_count == 2
 
 
 @pytest.mark.parametrize("options", [
@@ -93,18 +94,18 @@ async def test_exact_binding_preserves_ordinary_approval_and_text(caplog):
 ])
 @pytest.mark.asyncio
 async def test_unattended_read_rejects_stronger_constraints_before_call(options):
-    _, executor, client, reader = _reader(**options)
+    _, executor, _, call_tool, reader = _reader(**options)
     assert reader.list_grants("pa") == ()
     with pytest.raises(SourceReadError):
         await reader.read("pa", "mail-read", definition_hash="", grant_fingerprint="")
     if options.get("allowed") == []:
         assert executor.policy_snapshot("pa")["allowed_mcp_servers"] == []
-    client.call_tool.assert_not_awaited()
+    call_tool.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_identity_connection_and_tool_drift_require_new_preview():
-    config, _, client, reader = _reader()
+    config, _, client, call_tool, reader = _reader()
     binding = reader.describe("pa", "mail-read")
     assert reader.list_grants("other") == ()
     with pytest.raises(SourceReadError):
@@ -116,7 +117,7 @@ async def test_identity_connection_and_tool_drift_require_new_preview():
     client._tools = []
     with pytest.raises(SourceReadError, match="binding_unavailable"):
         reader.describe("pa", "mail-read")
-    client.call_tool.assert_not_awaited()
+    call_tool.assert_not_awaited()
 
 
 @pytest.mark.parametrize("response,code,blocked,retry", [
@@ -132,16 +133,16 @@ async def test_identity_connection_and_tool_drift_require_new_preview():
 ])
 @pytest.mark.asyncio
 async def test_errors_never_become_empty_page(response, code, blocked, retry, caplog):
-    _, _, client, reader = _reader()
+    _, _, _, call_tool, reader = _reader()
     if isinstance(response, Exception):
-        client.call_tool.side_effect = response
+        call_tool.side_effect = response
     else:
-        client.call_tool.return_value = response
+        call_tool.return_value = response
     with pytest.raises(SourceReadError) as exc:
         await _read(reader, reader.describe("pa", "mail-read"))
     assert (exc.value.code, exc.value.blocked, exc.value.retry_after) == (code, blocked, retry)
     assert "secret" not in str(exc.value) + caplog.text
-    client.call_tool.assert_awaited_once()
+    call_tool.assert_awaited_once()
 
 
 def test_grants_reject_collisions_and_unknown_connection_fields():
@@ -155,32 +156,34 @@ def test_grants_reject_collisions_and_unknown_connection_fields():
 
 @pytest.mark.asyncio
 async def test_disabled_mcp_forged_grant_and_revocation_during_read():
-    config, executor, client, reader = _reader()
+    config, executor, _, call_tool, reader = _reader()
     binding = reader.describe("pa", "mail-read")
     forged = binding.grant.model_copy(update={"fixed_args": {"folder": "other"}})
     assert executor.granted_mcp_handler(forged) is None
     config.tools.mcp_enabled = False
     with pytest.raises(SourceReadError, match="grant_unavailable"):
         await _read(reader, binding)
-    client.call_tool.assert_not_awaited()
+    call_tool.assert_not_awaited()
     config.tools.mcp_enabled = True
 
     async def revoke(*args, **kwargs):
         config.awareness.read_grants.clear()
         return McpToolResult("", structured_content={"items": [{"id": 1}]})
 
-    client.call_tool.side_effect = revoke
+    call_tool.side_effect = revoke
     with pytest.raises(SourceReadError, match="grant_unavailable"):
         await _read(reader, binding)
-    client.call_tool.assert_awaited_once()
+    call_tool.assert_awaited_once()
 
 
 def test_sdk_names_and_wire_aliases():
-    tool = McpToolInfo.from_mcp(SimpleNamespace(
-        name="raw", description="test", inputSchema=INPUT, outputSchema=OUTPUT,
-    ))
+    tool = McpToolInfo.from_mcp(Tool.model_validate({
+        "name": "raw", "description": "test", "inputSchema": INPUT, "outputSchema": OUTPUT,
+    }))
     assert tool.input_schema == INPUT and tool.output_schema == OUTPUT
-    result = McpToolResult.from_mcp(SimpleNamespace(content=[], structuredContent={"items": []}, isError=True))
+    result = McpToolResult.from_mcp(CallToolResult.model_validate({
+        "content": [], "structuredContent": {"items": []}, "isError": True,
+    }))
     assert result.is_error and result.structured_content == {"items": []}
 
 
@@ -222,7 +225,7 @@ for line in sys.stdin:
         assert await provider.start() == [TOOL]
         reader = AwarenessReader(config, executor)
         binding = reader.describe("pa", "mail-read")
-        assert binding.output_schema["required"] == ["items"]
+        assert binding.output_schema is not None and binding.output_schema["required"] == ["items"]
         for number in range(1, 5):
             assert await _read(reader, binding, page_position=number) == {
                 "items": [{"id": number}], "has_more": number < 4,

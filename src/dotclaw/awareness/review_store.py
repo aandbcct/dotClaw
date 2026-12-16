@@ -121,23 +121,25 @@ class ReviewStore:
             return check, waiting
         # 同一时间轴只排序触发标识。约定时间相同时先检查覆盖，关联事件待判则让出。
         rows = c.execute("""SELECT id AS target,NULL AS event_id,NULL AS source_id,0 AS seq,
-                CASE WHEN report_at IS NULL OR next_check_at<report_at THEN next_check_at ELSE report_at END AS due
+                CASE WHEN report_at IS NULL OR next_check_at<report_at THEN next_check_at ELSE report_at END AS due,
+                CASE WHEN report_at<=:now AND next_check_at<=:now THEN max(report_at,next_check_at) END AS through_at
             FROM attentions WHERE kind='watch' AND owner='personal' AND status='active'
-                AND (report_at<=? OR next_check_at<=?)
+                AND (report_at<=:now OR next_check_at<=:now)
             UNION ALL
-            SELECT NULL,e.id,e.source_id,e.rowid,b.finished FROM awareness_events e
+            SELECT NULL,e.id,e.source_id,e.rowid,b.finished,NULL FROM awareness_events e
             JOIN awareness_collections b ON b.id=e.collection_id JOIN awareness_sources s ON s.id=e.source_id
             WHERE e.status='pending' AND s.status='active' AND b.state='completed'
-            ORDER BY due,source_id,target,seq""", (stamp(now), stamp(now)))
+            ORDER BY due,source_id,target,seq""", {"now": stamp(now)})
         blocked = set()
         for row in rows:
             target = row["target"]
             due = None
             if target:
                 due = datetime.fromisoformat(row["due"])
-                if self.coverage(c, target, due) == "pending":
+                through = datetime.fromisoformat(row["through_at"]) if row["through_at"] else due
+                if self.coverage(c, target, through) == "pending":
                     for source in source_ids(c, target):
-                        waiting[source] = due
+                        waiting[source] = max(through, waiting.get(source, through))
                     continue
             elif row["source_id"] in blocked:
                 continue
@@ -180,9 +182,9 @@ class ReviewStore:
     def _valid(self, c, check: AwarenessCheck, now: datetime) -> bool:
         saved = check.input
         if check.attention_id:
-            promised = saved.attentions["a1"]["report_at"]
-            if promised and stamp(saved.now) < promised <= stamp(now):
-                # 条件复查运行期间进入明确汇报时点，重新冻结为一次必达判断。
+            target = saved.attentions["a1"]
+            if any(t and stamp(saved.now) < t <= stamp(now) for t in (target["report_at"], target["next_check_at"])):
+                # 运行期间跨入另一检查点，不能用较早的覆盖时间同时消费两个约定。
                 return False
         if check.event_id:
             expected = "failed" if check.state == FollowupCheckState.FAILED else "claimed"

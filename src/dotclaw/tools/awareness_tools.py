@@ -105,7 +105,7 @@ class AwarenessToolHandler(ToolHandler):
                                          execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         try:
             value = arguments if isinstance(arguments, self._model) else validate_args(self._model, arguments)
-            if self.suffix.startswith(("reports.", "events.")):
+            if isinstance(value, (EvidenceSearch, ReportGet, EventGet)):
                 reports = ReportService(self.service.db_path, self.service.reader, context.agent_id)
                 if isinstance(value, EvidenceSearch):
                     result = await asyncio.to_thread(reports.search, events=self.suffix == "events.list",
@@ -158,6 +158,8 @@ class AwarenessToolHandler(ToolHandler):
             checks = await asyncio.to_thread(self.service.visible_checks, visible, value.basis.check_id)
         elif not ctx.input_message_id or not value.basis.quote:
             raise ValueError("对话须引用本轮用户原话")
+        if not ctx.idempotency_key:
+            raise ValueError("缺少操作键")
         context = AttentionContext(assistant_id="personal", run_id=ctx.agentrun_id, call_id=ctx.tool_call_id,
             operation_key=ctx.idempotency_key, now=datetime.now(UTC), goal_index=None,
             input_message_id=ctx.input_message_id if foreground else None,

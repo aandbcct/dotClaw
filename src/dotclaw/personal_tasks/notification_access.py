@@ -33,7 +33,7 @@ def followup_visible(c: sqlite3.Connection, notification_id: int, visible: Visib
     meta = json.loads(check["contact_meta_json"] or "{}")
     source_ids = set()
     events = set()
-    frozen = json.loads(check["input_json"])
+    frozen = json.loads(check["input_json"] or "{}")
     if check["strategy"] == "task":
         owner = c.execute("SELECT owner FROM attentions WHERE id=? AND kind='task_progress'",
                           (check["attention_id"],)).fetchone()
@@ -41,16 +41,19 @@ def followup_visible(c: sqlite3.Connection, notification_id: int, visible: Visib
             return False
         # v3 即使未主动引用事件，正文也可能根据看过的事实撰写。
         events.update(f["event_id"] for f in frozen.get("external_facts", ()) if f["visible"])
+        # 事务摘要可能综合了判断时可见的多个来源，按当时的事件追查，不能改用今天的目标。
+        for event_id in events:
+            source_ids.update(r[0] for r in c.execute("""SELECT json_extract(s.value,'$.id')
+                FROM followup_checks f JOIN check_attentions a ON a.check_id=f.id
+                JOIN json_each(f.input_json,'$.sources') s
+                WHERE f.strategy='awareness' AND f.state='applied' AND f.event_id=?
+                AND a.attention_id=? AND json_extract(s.value,'$.visible')=1""",
+                (event_id, check["attention_id"])))
     else:
         if not meta:
             return False
-        # 到期消息可以只引用目标约定，正文仍可能来自当时可见的外部摘要。
-        relevant = {target["attention_id"] for target in meta["targets"]}
-        relevant.update(ref.removeprefix("attention:") for ref in meta["evidence_refs"]
-                        if ref.startswith("attention:"))
-        linked = {source for item in frozen["attentions"].values() if item["id"] in relevant
-                  for source in item["source_ids"]}
-        source_ids.update(s["id"] for s in frozen["sources"].values() if s["visible"] and s["id"] in linked)
+        # 正文可能复述判断时看过的跨来源摘要，不能只检查最终列出的引用。
+        source_ids.update(s["id"] for s in frozen["sources"].values() if s["visible"])
         if check["event_id"]:
             events.add(check["event_id"])
         if check["prior_check_id"]:
@@ -88,6 +91,7 @@ def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: 
             or not followup_visible(c, notification["id"], visible)):
         return False
     check = _check(c, notification["id"])
+    assert check is not None
     meta = json.loads(check["contact_meta_json"] or "{}")
     question = meta.get("purpose", "question") == "question"
     targets = meta.get("targets", [{"attention_id": check["attention_id"]}])

@@ -2,7 +2,7 @@
 
 **交付方式**　同一开发分支、同一开发窗口，分阶段实现、分阶段验证，完成后统一切换并提交一个 PR。编写时仓库为 `feat/assistant2 @ 03a3de4`，实际开工先核对工作树和 PA7 合并状态，不强制沿用旧分支名。下列阶段是提交与验证单元，不要求逐阶段发版。开发期间只对隔离库启用 v11，不能把中间提交部署到现有用户数据。
 
-[规格](spec.md)管行为和接口，这份计划管依赖、改动点、门槛与回退。[讨论基线](discussion.md)保留上下文。本文所有阶段和 A01–A27 均为待执行工作。当前验收证据只见 §7。
+[规格](spec.md)管行为和接口，这份计划管依赖、改动点、门槛与回退。[讨论基线](discussion.md)保留上下文。各阶段代码交接和未执行的验收见 §7.5。A01–A27 仍须按场景验证。
 
 ## 1. 开工顺序
 
@@ -264,3 +264,23 @@ rg -n 'user_version|版本 10|v10' src tests docs README.md
 - [ ] A22–A27 已核对具体节点、跨来源前件、取代关系、单轮执行 ID 和合法空引用集合。新 v3 运行可恢复，旧请求未改写。
 - [ ] 站内通知、历史接续、重复抑制、无事务回复、后台归属、旧审批和前端窄屏完成验收。
 - [ ] 最终后端、前端、构建、清理搜索和文档均已核对。PR 只包含 PA8 必需变更，合并与真实环境迁移按实际授权单独执行。
+
+### 7.5 代码交接与待验收范围
+
+本轮按指定的 dev-orchestrator 规范只做静态检查。阶段提交代表源码和用例交接，§7.4 的运行与发布条件仍待验证。§7.1 的旧版成绩不能用于本轮放行。
+
+| 阶段及提交 | 已交接的实现 | 场景及首选验证入口 |
+|---|---|---|
+| P0 `cb87f9c` | 讨论、规格、测试输入及旧库行为 | [历史样本](../../../../tests/awareness/conftest.py)、[检查恢复](../../../../tests/awareness/test_history.py) |
+| P1 `d7dc0b7` | 统一关注、旧事务进度约束、v11 迁移 | A06、A07、A19–A23、A27 见[关注命令](../../../../tests/awareness/test_attention_commands.py)和[迁移](../../../../tests/awareness/test_migration.py) |
+| P2 `c9b7cc5` | 结构化读取、试读登记、采集与补查 | A01–A05 见[读取授权](../../../../tests/awareness/test_reader.py)、[通用工具](../../../../tests/awareness/test_source_tools.py)、[采集](../../../../tests/awareness/test_collection_contract.py) |
+| P3 `1207fc5` | 共用判断与恢复、跨来源关联、节点更新和到时汇报 | A06–A12、A22–A25 见[调度与恢复](../../../../tests/awareness/test_runtime_review.py)、[冻结与复核](../../../../tests/awareness/test_review_store.py)、[判断提交](../../../../tests/awareness/test_decision.py) |
+| P4 `961d61d` | 投递认领、原文与更正回查、零事务回复 | A10、A15–A18、A25、A27 见[投递](../../../../tests/awareness/test_notification_delivery.py)、[追问](../../../../tests/awareness/test_reports.py)、[浏览器通知](../../../../frontend/src/useNotifications.test.tsx) |
+| P5 `8701d9d` | 统一后台工作、真实委托及单次执行关联 | A13、A14、A18、A26 见[工作查询](../../../../tests/awareness/test_work.py)、[执行绑定](../../../../tests/background/test_work_links.py)、[后台界面](../../../../frontend/src/BackgroundTasks.test.tsx) |
+| P6 本次收尾提交 | 权限与类型核查、部署及回退说明 | [使用说明](../../../../README.md)、[后台工作指南](../../../background-tasks.md)，动态验收仍按 §6 逐条记录 |
+
+**清理核对。** 生产代码中的 `task_followups` 仅保留在旧库建表、旧版校验与升级路径。当前运行使用 `attentions`。保留旧检查 ID、v1/v2 解码、PA4 工具与旧客户端路由。采集测试已改用生产采集器，外部读取受控。通知正文只存原通知，后台执行状态卡仍按执行更新。
+
+**尚未执行。** 未运行本轮后端或前端测试、构建、服务、数据库迁移和恢复演练。未接通真实模型和两个真实只读来源，浏览器交互、窄屏、原生投递及跨来源判断效果均未实测。执行 §7.2 后仍须按 P6 的隔离副本、真实来源和终端要求分别留证，正式切换前先核实可恢复备份。
+
+**静态证据。** 以 `03a3de4` 为对照，使用同一 Pyright 和项目解释器检查本次涉及的后端生产文件。原有 46 个文件记录 396 条错误，当前 67 个文件记录 285 条。按相对文件路径、诊断规则和消息逐条比对计数，未见新增诊断，仍有历史错误。新增 `tests/awareness` 和 `tests/background/test_work_links.py` 共 16 个文件的 Pyright 检查为 0 错误、0 警告。前端应用和测试源码的 TypeScript 无输出检查通过。以上结果只涵盖静态分析。

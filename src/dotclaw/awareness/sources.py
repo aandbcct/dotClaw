@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..assistant.models import AssistantOperation, AssistantOperationResult, SourceReceipt
 from ..assistant.sqlite_repository import SqliteAssistantRepository, SqliteAssistantTransaction
+from ..background.work_links import check_visible
 from ..personal_tasks.attention_repository import stamp
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from ..tools.base import ToolExecutionContext
@@ -117,7 +118,9 @@ class SourceService:
         with self._db._connection_scope(snapshot=True) as c:
             row = c.execute("""SELECT e.source_id FROM followup_checks f JOIN awareness_events e
                 ON f.event_id=e.id WHERE f.id=? AND f.state='applied'""", (check_id,)).fetchone()
-            return frozenset({check_id}) if row and row[0] in source_ids else frozenset()
+            if row and row[0] in source_ids and check_visible(c, check_id, lambda _, key: key in source_ids):
+                return frozenset({check_id})
+            return frozenset()
 
     def list(self, actor: str, query: SourceList) -> dict:
         grants = {b.grant.id: b for b in self.reader.list_grants(actor)}
@@ -152,18 +155,32 @@ class SourceService:
             if (prior.assistant_id, prior.run_id, prior.call_id, prior.tool_name, prior.arguments_hash) != (
                     "personal", ctx.agentrun_id, ctx.tool_call_id, "builtin.awareness." + operation, digest):
                 raise ValueError("操作键冲突")
-            binding = self.reader.describe(ctx.agent_id, prior.result.data.grant_id)
-            if operation == "sources.preview" and prior.result.data.preview_ref:
-                await asyncio.to_thread(self._check_replay, binding, prior.result.data.preview_ref)
-            return prior.result.data, digest
+            receipt = prior.result.data
+            if not isinstance(receipt, SourceReceipt):
+                raise ValueError("来源回执类型不匹配")
+            binding = self.reader.describe(ctx.agent_id, receipt.grant_id)
+            if operation == "sources.preview":
+                # 结构探查不能拿来建来源，仍须按原操作核对权限并恢复脱敏的字段结构。
+                ref = receipt.preview_ref or _hash({"preview": ctx.idempotency_key})
+                result = await asyncio.to_thread(self._check_replay, binding, ref)
+                return result or receipt.model_dump(), digest
+            if receipt.id:
+                assert c is not None
+                row = c.execute("SELECT * FROM awareness_sources WHERE id=?", (receipt.id,)).fetchone()
+                if not row or not _can_read(row, binding):
+                    raise SourceReadError("binding_changed")
+            return receipt.model_dump(), digest
         return None, digest
 
-    def _check_replay(self, binding: GrantBinding, preview_ref: str) -> None:
+    def _check_replay(self, binding: GrantBinding, preview_ref: str) -> dict | None:
         with self._db._connection_scope() as c:
-            if not c.execute("""SELECT 1 FROM awareness_previews WHERE id=? AND scope_key=?
-                    AND definition_hash=? AND grant_fingerprint=?""",
-                    (preview_ref, binding.scope_key, binding.definition_hash, binding.grant_fingerprint)).fetchone():
+            saved = c.execute("""SELECT result_json FROM awareness_previews WHERE id=? AND scope_key=?
+                    AND definition_hash=? AND grant_fingerprint=? AND actor=?""",
+                    (preview_ref, binding.scope_key, binding.definition_hash, binding.grant_fingerprint,
+                     binding.grant.agent_id)).fetchone()
+            if not saved:
                 raise SourceReadError("binding_changed")
+            return json.loads(saved[0]) if saved[0] else None
 
     async def _record(self, c, ctx, operation, digest, receipt: SourceReceipt, now: datetime):
         await self._ops.insert_operation(AssistantOperation(
@@ -177,11 +194,11 @@ class SourceService:
         async with self._preview_lock:
             prior, digest = await self._prior(command, ctx, "sources.preview")
             if prior:
-                return prior.model_dump()
+                return prior
             config = command.config
             actor = ctx.agent_id
             b = self.reader.describe(actor, config.grant_id)
-            ref = str(uuid4())
+            ref = _hash({"preview": ctx.idempotency_key})
             details = {}
             count = error = None
             try:
@@ -213,11 +230,12 @@ class SourceService:
             receipt = SourceReceipt(actor=actor, grant_id=config.grant_id, count=count, error_code=error,
                 preview_ref=ref if count is not None and not error else None,
                 summary="试读失败" if error else "已验证一页，尚未建立监测" if count is not None else "仅探查结构，需完整试读")
+            saved = receipt.model_dump() | {k: v for k, v in details.items() if k != "sample"}
             async with SqliteAssistantTransaction(self.db_path) as c:
                 await asyncio.to_thread(c.execute, """INSERT INTO awareness_previews(id,actor,scope_key,
                     config_hash,definition_hash,grant_fingerprint,created_at,result_json,error_code)
                     VALUES(?,?,?,?,?,?,?,?,?)""", (ref, actor, b.scope_key, _hash(config.model_dump(mode="json")),
-                    b.definition_hash, b.grant_fingerprint, stamp(now), None if error else receipt.model_dump_json(), error))
+                    b.definition_hash, b.grant_fingerprint, stamp(now), None if error else json.dumps(saved), error))
                 await self._record(c, ctx, "sources.preview", digest, receipt, now)
             return {**receipt.model_dump(), **details}
 
@@ -226,7 +244,7 @@ class SourceService:
         async with SqliteAssistantTransaction(self.db_path) as c:
             prior, digest = await self._prior(command, ctx, operation, c)
             if prior:
-                return prior.model_dump()
+                return prior
             now = datetime.now(UTC)
             receipt = await asyncio.to_thread(self._change, c, ctx.agent_id, command, now)
             await self._record(c, ctx, operation, digest, receipt, now)
@@ -263,7 +281,7 @@ class SourceService:
                 replacement = (b.definition_hash != row["definition_hash"]
                                or b.grant_fingerprint != row["grant_fingerprint"]
                                or _mapping(config) != _mapping(SourceConfig.model_validate_json(row["config_json"])))
-        if replacement:
+        if replacement and isinstance(command, (SourceCreate, SourceUpdate)):
             if not c.execute("""SELECT 1 FROM awareness_previews WHERE id=? AND actor=? AND scope_key=?
                     AND config_hash=? AND definition_hash=? AND grant_fingerprint=? AND created_at>?
                     AND error_code IS NULL AND json_extract(result_json,'$.preview_ref')=id""",
@@ -290,7 +308,7 @@ class SourceService:
                      config.interval_seconds, stamp(now), b.grant_fingerprint, stamp(now), stamp(now)))
         else:
             source_id = row["id"]
-            changes = {"updated_at": stamp(now)}
+            changes: dict[str, str | int | None] = {"updated_at": stamp(now)}
             if isinstance(command, SourceUpdate):
                 action = command.patch.action
                 changes.update(config_json=config.model_dump_json(), interval=config.interval_seconds,
@@ -308,10 +326,8 @@ class SourceService:
                     changes.update(status="active" if row["last_success"] else "baselining",
                                    next_due=stamp(now), last_error=None)
                 elif row["next_due"] and row["status"] == "active" and row["last_success"]:
-                    changes["next_due"] = stamp(datetime.fromisoformat(row["last_success"])
-                                                + timedelta(seconds=config.interval_seconds))
-                    if row["last_error"]:
-                        changes["next_due"] = max(row["next_due"], changes["next_due"])
+                    due = stamp(datetime.fromisoformat(row["last_success"]) + timedelta(seconds=config.interval_seconds))
+                    changes["next_due"] = max(row["next_due"], due) if row["last_error"] else due
             else:
                 changes.update(status="stopped", next_due=None)
             columns = ",".join(f"{key}=?" for key in changes)

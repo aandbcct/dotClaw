@@ -117,11 +117,14 @@ async def test_retry_preserves_position_rejects_gap_and_respects_inflight(work, 
 async def test_failed_judgment_retry_replaces_once_and_hides_prompt(work, reviews):
     db, _, _, store = reviews
     now = NOW
+    check = None
     for attempt in range(1, 4):
         check = await store.prepare_next(now)
+        assert check is not None and check.attempt == attempt
         await store.bind_request(check.id, attempt, {"run_id": check.run_id, "prompt": "不能外显"}, now)
         await store.fail_check(check.id, "invalid_decision", "内部错误", now, attempt=attempt)
         now += timedelta(minutes=6)
+    assert check is not None and check.attempt == 3
     detail = work.detail("check", check.id)
     assert len(detail["attempts"]) == 3 and "不能外显" not in str(detail) and "内部错误" not in str(detail)
     assert work.detail("source", "mail")["run_count"] == 3

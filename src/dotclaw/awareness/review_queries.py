@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 from ..personal_tasks.attention_repository import stamp
 from ..personal_tasks.followup_models import FollowupContactPreferenceSnapshot
 from ..personal_tasks.followup_rules import earliest_contact_at, normalize_followup_contact_key
+from ..personal_tasks.notification_access import followup_visible
+from ..background.work_links import attention_visible
 from .reader import AwarenessReader, SourceReadError
 from .repository import find_related_checks, keywords
 from .review_input import AwarenessInput
@@ -36,6 +38,8 @@ def coverage(c: sqlite3.Connection, reader: AwarenessReader, target: str, due: d
         if not authorized(reader, s) or s["status"] != "active" or s["last_error"] or s["gap"]:
             states.add("unavailable")
             continue
+        if s["coverage_from"] and s["coverage_from"] > stamp(due):
+            states.add("unavailable")
         if not s["last_success"] or s["last_success"] < stamp(due) or c.execute(
                 "SELECT 1 FROM awareness_collections WHERE source_id=? AND state='running'", (source_id,)).fetchone():
             return "pending"
@@ -138,20 +142,20 @@ def _attention(c: sqlite3.Connection, row: sqlite3.Row, visible: set[str], node_
                 SELECT 1 FROM json_each(f.contact_meta_json,'$.targets') t
                 WHERE json_extract(t.value,'$.attention_id')=?))
         ORDER BY n.created_at DESC,n.id DESC LIMIT 1""", (row["id"], row["id"])).fetchone()
-    item["last_contact"] = dict(last) if last and (not last["source_id"] or last["source_id"] in visible) else None
-    if item["last_contact"]:
+    item["last_contact"] = None
+    if last and followup_visible(c, last["notification_id"], lambda _, key: key in visible):
+        item["last_contact"] = dict(last)
         item["last_contact"]["evidence_refs"] = json.loads(last["evidence_refs"] or "[]")
-        cited = {r[0] for r in c.execute("""SELECT source_id FROM awareness_events
-            WHERE id IN (SELECT value FROM json_each(?))""", (last["evidence_refs"] or "[]",))}
-        if not visible.issuperset(cited):
-            item["last_contact"] = None
-        elif last["strategy"] == "task" and last["purpose"] in (None, "question"):
+        if last["strategy"] == "task" and last["purpose"] in (None, "question"):
             consumed = _consumed_questions(c, row["task_id"], last["check_id"], nodes)
             if consumed:
                 item["last_contact"].update(purpose="question", resolved_candidates=consumed)
-    if set(item["source_ids"]) - visible:
+    if not attention_visible(c, row["id"], lambda _, key: key in visible):
         for key in ("progress_summary", "latest_basis", "fulfilled_event_id", "waiting_for", "expected_result", "last_contact"):
             item[key] = None
+        for node in item["nodes"].values():
+            if node["kind"] == "review":
+                node["purpose"] = "原复查依据不可用"
         if row["goal_key"].startswith("object:"):
             item["goal"] = item["end_condition"] = None
     return item
@@ -174,11 +178,14 @@ def freeze(c: sqlite3.Connection, reader: AwarenessReader, timezone: ZoneInfo, c
         truncated |= more
         event_ids = [event_id, event["previous_event_id"]]
     else:
+        assert attention_id is not None and due is not None
         row = c.execute("SELECT * FROM attentions WHERE id=? AND kind='watch' AND status='active'",
                         (attention_id,)).fetchone()
-        if not row or stamp(due) not in (row["report_at"], row["next_check_at"]):
+        if not row or due > now or stamp(due) not in (row["report_at"], row["next_check_at"]):
             return None
-        state = coverage(c, reader, attention_id, due)
+        # 离线恢复或手动重试时，较早复查与必达时点可能同时到期。
+        through = max(t for t in (row["report_at"], row["next_check_at"]) if t and t <= stamp(now))
+        state = coverage(c, reader, attention_id, datetime.fromisoformat(through))
         if state == "pending":
             return None
         candidates = [row]

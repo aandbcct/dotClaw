@@ -30,7 +30,7 @@ class FollowupService:
         return await self._repository.get_preferences()
 
     async def set(self, value: FollowupSetInput, source: FollowupSource, operation_key: str) -> FollowupDetail:
-        detail = await self._repository.get(value.task_id)
+        detail = await self._repository.get(value.task_id, for_update=True)
         if detail.task.version != value.expected_task_version:
             raise PersonalTaskVersionConflict(value.task_id)
         current = detail.arrangement
@@ -97,7 +97,7 @@ class FollowupService:
         return TaskDeadline(kind, date.fromisoformat(value) if kind == "date" else datetime.fromisoformat(value.replace("Z", "+00:00")))
 
     async def stop(self, value: FollowupStopInput, source: FollowupSource, operation_key: str) -> FollowupDetail:
-        detail = await self._repository.get(value.task_id)
+        detail = await self._repository.get(value.task_id, for_update=True)
         current = detail.arrangement
         if current is None or detail.task.version != value.expected_task_version or current.version != value.expected_followup_version:
             raise PersonalTaskVersionConflict(value.task_id)

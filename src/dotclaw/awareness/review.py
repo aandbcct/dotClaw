@@ -11,7 +11,7 @@ from ..personal_tasks.attention_repository import (
 from ..personal_tasks.followup_models import FollowupContactPreferenceSnapshot
 from ..personal_tasks.followup_rules import earliest_contact_at
 from .decision import (
-    AwarenessDecision, Close, Create, ResolveNodes, Update, awareness_snapshot, awareness_system_prompt,
+    AwarenessDecision, Close, Contact, Create, ResolveNodes, Update, awareness_snapshot, awareness_system_prompt,
     correction_refs, notification_refs, parse_awareness_decision, report_due, review_nodes, validate_decision,
 )
 from .models import AttentionEvidence, AttentionPatch
@@ -46,13 +46,12 @@ def _deliver_after(c: sqlite3.Connection, context: AwarenessInput, targets: list
         contact_after=None, last_contact=None, min_contact_interval_minutes=None, explicit_user_time_due=report_due(context)))
 
 
-def _notify(c: sqlite3.Connection, check: AwarenessCheck, decision: AwarenessDecision, now: datetime) -> int:
+def _notify(c: sqlite3.Connection, check: AwarenessCheck, contact: Contact, now: datetime) -> int:
     context = check.input
-    contact = decision.contact
     title = {"question": "需要你确认", "report": "助理汇报", "correction": "汇报更正"}[contact.purpose]
     return c.execute("""INSERT INTO notifications(kind,followup_check_id,contact_keys_json,created_at,title,body,deliver_after)
-        VALUES('followup',?,'[]',?,?,?,?)""", (check.id, stamp(now), title, contact.message,
-        _deliver_after(c, context, contact.targets, now))).lastrowid
+        VALUES('followup',?,'[]',?,?,?,?) RETURNING id""", (check.id, stamp(now), title, contact.message,
+        _deliver_after(c, context, contact.targets, now))).fetchone()[0]
 
 
 def _apply_change(c: sqlite3.Connection, row: dict, change: Update | Close | ResolveNodes | None,
@@ -90,7 +89,7 @@ def commit_review(connection: sqlite3.Connection, check: AwarenessCheck, decisio
             contact = contact.model_copy(update={"message": "到约定汇报时间了。" + summary})
         decision = decision.model_copy(update={"summary": summary, "contact": contact, "suggestion": None})
     relation = decision.relation
-    prior = context.related.get(relation.prior)
+    prior = context.related[relation.prior] if relation.prior else None
     prior_id = prior["id"] if prior else None
     if prior_id and relation.kind in ("update", "correction") and c.execute("""
         SELECT 1 FROM followup_checks WHERE prior_check_id=? AND state='applied'
@@ -118,6 +117,7 @@ def commit_review(connection: sqlite3.Connection, check: AwarenessCheck, decisio
     event = context.events["e1"] if check.event_id else None
     for ref, change in changes.items():
         if isinstance(change, Create):
+            assert event is not None
             source_ids = [context.sources[s]["id"] for s in change.source_ids]
             source_ids.append(event["source_id"])
             target, reused = create_watch(c, goal_key=object_key(event["source_id"], event["item_key"], change.goal),
@@ -133,18 +133,18 @@ def commit_review(connection: sqlite3.Connection, check: AwarenessCheck, decisio
             _supersede(c, targets[ref], now, stopped=False)
 
     # 必达约定只能在同事务内已有站内汇报后消费。最终元数据在所有版本确定后写入。
-    notification_id = _notify(c, check, decision, now) if contact else None
+    notification_id = _notify(c, check, contact, now) if contact else None
     promised = report_due(context)
     if promised:
         c.execute("""UPDATE followup_checks SET contact_meta_json='{"purpose":"report"}' WHERE id=?""", (check.id,))
     node_ids = []
-    superseded = correction_refs(context, prior) if relation.kind == "correction" else set()
+    superseded = correction_refs(context, prior) if relation.kind == "correction" and prior else set()
     references = notification_refs(context)
     for ref in sorted(involved):
         change = changes.get(ref)
         created = isinstance(change, Create)
         before = None if created else versions[ref]
-        if not created and (change or context.trigger_kind == "watch_due"):
+        if not isinstance(change, Create) and (change or context.trigger_kind == "watch_due"):
             row = context.attentions[ref]
             versions[ref] = _apply_change(c, row, change, evidence, notification_id if promised else None,
                                           context.coverage != "covered")

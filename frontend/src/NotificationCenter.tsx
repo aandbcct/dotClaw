@@ -180,7 +180,11 @@ export function NotificationCenter({ onNavigateWork, onHandleBackground, onOpenT
       setSelected(detail);
       setItems((current) => current.map((item) => item.id === id ? detail : item));
       await onRefresh();
-    } catch (reason) { if (request === selectedRequestId.current) setError(reason instanceof Error ? reason.message : "重试原生通知失败"); }
+    } catch (reason) {
+      if (request !== selectedRequestId.current) return;
+      if (reason instanceof ApiError && reason.status === 403) discardDenied(id);
+      setError(reason instanceof Error ? reason.message : "重试原生通知失败");
+    }
     finally { if (request === selectedRequestId.current) setActionPending(null); }
   }
 
@@ -232,7 +236,8 @@ export function NotificationCenter({ onNavigateWork, onHandleBackground, onOpenT
           {selected.read_at && <p className="notification-workspace__read-status" role="status">已标记为已读</p>}
           {selected.kind === "recovery_summary" && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenSummary(selected.id)}>查看摘要事务</button>}
           {selected.kind === "followup" && <>
-            <FollowupEvidence onNavigateWork={onNavigateWork} key={selected.id} message={selected} onOpen={(id) => void open(id)} />
+            <FollowupEvidence onNavigateWork={onNavigateWork} key={selected.id} message={selected} onOpen={(id) => void open(id)}
+              revision={revision} onDenied={(id, reason) => { discardDenied(id); setError(reason.message); }} />
             {(selected.can_reply ?? selected.members.length > 0) && <button className="notification-workspace__primary-action" type="button"
               disabled={actionPending !== null} onClick={() => onReplyToFollowup(selected.id)}>
               {selected.basis_status === "unavailable" ? "在助理中询问原文" : "在助理中查看并回复"}

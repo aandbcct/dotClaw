@@ -476,7 +476,7 @@ class ReadGrant(BaseModel):
             if not key.strip() or "*" in key:
                 raise ValueError("读取授权必须指定非空的精确名称")
         # 固定过滤条件会进入来源配置。连接和认证信息只能在宿主 MCP 连接中配置。
-        pending = [self.fixed_args]
+        pending: list[JsonValue] = [self.fixed_args]
         while pending:
             value = pending.pop()
             if isinstance(value, dict):

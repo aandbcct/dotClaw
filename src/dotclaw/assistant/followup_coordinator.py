@@ -120,7 +120,7 @@ class FollowupCoordinator:
             if self._startup_recoverable:
                 check = self._startup_recoverable[0]
                 self._startup_recoverable = self._startup_recoverable[1:]
-                if check.state is FollowupCheckState.FAILED:
+                if isinstance(check, FollowupCheck) and check.state is FollowupCheckState.FAILED:
                     await self._prepare_and_process(check.task_id, self._now())
                 else:
                     await self._process(check)
@@ -189,6 +189,7 @@ class FollowupCoordinator:
     async def _process(self, check: FollowupCheck | AwarenessCheck) -> None:
         awareness = isinstance(check, AwarenessCheck)
         store = self._review_store if awareness else self._service
+        assert store is not None
         attempt = {"attempt": check.attempt} if awareness else {}
         if check.input is None and check.state is FollowupCheckState.PENDING:
             # v10 的人工重试只登记节点，恢复时沿原检查号首次冻结输入。
@@ -222,17 +223,21 @@ class FollowupCoordinator:
             return
         if current.attempts and current.attempts[-1].outcome == "running":
             await store.mark_run_completed(check.id, check.attempt, self._now())
+        assert result.final_text is not None
         try:
-            if awareness:
+            if isinstance(check, AwarenessCheck):
                 from ..awareness.review import parse_awareness_decision
-                decision = parse_awareness_decision(result.final_text, check.input)
+                assert self._review_store is not None
+                review = parse_awareness_decision(result.final_text, check.input)
+                commit = self._review_store.apply_check(check.id, review, self._now(), attempt=check.attempt)
             else:
                 decision = parse_followup_decision(result.final_text, check.input)
+                commit = self._service.apply_check(check.id, decision, self._now())
         except ValueError:
             await store.fail_check(check.id, "invalid_decision", "判断输出格式或证据无效", self._now(), **attempt)
             return
         try:
-            await store.apply_check(check.id, decision, self._now(), **attempt)
+            await commit
         except ValueError:
             await store.fail_check(check.id, "invalid_decision", "判断不满足提交条件", self._now(), **attempt)
         except Exception as error:

@@ -2,13 +2,13 @@
 
 import json
 import sqlite3
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
+from dotclaw.assistant.history.models import ContextManifest, HistoryTurn
 from dotclaw.assistant.history.work_refs import AssistantHistoryWorkRefs
+from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.background.models import BackgroundConflict, BackgroundNotFound, SourceEntry, SourceRef
 from dotclaw.background.schemas import CreateJobFields, CreateJobInput, LinkExecutionInput, LinkExecutionReceipt
 from dotclaw.background.service import BackgroundService
@@ -16,8 +16,13 @@ from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
 from dotclaw.background.work_links import BackgroundAccessDenied
 from dotclaw.channel.web.background_schemas import CreateJobRequest
 from dotclaw.personal_tasks.attention_repository import create_watch
+from dotclaw.runtime.adapters.in_memory_run_repository import InMemoryRunRepository
+from dotclaw.runtime.domain.facts import AgentPolicySnapshot, AgentRun, JSONMap, ToolCall
 from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
-from dotclaw.runtime.domain.tool_recovery import ToolOutcomeStatus
+from dotclaw.runtime.domain.state import AgentRunState, Ended, RunOutcome
+from dotclaw.runtime.domain.tool_recovery import (
+    ToolCallKind, ToolCallLedger, ToolCallRecord, ToolCallState, ToolEffectCertainty, ToolOutcomeSnapshot, ToolOutcomeStatus,
+)
 from dotclaw.tools.background_tools import register_background_tools
 from dotclaw.tools.base import ToolErrorCode, ToolExecutionContext
 from dotclaw.tools.registry import ToolRegistry
@@ -51,17 +56,18 @@ async def work(reviews, tmp_path):
 async def test_create_hash_and_job_level_links(work):
     db, repo, service, registry, ids, check_id = work
     source = SourceRef(SourceEntry.WORKBENCH, "session", "r", "old")
-    original = await service.create_job(CreateJobInput(**CREATE), source, "r:old")
-    empty = CreateJobInput(**CREATE, attention_ids=[], origin_check_id=None)
+    original = await service.create_job(CreateJobInput.model_validate(CREATE), source, "r:old")
+    empty = CreateJobInput.model_validate(CREATE | {"attention_ids": [], "origin_check_id": None})
     assert await service.create_job(empty, source, "r:old") == original
     null_links = CreateJobInput.model_validate(CREATE | {"attention_ids": None, "origin_check_id": ""})
     assert await service.create_job(null_links, source, "r:old") == original
     with db._connection_scope() as c:
         old = c.execute("SELECT payload_hash FROM background_operations WHERE operation_key='r:old'").fetchone()[0]
-        assert old == service._canonical_hash("create", None, None, CreateJobFields(**CREATE).model_dump(mode="json"))
+        assert old == service._canonical_hash("create", None, None, CreateJobFields.model_validate(CREATE).model_dump(mode="json"))
         assert not c.execute("SELECT 1 FROM awareness_job_links").fetchone()
-    with pytest.raises(ValidationError):
-        CreateJobRequest(**CREATE, request_id="web", attention_ids=ids)
+    with pytest.raises(ValidationError) as invalid:
+        CreateJobRequest.model_validate(CREATE | {"request_id": "web", "attention_ids": ids})
+    assert [(e["loc"], e["type"]) for e in invalid.value.errors()] == [(("attention_ids",), "extra_forbidden")]
     tool = registry.get("builtin.background.jobs.create")
     context = ToolExecutionContext(agentrun_id="r", tool_call_id="create", agent_id=ACTOR,
                                    scope=RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"))
@@ -74,7 +80,7 @@ async def test_create_hash_and_job_level_links(work):
         assert {tuple(r) for r in c.execute("SELECT * FROM awareness_job_links")} == {
             (receipt["id"], None, ids[0], None), (receipt["id"], None, ids[1], None),
             (receipt["id"], None, None, check_id)}
-    standalone = CreateJobInput(**CREATE, origin_check_id=check_id)
+    standalone = CreateJobInput.model_validate(CREATE | {"origin_check_id": check_id})
     await service.create_job(standalone, SourceRef(SourceEntry.ASSISTANT, None, "r", "check"), "r:check", actor=ACTOR)
     repo.bind_visibility(lambda *_: False)
     assert (await tool.execute(args, context)).error_code == ToolErrorCode.POLICY_DENIED.value
@@ -99,12 +105,12 @@ async def test_link_only_second_execution_and_replay_rechecks_permissions(work, 
     result = await tool.execute(args, context)
     assert json.loads(result.output) == args | {"attention_ids": sorted(ids), "added_count": 3}
     assert (await tool.execute(args | {"attention_ids": ids[::-1]}, context)).output == result.output
-    command = LinkExecutionInput(**args)
+    command = LinkExecutionInput.model_validate(args)
     assert (await service.link_execution(command, "r:duplicate", actor=ACTOR)).added_count == 0
     for change, error in [({"execution_id": first}, BackgroundConflict), ({"job_id": other}, BackgroundConflict),
                           ({"origin_check_id": "batch"}, BackgroundNotFound), ({"execution_id": "missing"}, BackgroundNotFound)]:
         with pytest.raises(error):
-            await service.link_execution(LinkExecutionInput(**(args | change)), "r:link", actor=ACTOR)
+            await service.link_execution(LinkExecutionInput.model_validate(args | change), "r:link", actor=ACTOR)
     with db._connection_scope() as c:
         assert {tuple(r) for r in c.execute("SELECT * FROM awareness_job_links")} == {
             (job, second, ids[0], None), (job, second, ids[1], None), (job, second, None, check_id)}
@@ -122,10 +128,11 @@ async def test_final_insert_aborts_entire_operation(work, tmp_path):
             WHEN NEW.check_id IS NOT NULL BEGIN SELECT RAISE(ABORT, '拒绝最后一项'); END""")
     links = dict(attention_ids=ids, origin_check_id=check_id)
     with pytest.raises(sqlite3.IntegrityError, match="拒绝最后一项"):
-        await service.create_job(CreateJobInput(**CREATE, **links), SourceRef(SourceEntry.ASSISTANT, None, "r", "create"),
+        await service.create_job(CreateJobInput.model_validate(CREATE | links), SourceRef(SourceEntry.ASSISTANT, None, "r", "create"),
                                  "r:create", actor=ACTOR)
     with pytest.raises(sqlite3.IntegrityError, match="拒绝最后一项"):
-        await service.link_execution(LinkExecutionInput(job_id=job, execution_id=second, **links), "r:link", actor=ACTOR)
+        await service.link_execution(LinkExecutionInput.model_validate(links | {"job_id": job, "execution_id": second}),
+                                     "r:link", actor=ACTOR)
     assert _unchanged(db) == before
     with db._connection_scope() as c:
         assert not c.execute("SELECT 1 FROM awareness_job_links").fetchone()
@@ -138,7 +145,7 @@ async def test_tool_and_history_only_accept_real_execution_receipts(work, tmp_pa
     tool = registry.get("builtin.background.executions.link")
     context = ToolExecutionContext(agentrun_id="child", root_run_id="root", tool_call_id="link", agent_id="worker",
                                    scope=RunScope(RunScopeKind.BACKGROUND, job, second))
-    args = dict(job_id=job, execution_id=second, origin_check_id=check_id)
+    args: JSONMap = {"job_id": job, "execution_id": second, "origin_check_id": check_id}
     assert (await tool.execute(args, context)).error_code == ToolErrorCode.POLICY_DENIED.value
     context.scope = RunScope(RunScopeKind.SESSION, "session", "turn")
     assert (await tool.execute(args, context)).error_code == ToolErrorCode.POLICY_DENIED.value
@@ -150,13 +157,22 @@ async def test_tool_and_history_only_accept_real_execution_receipts(work, tmp_pa
     for invalid in ({"added_count": True}, {"added_count": 2}, {"added_count": -1}, {"unexpected": 1}):
         with pytest.raises(ValidationError):
             LinkExecutionReceipt.model_validate(body | invalid)
-    record = SimpleNamespace(call=SimpleNamespace(name=tool.name, call_id="link"),
-                             result=SimpleNamespace(status=ToolOutcomeStatus.COMPLETED, output=result.output))
-    refs = AssistantHistoryWorkRefs(SimpleNamespace(list_run_results=AsyncMock(return_value=(None, []))),
-        SimpleNamespace(load_tool_ledger=AsyncMock(return_value=SimpleNamespace(calls=[record]))),
-        SqliteBackgroundRepository(db))
-    turn = SimpleNamespace(assistant_id="personal", run_id="child", user_message_id="m", id="t")
-    run = SimpleNamespace(run_id="child", input_message_id="m", scope=context.scope)
+    at = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    turn = HistoryTurn(assistant_id="personal", run_id="child", user_message_id="m", id="t",
+                       episode_id="ep", client_request_id="client", request_hash="hash", user_text="关联这一轮",
+                       accepted_at=at, finished_at=at, phase="ended", outcome="completed", tokenizer_encoding="cl100k_base",
+                       context_manifest=ContextManifest(episode_id="ep"))
+    run = AgentRun(run_id=turn.run_id, input_message_id=turn.user_message_id, scope=context.scope, agent_id=ACTOR,
+                   started_at=at, ended_at=at, policy=AgentPolicySnapshot(ACTOR, "v1", "test", 1),
+                   state=AgentRunState(Ended(RunOutcome.COMPLETED)))
+    record = ToolCallRecord(run.run_id, ToolCall("link", tool.name, args), "message", 0,
+                            ToolCallKind.ORDINARY, ToolCallState.SUCCEEDED, attempt=1,
+                            result=ToolOutcomeSnapshot(ToolOutcomeStatus.COMPLETED, result.output, None,
+                                                       "tool-result", at, ToolEffectCertainty.KNOWN))
+    runs = InMemoryRunRepository()
+    await runs.create_run(run)
+    await runs.save_tool_ledger(ToolCallLedger(run.scope, run.run_id, 1, (record,)), expected_revision=0)
+    refs = AssistantHistoryWorkRefs(SqliteAssistantRepository(db._db_path), runs, SqliteBackgroundRepository(db))
     (ref,) = await refs.extract(turn, run)
     assert (ref.kind, ref.entity_id, ref.relation) == ("background_execution", second, "updated")
     with db._connection_scope(write=True) as c:

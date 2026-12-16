@@ -5,9 +5,10 @@ import json
 
 import pytest
 
+from dotclaw.assistant.models import SourceReceipt
 from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.awareness.mapping import SourceConfig
-from dotclaw.awareness.reader import GrantBinding, SourceReadError
+from dotclaw.awareness.reader import AwarenessReader, GrantBinding, SourceReadError
 from dotclaw.awareness.sources import (
     SourceCreate, SourceList, SourcePatch, SourcePreview, SourceService, SourceStop, SourceUpdate,
 )
@@ -21,15 +22,17 @@ from dotclaw.tools.discovery import _discover, _load
 from dotclaw.tools.registry import ToolRegistry
 
 
-CONFIG = SourceConfig(grant_id="mail", tool="mcp.mail.list", interval_seconds=60, items=["messages"],
-                      id=["id"], revision=["rev"], fields={"title": ["subject"]},
-                      page={"kind": "none"}, sync={"kind": "snapshot"})
+CONFIG = SourceConfig.model_validate({
+    "grant_id": "mail", "tool": "mcp.mail.list", "interval_seconds": 60, "items": ["messages"],
+    "id": ["id"], "revision": ["rev"], "fields": {"title": ["subject"]},
+    "page": {"kind": "none"}, "sync": {"kind": "snapshot"},
+})
 CTX = ToolExecutionContext(agent_id="personal-assistant", agentrun_id="run", tool_call_id="call",
                           idempotency_key="preview", input_message_id="msg",
                           scope=RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"))
 
 
-class Reader:
+class Reader(AwarenessReader):
     def __init__(self):
         grant = ReadGrant(id="mail", agent_id=CTX.agent_id, server="mail", original_tool="list",
                           account_binding="account", fixed_args={"folder": "inbox"},
@@ -69,6 +72,7 @@ async def test_preview_receipt_and_same_scope(sources):
     assert "sample" not in await service.preview(SourcePreview(config=CONFIG), CTX)
     assert reader.calls == 1
     operation = await SqliteAssistantRepository(service.db_path).get_operation("preview")
+    assert operation is not None and isinstance(operation.result.data, SourceReceipt)
     assert operation.result.data.preview_ref == preview["preview_ref"]
     with db._connection_scope() as c:
         assert "私密" not in c.execute("SELECT result_json FROM awareness_previews").fetchone()[0]
@@ -96,14 +100,23 @@ async def test_preview_receipt_and_same_scope(sources):
     assert not service.visible_source_ids(CTX.agent_id)
     with pytest.raises(SourceReadError, match="binding_changed"):
         await service.preview(SourcePreview(config=CONFIG), CTX)
+    with pytest.raises(SourceReadError, match="binding_changed"):
+        await service.write(request, create)
     with pytest.raises(ValueError, match="重新试读"):
         await service.write(request, replace(create, idempotency_key="new"))
 
 
 async def test_invalid_probe_expiry_and_changed_args(sources):
     service, reader, db = sources
-    probe = await service.preview(SourcePreview(config={"grant_id": "mail", "tool": CONFIG.tool}), CTX)
+    command = SourcePreview.model_validate({"config": {"grant_id": "mail", "tool": CONFIG.tool}})
+    probe = await service.preview(command, CTX)
     assert not probe["preview_ref"] and "private" not in str(probe)
+    assert await service.preview(command, CTX) == probe
+    binding = reader.binding
+    reader.binding = replace(binding, grant_fingerprint="changed")
+    with pytest.raises(SourceReadError, match="binding_changed"):
+        await service.preview(command, CTX)
+    reader.binding = binding
     with pytest.raises(ValueError, match="冲突"):
         await service.preview(SourcePreview(config=CONFIG), CTX)
     invalid = CONFIG.model_copy(update={"fixed_args": {"folder": "other"}})
@@ -171,9 +184,11 @@ async def test_dynamic_tools_and_current_turn_binding(sources):
     assert registry.get(disabled) is None
     name = "builtin.awareness.attention.create"
     handler = registry.get(name)
+    assert handler is not None
     assert handler.definition().policy_profile == "assistant.write"
     assert handler.definition().replay_policy == ToolReplayPolicy.KEYED_IDEMPOTENT
-    assert registry.get("builtin.awareness.sources.list").definition().policy_profile == "assistant.read"
+    list_tool = registry.get("builtin.awareness.sources.list")
+    assert list_tool is not None and list_tool.definition().policy_profile == "assistant.read"
     ctx = replace(CTX, granted_tool_descriptions={name: handler.definition().description})
     assert json.loads(await _discover("attention", context=ctx))[0]["name"] == name
     assert json.loads(await _load([name, disabled], context=ctx))["unavailable"] == [disabled]

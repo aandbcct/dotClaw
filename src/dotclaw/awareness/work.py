@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import sqlite3
+from typing import TypedDict
 
 from ..background.work_links import attention_visible, check_visible
 from ..personal_tasks.notification_access import FollowupAccessDenied
@@ -14,6 +15,14 @@ from .reports import ReportService
 
 class InvalidCursor(ValueError):
     """翻页条件改变或游标损坏。"""
+
+
+class WorkRefs(TypedDict):
+    source_ids: list[str]
+    attention_ids: list[str]
+    task_ids: list[str]
+    links: list[dict]
+    unlinked: bool
 
 
 # 关联只从真实外键推导。到期判断没有触发事件时，按其关注关联来源。
@@ -100,7 +109,7 @@ class WorkView:
             raise FollowupAccessDenied("当前对象不可见")
         return row
 
-    def refs(self, kind, key, execution=None, *, job_only=False):
+    def refs(self, kind, key, execution=None, *, job_only=False) -> WorkRefs:
         sources, targets, tasks = set(), set(), set()
         links = []
         if kind == "source":
@@ -146,8 +155,8 @@ class WorkView:
         targets = sorted(t for t in targets if self.allowed("attention", t))
         tasks.update(r[0] for r in self.c.execute("""SELECT task_id FROM attentions
             WHERE task_id IS NOT NULL AND id IN (SELECT value FROM json_each(?))""", (json.dumps(targets),)))
-        return dict(source_ids=sorted(s for s in sources if self.allowed("source", s)), attention_ids=targets,
-                    task_ids=sorted(tasks), links=links, unlinked=kind == "job" and not tasks and not linked)
+        return WorkRefs(source_ids=sorted(s for s in sources if self.allowed("source", s)), attention_ids=targets,
+                        task_ids=sorted(tasks), links=links, unlinked=kind == "job" and not tasks and not linked)
 
     def history_rows(self, group, key, refs, before=None, *, collections=True):
         sql = "SELECT * FROM (" + _HISTORY + ") WHERE (:at IS NULL OR (at,id,kind)<(:at,:last,:kind)) ORDER BY at DESC,id DESC,kind DESC"
@@ -189,7 +198,7 @@ class WorkView:
     def matches(refs, filters):
         return all(not filters.get(k) or filters[k] in refs[k+"s"] for k in ("source_id", "task_id", "attention_id"))
 
-    def history_item(self, row):
+    def history_item(self, row) -> dict:
         result = dict(row)
         result.pop("attempts_json")
         count = result.pop("new_count")
@@ -328,8 +337,9 @@ class WorkView:
                     executions = set(matching)
                     if not executions:
                         continue
-                    for field in ("task_ids", "source_ids", "attention_ids"):
-                        item[field] = sorted({key for refs in matching.values() for key in refs[field]})
+                    item["task_ids"] = sorted({key for refs in matching.values() for key in refs["task_ids"]})
+                    item["source_ids"] = sorted({key for refs in matching.values() for key in refs["source_ids"]})
+                    item["attention_ids"] = sorted({key for refs in matching.values() for key in refs["attention_ids"]})
                     item["links"] = [link for link in item["links"] if not link["execution_id"]
                                      or link["execution_id"] in executions]
             if len(items) == limit:

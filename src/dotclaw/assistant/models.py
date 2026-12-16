@@ -470,19 +470,22 @@ class AssistantBatchItemResult(StrictModel):
     error: AssistantError | None = None
 
 
+AssistantOperationName = Literal[
+    "tasks.query", "tasks.get", "tasks.create", "tasks.update", "tasks.status",
+    "reminders.create", "reminders.update", "reminders.status", "requests.list",
+    "requests.get", "requests.save", "requests.abandon", "results.get",
+    "batch.prepare", "batch.apply", "plans.save", "plans.apply",
+    "followups.get", "followups.set", "followups.feedback", "followups.stop",
+    "followups.preferences.get", "followups.preferences.update", "followups.retry",
+    "attention.create", "attention.update", "attention.close",
+    "sources.preview", "sources.create", "sources.update", "sources.stop",
+    "sources.retry", "checks.retry",
+]
+
+
 class AssistantOperationResult(StrictModel):
     schema_version: Literal[1] = 1
-    operation: Literal[
-        "tasks.query", "tasks.get", "tasks.create", "tasks.update", "tasks.status",
-        "reminders.create", "reminders.update", "reminders.status", "requests.list",
-        "requests.get", "requests.save", "requests.abandon", "results.get",
-        "batch.prepare", "batch.apply", "plans.save", "plans.apply",
-        "followups.get", "followups.set", "followups.feedback", "followups.stop",
-        "followups.preferences.get", "followups.preferences.update", "followups.retry",
-        "attention.create", "attention.update", "attention.close",
-        "sources.preview", "sources.create", "sources.update", "sources.stop",
-        "sources.retry", "checks.retry",
-    ]
+    operation: AssistantOperationName
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None
     task_refs: list[AssistantTaskRef] = Field(default_factory=list)

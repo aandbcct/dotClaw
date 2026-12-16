@@ -79,7 +79,7 @@ class AwarenessReader:
             raise SourceReadError("binding_unavailable")
         definition = handler.definition()
         # SDK 在返回前会先执行输出定义校验，不允许其通过远程引用扩大读取范围。
-        pending = [handler.output_schema]
+        pending: list[object] = [handler.output_schema]
         while pending:
             part = pending.pop()
             if isinstance(part, dict):
@@ -119,7 +119,7 @@ class AwarenessReader:
                 "INVALID_ARGUMENTS": "invalid_arguments", "POLICY_DENIED": "grant_unavailable",
                 "invalid_cursor": "invalid_cursor", "rate_limited": "rate_limited",
                 "permission_denied": "permission_denied",
-            }.get(result.error_code, "server_error")
+            }.get(result.error_code or "", "server_error")
             raise SourceReadError(
                 code, blocked=code not in ("timeout", "unavailable", "rate_limited", "server_error"),
                 retry_after=result.retry_after if isinstance(result, StructuredToolResult) else None,

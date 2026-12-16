@@ -7,7 +7,12 @@ import sqlite3
 import pytest
 
 from dotclaw.awareness.review import awareness_snapshot, parse_awareness_decision
+from dotclaw.awareness.repository import AttentionRepository
+from dotclaw.awareness.reports import ReportService
+from dotclaw.awareness.work import WorkView
+from dotclaw.background.work_links import attention_visible
 from dotclaw.personal_tasks.attention_repository import create_watch, stamp
+from dotclaw.personal_tasks.notification_access import FollowupAccessDenied
 from .conftest import NOW
 from .test_collection_contract import WAITING
 from .test_review_store import reviews as reviews
@@ -58,6 +63,33 @@ async def test_reject_malformed_unknown_duplicate_and_untrusted_references(revie
         assert meta["targets"] == [{"attention_id": target, "version": 1}]
         assert meta["evidence_refs"] == ["event"] and result.notification_id
         assert not c.execute("SELECT * FROM notification_members").fetchone()
+
+
+async def test_prior_message_and_summary_require_all_original_visible_sources(reviews):
+    db, reader, _, store = reviews
+    old = await store.prepare_next(NOW)
+    create = {"op": "create", "target": "new1", "goal": "核实录用", "end_condition": "入职", "evidence": ["e1"]}
+    decision = await _ready(store, old, _decision(create, contact=_report("new1")))
+    await store.apply_check(old.id, decision, NOW, attempt=1)
+    with db._connection_scope(write=True) as c:
+        # 模拟原判断还读过另一份现已不可见的材料，主事件本身仍有权读取。
+        c.execute("""UPDATE followup_checks SET input_json=json_set(input_json,'$.sources.s2',
+            json_object('id','revoked','visible',1)) WHERE id=?""", (old.id,))
+        c.execute("""INSERT INTO awareness_events(id,source_id,collection_id,item_key,revision,previous_event_id,
+            observed_at,selected_fields,status) VALUES('new','mail','batch','"item"','2','event',?,?,'pending')""",
+            (stamp(NOW), json.dumps({"title": "录用复核"})))
+    fresh = await store.prepare_next(NOW)
+    assert fresh.input.related == {}
+    target = fresh.input.attentions["a1"]
+    assert target["last_contact"] is target["progress_summary"] is target["goal"] is None
+    result = AttentionRepository(db._db_path).get(target["id"], visible_source_ids=frozenset({"mail"}))
+    assert result["progress_summary"] is result["goal"] is None
+    reader.list_grants.return_value = (reader.describe.return_value,)
+    reports = ReportService(db._db_path, reader)
+    with db._connection_scope(snapshot=True) as c:
+        assert not attention_visible(c, target["id"], reports.visible)
+        with pytest.raises(FollowupAccessDenied):
+            WorkView(c, reports).detail("attention", target["id"])
 
 
 async def test_fulfilled_early_retains_promise_until_atomic_due_report(reviews):
@@ -127,7 +159,7 @@ async def test_unavailable_coverage_consumes_only_due_time_without_inventing_res
 @pytest.mark.parametrize("resolved", [True, False])
 async def test_consumed_task_question_only_superseded_by_matching_answer(reviews, resolved):
     from dotclaw.personal_tasks.followup_models import (
-        FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupSourceKind,
+        FollowupCheck, FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput, FollowupSource, FollowupSourceKind,
     )
     from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
     from dotclaw.personal_tasks.followup_service import FollowupService
@@ -146,6 +178,7 @@ async def test_consumed_task_question_only_superseded_by_matching_answer(reviews
             at=NOW - timedelta(minutes=1), purpose="检查录用进展", explicit_time=False)),
         FollowupSource(FollowupSourceKind.WEB_INPUT, NOW, input_message_id="input-a"), "set")
     old = await followups.prepare_check(task.id, NOW)
+    assert isinstance(old, FollowupCheck)
     question = await _run_check(followups, old, NOW, contact=True)
     check = await store.prepare_next(NOW)
     frozen = json.loads(awareness_snapshot(check.input))

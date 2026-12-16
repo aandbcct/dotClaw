@@ -77,6 +77,7 @@ async def test_real_report_routes_and_tool_revocation(reviews, reports):
     registry = ToolRegistry()
     register_awareness_tools(registry, SourceService(db._db_path, reader), set())
     tool = registry.get("builtin.awareness.reports.get")
+    assert tool is not None
     assert tool.definition().policy_profile == "assistant.read"
     ctx = ToolExecutionContext(agent_id="personal-assistant", agentrun_id="run", tool_call_id="call")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -87,6 +88,7 @@ async def test_real_report_routes_and_tool_revocation(reviews, reports):
         assert (await client.get(f"{base}/events/missing")).status_code == 404
         assert json.loads((await tool.execute({"notification_id": key}, ctx)).output) == report.json()
         event = registry.get("builtin.awareness.events.get")
+        assert event is not None
         result = json.loads((await event.execute({"event_id": "event"}, ctx)).output)
         assert result["coverage"]["status"] == "active"
         reader.list_grants.return_value = ()
@@ -144,8 +146,9 @@ async def test_relevant_recent_reports_have_a_separate_three_item_budget(reviews
     db, _, _, store = reviews
     service, first = reports
     ids = []
+    now = NOW
     for index in range(1, 5):
-        now = NOW + timedelta(minutes=index)
+        now += timedelta(minutes=1)
         text = f"第{index}次列车提醒"
         with db._connection_scope(write=True) as c:
             c.execute("""INSERT INTO awareness_events(id,source_id,collection_id,item_key,revision,
@@ -155,6 +158,7 @@ async def test_relevant_recent_reports_have_a_separate_three_item_budget(reviews
         message = _report() | {"targets": [], "message": text}
         decision = await _ready(store, check, _decision(contact=message) | {"summary": text})
         result = await store.apply_check(check.id, decision, now, attempt=1)
+        assert result.notification_id is not None
         ids.append(result.notification_id)
     context = service.context("甲公司录用", now, ids[-1])
     assert context["explicit"]["notification_id"] == ids[-1]

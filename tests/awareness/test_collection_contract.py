@@ -46,15 +46,16 @@ def source_template(source):
                              ["id", "revision", "text", "pull_request", "time"]), min_interval_seconds=60)
     binding = GrantBinding(grant=grant, tool=f"mcp.{source}.list", scope_key=source,
                            grant_fingerprint="grant", definition_hash="definition", output_schema=None)
-    config = SourceConfig(
-        grant_id=source, tool=binding.tool, interval_seconds=600,
-        items=["data", "messages"] if mail else ["items"],
-        id=["message_id"] if mail else ["id"], revision=["version"] if mail else ["revision"],
-        fields={"text": ["summary"]} if mail else {"text": ["text"], "occurred_at": ["time"]},
-        exclude_if_present=None if mail else ["pull_request"],
-        page=({"kind": "token", "arg": "page", "next": ["next_page"]} if mail else
-              {"kind": "number", "arg": "page", "has_more": ["has_more"], "current": ["page"]}),
-        sync={"kind": "cursor", "arg": "since", "next": ["sync_token"]} if mail else {"kind": "snapshot"})
+    config = SourceConfig.model_validate({
+        "grant_id": source, "tool": binding.tool, "interval_seconds": 600,
+        "items": ["data", "messages"] if mail else ["items"],
+        "id": ["message_id"] if mail else ["id"], "revision": ["version"] if mail else ["revision"],
+        "fields": {"text": ["summary"]} if mail else {"text": ["text"], "occurred_at": ["time"]},
+        "exclude_if_present": None if mail else ["pull_request"],
+        "page": ({"kind": "token", "arg": "page", "next": ["next_page"]} if mail else
+                 {"kind": "number", "arg": "page", "has_more": ["has_more"], "current": ["page"]}),
+        "sync": {"kind": "cursor", "arg": "since", "next": ["sync_token"]} if mail else {"kind": "snapshot"},
+    })
     return config, binding
 
 
@@ -120,6 +121,7 @@ async def test_second_page_failure_preserves_checkpoint(store, code, blocked, de
     assert await collector.collect("mail", NOW) is None
     assert reader.read.await_count == 2
     if not blocked:
+        assert expected_due is not None
         clock.return_value = datetime.fromisoformat(expected_due)
         reader.read.side_effect = [PAGES["mail", "p2"]]
         assert await collector.collect("mail", clock()) == 0
@@ -245,6 +247,7 @@ async def test_unwatched_sources_freeze_same_fact_before_correction(store, tmp_p
     # 两次真实检查都先冻结并完成运行，暂停在提交前，后提交者必须发现新增前件。
     first = await reviews.prepare_event(events["mail"], NOW)
     second = await reviews.prepare_event(events["board"], NOW)
+    assert first is not None and second is not None and first.id != second.id
     output = {"schema": "awareness_v1", "summary": FACT, "evidence": ["e1"],
               "relation": {"kind": "new", "prior": None}, "changes": [], "suggestion": None,
               "contact": {"purpose": "report", "targets": [], "message": FACT, "evidence": ["e1"], "replaces": []}}
@@ -260,6 +263,7 @@ async def test_unwatched_sources_freeze_same_fact_before_correction(store, tmp_p
     stale = await reviews.apply_check(second.id, second_decision, NOW, attempt=1)
     assert original.notification_id is not None and stale.check.state.value == "stale"
     fresh = await reviews.prepare_event(events["board"], NOW)
+    assert fresh is not None and fresh.id != second.id
     assert fresh.input.related["c1"]["id"] == first.id
     same = await finish(fresh, {**output, "relation": {"kind": "same", "prior": "c1"}, "contact": None})
     assert (await reviews.apply_check(fresh.id, same, NOW, attempt=1)).notification_id is None
@@ -267,6 +271,7 @@ async def test_unwatched_sources_freeze_same_fact_before_correction(store, tmp_p
     clock.return_value += timedelta(minutes=10)
     assert await collector.collect("mail", clock()) == 1
     corrected = await reviews.prepare_next(clock())
+    assert corrected is not None and corrected.event_id != first.event_id
     assert corrected.input.events["e1"]["previous_event_id"] == first.event_id
     assert corrected.input.related["c1"]["id"] == first.id
     correction = await finish(corrected, {**output, "summary": CORRECTION,

@@ -9,6 +9,7 @@ import pytest
 
 from dotclaw.assistant.followup_coordinator import FollowupCoordinator
 from dotclaw.assistant.followup_ports import FollowupRunPort, FollowupRunResult, FollowupRunStatus
+from dotclaw.personal_tasks.followup_models import FollowupSkip
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.repository import PersonalTaskStorageError
@@ -47,7 +48,8 @@ async def test_v10_reopen_and_read_only_history(v10_history):
     await repository.initialize()
     await repository.initialize()
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZONE, clock=lambda: NOW)
-    assert (await followups.load_check("legacy-check")).input.schema_version == 1
+    legacy = await followups.load_check("legacy-check")
+    assert legacy.input is not None and legacy.input.schema_version == 1
     adapter = TaskReviewAdapter(path)
     deleted, basis, target = await adapter.resolve_report(ids["deleted"])
     assert basis is None and target is None
@@ -56,6 +58,8 @@ async def test_v10_reopen_and_read_only_history(v10_history):
     assert [(item.claim_id, item.status) for item in deleted.deliveries] == [("old-delivery", "accepted")]
     feedback, check, target = await adapter.resolve_report(ids["feedback"])
     assert feedback.superseded_at == NOW and feedback.read_at is None
+    assert check is not None and check.input is not None
+    assert target is not None and target.progress is not None
     assert check.id == feedback.followup_check_id
     assert check.notification_id == feedback.id and check.input.schema_version == 2
     assert check.input.progress is None and target.progress.sequence == 1
@@ -108,6 +112,7 @@ async def test_bound_run_replay_and_delivery_claim(v10_history):
     await repository.initialize()
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZONE, clock=lambda: NOW)
     check, = [item for item in await followups.list_recoverable() if item.state.value == "running"]
+    assert check.input is not None
     decision = json.dumps({
         "action": "contact", "reason": "到期", "message": "录用结果如何？", "evidence_refs": [],
         "node_results": [{"node_id": node.id, "outcome": "contact", "reason": "到期"}
@@ -124,8 +129,9 @@ async def test_bound_run_replay_and_delivery_claim(v10_history):
     assert applied.state.value == "applied" and applied.request == check.request
     adapter = TaskReviewAdapter(path)
     replay = await adapter.apply_review(check.id, check.attempt, applied.decision, NOW)
-    assert (await adapter.prepare_review(check.task_id, NOW)).reason == "not_due"
-    assert replay.notification_id == applied.notification_id
+    skipped = await adapter.prepare_review(check.task_id, NOW)
+    assert isinstance(skipped, FollowupSkip) and skipped.reason == "not_due"
+    assert replay.notification_id is not None and replay.notification_id == applied.notification_id
     claims = await asyncio.gather(*(repository.claim_notification_delivery(
         replay.notification_id, channel="browser", claim_id=f"browser-{index}", now=NOW) for index in range(2)))
     assert sum(claim is not None for claim in claims) == 1

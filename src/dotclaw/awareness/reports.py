@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from ..background.work_links import attention_visible
 from ..personal_tasks.attention_repository import stamp
 from ..personal_tasks.notification_access import FollowupAccessDenied, followup_visible
 from ..personal_tasks.repository import NotificationNotFound
@@ -61,7 +62,9 @@ class ReportService:
             current.pop("input_json")
             successor = c.execute("""SELECT id FROM followup_checks WHERE prior_check_id=?
                 AND state='applied' AND relation_kind IN ('update','correction')""", (key,)).fetchone()
-            key = successor[0] if successor else None
+            if not successor:
+                break
+            key = successor[0]
         return current
 
     def event(self, id: str) -> dict:
@@ -127,15 +130,12 @@ class ReportService:
             if "targets" in meta and item["id"] not in targets:
                 continue
             attention = dict(item)
-            latest = attention["latest_basis"]
             external = attention.pop("goal_key").startswith("object:")
-            if latest:
-                source = c.execute("SELECT source_id FROM awareness_events WHERE id=?", (latest,)).fetchone()[0]
-                if not self.visible(c, source):
-                    attention["latest_basis"] = None
-                    attention["progress_summary"] = None
-                    if external:
-                        attention["goal"] = None
+            if not attention_visible(c, item["id"], self.visible):
+                attention["latest_basis"] = None
+                attention["progress_summary"] = None
+                if external:
+                    attention["goal"] = None
             report["attentions"].append(attention)
         report["current"] = self._current(c, check) if check else None
         if report["events"]:

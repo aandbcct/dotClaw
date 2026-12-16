@@ -146,6 +146,24 @@ async def test_due_without_source_and_unreadable_oversized_evidence(reviews):
             "failed", "input_too_large")
 
 
+async def test_recovery_covers_both_due_points_and_marks_late_baseline(reviews):
+    db, _, collector, store = reviews
+    early = NOW + timedelta(minutes=2)
+    promised = early + timedelta(minutes=3)
+    with db._connection_scope(write=True) as c:
+        c.execute("UPDATE awareness_events SET status='baseline'")
+        c.execute("UPDATE awareness_sources SET last_success=?", (stamp(early),))
+        target, _ = create_watch(c, goal_key="message:recovery:0", goal="录用", end_condition="收到",
+            source_ids=["mail"], now=NOW, next_check_at=early, report_at=promised, user=True)
+    assert await store.prepare_next(promised) is None
+    collector.ensure_coverage.assert_awaited_once_with(("mail",), promised)
+    later = promised + timedelta(minutes=1)
+    with db._connection_scope(write=True) as c:
+        c.execute("UPDATE awareness_sources SET last_success=?,coverage_from=?", (stamp(later), stamp(later)))
+    check = await store.prepare_next(later)
+    assert check.attention_id == target and check.input.coverage == "unavailable"
+
+
 async def test_conditional_review_crossing_promise_gets_new_frozen_input(reviews):
     db, _, _, store = reviews
     due = NOW + timedelta(minutes=1)

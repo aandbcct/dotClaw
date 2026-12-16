@@ -261,6 +261,10 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
         {message.background_execution_id && <button className="background-receipt-link" type="button" onClick={() => onControlExecution?.(message.background_execution_id!)}>查看并处理后台执行</button>}
         {message.run_ids?.length ? <SearchSources sessionId={null} runIds={message.run_ids} /> : null}
       </>}
+      followupRevision={notificationRevision} onFollowupDenied={(id, reason) => {
+        discardDenied(id, reason);
+        setFollowupError(reason.message);
+      }}
       followupMessages={followupMessages} replyReference={replyReference} targetMessage={targetMessage} targetMessageRevision={targetMessageRevision} onTargetMessageHandled={() => setTargetMessage(null)}
       onReplyToFollowup={(notificationId, title) => {
         followupTargetRequest.current += 1;

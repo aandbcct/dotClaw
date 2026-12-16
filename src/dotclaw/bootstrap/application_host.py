@@ -345,6 +345,8 @@ class ApplicationHost:
         from ..awareness.work_service import WorkService
         from ..tools.awareness_tools import register_awareness_tools
 
+        # CRITICAL 工具组件构建失败已经中止启动。
+        assert self._tool_executor is not None
         reader = AwarenessReader(config, self._tool_executor)
         self._report_service = ReportService(task_path, reader)
         task_repository.bind_visibility(self._report_service.visible)
@@ -356,9 +358,10 @@ class ApplicationHost:
         )
         collector = Collector(task_path, reader)
         review_store = ReviewStore(task_path, reader, collector, timezone=task_timezone)
-        assistant_service.bind_review_store(review_store)
+        assistant_service.bind_review_store(review_store, self._report_service.visible_for)
         self._followup_service = FollowupService(
-            SqliteFollowupRepository(task_path, review_store=review_store), timezone=task_timezone,
+            SqliteFollowupRepository(task_path, review_store=review_store, visible=self._report_service.visible),
+            timezone=task_timezone,
         )
         sources = SourceService(task_path, reader)
         self._work_service = WorkService(sources, self._report_service, review_store, collector)

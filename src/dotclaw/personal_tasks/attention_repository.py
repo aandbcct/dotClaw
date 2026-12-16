@@ -55,7 +55,7 @@ def _supersede(c: sqlite3.Connection, target: str, now: datetime, *, stopped: bo
 def detach_task(connection: sqlite3.Connection, task_id: str, now: datetime) -> None:
     """事务删除后保留目标、检查及其历史引用。"""
     for row in connection.execute("SELECT * FROM attentions WHERE task_id=?", (task_id,)).fetchall():
-        changes = {"task_id": None}
+        changes: dict[str, str | None] = {"task_id": None}
         if row["kind"] == "task_progress":
             if row["status"] == "active":
                 changes.update(status="stopped", stop_reason="task_ended", stop_basis=task_id,

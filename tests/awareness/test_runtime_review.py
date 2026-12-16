@@ -13,26 +13,31 @@ from dotclaw.assistant.followup_coordinator import FollowupCoordinator
 from dotclaw.assistant.followup_prompt import parse_followup_decision
 from dotclaw.assistant.followup_runner import RuntimeFollowupRunner, _snapshot_json
 from dotclaw.awareness.reader import AwarenessReader, SourceReadError
+from dotclaw.awareness.review_input import AwarenessCheck
 from dotclaw.awareness.review_store import ReviewStore
 from dotclaw.context.defaults import build_context_provider
 from dotclaw.context.ports import ContextDependencies
 from dotclaw.personal_tasks.attention_repository import stamp
 from dotclaw.personal_tasks.followup_models import (
-    FollowupCheckpointInput, FollowupCheckState, FollowupNodeKind, FollowupSetInput, FollowupSkip,
+    FollowupCheck, FollowupCheckContextV3, FollowupCheckpointInput, FollowupCheckState, FollowupNodeKind, FollowupSetInput, FollowupSkip,
     FollowupSource, FollowupSourceKind,
 )
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
-from dotclaw.runtime.adapters import RunRepositoryAdapter
+from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, CheckpointRepositoryAdapter, RunRepositoryAdapter
+from dotclaw.runtime.application.approval_service import ApprovalService
+from dotclaw.runtime.application.cancellation_service import CancellationService
+from dotclaw.runtime.application.engine import RuntimeEngine
+from dotclaw.runtime.application.tool_recovery import ToolRecoveryService
 from dotclaw.runtime.application.dto import InputSnapshot, RunMessage
 from dotclaw.runtime.application.run_change_notifier import RunChangeNotifier
 from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.domain.facts import MessageRole, RunMessageKind
 from dotclaw.runtime.domain.scope import ExecutionBinding
 from tests.assistant.test_followup_runtime import _SessionModelPolicy
-from tests.runtime_v2.test_e4_runtime_safety import ScriptedCompactor, ScriptedCounter, _engine
+from tests.runtime_v2.test_e4_runtime_safety import NoTool, ScriptedCompactor, ScriptedCounter
 
 
 DUE = datetime(2030, 1, 2, 10, tzinfo=UTC)
@@ -86,8 +91,10 @@ def _report(check):
 async def test_recover_bound_review_without_second_model_or_projection(tmp_path, task):
     path = tmp_path / "assistant.sqlite3"
     store, service, task_id, _, _ = await _seed(path, task=task)
-    check = await service.prepare_check(task_id, DUE) if task else await store.prepare_next(DUE)
     if task:
+        assert task_id is not None
+        check = await service.prepare_check(task_id, DUE)
+        assert isinstance(check, FollowupCheck) and isinstance(check.input, FollowupCheckContextV3)
         assert check.input.schema_version == 3
         decision = _report(check)
         assert "event-id" in json.loads(_snapshot_json(check.input))["allowed_evidence_refs"]
@@ -95,19 +102,30 @@ async def test_recover_bound_review_without_second_model_or_projection(tmp_path,
             with pytest.raises(ValueError):
                 parse_followup_decision(json.dumps(decision | patch), check.input)
     else:
+        check = await store.prepare_next(DUE)
+        assert isinstance(check, AwarenessCheck) and check.event_id == "event-id"
         decision = dict(schema="awareness_v1", summary="面试通过", evidence=["e1"],
                         relation=dict(kind="new", prior=None), changes=[], contact=None, suggestion=None)
     llm = AsyncMock()
     llm.complete.return_value = RunMessage("final", 1, RunMessageKind.LLM_RESPONSE,
                                            MessageRole.ASSISTANT, json.dumps(decision))
-    engine, _ = _engine(tmp_path / "runtime", ScriptedCounter(0), ScriptedCompactor(), llm,
-                        repository=RunRepositoryAdapter(tmp_path / "runtime"), policy_port=_SessionModelPolicy())
-    engine._context_port = build_context_provider(ContextDependencies())
+    # 恢复依赖真实落盘运行和检查点，此处按生产运行端口装配。
+    root = tmp_path / "runtime"
+    runs = RunRepositoryAdapter(root)
+    checkpoints = CheckpointRepositoryAdapter(root)
+    approvals = ApprovalService(ApprovalRepositoryAdapter(root))
+    engine = RuntimeEngine(
+        runs, checkpoints, build_context_provider(ContextDependencies()), llm, NoTool(), _SessionModelPolicy(),
+        approvals, CancellationService(), token_counter=ScriptedCounter(0), history_compactor=ScriptedCompactor(),
+        tool_recovery=ToolRecoveryService(runs, checkpoints, approvals),
+    )
     runtime = RunCoordinator(engine, run_change_notifier=RunChangeNotifier())
-    if not task:
-        service = AsyncMock(spec=FollowupService)
-    runner = RuntimeFollowupRunner(runtime, service, "test-model", review_store=store, clock=lambda: DUE)
+    disabled = AsyncMock(spec=FollowupService)
+    enabled_service = service if task else disabled
+    runner = RuntimeFollowupRunner(runtime, enabled_service, "test-model", review_store=store, clock=lambda: DUE)
+    assert check.input is not None and check.run_id is not None
     request = await runner._prepare_and_bind(check.input, check.run_id)
+    assert request is not None and request.run_id == check.run_id
     assert request.input_snapshot == InputSnapshot((), 0)
     assert request.execution_binding == ExecutionBinding(None, None, (), (), False)
     assert request.projection_session_id is None
@@ -115,7 +133,7 @@ async def test_recover_bound_review_without_second_model_or_projection(tmp_path,
     # 分别模拟请求已绑定但尚未开始，以及运行已成功、业务尚未提交。
     result = await runner.run(check.input, check.run_id)
     assert result.status.value == "completed"
-    coordinator = FollowupCoordinator(service, runner, review_store=store, task_enabled=task, clock=lambda: DUE)
+    coordinator = FollowupCoordinator(enabled_service, runner, review_store=store, task_enabled=task, clock=lambda: DUE)
     await coordinator.start()
     while coordinator._driver_task is not None:
         await coordinator._driver_task
@@ -125,12 +143,13 @@ async def test_recover_bound_review_without_second_model_or_projection(tmp_path,
     saved = await (service if task else store).load_check(check.id)
     assert saved.state.value == "applied" and saved.request == request.to_dict()
     if not task:
-        service.list_recoverable.assert_not_awaited()
-        service.discover_observations.assert_not_awaited()
+        disabled.list_recoverable.assert_not_awaited()
+        disabled.discover_observations.assert_not_awaited()
     with sqlite3.connect(path) as c:
         assert c.execute("SELECT count(*) FROM notifications").fetchone()[0] == int(task)
         assert c.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
         if task:
+            assert isinstance(check, FollowupCheck) and check.task_id == task_id
             meta = json.loads(c.execute("SELECT contact_meta_json FROM followup_checks WHERE id=?", (check.id,)).fetchone()[0])
             assert meta["purpose"] == "report" and meta["evidence_refs"] == ["event-id"]
             assert meta["promised_at"] == stamp(DUE)
@@ -142,15 +161,19 @@ async def test_recover_bound_review_without_second_model_or_projection(tmp_path,
 async def test_changed_evidence_blocks_late_task_report(tmp_path, change):
     path = tmp_path / "assistant.sqlite3"
     store, service, task_id, reader, collector = await _seed(path, task=True)
+    assert task_id is not None
     with sqlite3.connect(path) as c:
         c.execute("UPDATE awareness_sources SET last_success=NULL")
-    assert (await service.prepare_check(task_id, DUE)).reason == "awaiting_evidence"
+    waiting = await service.prepare_check(task_id, DUE)
+    assert isinstance(waiting, FollowupSkip) and waiting.reason == "awaiting_evidence"
     collector.ensure_coverage.assert_awaited_once_with(("s",), DUE)
     with sqlite3.connect(path) as c:
         c.execute("UPDATE awareness_sources SET last_success=?", (stamp(DUE),))
     check = await service.prepare_check(task_id, DUE)
+    assert isinstance(check, FollowupCheck) and isinstance(check.input, FollowupCheckContextV3)
+    assert check.run_id is not None and check.task_id == task_id
     runner = RuntimeFollowupRunner(AsyncMock(), service, "model", review_store=store, clock=lambda: DUE)
-    await runner._prepare_and_bind(check.input, check.run_id)
+    assert await runner._prepare_and_bind(check.input, check.run_id) is not None
     await service.mark_run_completed(check.id, check.attempt, DUE)
     decision = parse_followup_decision(json.dumps(_report(check)), check.input)
     with sqlite3.connect(path) as c:
@@ -166,8 +189,9 @@ async def test_changed_evidence_blocks_late_task_report(tmp_path, change):
     assert applied.check.state.value == "stale" and applied.notification_id is None
     new = await service.prepare_check(task_id, later)
     if change == "pending":
-        assert new.reason == "awaiting_evidence"
+        assert isinstance(new, FollowupSkip) and new.reason == "awaiting_evidence"
     else:
+        assert isinstance(new, FollowupCheck) and isinstance(new.input, FollowupCheckContextV3)
         assert new.input.due_checkpoints[0].at == DUE
         assert new.input.due_checkpoints[0].id != check.input.due_checkpoints[0].id
         if change == "revoke":
@@ -181,11 +205,14 @@ async def test_changed_evidence_blocks_late_task_report(tmp_path, change):
 async def test_corrupt_frozen_request_blocks_retry_before_runtime(tmp_path):
     path = tmp_path / "assistant.sqlite3"
     store, service, task_id, _, _ = await _seed(path, task=True)
+    assert task_id is not None
     check = await service.prepare_check(task_id, DUE)
+    assert isinstance(check, FollowupCheck) and isinstance(check.input, FollowupCheckContextV3)
+    assert check.run_id is not None and check.task_id == task_id
     runtime = AsyncMock()
     runtime.get_run.return_value = None
     runner = RuntimeFollowupRunner(runtime, service, "model", review_store=store, clock=lambda: DUE)
-    await runner._prepare_and_bind(check.input, check.run_id)
+    assert await runner._prepare_and_bind(check.input, check.run_id) is not None
     with sqlite3.connect(path) as c:
         c.execute("UPDATE followup_checks SET request_json=json_set(request_json,'$.lease_id','wrong')")
     coordinator = FollowupCoordinator(service, runner, review_store=store, clock=lambda: DUE)

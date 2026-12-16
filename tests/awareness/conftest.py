@@ -16,7 +16,7 @@ from dotclaw.background.schemas import CreateJobInput
 from dotclaw.background.service import BackgroundService
 from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
 from dotclaw.personal_tasks.followup_models import (
-    FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupNodeKind,
+    FollowupCheck, FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupNodeKind,
     FollowupReportKind, FollowupSetInput, FollowupSource, FollowupSourceKind, FollowupStopInput,
 )
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
@@ -51,6 +51,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
                 at=NOW - timedelta(minutes=1), purpose="检查进展", explicit_time=False),
         ), source, f"set-{key}")
         check = await followups.prepare_check(task.id, NOW)
+        assert isinstance(check, FollowupCheck) and check.input is not None
         assert check.input.schema_version == 2 and check.input.timezone == ZONE.key
         if key in ("failed", "running"):
             request = {"run_id": check.run_id, "prompt": "冻结的录用进度"}
@@ -58,7 +59,8 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
             assert (await followups.load_check(check.id)).request == request
             if key == "failed":
                 await followups.fail_check(check.id, "transient", "稍后重试", NOW)
-                assert (await followups.load_check(check.id)).retry_at > NOW
+                retry_at = (await followups.load_check(check.id)).retry_at
+                assert retry_at is not None and retry_at > NOW
             continue
 
         applied = await _run_check(followups, check, NOW, contact=True)
@@ -66,6 +68,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
         assert notification is not None
         ids[key] = notification
         current = (await followups.get(task.id)).arrangement
+        assert current is not None
         if key == "feedback":
             contact = datetime(2030, 1, 4, 14, tzinfo=ZONE)
             changed = await followups.record_feedback(FollowupFeedbackInput(
@@ -74,6 +77,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
                 summary="等待录用", contact_after=NOW + timedelta(days=1),
                 next_contact=FollowupNextContact(at=contact, purpose="明确询问结果"),
             ), source, "feedback")
+            assert changed.progress is not None and changed.arrangement is not None
             assert changed.task.deadline == "2030-01-10" and changed.progress.sequence == 1
             nodes = {node.kind: node for node in changed.arrangement.checkpoints}
             assert nodes[FollowupNodeKind.USER_TIME].at == contact.astimezone(UTC)
@@ -83,7 +87,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
                 task_id=task.id, expected_task_version=task.version,
                 expected_followup_version=current.version, source_quote="停止跟进",
             ), source, "stop")
-            assert stopped.arrangement.status.value == "stopped"
+            assert stopped.arrangement is not None and stopped.arrangement.status.value == "stopped"
             with sqlite3.connect(path) as db:
                 assert db.execute("SELECT count(*) FROM task_reminders WHERE task_id=?", (task.id,)).fetchone() == (1,)
         else:
@@ -101,6 +105,7 @@ async def populate_tasks(path: Path, repository: SqlitePersonalTaskRepository):
     assert await followups.discover_observations(NOW) == (event.task.id,)
     assert await followups.discover_observations(NOW) == ()
     observed = await followups.prepare_check(event.task.id, NOW)
+    assert isinstance(observed, FollowupCheck)
     silent = await _run_check(followups, observed, NOW)
     assert silent.check.state.value == "applied" and silent.notification_id is None
     return ids
@@ -119,11 +124,13 @@ async def populate_jobs(repository: SqlitePersonalTaskRepository, root: Path):
     assert await service.create_job(command, source, "run:call") == job
     other = await service.create_job(command, SourceRef(SourceEntry.WORKBENCH, "session", "run", "other"), "run:other")
     assert job.id != other.id
+    assert job.next_fire_at is not None
     executions = []
     for day in range(2):
         now = job.next_fire_at + timedelta(days=day)
         await jobs.enqueue_due_job(job.id, now, False)
         execution = await jobs.claim_execution(job.id, now)
+        assert execution is not None
         executions.append(execution.id)
         wrong = _request(execution, scope=RunScope(RunScopeKind.BACKGROUND, other.id, execution.id))
         invalid = json.dumps(wrong.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -140,7 +147,9 @@ async def populate_jobs(repository: SqlitePersonalTaskRepository, root: Path):
                     execution.run_id, "approval", key, f"version-{index}", True, sha256(key.encode()).hexdigest(), now)
                 await jobs.submit_control(request)
                 assert await jobs.update_control(request, "claimed")
-                assert await jobs.update_control(await jobs.active_control(execution.id), "applied")
+                active = await jobs.active_control(execution.id)
+                assert active is not None
+                assert await jobs.update_control(active, "applied")
                 assert (await jobs.submit_control(request)).status == "applied"
         result = ResultEnvelope(ResultCompletion.COMPLETED, "核对完成", (), (), (), (), True)
         settled = await jobs.settle_execution(execution.id, ExecutionOutcome.COMPLETED, result, None, None, now, False)

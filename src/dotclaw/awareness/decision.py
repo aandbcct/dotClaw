@@ -212,7 +212,7 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
     due = report_due(context)
     contact = decision.contact
     kind = decision.relation.kind
-    prior = context.related.get(decision.relation.prior)
+    prior = context.related.get(decision.relation.prior) if decision.relation.prior else None
     if kind == "new":
         if decision.relation.prior is not None:
             raise ValueError("新事实不能引用前件")
@@ -228,7 +228,7 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
         raise ValueError("冲突只可询问澄清")
     if due and (not contact or contact.purpose != "report" or "a1" not in contact.targets):
         raise ValueError("约定到期必须向该目标汇报")
-    if due and context.coverage == "covered" and context.attentions["a1"]["fulfilled_event_id"]:
+    if due and contact and context.coverage == "covered" and context.attentions["a1"]["fulfilled_event_id"]:
         basis = context.attentions["a1"]["fulfilled_event_id"]
         if not any(context.events.get(ref, {}).get("id") == basis for ref in contact.evidence):
             raise ValueError("必达汇报须引用已达成依据")
@@ -261,7 +261,7 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
         row = context.attentions.get(ref)
         if not row or row["status"] != "active" or (not event and ref != "a1"):
             raise ValueError("只能修改当前有效目标")
-        if kind == "same" and (row["fulfilled_event_id"] or row["id"] in prior["targets"]):
+        if kind == "same" and prior and (row["fulfilled_event_id"] or row["id"] in prior["targets"]):
             raise ValueError("同一事实不能重复满足已关联目标")
         if isinstance(change, ResolveNodes):
             if not event or row["kind"] != "task_progress":
@@ -270,7 +270,7 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
         elif row["kind"] != "watch":
             raise ValueError("禁止直接修改事务进度")
         elif isinstance(change, Update):
-            if change.fulfilled is False and (kind != "correction" or row["fulfilled_event_id"] != prior["event_id"]):
+            if change.fulfilled is False and (kind != "correction" or not prior or row["fulfilled_event_id"] != prior["event_id"]):
                 raise ValueError("仅可撤销被本次更正推翻的达成依据")
             if change.next_check_at and row["fulfilled_event_id"] and change.fulfilled is not False:
                 raise ValueError("达成后不能继续安排条件复查")
@@ -282,12 +282,12 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
         if not event and contact.targets != ["a1"]:
             raise ValueError("到期联系必须明确关联本目标")
         active = {k for k, row in context.attentions.items() if row["status"] == "active"
-                  or (kind == "correction" and row["stop_reason"] in ("fulfilled", "expired")
+                  or (kind == "correction" and prior and row["stop_reason"] in ("fulfilled", "expired")
                       and row["id"] in prior["targets"])}
         _allowed(contact.targets, active | created)
         allowed = notification_refs(context)
         _allowed(contact.replaces, set(allowed))
-        corrected = correction_refs(context, prior) if kind == "correction" else set()
+        corrected = correction_refs(context, prior) if kind == "correction" and prior else set()
         if (contact.purpose == "correction") != bool(corrected):
             raise ValueError("更正联系必须对应有效旧汇报")
         if not corrected.issubset(contact.replaces):
@@ -296,9 +296,9 @@ def validate_decision(decision: AwarenessDecision, context: AwarenessInput, now:
             old = allowed[ref]
             if old["purpose"] != "question" or not any(
                 row["last_contact"] and row["last_contact"]["notification_id"] == old["notification_id"]
-                and (isinstance(changes.get(target), (Update, Close)) or (
-                    isinstance(changes.get(target), ResolveNodes) and
-                    any(node not in row["nodes"] for node in changes[target].nodes)))
+                and (isinstance((change := changes.get(target)), (Update, Close)) or (
+                    isinstance(change, ResolveNodes) and
+                    any(node not in row["nodes"] for node in change.nodes)))
                 for target, row in context.attentions.items()
             ):
                 raise ValueError("不能取代无关通知")

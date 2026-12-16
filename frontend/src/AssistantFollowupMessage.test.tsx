@@ -72,3 +72,26 @@ it("合法空引用只问历史原文，权限撤回则不再提供回复", () =
   expect(screen.queryByRole("button")).toBeNull();
   expect(screen.queryByText("周五入职")).toBeNull();
 });
+
+it("同一条历史汇报展开期间重新验权，区分最新事件和汇报本身撤权", async () => {
+  const denied = vi.fn();
+  const forbidden = () => Response.json({ error: { code: "forbidden", message: "已撤权" } }, { status: 403 });
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ ...report, summary: "旧判断仍获授权", events: [], attentions: [],
+      current: { check_id: "c2", event_id: "e2", summary: "不可见的最新进展" } }))
+    .mockResolvedValueOnce(forbidden())
+    .mockResolvedValueOnce(forbidden());
+  try {
+    const props = { message: report, onReply: vi.fn(), onOpenTask: vi.fn(), onOpenMessage: vi.fn(), onDenied: denied };
+    const view = render(<AssistantFollowupMessage {...props} revision={1} />);
+    fireEvent.click(screen.getByRole("button", { name: "查看依据与最新进展" }));
+    expect(await screen.findByText("旧判断仍获授权")).toBeTruthy();
+    expect(screen.queryByText("不可见的最新进展")).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看替代消息" })).toBeNull();
+    expect(denied).not.toHaveBeenCalled();
+    view.rerender(<AssistantFollowupMessage {...props} revision={2} />);
+    expect(await screen.findByText("当前无权查看依据。")).toBeTruthy();
+    expect(denied).toHaveBeenCalledExactlyOnceWith(31, expect.objectContaining({ status: 403 }));
+    expect(screen.queryByText("旧判断仍获授权")).toBeNull();
+  } finally { fetch.mockRestore(); }
+});

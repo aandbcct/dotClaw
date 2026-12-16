@@ -51,6 +51,8 @@ class WorkService:
                         "web", "personal", operation, digest):
                     raise AssistantRequestConflict("请求标识已用于其他操作")
                 receipt = prior.result.data
+                if not isinstance(receipt, WorkReceipt):
+                    raise AssistantRequestConflict("工作回执类型不匹配")
                 if receipt.new_check_id and not await asyncio.to_thread(view.allowed, "check", receipt.new_check_id):
                     raise FollowupAccessDenied("重试依据已不可见")
                 return receipt
@@ -91,7 +93,8 @@ class WorkService:
             if row["status"] == "stopped":
                 raise AssistantRequestConflict("来源已停止")
             command = SourceStop(id=key, expected_version=expected)
-            status = self.sources._change(c, "personal-assistant", command, now).status
+            self.sources._change(c, "personal-assistant", command, now)
+            status = "stopped"
         else:
             if not view.can_retry_source(row):
                 raise AssistantRequestConflict("不可重试，请检查失败状态、在途检查、冷却时间和同步位置")

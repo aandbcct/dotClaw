@@ -11,6 +11,8 @@ from typing import Literal
 
 from ..assistant.models import AssistantOperation, AssistantOperationResult
 from ..assistant.sqlite_repository import SqliteAssistantRepository, SqliteAssistantTransaction
+from ..background.work_links import attention_visible, check_visible
+from ..personal_tasks.notification_access import FollowupAccessDenied
 from ..personal_tasks.attention_repository import (
     AttentionConflict, apply_watch_review, change_watch, close_watch, create_watch, require_attention, stamp,
 )
@@ -54,7 +56,7 @@ def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row, owner: str, a
         (event["id"], owner, stamp(as_of-timedelta(days=7)), event["source_id"], event["item_key"],
          json.dumps(sorted(targets))))
     for row in rows:
-        if row["source_id"] not in visible:
+        if row["source_id"] not in visible or not check_visible(c, row["id"], lambda _, key: key in visible):
             continue
         item = dict(row)
         prior = item["fields"] = json.loads(item.pop("selected_fields"))
@@ -109,7 +111,12 @@ class AttentionRepository:
                 if ((prior.assistant_id, prior.run_id, prior.call_id, prior.tool_name, prior.arguments_hash)
                         != (context.assistant_id, context.run_id, context.call_id, tool, digest)):
                     raise AttentionConflict("操作键冲突")
-                return prior.result.data
+                receipt = prior.result.data
+                if not isinstance(receipt, AttentionReceipt):
+                    raise AttentionConflict("关注回执类型不匹配")
+                if not attention_visible(c, receipt.id, lambda _, key: key in context.visible_source_ids):
+                    raise FollowupAccessDenied("关注依据已不可见")
+                return receipt
             receipt = await asyncio.to_thread(self._change, c, command, context)
             await self._operations.insert_operation(AssistantOperation(
                 operation_key=context.operation_key, assistant_id=context.assistant_id, run_id=context.run_id,
@@ -147,9 +154,9 @@ class AttentionRepository:
             raise ValueError("无权关联来源")
         reused = False
         if isinstance(command, AttentionCreate):
-            if event and not context.goal_category:
-                raise ValueError("缺少可信目标类别，需先核实候选")
             if event:
+                if not context.goal_category:
+                    raise ValueError("缺少可信目标类别，需先核实候选")
                 key = object_key(event["source_id"], event["item_key"], context.goal_category)
             else:
                 index = context.goal_index
@@ -169,6 +176,8 @@ class AttentionRepository:
         else:
             target = command.id
             row = require_attention(c, target, command.expected_version, "watch")
+            if not attention_visible(c, target, lambda _, key: key in context.visible_source_ids):
+                raise FollowupAccessDenied("关注依据已不可见")
             if isinstance(command, AttentionUpdate):
                 change_watch(c, row, command.patch, now=now, input_message_id=message_id, event_id=event_id)
                 summary = "已更新 " + "、".join(sorted(command.patch.model_fields_set))
@@ -176,6 +185,7 @@ class AttentionRepository:
                 close_watch(c, row, now, message_id)
                 summary = command.reason
             else:
+                assert check_id is not None
                 apply_watch_review(c, target, command.expected_version, AttentionEvidence(
                     now=now, event_id=event_id, check_id=check_id, summary=command.reason), fulfilled=True)
                 summary = "已登记达成依据"
@@ -223,14 +233,13 @@ class AttentionRepository:
         result["source_ids"] = sorted(visible & sources)
         result["history"] = [dict(r) for r in c.execute("""SELECT input_message_id,operation_key
             FROM attention_inputs WHERE attention_id=? ORDER BY rowid DESC LIMIT 10""", (row["id"],))]
-        basis_sources = {r[0] for r in c.execute(
-            "SELECT source_id FROM awareness_events WHERE id IN (?,?)",
-            (row["latest_basis"], row["fulfilled_event_id"]))}
-        if not visible.issuperset(basis_sources) or (
-                row["goal_key"].startswith("object:") and not visible.issuperset(sources)):
+        if not attention_visible(c, row["id"], lambda _, key: key in visible):
             for name in ("progress_summary", "latest_basis", "fulfilled_event_id", "stop_basis",
-                         "waiting_for", "expected_result"):
+                         "waiting_for", "expected_result", "next_action_reason", "review_basis"):
                 result[name] = None
+            for node in result["checkpoints"]:
+                if node["kind"] == "review":
+                    node["purpose"] = "原复查依据不可用"
             if row["goal_key"].startswith("object:"):
                 result["goal"] = result["end_condition"] = None
             result["basis_status"] = "unavailable"
