@@ -13,13 +13,18 @@ from ..personal_tasks.native_notification_dispatcher import NativeNotificationDi
 
 if TYPE_CHECKING:
     from ..assistant.followup_coordinator import FollowupCoordinator
+    from ..awareness.collector import Collector
     from ..background.coordinator import BackgroundCoordinator
 
 logger = logging.getLogger("dotclaw.scheduler.reminders")
 
 
 class ReminderScheduler:
-    def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None, background_coordinator: BackgroundCoordinator | None = None, native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True) -> None:
+    def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None,
+                 background_coordinator: BackgroundCoordinator | None = None,
+                 native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True,
+                 collector: Collector | None = None) -> None:
+        self._collector = collector
         self._service = service
         self._followup_coordinator = followup_coordinator
         self._background_coordinator = background_coordinator
@@ -37,6 +42,8 @@ class ReminderScheduler:
         await self._service.scan(startup=True)
         if self._background_coordinator is not None:
             await self._background_coordinator.startup()
+        if self._collector is not None:
+            await self._collector.start()
         if self._followup_enabled and self._followup_coordinator is not None:
             await self._followup_coordinator.start()
         if self._native_dispatcher is not None:
@@ -52,6 +59,8 @@ class ReminderScheduler:
             if self._stopping:
                 return
             try:
+                if self._collector is not None:
+                    await self._collector.wake()
                 await self._service.scan()
                 if self._background_coordinator is not None:
                     await self._background_coordinator.tick()
@@ -71,6 +80,12 @@ class ReminderScheduler:
         self._stopping = True
         parked = frozenset()
         shutdown_error: Exception | None = None
+        if self._collector is not None:
+            try:
+                await self._collector.stop()
+            except Exception as error:
+                shutdown_error = error
+                logger.exception("来源采集器停止失败")
         try:
             if self._scheduler.running:
                 self._scheduler.pause()

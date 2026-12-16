@@ -424,8 +424,24 @@ class FollowupCheckData(StrictModel):
     check: FollowupCheck
 
 
+class SourceReceipt(StrictModel):
+    """只保存来源操作结果，不把试读样本、令牌或固定参数写入工具回执。"""
+
+    kind: Literal["source"] = "source"
+    actor: str
+    grant_id: str
+    id: str | None = None
+    version: int | None = None
+    status: Literal["baselining", "active", "blocked", "stopped"] | None = None
+    reused: bool = False
+    preview_ref: str | None = None
+    count: int | None = None
+    error_code: str | None = None
+    summary: str
+
+
 AssistantOperationData = Annotated[
-    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt,
+    TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt | SourceReceipt,
     Field(discriminator="kind"),
 ]
 
@@ -453,6 +469,7 @@ class AssistantOperationResult(StrictModel):
         "followups.get", "followups.set", "followups.feedback", "followups.stop",
         "followups.preferences.get", "followups.preferences.update", "followups.retry",
         "attention.create", "attention.update", "attention.close",
+        "sources.preview", "sources.create", "sources.update", "sources.stop",
     ]
     outcome: Literal["succeeded", "failed", "partial"]
     data: AssistantOperationData | None = None

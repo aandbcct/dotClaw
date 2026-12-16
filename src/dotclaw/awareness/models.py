@@ -93,7 +93,7 @@ class AttentionContext:
     operation_key: str
     now: datetime
     input_message_id: str | None = None
-    goal_index: int = 0
+    goal_index: int | None = 0
     goal_category: str | None = None
     visible_check_ids: frozenset[str] = frozenset()
     visible_source_ids: frozenset[str] = frozenset()

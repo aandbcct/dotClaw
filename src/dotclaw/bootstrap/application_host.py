@@ -340,6 +340,14 @@ class ApplicationHost:
         self._mcp_provider = await _init_async(
             "MCP", _build_mcp(config, self._tool_executor)
         ) or None
+        from ..awareness.collector import Collector
+        from ..awareness.reader import AwarenessReader
+        from ..awareness.sources import SourceService
+        from ..tools.awareness_tools import register_awareness_tools
+
+        reader = AwarenessReader(config, self._tool_executor)
+        register_awareness_tools(self._tool_executor.registry, SourceService(task_path, reader),
+                                 set(config.tools.disabled_tools))
         registered = {*self._tool_executor.registry.all_names(), "delegate"}
         for role_name, role in config.rbac.roles.items():
             unknown = set(role.tools) - registered - set(config.tools.disabled_tools)
@@ -358,7 +366,7 @@ class ApplicationHost:
             handler = self._tool_executor.registry.get(name)
             if handler is None:
                 raise RuntimeError(f"后台默认 Identity 引用了未注册工具: {name}")
-            if name.startswith(("builtin.assistant.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
+            if name.startswith(("builtin.assistant.", "builtin.awareness.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
                 raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
             if handler.definition().side_effect.value != "none" and name not in {
                 "builtin.files.write_text", "builtin.background.save_artifact",
@@ -500,6 +508,7 @@ class ApplicationHost:
             self._native_dispatcher = NativeNotificationDispatcher(self._notification_service, self._native_delivery, web_origin)
         self._reminder_scheduler = ReminderScheduler(
             self._reminder_service,
+            collector=Collector(task_path, reader),
             followup_coordinator=self._followup_coordinator,
             background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,

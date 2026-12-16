@@ -215,8 +215,7 @@ def _build_tools(
         scope.global_rules[profile] = PolicyDecision(decision)
     if config.tools.policy.denied_paths:
         scope.denied_paths = config.tools.policy.denied_paths
-    if config.tools.policy.allowed_mcp_servers:
-        scope.allowed_mcp_servers = config.tools.policy.allowed_mcp_servers
+    scope.allowed_mcp_servers = list(config.tools.policy.allowed_mcp_servers)
 
     # 阶段一：固定网络服务约束——仅把“已启用”的服务投影为
     # service -> 精确主机集合，供 Policy 纵深防御（开发计划 §2.2 / §2.4）。
@@ -255,6 +254,7 @@ def _build_tools(
         capability_broker=capability_broker,
         skill_parser=skill_parser,
         approval_commands=set(config.tools.approval_commands),
+        read_grants=lambda: config.awareness.read_grants,
         unattended_allow_profiles=set(config.tools.unattended_allow_profiles),
         agent_policy_resolver=lambda agent_id: config.rbac.role_for(agent_id).rules,
         agent_tools_resolver=lambda agent_id: tuple(

@@ -94,8 +94,17 @@ class AttentionRepository:
         if isinstance(command, AttentionCreate):
             if event and not context.goal_category:
                 raise ValueError("缺少可信目标类别，需先核实候选")
-            key = (object_key(event["source_id"], event["item_key"], context.goal_category) if event else
-                   f"message:{message_id}:{context.goal_index}")
+            if event:
+                key = object_key(event["source_id"], event["item_key"], context.goal_category)
+            else:
+                index = context.goal_index
+                if index is None:
+                    # 自动序号只在操作重放检查之后、持有写锁时分配。
+                    index = 0
+                    while c.execute("SELECT 1 FROM attentions WHERE owner='personal' AND goal_key=?",
+                                    (f"message:{message_id}:{index}",)).fetchone():
+                        index += 1
+                key = f"message:{message_id}:{index}"
             values = command.model_dump(exclude={"basis"})
             if event:
                 values["source_ids"].append(event["source_id"])
@@ -162,7 +171,8 @@ class AttentionRepository:
         basis_sources = {r[0] for r in c.execute(
             "SELECT source_id FROM awareness_events WHERE id IN (?,?)",
             (row["latest_basis"], row["fulfilled_event_id"]))}
-        if not visible.issuperset(basis_sources):
+        if not visible.issuperset(basis_sources) or (
+                row["goal_key"].startswith("object:") and not visible.issuperset(sources)):
             for name in ("progress_summary", "latest_basis", "fulfilled_event_id", "stop_basis",
                          "waiting_for", "expected_result"):
                 result[name] = None

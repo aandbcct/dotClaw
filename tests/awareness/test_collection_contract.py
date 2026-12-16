@@ -1,11 +1,20 @@
-"""跨阶段合成输入。仅替代尚未交付的来源入口和采集仓储。"""
+"""通过生产采集器和临时 SQLite 重放合成来源，仅替换外部读取端口。"""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
+import json
 import sqlite3
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+from dotclaw.awareness.collector import Collector
+from dotclaw.awareness.mapping import SourceConfig, parse_page
+from dotclaw.awareness.reader import AwarenessReader, GrantBinding, SourceReadError
+from dotclaw.config.settings import ReadGrant
+from dotclaw.personal_tasks.attention_repository import stamp
+from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from dotclaw.scheduler.reminder_scheduler import ReminderScheduler
 
 from .conftest import NOW
 
@@ -27,130 +36,214 @@ PAGES = {
 }
 
 
-class CollectionDouble:
-    """通过数据库约束和事务模拟 A–C，供 P2 直接替换。"""
-
-    def __init__(self, db):
-        self.db = db
-        db.executescript("""
-            CREATE TABLE sources(id TEXT PRIMARY KEY, version INTEGER DEFAULT 1, cursor TEXT);
-            CREATE TABLE attempts(id INTEGER PRIMARY KEY, source TEXT REFERENCES sources, due TEXT,
-                trigger TEXT, status TEXT DEFAULT 'running', UNIQUE(source,due));
-            CREATE TABLE events(source TEXT REFERENCES sources, object TEXT, revision TEXT, body TEXT,
-                status TEXT DEFAULT 'pending', PRIMARY KEY(source,object,revision));
-        """)
-
-    def save_source(self, source_id):
-        with self.db:
-            self.db.execute("INSERT INTO sources(id) VALUES(?) ON CONFLICT(id) DO NOTHING", (source_id,))
-
-    def claim_collection(self, source_id, due_at, trigger):
-        with self.db:
-            row = self.db.execute("""INSERT INTO attempts(source,due,trigger) VALUES(?,?,?)
-                ON CONFLICT(source,due) DO NOTHING RETURNING id""", (source_id, due_at.isoformat(), trigger)).fetchone()
-            return row[0] if row else None
-
-    def commit_collection(self, collection_id, version, result):
-        with self.db:
-            source, current = self.db.execute("""SELECT s.id,s.version FROM attempts a JOIN sources s
-                ON s.id=a.source WHERE a.id=? AND a.status='running'""", (collection_id,)).fetchone()
-            status = "stale" if current != version else "completed"
-            if isinstance(result, Exception):
-                self.db.execute("UPDATE attempts SET status='failed' WHERE id=?", (collection_id,))
-                return None
-            self.db.execute("UPDATE attempts SET status=? WHERE id=?", (status, collection_id))
-            if status == "stale":
-                return 0
-            items, cursor = result
-            count = self.db.executemany("""INSERT INTO events(source,object,revision,body)
-                VALUES(?,?,?,?) ON CONFLICT DO NOTHING""", [(source, *item) for item in items]).rowcount
-            self.db.execute("UPDATE sources SET cursor=? WHERE id=?", (cursor, source))
-            return count
+def source_template(source):
+    mail = source == "mail"
+    grant = ReadGrant(id=source, agent_id="assistant", server=source, original_tool="list",
+        account_binding="dedicated", page_arg="page", sync_arg="since" if mail else None,
+        allowed_item_fields=(["message_id", "version", "summary"] if mail else
+                             ["id", "revision", "text", "pull_request", "time"]), min_interval_seconds=60)
+    binding = GrantBinding(grant=grant, tool=f"mcp.{source}.list", scope_key=source,
+                           grant_fingerprint="grant", definition_hash="definition", output_schema=None)
+    config = SourceConfig(
+        grant_id=source, tool=binding.tool, interval_seconds=600,
+        items=["data", "messages"] if mail else ["items"],
+        id=["message_id"] if mail else ["id"], revision=["version"] if mail else ["revision"],
+        fields={"text": ["summary"]} if mail else {"text": ["text"], "occurred_at": ["time"]},
+        exclude_if_present=None if mail else ["pull_request"],
+        page=({"kind": "token", "arg": "page", "next": ["next_page"]} if mail else
+              {"kind": "number", "arg": "page", "has_more": ["has_more"], "current": ["page"]}),
+        sync={"kind": "cursor", "arg": "since", "next": ["sync_token"]} if mail else {"kind": "snapshot"})
+    return config, binding
 
 
 @pytest.fixture
-def collection(tmp_path):
-    db = sqlite3.connect(tmp_path / "collection.sqlite3")
-    db.execute("PRAGMA foreign_keys=ON")
+async def store(tmp_path):
+    path = tmp_path / "collection.sqlite3"
+    await SqlitePersonalTaskRepository(path).initialize()
+    reader = Mock(spec=AwarenessReader)
+    reader.actor_for.return_value = "assistant"
+    bindings = {}
+    db = sqlite3.connect(path, isolation_level=None)
+    for name in ("mail", "board"):
+        config, bindings[name] = source_template(name)
+        db.execute("""INSERT INTO awareness_sources(id,owner,grant_id,scope_key,config_json,definition_hash,
+            grant_fingerprint,status,interval,next_due) VALUES(?,'personal',?,?,?,'definition','grant','baselining',600,?)""",
+            (name, name, name, config.model_dump_json(), stamp(NOW)))
+    reader.describe.side_effect = lambda actor, grant_id: bindings[grant_id]
+    clock = Mock(return_value=NOW)
+    collector = Collector(path, reader, clock=clock)
     try:
-        yield CollectionDouble(db)
+        yield db, reader, clock, collector
     finally:
         db.close()
 
 
-def read_page(source_id, expected_version, page_position, sync_position):
-    if expected_version != 1:
-        raise PermissionError("已撤权")
-    if source_id == "mail":
-        page = PAGES[source_id, "corrected" if sync_position == "c19" else page_position]
-        items = [(item["message_id"], item["version"], item["summary"]) for item in page["data"]["messages"]]
-        return items, page["next_page"], page["sync_token"]
-    page = PAGES[source_id, page_position]
-    items = [(item["id"], item["revision"], item["text"]) for item in page["items"]]
-    return items, page["page"] + 1 if page["has_more"] else None, None
+async def test_baseline_empty_replay_and_correction(store):
+    db, reader, clock, collector = store
+    reader.read.side_effect = [PAGES["mail", None], PAGES["mail", "p2"], PAGES["mail", "p2"],
+                               PAGES["mail", None], PAGES["mail", "p2"], PAGES["mail", "corrected"]]
+    for index, expected in enumerate((1, 0, 0, 1)):
+        clock.return_value = NOW + timedelta(minutes=index * 10)
+        assert await collector.collect("mail", clock()) == expected
+    assert [(call.kwargs["page_position"], call.kwargs["sync_position"]) for call in reader.read.await_args_list] == [
+        (None, None), ("p2", None), (None, "c19"), (None, "c19"), ("p2", "c19"), (None, "c19")]
+    first, changed = db.execute("""SELECT id,status,previous_event_id,selected_fields
+        FROM awareness_events ORDER BY observed_at""").fetchall()
+    assert first[1:3] == ("baseline", None)
+    assert changed[1:3] == ("pending", first[0]) and json.loads(changed[3]) == {"text": CORRECTION}
+    assert db.execute("SELECT sync_position,coverage_from FROM awareness_sources WHERE id='mail'").fetchone() == (
+        '"c51"', stamp(NOW))
+    assert db.execute("SELECT new_count FROM awareness_collections ORDER BY started").fetchall() == [(1,), (0,), (0,), (1,)]
 
 
-def test_collection_rollback_and_stale_batch(collection):
-    collection.save_source("mail")
-    collection.save_source("mail")
-    attempt = collection.claim_collection("mail", NOW, "scheduled")
-    assert collection.claim_collection("mail", NOW, "scheduled") is None
-    items, token, _ = read_page("mail", 1, None, None)
-    _, _, cursor = read_page("mail", 1, token, None)
-    db = collection.db
-    db.execute("""CREATE TRIGGER crash BEFORE UPDATE OF cursor ON sources
+@pytest.mark.parametrize(("code", "blocked", "delay"), [
+    ("timeout", False, None), ("rate_limited", False, 900), ("invalid_cursor", True, None),
+    ("permission_denied", True, None), ("missing_field", True, None), ("page_loop", True, None),
+])
+async def test_second_page_failure_preserves_checkpoint(store, code, blocked, delay):
+    db, reader, clock, collector = store
+    db.execute("""UPDATE awareness_sources SET status='active',sync_position='"old"',last_success=?
+        WHERE id='mail'""", (stamp(NOW - timedelta(days=1)),))
+    failure = SourceReadError(code, blocked=blocked, retry_after=delay)
+    second = {"missing_field": {"data": {"messages": [{}]}}, "page_loop": PAGES["mail", None]}.get(code, failure)
+    reader.read.side_effect = [PAGES["mail", None], second]
+    assert await collector.collect("mail", NOW) is None
+    assert reader.read.await_count == 2
+    assert not db.execute("SELECT * FROM awareness_events").fetchall()
+    assert db.execute("SELECT state,error_code FROM awareness_collections").fetchone() == ("failed", code)
+    expected_due = None if blocked else stamp(NOW + timedelta(seconds=delay or 600))
+    assert db.execute("""SELECT status,next_due,gap,sync_position,last_error
+        FROM awareness_sources WHERE id='mail'""").fetchone() == (
+            "blocked" if blocked else "active", expected_due, int(code == "invalid_cursor"), '"old"', code)
+    assert await collector.collect("mail", NOW) is None
+    assert reader.read.await_count == 2
+    if not blocked:
+        clock.return_value = datetime.fromisoformat(expected_due)
+        reader.read.side_effect = [PAGES["mail", "p2"]]
+        assert await collector.collect("mail", clock()) == 0
+        assert db.execute("SELECT last_error FROM awareness_sources WHERE id='mail'").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("change", ["stop", "version", "revoke", "last_page"])
+async def test_source_changed_while_reading(store, change):
+    db, reader, _, collector = store
+
+    async def during_read(*args, **kwargs):
+        if change == "revoke":
+            reader.describe.side_effect = SourceReadError("revoked")
+            return PAGES["mail", "corrected"]
+        status = "stopped" if change == "stop" else "active"
+        db.execute("UPDATE awareness_sources SET status=?,version=version+1 WHERE id='mail'", (status,))
+        return PAGES["mail", "corrected" if change == "last_page" else None]
+
+    reader.read.side_effect = during_read
+    assert await collector.collect("mail", NOW) is None
+    assert reader.read.await_count == 1
+    assert db.execute("SELECT state FROM awareness_collections").fetchone() == (
+        "failed" if change == "revoke" else "stale",)
+    assert not db.execute("SELECT * FROM awareness_events").fetchall()
+    assert db.execute("SELECT sync_position FROM awareness_sources WHERE id='mail'").fetchone() == (None,)
+
+
+async def test_snapshot_filter_types_and_conflict_atomicity(store):
+    db, reader, clock, collector = store
+    item = {"id": 7, "revision": 1, "text": FACT, "time": stamp(NOW), "private": "不可保留"}
+    reader.read.side_effect = [
+        {"page": 1, "has_more": True, "items": [item, {"pull_request": None}]},
+        {"page": 2, "has_more": True, "items": [{**item, "id": "7"}]},
+        {"page": 3, "has_more": False, "items": []},
+        {"page": 1, "has_more": False, "items": [{**item, "revision": 2}, {**item, "text": CORRECTION}]},
+    ]
+    assert await collector.collect("board", NOW) == 2
+    assert [call.kwargs["page_position"] for call in reader.read.await_args_list] == [1, 2, 3]
+    events = db.execute("SELECT item_key,revision,selected_fields FROM awareness_events").fetchall()
+    assert {row[0] for row in events} == {"7", '"7"'}
+    assert all(row[1] == "1" and "private" not in row[2] for row in events)
+    clock.return_value += timedelta(minutes=10)
+    assert await collector.collect("board", clock()) is None
+    assert db.execute("SELECT count(*) FROM awareness_events").fetchone() == (2,)
+    assert db.execute("SELECT last_error,last_success FROM awareness_sources WHERE id='board'").fetchone() == (
+        "revision_conflict", stamp(NOW))
+
+
+async def test_commit_rollback_and_restart(store):
+    db, reader, _, collector = store
+    db.execute("""CREATE TRIGGER crash BEFORE UPDATE OF sync_position ON awareness_sources
                   BEGIN SELECT RAISE(ABORT,'写入位置失败'); END""")
+    reader.read.side_effect = [PAGES["mail", "corrected"]]
     with pytest.raises(sqlite3.IntegrityError, match="写入位置失败"):
-        collection.commit_collection(attempt, 1, (items, cursor))
-    assert db.execute("SELECT status FROM attempts").fetchall() == [("running",)]
-    assert db.execute("SELECT * FROM events").fetchall() == []
+        await collector.collect("mail", NOW)
+    assert not db.execute("SELECT * FROM awareness_events").fetchall()
+    assert db.execute("SELECT state,error_code FROM awareness_collections").fetchone() == ("failed", "storage")
     db.execute("DROP TRIGGER crash")
-    db.execute("UPDATE sources SET version=2")
-    assert collection.commit_collection(attempt, 1, (items, cursor)) == 0
-    assert db.execute("SELECT status FROM attempts").fetchall() == [("stale",)]
-    assert db.execute("SELECT cursor FROM sources").fetchall() == [(None,)]
-    assert db.execute("SELECT * FROM events").fetchall() == []
+    assert collector.claim_collection("board", NOW, "scheduled")
+    assert collector.claim_collection("board", NOW, "scheduled") is None
+    ready = asyncio.Event()
 
+    async def resumed(*args, **kwargs):
+        ready.set()
+        return PAGES["board", 1] | {"has_more": False}
 
-def collect_mail(collection, reader):
-    attempt = collection.claim_collection("mail", NOW, "scheduled")
+    reader.read.side_effect = resumed
+    await collector.start()
     try:
-        items, token, _ = reader("mail", 1, None, None)
-        last, _, cursor = reader("mail", 1, token, None)
-    except (TimeoutError, PermissionError, RuntimeError, KeyError) as error:
-        collection.commit_collection(attempt, 1, error)
-        raise
-    return collection.commit_collection(attempt, 1, (items + last, cursor))
+        await asyncio.wait_for(ready.wait(), timeout=5)
+    finally:
+        await collector.stop()
+    assert db.execute("SELECT state FROM awareness_collections WHERE source_id='board' ORDER BY rowid").fetchall() == [
+        ("interrupted",), ("completed",)]
+    assert reader.read.await_count == 2
 
 
-@pytest.mark.parametrize("error", [TimeoutError(), PermissionError(), RuntimeError("429"), KeyError("version")])
-def test_second_page_failure_does_not_advance(collection, error):
-    collection.save_source("mail")
-    reader = Mock(side_effect=[read_page("mail", 1, None, None), error])
-    with pytest.raises(type(error)):
-        collect_mail(collection, reader)
-    reader.assert_called_with("mail", 1, "p2", None)
-    assert collection.db.execute("SELECT status FROM attempts").fetchall() == [("failed",)]
-    assert collection.db.execute("SELECT cursor FROM sources").fetchone() == (None,)
-    assert not collection.db.execute("SELECT * FROM events").fetchall()
+async def test_scheduler_with_pa4_disabled_coalesces_while_read_is_in_flight(store):
+    db, reader, _, collector = store
+    db.execute("UPDATE awareness_sources SET status='stopped' WHERE id='board'")
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def slow_page(*args, **kwargs):
+        started.set()
+        await resume.wait()
+        return PAGES["mail", "corrected"]
+
+    reader.read.side_effect = slow_page
+    reminders, followups = AsyncMock(), AsyncMock()
+    scheduler = ReminderScheduler(reminders, followup_coordinator=followups, followup_enabled=False, collector=collector)
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await scheduler._tick()
+        await scheduler._tick()
+        assert reminders.scan.await_count >= 3 and reader.read.await_count == 1
+        followups.start.assert_not_called()
+        followups.wake.assert_not_called()
+    finally:
+        resume.set()
+        await scheduler.stop()
+    assert not db.execute("SELECT 1 FROM awareness_collections WHERE state='running'").fetchone()
 
 
-async def test_two_frozen_inputs_before_correction(collection):
-    for source, first in (("mail", None), ("board", 1)):
-        collection.save_source(source)
-        attempt = collection.claim_collection(source, NOW, "scheduled")
-        items, position, _ = read_page(source, 1, first, None)
-        last, end, cursor = read_page(source, 1, position, None)
-        assert end is None
-        assert collection.commit_collection(attempt, 1, (items + last, cursor)) == 1
+def test_mapping_rejects_unauthorized_fields_and_non_boolean_boundary():
+    config, binding = source_template("board")
+    with pytest.raises(SourceReadError, match="grant_mismatch"):
+        parse_page(config.model_copy(update={"fields": {"text": ["private"]}}), binding, PAGES["board", 1])
+    with pytest.raises(SourceReadError, match="invalid_boundary"):
+        parse_page(config, binding, PAGES["board", 1] | {"has_more": 1})
 
-    # 在两个判断均已取到输入后更正同一对象。后续接入判断端口时沿用此屏障。
+
+async def test_unwatched_sources_freeze_same_fact_before_correction(store):
+    db, reader, clock, collector = store
+    db.execute("UPDATE awareness_sources SET status='active',last_success=?", (stamp(NOW - timedelta(hours=1)),))
+    reader.read.side_effect = [PAGES["mail", None], PAGES["mail", "p2"], PAGES["board", 1],
+                               PAGES["board", 2], PAGES["mail", "corrected"]]
+    for source in ("mail", "board"):
+        assert await collector.collect(source, NOW) == 1
+    assert not db.execute("SELECT 1 FROM attentions").fetchall()
     frozen = asyncio.Queue()
     resume = asyncio.Event()
 
     async def review(source):
-        row = collection.db.execute("SELECT revision,body FROM events WHERE source=? AND status='pending'",
-                                    (source,)).fetchone()
+        row = db.execute("""SELECT id,selected_fields FROM awareness_events
+            WHERE source_id=? AND status='pending'""", (source,)).fetchone()
         await frozen.put(source)
         await resume.wait()
         return row
@@ -159,11 +252,71 @@ async def test_two_frozen_inputs_before_correction(collection):
         reviews = [group.create_task(review(source)) for source in ("mail", "board")]
         try:
             assert {await frozen.get(), await frozen.get()} == {"mail", "board"}
-            attempt = collection.claim_collection("mail", NOW + timedelta(hours=1), "scheduled")
-            corrected, _, cursor = read_page("mail", 1, None, "c19")
-            assert collection.commit_collection(attempt, 1, (corrected, cursor)) == 1
+            clock.return_value += timedelta(minutes=10)
+            assert await collector.collect("mail", clock()) == 1
         finally:
             resume.set()
-    assert [task.result() for task in reviews] == [("1", FACT), ("7", FACT)]
-    assert collection.db.execute("SELECT body FROM events WHERE source='mail' ORDER BY revision").fetchall() == [
-        (FACT,), (CORRECTION,)]
+    assert all(json.loads(task.result()[1])["text"] == FACT for task in reviews)
+    assert db.execute("SELECT previous_event_id FROM awareness_events WHERE revision=?", ('"2"',)).fetchone() == (
+        reviews[0].result()[0],)
+
+
+async def test_coverage_request_respects_throttle_and_inflight_work(store):
+    db, reader, clock, collector = store
+    future = stamp(NOW + timedelta(minutes=10))
+    db.execute("""UPDATE awareness_sources SET status='active',last_success=?,next_due=?""",
+               (stamp(NOW - timedelta(seconds=30)), future))
+    db.execute("UPDATE awareness_sources SET last_error='rate_limited' WHERE id='board'")
+    began, resume = asyncio.Event(), asyncio.Event()
+    await collector.start()
+    try:
+        await collector.ensure_coverage(("mail", "board"), NOW)
+        assert dict(db.execute("SELECT id,next_due FROM awareness_sources")) == {
+            "mail": stamp(NOW + timedelta(seconds=30)), "board": future}
+        reader.read.assert_not_awaited()
+        clock.return_value += timedelta(seconds=30)
+
+        async def slow(*args, **kwargs):
+            began.set()
+            await resume.wait()
+            return PAGES["mail", "p2"]
+
+        reader.read.side_effect = slow
+        await collector.ensure_coverage(("mail",), NOW)
+        await asyncio.wait_for(began.wait(), timeout=5)
+        await collector.ensure_coverage(("mail",), NOW)
+        assert reader.read.await_count == 1
+    finally:
+        resume.set()
+        await collector.stop()
+    assert db.execute("SELECT last_success FROM awareness_sources WHERE id='mail'").fetchone() == (stamp(clock()),)
+
+
+async def test_resync_preserves_seen_revisions_and_records_gap_repair(store):
+    db, reader, clock, collector = store
+    reader.read.side_effect = [PAGES["mail", None], PAGES["mail", "p2"], SourceReadError("invalid_cursor"),
+                               PAGES["mail", None], PAGES["mail", "corrected"]]
+    assert await collector.collect("mail", NOW) == 1
+    clock.return_value += timedelta(minutes=10)
+    assert await collector.collect("mail", clock()) is None
+    assert db.execute("SELECT gap,status,sync_position FROM awareness_sources WHERE id='mail'").fetchone() == (
+        1, "blocked", '"c19"')
+    db.execute("""UPDATE awareness_sources SET status='active',sync_position=NULL,version=version+1,
+        next_due=? WHERE id='mail'""", (stamp(clock()),))
+    assert await collector.collect("mail", clock()) == 1
+    assert db.execute("SELECT gap,coverage_from FROM awareness_sources WHERE id='mail'").fetchone() == (0, stamp(clock()))
+    assert db.execute("SELECT new_count FROM awareness_collections WHERE trigger='resync'").fetchone() == (1,)
+    assert db.execute("SELECT status FROM awareness_events ORDER BY rowid").fetchall() == [("baseline",), ("pending",)]
+
+
+async def test_page_limit_aborts_without_partial_commit(store):
+    db, reader, _, collector = store
+
+    async def endless(*args, **kwargs):
+        return {"items": [], "page": kwargs["page_position"], "has_more": True}
+
+    reader.read.side_effect = endless
+    assert await collector.collect("board", NOW) is None
+    assert reader.read.await_count == 100
+    assert db.execute("SELECT last_error,last_success FROM awareness_sources WHERE id='board'").fetchone() == (
+        "collection_limit", None)

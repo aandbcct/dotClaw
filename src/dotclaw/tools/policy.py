@@ -146,6 +146,19 @@ class PolicyEngine:
                 return outcome
         return PolicyOutcome(PolicyDecision.ALLOW, "all-allow", "")
 
+    def allows_granted_read(
+        self, request: CapabilityRequest, scope: PolicyScope, server: str, original_tool: str,
+    ) -> bool:
+        """只有全局 mcp.call 的普通询问可由宿主的精确授权满足。"""
+        return (
+            request.kind is ResourceKind.MCP_CALL
+            and request.server == server and request.resource_id == original_tool
+            and scope.decision("mcp.connect") is not PolicyDecision.DENY
+            and scope.agent_rules.get("mcp.connect", PolicyDecision.ALLOW) is PolicyDecision.ALLOW
+            and self.evaluate([request], scope).decision is not PolicyDecision.DENY
+            and scope.agent_rules.get(request.profile, PolicyDecision.ALLOW) is PolicyDecision.ALLOW
+        )
+
     def _evaluate_one(self, request: CapabilityRequest, scope: PolicyScope) -> PolicyOutcome:
         """评估单个资源请求，依次应用档案规则与资源约束。"""
         effective = scope.decision(request.profile)
