@@ -11,7 +11,7 @@ from dotclaw.trace.redaction import CREDENTIAL_PATTERNS, REDACTED_MARKER, SENSIT
 
 from .delivery import check_target, deliver
 from .port import (
-    HubError, MemoryItem, ReadRequest, RecallRequest, Source, SourceRequest, WriteRequest,
+    HubError, MemoryItem, Message, ReadRequest, RecallRequest, Source, SourceRequest, WriteRequest,
 )
 
 
@@ -150,6 +150,14 @@ class MemoryUse:
             raise MemoryInputError("定位与脱敏范围重叠，请重新定位")
         return clean_start, clean_end
 
+    def user_message(self, run, messages) -> Message:
+        """明确维护与轮末交接共用唯一的本人原文和时间来源。"""
+        return Message(
+            message=f"{run.run_id}:{run.input_message_id}", role="user",
+            at=run.memory["at"] if "at" in run.memory else int(datetime.fromisoformat(run.started_at).timestamp()),
+            content=self.clean(_input(run, messages)),
+        )
+
     def build_write(self, run, messages, args, idempotency_key: str) -> WriteRequest:
         if not run.memory.get("session") or not idempotency_key:
             raise MemoryInputError("只有本人当前对话允许维护记忆")
@@ -166,14 +174,14 @@ class MemoryUse:
             if args.mode == "correct":
                 fields["replacement"] = self.clean(args.replacement)
         client = self.config.client_id
+        user = self.user_message(run, messages)
         return WriteRequest(
             request_id=f"{client}:{run.run_id}:{idempotency_key}", mode=args.mode, wait=True,
             source=Source(
-                client=client, session=run.memory["session"], role="user",
-                message=f"{run.run_id}:{run.input_message_id}",
-                at=run.memory["at"] if "at" in run.memory else int(datetime.fromisoformat(run.started_at).timestamp()),
+                client=client, session=run.memory["session"], role=user.role,
+                message=user.message, at=user.at,
             ),
-            content=self.clean(text), span=span, **fields,
+            content=user.content, span=span, **fields,
         )
 
     async def change(self, args, context):
@@ -190,10 +198,13 @@ class MemoryUse:
             value = {"request_id": request.request_id, "status": "unknown"}
         else:
             value = _receipt(receipt)
+        value["mode"] = request.mode
         if "current" in value:
             value["current"]["content"] = self.clean(value["current"]["content"])
         if value["status"] != "done":
-            value["ref"] = f"R{1 + sum('request_id' in r for r in _results(messages))}"
+            used = {r["ref"] for r in (*run.memory.get("receipts", ()), *_results(messages))
+                    if "ref" in r and "request_id" in r}
+            value["ref"] = f"R{1 + max((int(ref[1:]) for ref in used), default=0)}"
         return value
 
     async def lookup(self, args, context):
@@ -207,9 +218,9 @@ class MemoryUse:
             self._locate(_input(run, messages), args.named or args.history_quote)
             purpose = "history" if args.history_quote else "explicit"
         if args.view == "receipt":
-            for result in reversed(results):
+            for result in reversed((*run.memory.get("receipts", ()), *results)):
                 if result.get("ref") == args.ref and "request_id" in result:
-                    if result["status"] in ("done", "failed"):
+                    if result["status"] in ("done", "failed", "stopped"):
                         return result
                     value = _receipt(await self.hub.receipt(result["request_id"]))
                     value.pop("current", None)

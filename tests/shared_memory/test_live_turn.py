@@ -30,7 +30,7 @@ async def test_shared_across_real_entries(live, hub_examples, conflict):
         session = await desk.create_session()
         first = await desk.submit(session, TEXT)
         assert first.final_message and first.approval_id is None, first
-        source = live.calls[1][1]
+        source = live.foreground[1][1]
         assert source["source"]["message"].startswith(first.run_id + ":")
         assert source["content"] == TEXT and source["span"] == [2, 9]
         found = await live.assistant(host, "青禾试用进展？")
@@ -39,9 +39,11 @@ async def test_shared_across_real_entries(live, hub_examples, conflict):
         assert changed.final_message and changed.final_message.content == answer and changed.approval_id is None, changed
         assert all({CHANGE, LOOKUP} <= names for _, names in live.model.inputs)
         assert any("M1" in message.content and "上一答" in message.content for message in live.model.inputs[4][0])
-        assert [path for path, _ in live.calls] == ["identity", "writes", "recall", "writes"]
-        assert live.calls[-1][1]["target"] == "V1"
-        assert live.calls[-1][1]["replacement"] == "青禾周六开始试用。"
+        await host._memory_dispatch.drain()
+        assert [path for path, _ in live.foreground] == ["identity", "writes", "recall", "writes"]
+        assert len(live.automatic) == 3
+        assert live.foreground[-1][1]["target"] == "V1"
+        assert live.foreground[-1][1]["replacement"] == "青禾周六开始试用。"
         result = live.model.inputs[-1][0][-1].content
         assert ("conflict" in result and "周日" in result) if conflict else "saved" in result
 
@@ -49,13 +51,22 @@ async def test_shared_across_real_entries(live, hub_examples, conflict):
 async def test_disabled_and_explicit_approval(live):
     live.config.tools.approval_commands = [CHANGE]
     live.config.tools.disabled_tools = [LOOKUP]
-    live.model.steps.append(REMEMBER)
+    live.model.steps.extend([REMEMBER, "未执行明确写入。"])
     async with live.open() as host:
         desk = host.session_interaction
         result = await desk.submit(await desk.create_session(), TEXT)
         assert result.approval_id, result
         assert LOOKUP not in live.model.inputs[0][1]
         assert [path for path, _ in live.calls] == ["identity"]
+        rejected = await desk.resolve_approval(result.approval_id, False)
+        assert rejected.final_message, rejected
+        await host._memory_dispatch.drain()
+        await host._memory_dispatch.recover()
+        await host._memory_dispatch.drain()
+        # 拒绝的明确动作不重投，同轮另一事项仍随消息原文提交。
+        assert [path for path, _ in live.foreground] == ["identity"]
+        auto, = live.automatic
+        assert auto["messages"][0]["content"] == TEXT
 
 
 class Interrupted(BaseException):
@@ -74,7 +85,7 @@ async def test_restart_started_write(live, hub_examples, stage):
         session = await desk.create_session()
         with pytest.raises(Interrupted):
             await desk.submit(session, TEXT)
-        first = live.calls[-1][1]
+        first = live.foreground[-1][1]
         run_id = first["source"]["message"].split(":")[0]
         # 正常关闭会取消活动运行，重启必须使用中断瞬间的持久快照。
         snapshot = live.root / "interrupted"
@@ -93,13 +104,14 @@ async def test_restart_started_write(live, hub_examples, stage):
     async with live.open() as host:
         result = await host.session_interaction.resume_run(run_id)
         assert result.final_message, result
-        paths = [path for path, _ in live.calls]
+        await host._memory_dispatch.drain()
+        paths = [path for path, _ in live.foreground]
         expected = ["identity", "writes", "identity"]
         if stage != "changed":
             expected.append("writes/" + first["request_id"])
         if stage == "missing":
             expected.append("writes")
-            assert live.calls[-1][1] == first
+            assert live.foreground[-1][1] == first
         assert paths == expected
 
 
@@ -123,9 +135,11 @@ async def test_assistant_to_desk_nondatetime_and_stale_reference(live, hub_examp
         assert (await desk.submit(session, "青禾谁在负责？")).final_message
         changed = await desk.submit(session, update)
         assert changed.final_message and not changed.approval_id
-        assert live.calls[-1][1]["replacement"] == "青禾负责人是周明。"
+        assert live.foreground[-1][1]["replacement"] == "青禾负责人是周明。"
         assert (await desk.submit(session, "本轮别查记忆。")).final_message
         # 故意让模型重用隔轮引用，宿主不能再提交。
         stale = await desk.submit(session, update)
         assert stale.final_message and not stale.approval_id
-        assert [path for path, _ in live.calls] == ["identity", "writes", "recall", "writes"]
+        await host._memory_dispatch.drain()
+        assert [path for path, _ in live.foreground] == ["identity", "writes", "recall", "writes"]
+        assert len(live.automatic) == 5

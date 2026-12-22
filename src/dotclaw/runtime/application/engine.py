@@ -869,9 +869,11 @@ class RuntimeEngine:
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         return run.scope if run is not None else None
 
-    async def recover_cancellations(self) -> tuple[str, ...]:
+    async def recover_cancellations(self, *, ended: list[AgentRun] | None = None) -> tuple[str, ...]:
         """宿主已补偿冻结意图；本阶段恢复投影并登记取消，不自动恢复业务。"""
         runs = await self._run_repository.list_runs()
+        if ended is not None:
+            ended.extend(run for run in runs if run.state.is_ended())
         requested = {}
         for run in runs:
             record = await self._run_repository.load_cancellation(run.scope, run.run_id)
@@ -1184,6 +1186,9 @@ class RuntimeEngine:
 
     async def _validate_frozen_resume_request(self, request: RunRequest, run: AgentRun) -> None:
         """核对外部持久化的完整请求与 Runtime 已创建运行事实一致。"""
+        frozen_input = run.memory
+        if run.state.is_ended() and frozen_input is not None:
+            frozen_input = {key: value for key, value in frozen_input.items() if key != "delivery"}
         messages = await self._run_repository.load_messages(run.scope, run.run_id)
         initial = next((message for message in messages if message.message_id == run.input_message_id), None)
         if (
@@ -1195,7 +1200,7 @@ class RuntimeEngine:
             or request.delegation_task_id != run.delegation_task_id
             or request.model_id != run.policy.model_id
             or request.origin != run.origin
-            or request.memory_input != run.memory
+            or request.memory_input != frozen_input
             or initial is None
             or request.user_message.message_id != run.input_message_id
             or request.user_message.role != initial.role

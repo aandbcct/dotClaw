@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import asynccontextmanager
+from inspect import isawaitable
 import json
 from pathlib import Path
 from shutil import copyfile
@@ -44,6 +45,8 @@ class Script:
         names = {tool.name for tool in tools or ()}
         self.inputs.append((messages, names))
         step = self.steps.popleft()
+        if callable(step):
+            step = await step()
         if isinstance(step, str):
             yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, step),), finish_reason="stop")
         else:
@@ -59,6 +62,8 @@ class Live:
         self.model = Script()
         self.calls = []
         self.responses = deque()
+        self.auto_responses = deque()
+        self.online = True
         raw = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
         raw["shared_memory"] = dict(
             base_url="http://fixture.invalid/v1/hub", instance_id=identity["instance_id"],
@@ -84,22 +89,50 @@ class Live:
         monkeypatch.setattr(application_host, "_build_llm", lambda *_: self.model)
         monkeypatch.setenv("SYNTHETIC_HUB_TOKEN", "fixture-token")
 
-        async def send(client, request, **kwargs):
+        async def send(request):
             assert request.url.host == "fixture.invalid"
             assert request.headers["Authorization"] == "Bearer fixture-token"
             path = request.url.path.removeprefix("/v1/hub/")
             body = json.loads(request.content) if request.content else None
             self.calls.append((path, body))
-            reply = self.identity if path == "identity" else self.responses.popleft()
+            if not self.online:
+                raise httpx.ConnectError("模拟断网", request=request)
+            if path == "identity":
+                reply = self.identity
+            elif path == "writes" and body["mode"] == "auto":
+                reply = self.auto_responses.popleft() if self.auto_responses else {
+                    "status": "done", "attempts": 1, "raw_only": False, "error": None,
+                    "created_at": 1797800000, "updated_at": 1797800001,
+                    "result": {"outcome": "raw", "changes": []},
+                }
+            else:
+                reply = self.responses.popleft()
             if callable(reply):
                 reply = reply(body)
+                if isawaitable(reply):
+                    reply = await reply
             if isinstance(reply, int):
                 return httpx.Response(reply, request=request)
             if path == "writes":
                 reply = {**reply, "request_id": body["request_id"]}
             return httpx.Response(200, json=reply, request=request)
 
-        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        # 从传输层隔离，不加载宿主机代理，也不影响 HTTP 请求的构造、编码和响应处理。
+        client = httpx.AsyncClient
+
+        def isolated(**kwargs):
+            kwargs["transport"] = httpx.MockTransport(send)
+            return client(**kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", isolated)
+
+    @property
+    def automatic(self):
+        return [body for path, body in self.calls if path == "writes" and body["mode"] == "auto"]
+
+    @property
+    def foreground(self):
+        return [(path, body) for path, body in self.calls if path != "writes" or body["mode"] != "auto"]
 
     @asynccontextmanager
     async def open(self):

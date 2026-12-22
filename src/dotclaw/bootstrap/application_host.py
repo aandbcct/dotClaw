@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from dotclaw.memory.manager import KnowledgeBase
     from dotclaw.shared_memory.port import SharedMemoryPort
     from dotclaw.shared_memory.use import MemoryUse
+    from dotclaw.shared_memory.dispatch import MemoryDispatch
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.executor import ToolExecutor
 
@@ -112,6 +113,7 @@ class ApplicationHost:
         self._memory_dream: DeepDream | None = None
         self._knowledge_base: KnowledgeBase | None = None
         self._shared_memory: SharedMemoryPort | None = None
+        self._memory_dispatch: MemoryDispatch | None = None
         self._context_port: ContextPort | None = None
         self._runtime_services: RuntimeServices | None = None
         self._session_interaction: SessionInteractionService | None = None
@@ -469,7 +471,19 @@ class ApplicationHost:
         # Host 启动时补偿未决成功提交（总体设计 §5.3）。
         await self._runtime_services.run_repository.recover_pending_success_commits()
         await self._runtime_services.run_repository.recover_pending_cancellation_commits()
-        await self._runtime_services.coordinator.recover_cancellations()
+        if memory_use:
+            from ..shared_memory.dispatch import MemoryDispatch
+
+            runs = self._runtime_services.run_repository
+            dispatch = MemoryDispatch(memory_use, runs, self._runtime_services.coordinator,
+                                      self._session_manager, history_repository)
+            self._memory_dispatch = dispatch
+            self._shared_memory.on_reconnected = dispatch.connected
+            runs.on_ended = lambda run: dispatch.wake(run) if run.projection_session_id else None
+            ended = []
+            await self._runtime_services.coordinator.recover_cancellations(ended=ended)
+        else:
+            await self._runtime_services.coordinator.recover_cancellations()
         await assistant_service.reconcile_controls("personal")
         self._context_port = self._runtime_services.context_port
 
@@ -513,6 +527,7 @@ class ApplicationHost:
         self._assistant_entry_service = AssistantEntryService(
             history_repository=history_repository,
             shared_memory_config=shared,
+            on_projected=(lambda run: dispatch.wake(run)) if memory_use else None,
             coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository,
             assistant_service=assistant_service,
@@ -528,6 +543,8 @@ class ApplicationHost:
             model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_default_tools,
         )
         await self._assistant_entry_service.recover()
+        if memory_use:
+            await dispatch.recover(ended)
         self._assistant_history_organizer = AssistantHistoryOrganizer(
             history_repository, history_service, coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository, agent_id=assistant_identity.agent_id,
@@ -779,6 +796,8 @@ class ApplicationHost:
         while True:
             await asyncio.sleep(15)
             try:
+                if self._memory_dispatch:
+                    self._memory_dispatch.tick()
                 await self.assistant_entry_service.tick()
             except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
                 logger.exception("助理接入补偿失败")
@@ -874,6 +893,9 @@ class ApplicationHost:
             except Exception as e:
                 logger.warning("HTTP 客户端关闭异常: %s", e)
             self._http_client = None
+        if self._memory_dispatch is not None:
+            await self._memory_dispatch.close()
+            self._memory_dispatch = None
         if self._shared_memory is not None:
             try:
                 await self._shared_memory.close()

@@ -7,7 +7,7 @@ from ..runtime.domain.facts import JSONMap, MessageRole
 from ..runtime.domain.scope import RunScope
 from ..runtime.domain.state import RunOutcome
 from .delivery import target_for
-from .use import displayed
+from .use import _results, displayed
 
 
 async def direct_input(
@@ -32,6 +32,21 @@ async def direct_input(
     messages = await runs.load_messages(scope, previous_run_id)
     # 投影后的历史可能被更正。只承接与该次实际答复完全一致的引用。
     if any(m.message_id == previous.final_message_id and m.content == answer.content for m in messages):
+        # 终态调度可能晚于下一轮接收。先从已落账的待确认工具取得引用，再由本地结果覆盖。
+        receipts = {}
+        for value in _results(messages):
+            if "request_id" in value and "ref" in value and value["status"] != "done":
+                receipts[value["request_id"]] = value
+            elif "request_id" in value:
+                receipts.pop(value["request_id"], None)
+        for item in previous.memory.get("delivery", ()):
+            if item["mode"] != "auto":
+                receipts[item["request_id"]] = item
+        if receipts:
+            data["receipts"] = [
+                {k: value[k] for k in ("ref", "request_id", "status", "outcome", "retryable", "mode") if k in value}
+                for value in receipts.values()
+            ]
         references = displayed(messages, answer.content)
         if references:
             data["previous"] = references

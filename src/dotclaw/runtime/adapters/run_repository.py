@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..application.ports import RUN_SCOPE_MISMATCH_REASON
 
 import asyncio
+from collections.abc import Callable
 import json
 import os
 import shutil
@@ -106,6 +107,7 @@ class RunRepositoryAdapter:
         approval_repository: ApprovalRepository | None = None,
     ) -> None:
         """初始化仓储根目录和可选的既有 Session 投影器。"""
+        self.on_ended: Callable[[AgentRun], None] | None = None
         self._approval_repository = approval_repository
         self._root_directory: Path = Path(root_directory).resolve()
         self._conversation_projector: ConversationProjectionPort | None = conversation_projector
@@ -286,6 +288,8 @@ class RunRepositoryAdapter:
         await asyncio.to_thread(self._save_run_sync, run)
         await asyncio.to_thread(self._settle_cancellation_sync, intent)
         await asyncio.to_thread(self._delete_cancellation_intent_sync, run.scope, run.run_id)
+        if self.on_ended:
+            self.on_ended(run)
 
     def _ensure_cancellation_events_sync(self, intent: CancellationCommitIntent) -> None:
         """原子替换取消事件尾批，临时文件中断不能破坏既有完整事件。"""
@@ -364,13 +368,17 @@ class RunRepositoryAdapter:
     async def save_run(self, run: AgentRun) -> None:
         """原子更新已存在运行的摘要。"""
         try:
-            await asyncio.to_thread(self._save_run_sync, run)
+            ended = await asyncio.to_thread(self._save_run_sync, run)
+            if ended and self.on_ended:
+                self.on_ended(run)
         except (OSError, UnicodeError, ValueError) as error:
             raise RunPersistenceError(str(error)) from error
 
     async def ensure_tool_run(self, base_run: AgentRun, target_run: AgentRun) -> None:
         """仅在运行仍等于提交基线时投影目标运行快照。"""
         await asyncio.to_thread(self._ensure_tool_run_sync, base_run, target_run)
+        if self.on_ended and target_run.state.is_ended():
+            self.on_ended(target_run)
 
     async def load_tool_ledger(self, scope: RunScope, run_id: str) -> ToolCallLedger | None:
         """严格读取工具调用账本；文件不存在时返回 None。"""
@@ -612,11 +620,13 @@ class RunRepositoryAdapter:
         _require_v5_format(payload, "run.json")
         return _agent_run_from_dict(payload)
 
-    def _save_run_sync(self, run: AgentRun) -> None:
+    def _save_run_sync(self, run: AgentRun) -> bool:
         path: Path = self._run_path(run.scope, run.run_id)
-        if self._load_run_sync(run.scope, run.run_id) is None:
+        previous = self._load_run_sync(run.scope, run.run_id)
+        if previous is None:
             raise FileNotFoundError(f"运行 {run.run_id} 尚未创建")
         write_json_atomic(path, _run_payload(run))
+        return run.state.is_ended() and not previous.state.is_ended()
 
     def _ensure_tool_run_sync(self, base_run: AgentRun, target_run: AgentRun) -> None:
         identity = (base_run.scope, base_run.run_id)
@@ -833,6 +843,8 @@ class RunRepositoryAdapter:
         await self._inject_success_commit_fault(SuccessCommitFaultPoint.AFTER_RUN_FINALIZATION)
         await asyncio.to_thread(self._delete_checkpoint_sync, intent.run.scope, intent.run.run_id)
         await asyncio.to_thread(self._delete_success_commit_intent_sync, scope, run_id)
+        if self.on_ended:
+            self.on_ended(completed_run)
 
     async def _inject_success_commit_fault(self, point: SuccessCommitFaultPoint) -> None:
         """仅在测试装配故障 Port 时于精确提交边界中断。"""

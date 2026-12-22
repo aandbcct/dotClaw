@@ -401,11 +401,14 @@ async def _memory_text(dependencies: ContextDependencies, request: RunRequest) -
     """仅展示上一答实际引用的位置，正文仍来自已有对话。"""
     if request.memory_input is not None:
         previous = request.memory_input.get("previous", [])
-        if not previous:
-            return ""
-        return "上一答已展示的档案引用（字符位置左闭右开）：\n" + "\n".join(
-            f"{item['ref']}：{item['span']}，{item['state']}，{item['use']}" for item in previous
-        )
+        lines = []
+        if previous:
+            lines.append("上一答已展示的档案引用（字符位置左闭右开）：")
+            lines.extend(f"{item['ref']}：{item['span']}，{item['state']}，{item['use']}" for item in previous)
+        for receipt in request.memory_input.get("receipts", ()):
+            lines.append(f"上一轮记忆操作 {receipt['ref']}：{receipt.get('mode', '')} "
+                         f"{receipt['status']} {receipt.get('outcome', '')}。仅为原操作回执，待确认时可用 lookup 的 receipt 查询。")
+        return "\n".join(lines)
     query = request.user_message.content
     manager = dependencies.memory_manager
     if manager is None:

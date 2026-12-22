@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
@@ -58,6 +59,7 @@ class HubClient:
             transport=transport,
             trust_env=False,
         )
+        self.on_reconnected: Callable[[], None] | None = None
         self._blocked = None if token else "unauthorized"
         self._connection: asyncio.Task[None] | None = None
 
@@ -86,6 +88,8 @@ class HubClient:
                 raise HubError("identity_mismatch")
             if "shared_memory" not in identity.capabilities:
                 raise HubError("unsupported")
+            if self.on_reconnected:
+                self.on_reconnected()
         except ValidationError:
             raise HubError("protocol_error") from None
         except HubError as exc:
