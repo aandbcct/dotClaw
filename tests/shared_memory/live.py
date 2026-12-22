@@ -1,4 +1,4 @@
-"""共享记忆端到端夹具。保留真实宿主和运行目录，仅替换模型、Hub HTTP 传输。"""
+"""共享记忆端到端夹具。保留真实宿主和运行目录，可分别切换模型和 Hub HTTP 传输。"""
 
 from collections import deque
 from contextlib import asynccontextmanager
@@ -13,6 +13,7 @@ import yaml
 
 from dotclaw.bootstrap import application_host
 from dotclaw.config.settings import ModelConfig, RouterConfig, _raw_to_config
+from dotclaw.shared_memory.hub import HubClient
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, ToolCall
 
 
@@ -56,7 +57,7 @@ class Script:
 
 
 class Live:
-    def __init__(self, root, monkeypatch, identity):
+    def __init__(self, root, monkeypatch, identity, *, hub_url=None, router=None):
         self.root = root
         self.identity = identity
         self.model = Script()
@@ -66,7 +67,7 @@ class Live:
         self.online = True
         raw = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
         raw["shared_memory"] = dict(
-            base_url="http://fixture.invalid/v1/hub", instance_id=identity["instance_id"],
+            base_url=hub_url or "http://fixture.invalid/v1/hub", instance_id=identity["instance_id"],
             app_id="default", user_id="default", client_id="dotclaw-test", token_env="SYNTHETIC_HUB_TOKEN",
         )
         config = self.config = _raw_to_config(raw)
@@ -79,22 +80,31 @@ class Live:
         config.debug.log_file = str(root / "host.log")
         config.knowledge.embedding_dimensions = 2
         (root / "model_router_config.yaml").write_text(
-            "models:\n  fixture:\n    model_id: fixture\n    tokenizer_encoding: cl100k_base\n    context_window: 64000\n",
+            yaml.safe_dump(router) if router else "models:\n  fixture:\n    model_id: fixture\n    tokenizer_encoding: cl100k_base\n    context_window: 64000\n",
             encoding="utf-8",
         )
         agents = root / ".dotclaw" / "agentConfig"
         agents.mkdir(parents=True)
         for name in ("personal-assistant.yaml", "default.yaml"):
             copyfile(ROOT / ".dotclaw" / "agentConfig" / name, agents / name)
-        monkeypatch.setattr(application_host, "_build_llm", lambda *_: self.model)
-        monkeypatch.setenv("SYNTHETIC_HUB_TOKEN", "fixture-token")
+        if not router:
+            monkeypatch.setattr(application_host, "_build_llm", lambda *_: self.model)
+        if hub_url:
+            assert httpx.URL(hub_url).host == "127.0.0.1"
+        else:
+            monkeypatch.setenv("SYNTHETIC_HUB_TOKEN", "fixture-token")
+
+        def payload(request):
+            path = request.url.path.removeprefix("/v1/hub/")
+            return path, json.loads(request.content) if request.content else None
+
+        async def record(request):
+            self.calls.append(payload(request))
 
         async def send(request):
             assert request.url.host == "fixture.invalid"
             assert request.headers["Authorization"] == "Bearer fixture-token"
-            path = request.url.path.removeprefix("/v1/hub/")
-            body = json.loads(request.content) if request.content else None
-            self.calls.append((path, body))
+            path, body = payload(request)
             if not self.online:
                 raise httpx.ConnectError("模拟断网", request=request)
             if path == "identity":
@@ -117,14 +127,13 @@ class Live:
                 reply = {**reply, "request_id": body["request_id"]}
             return httpx.Response(200, json=reply, request=request)
 
-        # 从传输层隔离，不加载宿主机代理，也不影响 HTTP 请求的构造、编码和响应处理。
-        client = httpx.AsyncClient
+        # 仅替换 Hub 传输，模型仍可使用项目原有的 HTTP 客户端。
+        def isolated(settings, *, token):
+            client = HubClient(settings, token=token, transport=None if hub_url else httpx.MockTransport(send))
+            client._client.event_hooks["request"].append(record)
+            return client
 
-        def isolated(**kwargs):
-            kwargs["transport"] = httpx.MockTransport(send)
-            return client(**kwargs)
-
-        monkeypatch.setattr(httpx, "AsyncClient", isolated)
+        monkeypatch.setattr("dotclaw.shared_memory.hub.HubClient", isolated)
 
     @property
     def automatic(self):

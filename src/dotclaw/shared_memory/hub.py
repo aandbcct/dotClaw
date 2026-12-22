@@ -162,6 +162,15 @@ class HubClient:
             )
             if result.file_version != request.file_version:
                 raise HubError("protocol_error")
+            # 允许按可见性缩短摘录，但不能混入别页或越过所选范围。
+            for item in result.items:
+                start, end = item.span
+                if (
+                    (request.page is not None and item.page != request.page)
+                    or (request.start is not None and (start < request.start or end > request.end))
+                    or start < 0 or end <= start or len(item.content) > end - start
+                ):
+                    raise HubError("protocol_error")
         else:
             result = await self._request(
                 f"conversations/{_segment(request.source_id)}",

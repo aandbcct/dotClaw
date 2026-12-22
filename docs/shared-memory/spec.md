@@ -101,7 +101,7 @@ flowchart TD
 {"mode":"remember","instruction":"记住青禾周五试用。","statement":"青禾周五试用。"}
 ```
 
-lookup 的 query 和 ref 互斥。named、history_quote、instruction 和 statement 采用上述定位值。raw 为可选布尔值，objects 非空只收当前已见对象，cursor 只能续同一次历史查询。source/file 的证据位置由已见 ref 和证据序号（从 0 起）解析。receipt 只用本会话已有的待确认引用，不接收模型输入的任意请求号。明确写入的工具返回 outcome、受影响的本地引用、可见结果以及待确认时供后续查回的引用。自然语言回答依据这些结果生成，不把工具参数、完整标识和内部状态机展示给用户。
+lookup 的 query 和 ref 二选一。view 默认 current，按描述查或按所见引用查当前都可以省略。query 只允许默认视图，服务端仍按原 purpose 取材，不把 view 当作召回参数。其他视图必须给出已见 ref。named、history_quote、instruction 和 statement 采用上述定位值。raw 为可选布尔值，objects 非空只收当前已见对象，cursor 只能续同一次历史查询。source/file 的证据位置由已见 ref 和证据序号（从 0 起）解析。receipt 只用本会话已有的待确认引用，不接收模型输入的任意请求号。明确写入的工具返回 outcome、受影响的本地引用、可见结果以及待确认时供后续查回的引用。自然语言回答依据这些结果生成，不把工具参数、完整标识和内部状态机展示给用户。
 
 ### 3.4 指令和引用怎样落到现实
 

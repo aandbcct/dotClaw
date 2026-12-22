@@ -116,6 +116,33 @@ async def test_unknown_outcome_is_not_missing(fake_hub, hub_examples):
     assert all(r.method == "GET" for r in calls)
 
 
+@pytest.mark.parametrize("args", [
+    {"query": "我的个人助理项目进度"},
+    {"query": "我的个人助理项目进度", "view": "current", "raw": False},
+    {"ref": "M1"},
+    {"ref": "M1", "view": "current"},
+])
+async def test_lookup_current(runtime, fake_hub, hub_examples, args):
+    executor, context, runs, run = runtime
+    _, responses, calls = fake_hub
+    previous = [{"ref": "M1", "memory_id": "V1", "fact_id": "F1", "use": "normal"}]
+    await runs.save_run(replace(run, memory={**run.memory, "previous": previous}))
+    recall = hub_examples["recall"]
+    responses.append(recall if "query" in args else recall["memories"]["normal"][0])
+    result = await executor.execute_for_runtime(LOOKUP, args, context, approved=False)
+    assert not result.is_error, result.output
+    identity, request = calls
+    assert identity.url.path == "/v1/hub/identity"
+    if "query" in args:
+        assert request.url.path == "/v1/hub/recall"
+        assert json.loads(request.content) == {
+            "query": args["query"], "purpose": "auto", "limit": 5, "raw_limit": 0,
+        }
+    else:
+        assert request.url.path == "/v1/hub/memories/V1"
+        assert dict(request.url.params) == {"purpose": "auto", "view": "current"}
+
+
 async def test_lookup_display_and_evidence(runtime, fake_hub, hub_examples):
     executor, context, runs, run = runtime
     _, responses, calls = fake_hub
@@ -139,6 +166,10 @@ async def test_lookup_display_and_evidence(runtime, fake_hub, hub_examples):
 
 
 @pytest.mark.parametrize("tool,args", [
+    (LOOKUP, {}),
+    (LOOKUP, {"query": "查", "ref": "M1"}),
+    (LOOKUP, {"ref": "M999"}),
+    *((LOOKUP, {"query": "查", "view": view}) for view in ("history", "source", "file", "receipt", "exact")),
     (LOOKUP, {"query": "查", "purpose": "explicit"}),
     (LOOKUP, {"query": "查", "named": "不存在"}),
     (LOOKUP, {"query": "查", "objects": ["O999"]}),
