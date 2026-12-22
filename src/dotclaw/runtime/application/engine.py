@@ -8,6 +8,7 @@ import time
 import logging
 import uuid
 from datetime import UTC, datetime
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from collections.abc import Awaitable
 from hashlib import sha256
@@ -239,9 +240,9 @@ class RuntimeEngine:
                     if (existing.scope, existing.agent_id, existing.input_message_id,
                         existing.parent_run_id, existing.root_run_id, existing.delegation_task_id,
                         existing.projection_session_id, existing.profile, existing.execution_binding,
-                        existing.origin) != (request.scope, request.agent_id, request.user_message.message_id,
+                        existing.origin, existing.memory) != (request.scope, request.agent_id, request.user_message.message_id,
                         request.parent_run_id, request.root_run_id, request.delegation_task_id,
-                        request.projection_session_id, request.profile, request.execution_binding, request.origin):
+                        request.projection_session_id, request.profile, request.execution_binding, request.origin, request.memory_input):
                         raise ValueError("冻结准备请求与既有运行归属不一致")
                     messages = await self._run_repository.load_messages(existing.scope, run_id)
                     if messages and messages != (message,):
@@ -254,7 +255,8 @@ class RuntimeEngine:
                         root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
                         latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin,
                         projection_session_id=request.projection_session_id, profile=request.profile,
-                        execution_binding=request.execution_binding, prepared_request_hash=prepared_request_hash)
+                        execution_binding=request.execution_binding, prepared_request_hash=prepared_request_hash,
+                        memory=deepcopy(request.memory_input))
                     await self._run_repository.create_run(run)
                 # 摘要先落盘；同一冻结请求重试只补缺少的输入与检查点，不再解析策略。
                 if not messages:
@@ -300,7 +302,9 @@ class RuntimeEngine:
                 if checkpoint is None or "prepared_request" not in checkpoint.pending:
                     raise ValueError("Created 运行缺少冻结准备请求")
                 request = _prepared_request_from_dict(require_json_map(checkpoint.pending["prepared_request"]))
-                if (request.run_id, request.scope, request.agent_id, request.parent_run_id, request.root_run_id, request.delegation_task_id) != (run_id, run.scope, run.agent_id, run.parent_run_id, run.root_run_id, run.delegation_task_id):
+                if (request.run_id, request.scope, request.agent_id, request.parent_run_id, request.root_run_id,
+                    request.delegation_task_id, request.memory_input) != (run_id, run.scope, run.agent_id,
+                    run.parent_run_id, run.root_run_id, run.delegation_task_id, run.memory):
                     raise ValueError("准备请求与运行归属不一致")
                 messages = await self._run_repository.load_messages(run.scope, run_id)
                 initial = next((message for message in messages if message.message_id == run.input_message_id), None)
@@ -766,6 +770,7 @@ class RuntimeEngine:
             execution_binding=parent_run.execution_binding,
             model_id=parent_run.policy.model_id,
             parent_run_id=parent_run.parent_run_id, root_run_id=parent_run.root_run_id, delegation_task_id=parent_run.delegation_task_id, origin=parent_run.origin,
+            memory_input=parent_run.memory,
         )
         if parent_run.profile is None:
             raise RunPersistenceError("父运行缺少冻结 RunProfile，不能恢复委派")
@@ -1119,6 +1124,7 @@ class RuntimeEngine:
             run_id=run.run_id,
             model_id=run.policy.model_id,
             parent_run_id=run.parent_run_id, root_run_id=run.root_run_id, delegation_task_id=run.delegation_task_id, origin=run.origin,
+            memory_input=run.memory,
         )
         resumed: AgentRun = replace(
             run,
@@ -1189,6 +1195,7 @@ class RuntimeEngine:
             or request.delegation_task_id != run.delegation_task_id
             or request.model_id != run.policy.model_id
             or request.origin != run.origin
+            or request.memory_input != run.memory
             or initial is None
             or request.user_message.message_id != run.input_message_id
             or request.user_message.role != initial.role
@@ -1244,7 +1251,7 @@ class RuntimeEngine:
                 run.profile,
                 run.projection_session_id,
                 run.execution_binding,
-                origin=run.origin,
+                origin=run.origin, memory_input=run.memory,
             ),
             run.policy,
             run.state,

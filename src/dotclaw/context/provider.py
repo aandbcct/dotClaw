@@ -122,7 +122,7 @@ class ContextProvider:
             ContextOwner.RUN: ContextOwnerSnapshot(execution.run_id, {
                 "conversation_messages": [message.to_dict() for message in request.input_snapshot.messages] if "conversation" in slots else [],
                 "message_ids": [message.message_id for message in execution.run_messages] if "run_messages" in slots else [],
-                "memory_text": await _memory_text(self._dependencies, request.user_message.content) if "memory" in slots else "",
+                "memory_text": await _memory_text(self._dependencies, request) if "memory" in slots else "",
                 "knowledge_text": await _knowledge_text(self._dependencies, request.user_message.content) if "knowledge" in slots else "",
             }),
             ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {
@@ -397,8 +397,16 @@ def _available_agents_text(dependencies: ContextDependencies, execution: RunExec
     return "## 可用子 Agent\n" + "\n".join(lines) if lines else ""
 
 
-async def _memory_text(dependencies: ContextDependencies, query: str) -> str:
-    """读取本次 Run 的记忆检索结果。"""
+async def _memory_text(dependencies: ContextDependencies, request: RunRequest) -> str:
+    """仅展示上一答实际引用的位置，正文仍来自已有对话。"""
+    if request.memory_input is not None:
+        previous = request.memory_input.get("previous", [])
+        if not previous:
+            return ""
+        return "上一答已展示的档案引用（字符位置左闭右开）：\n" + "\n".join(
+            f"{item['ref']}：{item['span']}，{item['state']}，{item['use']}" for item in previous
+        )
+    query = request.user_message.content
     manager = dependencies.memory_manager
     if manager is None:
         return ""

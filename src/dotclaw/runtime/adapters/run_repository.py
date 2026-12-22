@@ -1232,7 +1232,7 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
                      "delegation_task_id", "origin", "state", "started_at", "ended_at", "resume_count", "input_message_id",
                      "final_message_id", "latest_checkpoint_id", "active_context_version", "staged_history_compressions",
                      "success_commit_intent", "profile", "execution_binding", "policy", "statistics", "error"}
-    if set(data) not in (expected_keys, expected_keys | {"prepared_request_hash"}):
+    if set(data) - {"prepared_request_hash", "memory"} != expected_keys:
         raise ValueError("run.json 字段不符合 v5 结构")
     prepared_request_hash = data.get("prepared_request_hash")
     if "prepared_request_hash" in data and (
@@ -1292,6 +1292,7 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         error=error,
         origin=RunOrigin() if "origin" not in data else RunOrigin.from_value(data["origin"]),
         prepared_request_hash=_optional_string(prepared_request_hash),
+        memory=require_json_map(data["memory"]) if "memory" in data else None,
     )
 
 

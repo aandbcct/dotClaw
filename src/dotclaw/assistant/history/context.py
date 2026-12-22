@@ -19,6 +19,7 @@ class PreparedHistoryContext:
 
     snapshot: InputSnapshot
     manifest: ContextManifest
+    previous_run_id: str | None = None
 
 
 class AssistantHistoryContext:
@@ -163,4 +164,5 @@ class AssistantHistoryContext:
         return PreparedHistoryContext(
             InputSnapshot(tuple(messages), len(selected), assistant_context_text=json.dumps(frozen, ensure_ascii=False, separators=(",", ":"))),
             manifest,
+            selected[0].run_id if selected and selected[0].assistant_text else None,
         )

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from dotclaw.runtime.application.ports import ContextPort
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.http_client import HttpClient
+    from dotclaw.shared_memory.use import MemoryUse
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.history.service import AssistantHistoryService
     from dotclaw.background.artifacts import BackgroundArtifactService
@@ -157,6 +158,7 @@ def _build_tools(
     background_service: "BackgroundService | None" = None,
     background_artifact_service: "BackgroundArtifactService | None" = None,
     assistant_history_service: "AssistantHistoryService | None" = None,
+    memory_use: MemoryUse | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -191,6 +193,10 @@ def _build_tools(
                 continue
             registry.register(handler)
         register_discovery_tools(registry)
+        if memory_use is not None:
+            from dotclaw.tools.shared_memory import register_shared_memory_tools
+
+            register_shared_memory_tools(registry, memory_use, set(config.tools.disabled_tools))
 
     if assistant_service is not None:
         from dotclaw.tools.assistant_tools import register_assistant_tools

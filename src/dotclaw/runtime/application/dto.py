@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -100,8 +101,11 @@ class RunRequest:
     model_id: str = ""
     delegation_task_id: str | None = None
     origin: RunOrigin = field(default_factory=RunOrigin)
+    memory_input: JSONMap | None = None
 
     def __post_init__(self) -> None:
+        if self.memory_input is not None:
+            object.__setattr__(self, "memory_input", deepcopy(require_json_map(self.memory_input)))
         if not isinstance(self.scope, RunScope) or not isinstance(self.user_message, ConversationMessage):
             raise ValueError("RunRequest 缺少有效 scope 或用户消息")
         if not isinstance(self.input_snapshot, InputSnapshot) or not isinstance(self.profile, RunProfile):
@@ -134,6 +138,7 @@ class RunRequest:
             "model_id": self.model_id,
             "delegation_task_id": self.delegation_task_id,
             "origin": self.origin.to_dict(),
+            **({"memory_input": deepcopy(self.memory_input)} if self.memory_input is not None else {}),
         }
 
 
@@ -142,7 +147,7 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
     expected = {"scope", "lease_id", "agent_id", "user_message", "input_snapshot", "profile",
                 "projection_session_id", "execution_binding", "parent_run_id", "root_run_id", "run_id",
                 "model_id", "delegation_task_id", "origin"}
-    if set(data) != expected:
+    if set(data) not in (expected, expected | {"memory_input"}):
         raise ValueError("冻结请求字段不匹配")
 
     def string(value: object, name: str) -> str:
@@ -214,6 +219,7 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
         string(data["model_id"], "model_id"),
         optional_string(data["delegation_task_id"], "delegation_task_id"),
         origin,
+        memory_input=require_json_map(data["memory_input"]) if "memory_input" in data else None,
     )
 
 

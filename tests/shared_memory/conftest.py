@@ -56,3 +56,10 @@ async def fake_hub(hub_identity):
         yield client, responses, calls
     finally:
         await client.close()
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch, hub_identity):
+    from tests.shared_memory.live import Live
+
+    return Live(tmp_path, monkeypatch, hub_identity)

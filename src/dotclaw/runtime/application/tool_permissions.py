@@ -6,7 +6,9 @@ from ..domain.facts import AgentPolicySnapshot
 from ..domain.scope import ExecutionBinding
 
 
-NON_BUSINESS_TOOLS = frozenset({"delegate", "builtin.tools.discover", "builtin.tools.load"})
+NON_BUSINESS_TOOLS = frozenset({
+    "delegate", "builtin.tools.discover", "builtin.tools.load", "builtin.memory.lookup", "builtin.memory.change",
+})
 
 
 def effective_tool_names(

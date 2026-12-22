@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from dotclaw.memory.dream import DeepDream
     from dotclaw.memory.manager import KnowledgeBase
     from dotclaw.shared_memory.port import SharedMemoryPort
+    from dotclaw.shared_memory.use import MemoryUse
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.executor import ToolExecutor
 
@@ -158,10 +159,11 @@ class ApplicationHost:
             raise
         return host
 
-    async def _connect_shared_memory(self) -> None:
+    async def _connect_shared_memory(self) -> MemoryUse:
         """缺令牌或离线时保留独立业务，客户端负责后续连接状态。"""
         from ..shared_memory.hub import HubClient
         from ..shared_memory.port import HubError
+        from ..shared_memory.use import MemoryUse
 
         settings = self._config.shared_memory
         token = os.environ.get(settings.token_env, "")
@@ -170,6 +172,11 @@ class ApplicationHost:
             await self._shared_memory.connect()
         except HubError as error:
             logger.warning("共享记忆连接失败：%s", error.code)
+        secrets = {token, *(provider.api_key for provider in self.router_config.providers.values()),
+                   *(client.api_key for client in self._config.llm.clients.values())}
+        # 工具先注册，运行仓储在同一宿主稍后完成装配。
+        return MemoryUse(self._shared_memory, settings, lambda: self._runtime_services.run_repository,
+                         secrets=tuple(filter(None, secrets)))
 
     async def initialize(self) -> None:
         """按关键/可降级策略装配全部基础设施与 Runtime（总体设计 §5.3）。"""
@@ -278,8 +285,7 @@ class ApplicationHost:
         self._skill_registry = _init_sync("技能", lambda: _build_skills(config, root))
         # 工具缺失将明确终止启动（ToolExecutor 是 Runtime 必要依赖）。
         # 受控 HTTP 客户端作为共享只读依赖随工具一同装配（网络工具关闭时亦可降级）。
-        if shared is not None:
-            await self._connect_shared_memory()
+        memory_use = await self._connect_shared_memory() if shared is not None else None
         self._http_client = _build_http_client()
         self._tool_executor = _init_sync(
             "工具",
@@ -289,6 +295,7 @@ class ApplicationHost:
                 http_client=self._http_client,
                 assistant_service=assistant_service,
                 assistant_history_service=history_service,
+                memory_use=memory_use,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
             ),
@@ -479,6 +486,7 @@ class ApplicationHost:
             chat_models=chat_models,
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
+            shared_memory_config=shared,
         )
         def assistant_default_tools() -> tuple[ToolDefinition, ...]:
             """首轮仅为当前获准的常驻工具预留预算，加载后的定义由运行上下文计费。"""
@@ -504,6 +512,7 @@ class ApplicationHost:
 
         self._assistant_entry_service = AssistantEntryService(
             history_repository=history_repository,
+            shared_memory_config=shared,
             coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository,
             assistant_service=assistant_service,

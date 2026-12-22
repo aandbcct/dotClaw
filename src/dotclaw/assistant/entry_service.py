@@ -12,6 +12,8 @@ import sqlite3
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from ..config.settings import SharedMemoryConfig
+from ..shared_memory.input import direct_input
 from ..personal_tasks.notification_service import NotificationService
 from ..personal_tasks.repository import PersonalTaskStorageError
 from ..runtime.application.dto import ConversationMessage, RunRequest, RunResult, ToolDefinition, run_request_from_dict
@@ -59,6 +61,7 @@ class AssistantEntryService:
         tools: Callable[[], tuple[ToolDefinition, ...]], assistant_id: str = "personal",
         clock: Callable[[], datetime] | None = None,
         execution_binding: ExecutionBinding | None = None,
+        shared_memory_config: SharedMemoryConfig | None = None,
     ) -> None:
         self._history = history_repository
         self._coordinator = coordinator
@@ -78,6 +81,7 @@ class AssistantEntryService:
         self._assistant_id = assistant_id
         self._clock = clock or (lambda: datetime.now(UTC))
         self._binding = execution_binding
+        self._memory_config = shared_memory_config
         self._lock = asyncio.Lock()
         self._accepting = True
 
@@ -136,6 +140,10 @@ class AssistantEntryService:
                 ConversationMessage(message_id, MessageRole.USER, content, stamp),
                 prepared.snapshot, self._profile, None, self._binding,
                 run_id=run_id, model_id=model,
+                memory_input=await direct_input(
+                    self._memory_config, self._runs, self._scope, f"{self._assistant_id}:{episode.id}",
+                    prepared.snapshot, prepared.previous_run_id, at=int(now.timestamp()),
+                ) if self._memory_config else None,
             )
             frozen = json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             # 保存前使用Runtime自己的codec校验，恢复时按同一请求准备。

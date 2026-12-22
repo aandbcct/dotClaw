@@ -153,6 +153,8 @@ rbac:
         - builtin.math.calculate
         - builtin.memory.read
         - builtin.memory.write
+        - builtin.memory.lookup
+        - builtin.memory.change
         - builtin.system.get_info
         - builtin.system.get_time
         - builtin.weather.get_forecast
@@ -174,6 +176,8 @@ rbac:
         - builtin.tools.load
         - builtin.web.search
         - builtin.assistant.history_search
+        - builtin.memory.lookup
+        - builtin.memory.change
         - builtin.assistant.history_read
         - builtin.assistant.history_focus
         - builtin.assistant.history_correct
