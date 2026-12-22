@@ -44,7 +44,6 @@ from ..session.session import SessionManager
 from ..llm.proxy import LLMProxy
 from ..tools.executor import ToolExecutor
 from ..skills.registry import SkillRegistry
-from ..memory.manager import MemoryManager
 from ..orchestration.registry import AgentRegistry
 from ..orchestration.dispatcher import AgentDispatcher
 from ..orchestration.message_broker import TaskMessageBroker
@@ -82,7 +81,6 @@ def build_runtime_services(
     tool_executor: ToolExecutor,
     session_manager: SessionManager,
     skill_registry: SkillRegistry | None,
-    memory_manager: MemoryManager | None,
     agent_registry: AgentRegistry,
     preferred_model: str,
     knowledge_base: KnowledgeSearchPort | None = None,
@@ -94,7 +92,6 @@ def build_runtime_services(
     storage_root: Path = _storage_root(project_root, config.runtime.directory)
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
-        memory_manager=memory_manager,
         knowledge_base=knowledge_base,
         memory_use=memory_use,
         agent_registry=agent_registry,

@@ -54,6 +54,7 @@ async def test_one_turn_same_source_after_redaction(live, hub_examples, assistan
         start, end = explicit["span"]
         assert explicit["content"][start:end] == "青禾周五试用。"
         user, answer = auto["messages"]
+        assert "denied_spans" not in user
         assert user["content"] == explicit["content"] and user["content"].endswith(TEXT)
         assert {**auto["source"], **{k: user[k] for k in ("role", "message", "at")}} == explicit["source"]
         assert user["message"] == f"{run.run_id}:{run.input_message_id}"

@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from dotclaw.memory.chunker import TextChunker
-from dotclaw.memory.manager import KnowledgeBase, MemoryManager
-from dotclaw.memory.storage import MemoryStorage
+from dotclaw.memory.manager import KnowledgeBase
+from dotclaw.memory.storage import MemoryChunk, MemoryStorage
 
 
 async def test_knowledge_isolated_from_mixed_index(tmp_path):
@@ -22,8 +22,11 @@ async def test_knowledge_isolated_from_mixed_index(tmp_path):
     old_db = tmp_path / "old.db"
     old_storage = MemoryStorage(old_db)
     try:
-        old = MemoryManager(old_storage, TextChunker(), workspace=workspace)
-        await old.sync(force=True)
+        # 旧库同时含工作区私人记录和项目手册，保留真实存储格式做隔离反例。
+        old_storage.save_chunks_batch([
+            MemoryChunk("old", "memory/MEMORY.md", 0, 1, private.read_text("utf-8"), None, "a", "memory"),
+            MemoryChunk("doc", "skills/knowledge/manual.md", 0, 1, note.read_text("utf-8"), None, "b", "knowledge"),
+        ])
         assert old_storage.search_keyword("私有合成记录")
         assert old_storage.search_keyword("旧版说明书")
     finally:

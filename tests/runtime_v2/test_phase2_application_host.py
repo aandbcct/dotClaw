@@ -21,7 +21,7 @@ from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.tools.registry import ToolRegistry
-from dotclaw.config.settings import ModelConfig, RouterConfig, load_config
+from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
 
@@ -149,7 +149,6 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
     )
     skills = types.SimpleNamespace(enabled=False, directory=[], skip_prefix=[])
     session = types.SimpleNamespace(directory=session_dir)
-    memory = None
     llm = types.SimpleNamespace()
     debug = types.SimpleNamespace(level="INFO", log_file="logs/test.log")
     personal_tasks = types.SimpleNamespace(
@@ -165,7 +164,7 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
     background = types.SimpleNamespace(
         workspace_root=".", enabled=False, model_id=None, max_concurrent=1, max_run_seconds=30,
     )
-    return types.SimpleNamespace(session=session, skills=skills, tools=tools, memory=memory, shared_memory=None, llm=llm, debug=debug,
+    return types.SimpleNamespace(session=session, skills=skills, tools=tools, knowledge=KnowledgeConfig(), shared_memory=None, llm=llm, debug=debug,
                                  rbac=load_config(Path(__file__).parents[2] / "config.example.yaml").rbac,
                                  eval=types.SimpleNamespace(dataset_directory="./data/datasets"), personal_tasks=personal_tasks,
                                  scheduler=scheduler, runtime=runtime, background=background, agent=agent)
@@ -259,11 +258,10 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
     monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
-    monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -292,11 +290,10 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
     monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
-    monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -341,7 +338,6 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
     monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
-    monkeypatch.setattr(app_host_mod, "_build_memory", lambda config, llm_proxy, root: (None, None))
 
     fake_mcp = _FakeMCP()
 
@@ -351,7 +347,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _fake_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
         raise RuntimeError("注入 Runtime 装配故障")
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)

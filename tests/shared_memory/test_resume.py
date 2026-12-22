@@ -167,3 +167,32 @@ async def test_explicit_response_lost_while_full_turn_commits(live, hub_examples
         assert auto["messages"][0]["content"] == text
         run = await host.run_repository.find_run(result.run_id)
         assert all(item["status"] == "done" for item in run.memory["delivery"])
+
+
+async def test_denied_span_survives_redaction_and_lost_auto_response(live):
+    instruction = "请记住青禾周五试用。"
+    rest = "设备采购也完成了。"
+    live.config.tools.approval_commands = [CHANGE]
+    live.model.steps.extend([
+        (CHANGE, dict(mode="remember", instruction=instruction, statement="青禾周五试用。")),
+        "这项写入没有执行。",
+    ])
+    live.auto_responses.append(503)
+    async with live.open() as host:
+        desk = host.session_interaction
+        result = await desk.submit(await desk.create_session(), "🌱fixture-token。" + instruction + rest)
+        assert result.approval_id
+        assert not live.automatic
+        assert (await desk.resolve_approval(result.approval_id, False)).final_message
+        await host._memory_dispatch.drain()
+        first, = live.automatic
+        user = first["messages"][0]
+        (start, end), = user["denied_spans"]
+        assert "fixture-token" not in user["content"]
+        assert user["content"][start:end] == instruction
+        assert user["content"][end:] == rest
+    live.responses.append(404)
+    async with live.open() as host:
+        await host._memory_dispatch.drain()
+        assert [p for p, _ in live.calls] == ["identity", "writes", "identity", "writes/" + first["request_id"], "writes"]
+        assert live.automatic == [first, first]

@@ -206,7 +206,6 @@ async def test_concurrent_submissions_do_not_cross_stream(tmp_path: Path) -> Non
     断言二者的文本流互不串扰。
     """
     from collections.abc import AsyncIterator
-    from pathlib import Path as _Path
 
     from dotclaw.bootstrap.runtime_factory import build_runtime_services
     from dotclaw.bootstrap.session_interaction import SessionInteractionService
@@ -214,8 +213,6 @@ async def test_concurrent_submissions_do_not_cross_stream(tmp_path: Path) -> Non
     from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, TokenUsage
     from dotclaw.tools.executor import ToolExecutor
     from dotclaw.tools.registry import ToolRegistry
-
-    project_root: _Path = _Path(__file__).resolve().parents[2]
 
     class _PerSessionProxy:
         """统一返回固定文本的极简 LLM 替身。"""
@@ -229,15 +226,17 @@ async def test_concurrent_submissions_do_not_cross_stream(tmp_path: Path) -> Non
     session_manager = SessionManager(tmp_path)
     registry = AgentRegistry()
     registry.register(identity)
+    (tmp_path / "model_router_config.yaml").write_text(
+        "models:\n  qwen3.7-max: {model_id: fixture, tokenizer_encoding: cl100k_base}\n", encoding="utf-8",
+    )
     services = build_runtime_services(
         config=config,
-        project_root=project_root,
+        project_root=tmp_path,
         identity=identity,
         llm_proxy=_PerSessionProxy(),
         tool_executor=ToolExecutor(ToolRegistry()),
         session_manager=session_manager,
         skill_registry=None,
-        memory_manager=None,
         agent_registry=registry,
         preferred_model="qwen3.7-max",
     )

@@ -913,7 +913,7 @@ class RuntimeEngine:
                         elif event.event_type is RunEventType.LLM_COMPLETED:
                             open_llm = False
                     known_io = {"builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-                        "builtin.memory.read", "builtin.memory.write", "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time"}
+                        "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time"}
                     remote = lambda name: isinstance(name, str) and name.startswith(("mcp.", "builtin.web.", "builtin.weather."))
                     known_local = known_io | {"builtin.process.execute"}
                     if ledger is None:
@@ -1344,7 +1344,7 @@ class RuntimeEngine:
                 events = await self._run_repository.load_events(run.scope, run_id)
                 names = {event.data.get("call_id"): event.data.get("tool_name") for event in events if event.event_type is RunEventType.TOOL_STARTED}
                 local_tools = {"builtin.process.execute", "builtin.files.read_text", "builtin.files.write_text",
-                    "builtin.files.list_directory", "builtin.memory.read", "builtin.memory.write",
+                    "builtin.files.list_directory",
                     "builtin.system.get_info", "builtin.system.get_time", "builtin.math.calculate"}
                 if any(operation.kind is not RunOperationKind.TOOL or names.get(operation.call_id) not in local_tools for operation in operations):
                     # 只声明已知的本地清理范围；不承诺撤销命令已发出的远端副作用。

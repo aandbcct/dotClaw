@@ -1,0 +1,8 @@
+# 将本段加入 dotClaw 配置的顶层。外接时替换 base_url，保留服务实际身份。
+shared_memory:
+  base_url: http://dotmem-hub:8765/v1/hub
+  instance_id: "${DOTCLAW_HUB_INSTANCE_ID}"
+  app_id: default
+  user_id: default
+  client_id: ""  # 必填，例如 dotclaw- 加本安装独有的 UUID
+  token_env: DOTCLAW_HUB_TOKEN

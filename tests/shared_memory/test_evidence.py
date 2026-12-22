@@ -130,7 +130,7 @@ async def test_adjacent_receipt_is_local_and_contains_no_second_copy(turn):
     use = MemoryUse(None, CONFIG, runs)
     context = ToolExecutionContext(agentrun_id="next", input_message_id="input", scope=run.scope)
     assert await use.lookup(Lookup(view="receipt", ref="R2"), context) == entry
-    prompt = await _memory_text(None, AsyncMock(memory_input=data))
+    prompt = _memory_text(data)
     assert "saved" in prompt and "R2" in prompt and "desk:run:key-2" not in prompt
     other = await direct_input(CONFIG, runs, run.scope, "other", snapshot, "run")
     assert "receipts" not in other

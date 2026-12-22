@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 
 from dotclaw.tools.base import ToolContext
-from dotclaw.tools.builtin import file_tool, memory_tool
+from dotclaw.tools.builtin import file_tool
 
 
-@pytest.mark.parametrize("operation", ["read", "write", "memory_read", "memory_write"])
+@pytest.mark.parametrize("operation", ["read", "write"])
 async def test_repeated_cancel_waits_for_file_thread_and_actual_close(tmp_path, monkeypatch, operation):
     path = tmp_path / "owned.txt"
     path.write_text("seed", encoding="utf-8")
@@ -26,16 +26,13 @@ async def test_repeated_cancel_waits_for_file_thread_and_actual_close(tmp_path, 
             if not release.wait(5):
                 raise TimeoutError("测试没有释放文件I/O屏障")
             yield stream
-    module = memory_tool if operation.startswith("memory") else file_tool
     if operation == "read":
         monkeypatch.setattr(Path, "open", blocked_open)
     else:
-        monkeypatch.setattr(module, "open", blocked_open, raising=False)
+        monkeypatch.setattr(file_tool, "open", blocked_open, raising=False)
     calls = {
         "read": lambda: file_tool.read_text(str(path), context=ToolContext()),
         "write": lambda: file_tool.write_text(str(path), "new", context=ToolContext()),
-        "memory_read": lambda: memory_tool.read(str(path), context=ToolContext()),
-        "memory_write": lambda: memory_tool.write("new", str(path), context=ToolContext()),
     }
     task = asyncio.create_task(calls[operation]())
     try:
@@ -52,7 +49,7 @@ async def test_repeated_cancel_waits_for_file_thread_and_actual_close(tmp_path, 
     with pytest.raises(asyncio.CancelledError):
         await task
     assert all(stream.closed for stream in streams)
-    expected = "new" if operation == "write" else "seed\nnew\n" if operation == "memory_write" else "seed"
+    expected = "new" if operation == "write" else "seed"
     assert path.read_text(encoding="utf-8") == expected
 
 

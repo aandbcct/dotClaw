@@ -7,7 +7,7 @@ from dotclaw.runtime.domain.tool_recovery import ToolCallLedger, ToolCallState
 from dotclaw.tools.shared_memory import Change
 
 from .port import Message, Reference, Session, WriteRequest
-from .use import MemoryInputError, MemoryUse, _items, _results, displayed
+from .use import MemoryInputError, MemoryUse, _input, _items, _results, displayed
 
 
 def pending_writes(
@@ -54,6 +54,15 @@ def rebuild_write(
     raise MemoryInputError("原操作记录不可用，停止补交")
 
 
+def denied_spans(use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...], ledger: ToolCallLedger):
+    """只依照本人已经作出的拒批决议，定位整条维护指令。"""
+    return sorted({
+        use._locate(_input(run, messages), Change.model_validate(record.call.arguments).instruction)
+        for record in ledger.calls
+        if record.call.name == "builtin.memory.change" and record.approval_decision is False
+    })
+
+
 def auto_request_id(run: AgentRun) -> str:
     """登记与重放都沿用运行冻结的安装号和原始消息号。"""
     return f"{run.memory['target']['client_id']}:{run.run_id}:auto:{run.input_message_id}:{run.final_message_id}"
@@ -61,10 +70,12 @@ def auto_request_id(run: AgentRun) -> str:
 
 def build_auto(
     use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...], *, finished_at: int,
-    visible: tuple[RunMessage, ...] | None = None,
+    visible: tuple[RunMessage, ...] | None = None, denied_spans: list | None = None,
 ) -> WriteRequest:
     """对已投影的本人轮次，只交真实输入及最终展示，忽略工具消息与草稿。"""
     user = use.user_message(run, messages)
+    if denied_spans:
+        user.denied_spans = [(start, end) for start, end in denied_spans]
     final = next((m for m in messages if m.message_id == run.final_message_id
                   and m.kind == RunMessageKind.FINAL_RESPONSE), None)
     if not final:

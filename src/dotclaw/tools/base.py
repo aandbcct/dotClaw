@@ -85,8 +85,6 @@ class ToolDefinition:
     policy_profile: str | None = None                 # ToolPolicy 档案值，Policy 阶段使用
     path_param: str | None = None                     # WORKSPACE 类档案对应的路径参数名；
                                                        # 为 None 时 Broker 默认读 "path"。
-                                                       # memory 工具声明为 "long_term_file" 等，
-                                                       # 使 Broker 能正确读取路径并做逃逸检测。
     network_service: str | None = None                # 网络类静态声明：Provider 服务标识
                                                        # （如 "tavily" / "open_meteo"）；为 None
                                                        # 时不持有网络能力，Broker 不生成 NETWORK 请求。
@@ -94,8 +92,6 @@ class ToolDefinition:
                                                        # 精确 HTTPS 主机集合；Broker 据此为每个
                                                        # 主机生成一条 NETWORK_HTTP 请求，绝不读取
                                                        # Agent 参数中的 URL。
-                                                       # memory 工具声明为 "long_term_file" 等，
-                                                       # 使 Broker 能正确读取路径并做逃逸检测。
     replay_policy: ToolReplayPolicy = ToolReplayPolicy.NO_AUTO_RETRY
     replay_contract_version: str = ""
     side_effect: ToolSideEffect = ToolSideEffect.UNKNOWN

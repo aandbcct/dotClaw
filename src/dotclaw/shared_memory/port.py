@@ -93,6 +93,7 @@ class Reference(_Request):
 class Message(Speaker):
     content: str
     references: list[Reference] | None = None
+    denied_spans: list[Span] | None = None
 
 
 class WriteRequest(_Request):

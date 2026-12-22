@@ -23,8 +23,6 @@ _BUILTIN_NAME_MIGRATION: dict[str, str] = {
     "write_file": "builtin.files.write_text",
     "list_dir": "builtin.files.list_directory",
     "exec": "builtin.process.execute",
-    "memory_read": "builtin.memory.read",
-    "memory_write": "builtin.memory.write",
     "system_info": "builtin.system.get_info",
     "get_time": "builtin.system.get_time",
 }
@@ -127,14 +125,6 @@ def _find_project_root() -> Path:
     import dotclaw
     module_path = Path(dotclaw.__file__).parent  # src/dotclaw/
     return module_path.parent.parent  # 项目根目录
-
-
-def _resolve_memory_path(path_str: str, project_root: Path) -> Path:
-    """将相对路径基于 project_root 解析为绝对路径"""
-    p = Path(path_str)
-    if p.is_absolute():
-        return p
-    return project_root / p
 
 
 def _expand_env(value: Any) -> Any:
@@ -320,6 +310,8 @@ class SharedMemoryConfig:
         for name, value in vars(self).items():
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"shared_memory.{name} 必须是非空字符串")
+            if "${" in value:
+                raise ValueError(f"shared_memory.{name} 含未展开的环境变量")
 
 
 @dataclass
@@ -334,44 +326,7 @@ class KnowledgeConfig:
     keyword_weight: float = 0.3
 
     def get_db_path(self, project_root: Path) -> Path:
-        return _resolve_memory_path(self.db_path, project_root)
-
-
-@dataclass
-class MemoryConfig:
-    # P1 已有
-    long_term_file: str = "./data/memory/MEMORY.md"
-
-    # P4 新增
-    workspace: str = "./data"
-    db_path: str = "./data/memory/memory.db"
-    chunk_max_tokens: int = 500
-    chunk_overlap_tokens: int = 50
-    embedding_provider: str | None = None
-    embedding_model: str = "text-embedding-v3"
-    embedding_dimensions: int = 1024
-    embedding_api_base: str = ""
-    embedding_api_key: str = ""
-    max_results: int = 5
-    min_score: float = 0.1
-    vector_weight: float = 0.7
-    keyword_weight: float = 0.3
-    sync_on_search: bool = True
-    # [已废弃] flush 改为每轮触发，不再使用阈值和消息数限制
-    flush_threshold: int = 20
-    flush_max_messages: int = 10
-    dream_enabled: bool = True
-    dream_schedule: str = "55 23 * * *"
-    temporal_decay_half_life_days: float = 30.0
-
-    def get_db_path(self, project_root: Path) -> Path:
-        return _resolve_memory_path(self.db_path, project_root)
-
-    def get_memory_dir(self, project_root: Path) -> Path:
-        return _resolve_memory_path(self.workspace, project_root) / "memory"
-
-    def get_workspace(self, project_root: Path) -> Path:
-        return _resolve_memory_path(self.workspace, project_root)
+        return project_root / self.db_path
 
 
 @dataclass
@@ -541,7 +496,6 @@ class Config:
     agent: AgentConfig = field(default_factory=AgentConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
-    memory: MemoryConfig = field(default_factory=MemoryConfig)
     knowledge: KnowledgeConfig = field(default_factory=KnowledgeConfig)
     shared_memory: SharedMemoryConfig | None = None
     session: SessionConfig = field(default_factory=SessionConfig)
@@ -940,29 +894,8 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         enabled=skills_raw.get("enabled", True),
         skip_prefix=skills_raw.get("skip_prefix", "_"),
     )
-    memory_raw = raw.get("memory", {})
-    memory = MemoryConfig(
-        long_term_file=memory_raw.get("long_term_file", "./data/memory/MEMORY.md"),
-        workspace=memory_raw.get("workspace", "./data"),
-        db_path=memory_raw.get("db_path", "./data/memory/memory.db"),
-        chunk_max_tokens=memory_raw.get("chunk_max_tokens", 500),
-        chunk_overlap_tokens=memory_raw.get("chunk_overlap_tokens", 50),
-        embedding_provider=memory_raw.get("embedding_provider"),
-        embedding_model=memory_raw.get("embedding_model", "text-embedding-v3"),
-        embedding_dimensions=memory_raw.get("embedding_dimensions", 1024),
-        embedding_api_base=memory_raw.get("embedding_api_base", ""),
-        embedding_api_key=memory_raw.get("embedding_api_key", ""),
-        max_results=memory_raw.get("max_results", 5),
-        min_score=memory_raw.get("min_score", 0.1),
-        vector_weight=memory_raw.get("vector_weight", 0.7),
-        keyword_weight=memory_raw.get("keyword_weight", 0.3),
-        sync_on_search=memory_raw.get("sync_on_search", True),
-        flush_threshold=memory_raw.get("flush_threshold", 20),
-        flush_max_messages=memory_raw.get("flush_max_messages", 10),
-        dream_enabled=memory_raw.get("dream_enabled", True),
-        dream_schedule=memory_raw.get("dream_schedule", "55 23 * * *"),
-        temporal_decay_half_life_days=memory_raw.get("temporal_decay_half_life_days", 30.0),
-    )
+    if "memory" in raw:
+        logger.warning("旧 memory 配置已停用，请移除该段并保留旧资料。静态知识用 knowledge，长期记忆需单独配置 shared_memory。")
     session = SessionConfig(
         directory=raw.get("session", {}).get("directory", "./data/sessions"),
     )
@@ -1036,7 +969,6 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         rbac=_parse_rbac(raw.get("rbac", {})),
         awareness=AwarenessConfig.model_validate(raw.get("awareness", {})),
         skills=skills,
-        memory=memory,
         knowledge=KnowledgeConfig(**raw.get("knowledge", {})),
         shared_memory=SharedMemoryConfig(**raw["shared_memory"]) if "shared_memory" in raw else None,
         session=session,

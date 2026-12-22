@@ -18,11 +18,16 @@ def test_personal_identity_prompt_renders_with_migrated_default_tools():
     prompt = identity.resolve_system_prompt()
     assert identity.agent_name in prompt and "{agent_name}" not in prompt
     discovery = {"builtin.tools.discover", "builtin.tools.load"}
-    assert set(identity.default_tools) == discovery | {
+    shared = {"builtin.memory.lookup", "builtin.memory.change"}
+    assert set(identity.default_tools) == discovery | shared | {
         "builtin.assistant.history_search", "builtin.assistant.history_read", "builtin.assistant.tasks.query",
         "builtin.background.jobs.create", "builtin.background.executions.get",
     }
-    assert all(name in prompt for name in discovery)
+    assert all(name in prompt for name in discovery | shared)
+    worker = load_agent_config("background-default", path=path.with_name("background-default.yaml"))
+    assert set(worker.default_tools) == discovery | {
+        "builtin.memory.lookup", "builtin.files.read_text", "builtin.background.save_artifact",
+    }
     assert "先检查本轮工具定义，已提供的工具直接调用" in prompt
     assert "若已提供 builtin.background.jobs.create，直接用它创建任务" in prompt
     assert "builtin.tools.discover 只查已授权的非常驻工具，结果为空不代表本轮没有提供该工具" in prompt
@@ -37,10 +42,10 @@ def test_personal_identity_prompt_renders_with_migrated_default_tools():
         roles = load_config(config_path).rbac
         assert set(roles.role_for("personal-assistant").tools) == (
             set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES | awareness
-            | set(register_background_tools(ToolRegistry(), None)) | {"builtin.web.search"} | discovery
+            | set(register_background_tools(ToolRegistry(), None)) | {"builtin.web.search"} | discovery | shared
         )
         assert set(roles.role_for("background-default").tools) == discovery | {
             "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-            "builtin.background.save_artifact", "builtin.web.search", "delegate",
+            "builtin.background.save_artifact", "builtin.web.search", "delegate", "builtin.memory.lookup",
         }
     assert identity.context_slot_ids == ("identity", "tools")

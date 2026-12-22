@@ -77,17 +77,14 @@ knowledge:
   embedding_dimensions: 1024
 
 # 启用前填写实际实例和本安装唯一标识，令牌只放在指定环境变量中。
-# 此段生效后关闭原生长期记忆，Hub 离线也不会回退旧库。
+# 未配置时长期记忆关闭。Hub 离线不回退旧库，静态知识和本地历史独立可用。
 # shared_memory:
 #   base_url: http://127.0.0.1:8765/v1/hub
-#   instance_id: <Hub 实例号>
+#   instance_id: ""  # 填写真实 Hub 实例号
 #   app_id: default
 #   user_id: default
-#   client_id: dotclaw-<安装号>
+#   client_id: ""  # 每个安装生成一个稳定且唯一的标识
 #   token_env: DOTCLAW_HUB_TOKEN
-
-memory:
-  long_term_file: ./data/memory/MEMORY.md
 
 session:
   directory: ./data/sessions
@@ -151,8 +148,6 @@ rbac:
         - builtin.files.write_text
         - builtin.files.list_directory
         - builtin.math.calculate
-        - builtin.memory.read
-        - builtin.memory.write
         - builtin.memory.lookup
         - builtin.memory.change
         - builtin.system.get_info

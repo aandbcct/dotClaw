@@ -30,7 +30,7 @@ from ..shared_memory.delivery import target_for
 from ..shared_memory.task import encode_batch
 from .contracts import ContextContribution, ContextOwnerSnapshot, ContextPlan, ContextSlotBinding
 from .plan_resolver import ContextPlanResolver
-from .ports import ContextDependencies, MemorySearchRecord
+from .ports import ContextDependencies
 from .signals import ContextRefreshSignal
 from .slot_manager import ContextSlotManager
 
@@ -188,7 +188,7 @@ class ContextProvider:
         visible = _visible_tool_names(self._dependencies, execution) if "tools" in slots else set()
         policy_tools = [tool for tool in execution.policy.policy_data.get("tools", []) if tool["name"] in visible]
         history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
-        memory_text = await _memory_text(self._dependencies, request) if "memory" in slots else ""
+        memory_text = _memory_text(request.memory_input) if "memory" in slots else ""
         if task and execution.active_context_version:
             memory_text = next((s.content.text for s in execution.active_context_version.slots
                                 if s.slot_id == "memory" and isinstance(s.content, TextSlotContent)), "")
@@ -482,24 +482,19 @@ def _available_agents_text(dependencies: ContextDependencies, execution: RunExec
     return "## 可用子 Agent\n" + "\n".join(lines) if lines else ""
 
 
-async def _memory_text(dependencies: ContextDependencies, request: RunRequest) -> str:
-    """仅展示上一答实际引用的位置，正文仍来自已有对话。"""
-    if request.memory_input is not None:
-        previous = request.memory_input.get("previous", [])
-        lines = []
-        if previous:
-            lines.append("上一答已展示的档案引用（字符位置左闭右开）：")
-            lines.extend(f"{item['ref']}：{item['span']}，{item['state']}，{item['use']}" for item in previous)
-        for receipt in request.memory_input.get("receipts", ()):
-            lines.append(f"上一轮记忆操作 {receipt['ref']}：{receipt.get('mode', '')} "
-                         f"{receipt['status']} {receipt.get('outcome', '')}。仅为原操作回执，待确认时可用 lookup 的 receipt 查询。")
-        return "\n".join(lines)
-    query = request.user_message.content
-    manager = dependencies.memory_manager
-    if manager is None:
+def _memory_text(memory_input: dict | None) -> str:
+    """仅展示上一答实际引用的位置和回执，正文仍来自已有对话。"""
+    if not memory_input:
         return ""
-    results: tuple[MemorySearchRecord, ...] = await manager.search(query)
-    return "## 相关记忆\n\n" + "\n".join(f"- ({record.source}:{record.path}) {'[' + record.title + '] ' if record.title else ''}{record.snippet}" for record in results) if results else ""
+    previous = memory_input.get("previous", [])
+    lines = []
+    if previous:
+        lines.append("上一答已展示的档案引用（字符位置左闭右开）：")
+        lines.extend(f"{item['ref']}：{item['span']}，{item['state']}，{item['use']}" for item in previous)
+    for receipt in memory_input.get("receipts", ()):
+        lines.append(f"上一轮记忆操作 {receipt['ref']}：{receipt.get('mode', '')} "
+                     f"{receipt['status']} {receipt.get('outcome', '')}。仅为原操作回执，待确认时可用 lookup 的 receipt 查询。")
+    return "\n".join(lines)
 
 
 async def _knowledge_text(dependencies: ContextDependencies, query: str) -> str:

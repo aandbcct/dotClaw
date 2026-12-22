@@ -51,7 +51,6 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
     config.tools.mcp_enabled = False
     config.tools.network.tavily.enabled = False
     config.skills.enabled = False
-    config.memory = None
     config.scheduler.enabled = False
     config.debug.log_file = str(tmp_path / "host.log")
     monkeypatch.setattr(application_host, "_build_llm", lambda *_: _HostModel())

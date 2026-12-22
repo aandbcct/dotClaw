@@ -1,0 +1,16 @@
+# 与 compose.yml 叠加。Hub 单独启动，宿主不等待其就绪。
+services:
+  dotmem-hub:
+    image: dotmem-hub:2554e16
+    pull_policy: never
+    env_file:
+      - ${DOTMEM_MODEL_ENV:?请指定仅供 Hub 使用的模型环境文件}
+    environment:
+      MEMHUB_HUB_DIR: /data
+      MEMHUB_HUB_INSTANCE_ID: ${DOTCLAW_HUB_INSTANCE_ID:?请指定个人 Hub 实例号}
+      MEMHUB_HUB_SERVER_API_KEY: ${DOTCLAW_HUB_TOKEN:?请指定独立服务令牌}
+      MEMHUB_DEFAULT_APP_ID: default
+    volumes:
+      - dotmem-data:/data
+volumes:
+  dotmem-data:

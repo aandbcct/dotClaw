@@ -14,7 +14,7 @@ from ..common.logging_setup import exception_diagnostic
 if TYPE_CHECKING:
     from dotclaw.channel.base import Channel
     from dotclaw.config.settings import Config
-    from dotclaw.context.ports import AgentDirectoryPort, MemorySearchPort, SkillRegistryPort
+    from dotclaw.context.ports import AgentDirectoryPort, SkillRegistryPort
     from dotclaw.runtime.application.ports import ContextPort
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.http_client import HttpClient
@@ -187,10 +187,6 @@ def _build_tools(
     # Discovery 完成后才应用 disabled_tools（使用迁移后的新规范名）。
     if config.tools.builtin_enabled:
         for handler in ToolDiscovery.discover_builtin():
-            if config.shared_memory is not None and handler.definition().name in {
-                "builtin.memory.read", "builtin.memory.write",
-            }:
-                continue
             registry.register(handler)
         register_discovery_tools(registry)
         if memory_use is not None:
@@ -285,9 +281,9 @@ def _build_knowledge(config: Config, llm_proxy, project_root: Path):
 
     settings = config.knowledge
     path = settings.get_db_path(project_root).resolve()
-    old = config.memory.get_db_path(project_root).resolve()
+    old = (project_root / "data/memory/memory.db").resolve()
     if path == old or (path.exists() and old.exists() and path.samefile(old)):
-        raise ValueError("knowledge.db_path 不得与 memory.db_path 共用文件")
+        raise ValueError("knowledge.db_path 不得与旧记忆索引共用文件")
     return KnowledgeBase(
         project_root, MemoryStorage(path),
         TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
@@ -296,58 +292,6 @@ def _build_knowledge(config: Config, llm_proxy, project_root: Path):
         vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
         max_results=settings.max_results, min_score=settings.min_score,
     )
-
-
-def _build_memory(config: Config, llm_proxy, project_root: Path):
-    """构建 MemoryManager + DeepDream。"""
-
-    async def _init():
-        if not (hasattr(config, "memory") and config.memory):
-            return None, None
-
-        from dotclaw.memory.storage import MemoryStorage
-        from dotclaw.memory.chunker import TextChunker
-        from dotclaw.memory.manager import MemoryManager
-        from dotclaw.memory.flush import MemoryFlushManager
-        from dotclaw.memory.dream import DeepDream
-        from dotclaw.memory.embedding import EmbeddingCache
-
-        storage: MemoryStorage = MemoryStorage(config.memory.get_db_path(project_root))
-        chunker: TextChunker = TextChunker(
-            max_tokens=config.memory.chunk_max_tokens,
-            overlap_tokens=config.memory.chunk_overlap_tokens,
-        )
-
-        # Embedding 由 llm 模块统一管理，MemoryManager 直接通过 llm_proxy 调用
-        embedding_cache: EmbeddingCache = EmbeddingCache()
-
-        flush_mgr: MemoryFlushManager = MemoryFlushManager(
-            workspace_dir=config.memory.get_workspace(project_root),
-            llm=llm_proxy,
-        )
-
-        memory_mgr: MemoryManager = MemoryManager(
-            storage=storage,
-            chunker=chunker,
-            workspace=config.memory.get_workspace(project_root),
-            llm_proxy=llm_proxy,
-            flush_manager=flush_mgr,
-            embedding_cache=embedding_cache,
-            embedding_dimensions=config.memory.embedding_dimensions,
-            sync_on_search=config.memory.sync_on_search,
-            vector_weight=config.memory.vector_weight,
-            keyword_weight=config.memory.keyword_weight,
-            max_results=config.memory.max_results,
-            min_score=config.memory.min_score,
-        )
-        dream: DeepDream = DeepDream(
-            config.memory.get_workspace(project_root),
-            llm=llm_proxy,
-            memory_manager=memory_mgr,
-        )
-        return memory_mgr, dream
-
-    return _init()
 
 
 def _build_mcp(config: Config, tool_executor):

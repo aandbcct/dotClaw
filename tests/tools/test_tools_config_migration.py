@@ -21,7 +21,7 @@ def test_migrate_mixed_keeps_unmapped() -> None:
     ]
 
 
-def test_migrate_all_eight() -> None:
+def test_removed_memory_aliases_do_not_grant_shared_tools() -> None:
     old = [
         "read_file",
         "write_file",
@@ -38,8 +38,8 @@ def test_migrate_all_eight() -> None:
         "builtin.files.write_text",
         "builtin.files.list_directory",
         "builtin.process.execute",
-        "builtin.memory.read",
-        "builtin.memory.write",
+        "memory_read",
+        "memory_write",
         "builtin.system.get_info",
         "builtin.system.get_time",
     ]

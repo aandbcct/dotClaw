@@ -27,8 +27,6 @@ default_tools:
   - builtin.files.write_text
   - builtin.files.list_directory
   - builtin.math.calculate
-  - builtin.memory.read
-  - builtin.memory.write
   - builtin.system.get_info
   - builtin.system.get_time
   - builtin.weather.get_forecast

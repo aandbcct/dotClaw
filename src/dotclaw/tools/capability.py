@@ -305,7 +305,7 @@ def normalize_workspace_path(workspace_root: str, path: str) -> tuple[str, bool]
           逃逸时回退为绝对解析路径。
         - escaped: 解析后的真实路径是否落在 workspace 根目录之外（含符号链接/联接点）。
 
-    安全说明（总体设计 §10.2）：先 expanduser 再 realpath，确保与文件/memory
+    安全说明（总体设计 §10.2）：先 expanduser 再 realpath，确保与文件
     handler 的 Path(...).expanduser() 行为一致——否则 `~` 会被当作 workspace 内的字面
     目录，而 handler 实际访问真实用户目录，造成逃逸检测被绕过。realpath 进一步解析
     符号链接/联接点，防止通过软链逃逸 workspace。Windows 联接点同样被展开。
@@ -328,7 +328,7 @@ def normalize_workspace_path(workspace_root: str, path: str) -> tuple[str, bool]
 def resolve_workspace_path(workspace_root: str, path: str) -> str:
     """返回 path 相对 workspace_root 解析后的绝对真实路径（不含转义判断）。
 
-    文件/memory handler 必须使用此函数得出的绝对路径作为实际操作目标，确保与
+    文件 handler 必须使用此函数得出的绝对路径作为实际操作目标，确保与
     Broker 的逃逸检查目标完全一致（P0 修复：自定义 workspace_root 时，Broker 检查
     的是 workspace_root 下的路径，handler 若用 CWD 解析就会落到错误位置，安全边界失效）。
     """

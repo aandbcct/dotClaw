@@ -98,7 +98,7 @@ async def main(args):
     agents.register(parent)
     agents.register(AgentIdentity(agent_id="target-agent", agent_name="Benchmark Child"))
     manager = SessionManager(storage)
-    services = build_runtime_services(config=config, project_root=output, identity=parent, llm_proxy=proxy, tool_executor=executor, session_manager=manager, skill_registry=None, memory_manager=None, agent_registry=agents, preferred_model="fixture-model")
+    services = build_runtime_services(config=config, project_root=output, identity=parent, llm_proxy=proxy, tool_executor=executor, session_manager=manager, skill_registry=None, agent_registry=agents, preferred_model="fixture-model")
     kwargs = dict(session_manager=manager, agent_registry=agents, coordinator=services.coordinator, default_agent_id="parent-agent", run_repository=services.run_repository, approval_repository=services.approval_repository, context_port=services.context_port, preferred_model="fixture-model", chat_models=("fixture-model",))
     if "run_watch_service" in inspect.signature(SessionInteractionService).parameters:
         kwargs["run_watch_service"] = services.run_watch_service

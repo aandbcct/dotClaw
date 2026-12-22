@@ -9,7 +9,7 @@ import time
 
 from ..runtime.domain.facts import AgentRun
 from ..runtime.domain.state import RunOutcome
-from .capture import auto_request_id, build_auto, pending_writes, rebuild_write
+from .capture import auto_request_id, build_auto, denied_spans, pending_writes, rebuild_write
 from .delivery import deliver
 from .port import HubError
 from .use import MemoryInputError, MemoryUse, visible_memory
@@ -109,13 +109,20 @@ class MemoryDispatch:
                 if ledger and ledger.pending_projection:
                     self._due[key] = time.time() + 15
                     return
-                entries = pending_writes(run, await self.runs.load_messages(*key), ledger) if ledger else []
+                messages = await self.runs.load_messages(*key) if ledger else ()
+                entries = pending_writes(run, messages, ledger) if ledger else []
                 for entry in entries:
                     if entry["status"] in ("pending", "running") and not recovering:
                         entry["retry_at"] = time.time() + 15
                 if run.memory["auto"] and run.state.outcome() is RunOutcome.COMPLETED:
-                    entries.append({"mode": "auto", "request_id": auto_request_id(run),
-                                    "status": "unknown", "sent": False})
+                    auto = {"mode": "auto", "request_id": auto_request_id(run), "status": "unknown", "sent": False}
+                    try:
+                        if ledger and (spans := denied_spans(self.use, run, messages, ledger)):
+                            auto["denied_spans"] = spans
+                    except MemoryInputError:
+                        auto.update(status="stopped", reason="denied_unlocated")
+                        logger.warning("拒批指令无法定位，本轮停止自动交接，运行 %s", run.run_id)
+                    entries.append(auto)
                 run = replace(run, memory={**run.memory, "delivery": entries})
                 await self.runs.save_run(run)
             return run
@@ -145,7 +152,10 @@ class MemoryDispatch:
                     if finished is None:
                         raise MemoryInputError("缺少原始对话")
                     visible, _ = await visible_memory(self.runs, latest, messages)
-                    request = build_auto(self.use, latest, messages, finished_at=finished, visible=visible)
+                    request = build_auto(
+                        self.use, latest, messages, finished_at=finished, visible=visible,
+                        denied_spans=entry.get("denied_spans"),
+                    )
                 else:
                     if latest.projection_session_id:
                         if await self.sessions.load(latest.projection_session_id) is None:

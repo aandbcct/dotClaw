@@ -896,7 +896,7 @@ class _AuditHttpClient:
 def _apply_resolved_paths(validated: Any, requests: list[CapabilityRequest]) -> Any:
     """将 Broker 校验过的绝对路径回填到对应参数，使 handler 实际操作目标与策略检查一致。
 
-    P0 修复核心：Broker 检查的是相对 workspace_root 解析后的路径，而文件/memory handler
+    P0 修复核心：Broker 检查的是相对 workspace_root 解析后的路径，而文件 handler
     原本用 CWD 解析相对路径；回填绝对路径后，handler 落点与策略检查目标严格一致。
     仅对 FILE_READ / FILE_WRITE 请求、且携带已解析 absolute_path 与 param_field 时生效。
     """

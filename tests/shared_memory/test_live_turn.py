@@ -66,7 +66,32 @@ async def test_disabled_and_explicit_approval(live):
         # 拒绝的明确动作不重投，同轮另一事项仍随消息原文提交。
         assert [path for path, _ in live.foreground] == ["identity"]
         auto, = live.automatic
-        assert auto["messages"][0]["content"] == TEXT
+        user, answer = auto["messages"]
+        assert user["content"] == TEXT
+        assert user["denied_spans"] == [[0, len(REMEMBER[1]["instruction"])]]
+        assert "denied_spans" not in answer
+
+
+async def test_denied_instruction_must_have_one_location(live):
+    live.config.tools.approval_commands = [CHANGE]
+    live.model.steps.extend([REMEMBER, "未执行。", "审批被拒绝。"])
+    async with live.open() as host:
+        desk = host.session_interaction
+        result = await desk.submit(await desk.create_session(), TEXT + TEXT)
+        assert result.approval_id
+        assert (await desk.resolve_approval(result.approval_id, False)).final_message
+        await host._memory_dispatch.drain()
+        run = await host.run_repository.find_run(result.run_id)
+        entry, = run.memory["delivery"]
+        assert entry["status"] == "stopped" and entry["reason"] == "denied_unlocated"
+        await host._memory_dispatch.recover()
+        await host._memory_dispatch.drain()
+        assert not live.automatic
+        # 新轮没有实际拒批，不能从助手措辞猜拒绝。
+        assert (await desk.submit(await desk.create_session(), TEXT)).final_message
+        await host._memory_dispatch.drain()
+        auto, = live.automatic
+        assert all("denied_spans" not in message for message in auto["messages"])
 
 
 class Interrupted(BaseException):

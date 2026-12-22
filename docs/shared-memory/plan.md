@@ -2,18 +2,18 @@
 
 **目标**　在一个个人客户端谈过的事，换到助理、工作台、委派或后台能找到依据、继续工作、修正错误。重点验证跨会话接续、执行中补查和主动跟进能用到相关记忆。dotClaw 保留业务与运行证据，dotMem 独立管理个人档案。
 
-按[共同基线](discussion.md)、[本仓规格](spec.md)和相邻 dotMem 仓 `docs/shared-memory/spec.md` §3 实施。基于 `feat/shared-memory` 的 PA8 代码 `84bdf91`。本计划已获批准。验收结果以各阶段的实际记录为准。
+按[共同基线](discussion.md)、[本仓规格](spec.md)和相邻 dotMem 仓 `docs/shared-memory/spec.md` §3 实施。基于 `feat/shared-memory` 的 PA8 代码 `84bdf91`。本计划已获批准。分段证据及真实模型限制见[验收记录](acceptance.md)。
 
 ## 1. 现状、取舍和范围
 
 | 基线证据 | 改动和原因 |
 |---|---|
-| [宿主组装](../../src/dotclaw/bootstrap/application_host.py#L329)、[本地记忆](../../src/dotclaw/bootstrap/_host_components.py#L269)、[检索入口](../../src/dotclaw/context/provider.py#L106) | 原 memory 槽从 user_message 生成查询，尚无跨端来源和使用状态。自由输入改由对话模型按需查，已知任务由宿主取材 |
-| [旧工具](../../src/dotclaw/tools/builtin/memory_tool.py#L30)、[旧测试](../../tests/tools/test_tools_builtin.py#L46) | 旧工具读写工作区文件，有路径和写入审批语义。新记忆使用明确命名的内置工具，不能用同名换后端继承旧授权 |
-| [索引混用](../../src/dotclaw/memory/manager.py#L98)、[两个检索入口](../../src/dotclaw/context/ports.py#L36)、[运行组装](../../src/dotclaw/bootstrap/runtime_factory.py#L80) | 常规增量同步读静态知识，强制同步还读 MEMORY.md。先拆出独立知识路径，保留 PA6 实际复用的嵌入能力 |
-| [助理终态](../../src/dotclaw/assistant/entry_service.py#L208)、[工作台投影](../../src/dotclaw/runtime/adapters/session_conversation_projector.py#L16)、[运行仓储](../../src/dotclaw/runtime/adapters/run_repository.py#L329) | 两种投影各有幂等边界。按实际来源选一个，借现有运行索引保留投递引用。工具和终态交接后只能有一个重投者 |
-| [后台入口](../../src/dotclaw/background/runtime_adapter.py#L143)、[委派](../../src/dotclaw/orchestration/runtime_delegation_adapter.py#L51)、[跟进](../../src/dotclaw/assistant/followup_runner.py#L213) | 后台有单独绑定，子代理取权限交集，跟进是单轮系统输入且无工具。复用各自入口，不强制所有运行预查 |
-| [恢复判定](../../src/dotclaw/runtime/application/tool_recovery.py#L441)、[调用上下文](../../src/dotclaw/runtime/adapters/tool_executor_adapter.py#L105) | 使用原账本、attempt 和幂等键。查询与写入复用 Hub 已有回执。保留原审批及业务校验 |
+| [宿主组装](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/bootstrap/application_host.py#L329)、[本地记忆](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/bootstrap/_host_components.py#L269)、[检索入口](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/context/provider.py#L106) | 原 memory 槽从 user_message 生成查询，尚无跨端来源和使用状态。自由输入改由对话模型按需查，已知任务由宿主取材 |
+| [旧工具](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/tools/builtin/memory_tool.py#L30)、[旧测试](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/tests/tools/test_tools_builtin.py#L46) | 旧工具读写工作区文件，有路径和写入审批语义。新记忆使用明确命名的内置工具，不能用同名换后端继承旧授权 |
+| [索引混用](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/memory/manager.py#L98)、[两个检索入口](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/context/ports.py#L36)、[运行组装](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/bootstrap/runtime_factory.py#L80) | 常规增量同步读静态知识，强制同步还读 MEMORY.md。先拆出独立知识路径，保留 PA6 实际复用的嵌入能力 |
+| [助理终态](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/assistant/entry_service.py#L208)、[工作台投影](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/runtime/adapters/session_conversation_projector.py#L16)、[运行仓储](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/runtime/adapters/run_repository.py#L329) | 两种投影各有幂等边界。按实际来源选一个，借现有运行索引保留投递引用。工具和终态交接后只能有一个重投者 |
+| [后台入口](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/background/runtime_adapter.py#L143)、[委派](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/orchestration/runtime_delegation_adapter.py#L51)、[跟进](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/assistant/followup_runner.py#L213) | 后台有单独绑定，子代理取权限交集，跟进是单轮系统输入且无工具。复用各自入口，不强制所有运行预查 |
+| [恢复判定](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/runtime/application/tool_recovery.py#L441)、[调用上下文](https://github.com/aandbcct/dotClaw/blob/84bdf91f554c333263b8bb7f9822f435999cb2bc/src/dotclaw/runtime/adapters/tool_executor_adapter.py#L105) | 使用原账本、attempt 和幂等键。查询与写入复用 Hub 已有回执。保留原审批及业务校验 |
 
 **边界。** 不在 dotClaw 实现档案整理、主题生成、关系引擎、经验积累、自学习或库迁移。既有任务、审批、提醒、个人助理历史、上下文压缩和运行证据仍由原模块负责。本轮不接真实资料、日常账号或正式服务。只在隔离环境使用合成内容。
 

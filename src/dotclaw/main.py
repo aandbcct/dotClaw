@@ -26,7 +26,6 @@ from dotclaw.bootstrap.session_interaction import (
 )
 from dotclaw.channel.cli.banner import build_banner, console as rich_console
 from dotclaw.mcp.provider import MCPToolProvider
-from dotclaw.memory.dream import DeepDream
 from dotclaw.skills.registry import SkillRegistry
 from dotclaw.runtime.application.dto import RunResult
 from dotclaw.runtime.application.ports import LLMOutputPort
@@ -123,12 +122,6 @@ async def _run_cli(show_reasoning: bool = True) -> None:
                                             )
                         else:
                             channel.print_error("用法: /delete <对话ID>")
-                    elif cmd == "/dream":
-                        dream = host.memory_dream
-                        if dream and hasattr(dream, 'run'):
-                            await _cmd_dream_async(channel, dream)
-                        else:
-                            channel.print_error("Dream: 记忆系统未初始化")
                     elif cmd == "/cancel":
                         if args:
                             await service.cancel(args, "用户通过 CLI 取消")
@@ -199,7 +192,6 @@ dotClaw 命令:
   /tools           列出可用工具
   /mcp             查看 MCP servers 状态
   /skills          列出已加载技能
-  /dream           触发记忆蒸馏
   /cancel <run_id>  取消指定运行
   /retry <run_id>   重试中断运行
   /abandon <run_id> 放弃中断运行
@@ -289,15 +281,6 @@ def _cmd_skills(channel: CLIChannel, skill_registry: SkillRegistry | None) -> No
     for meta in sorted(metas, key=lambda m: m.name):
         desc_line: str = meta.truncated_description(max_len=40)
         channel.print_info(f"  {meta.name}: {desc_line}")
-
-
-async def _cmd_dream_async(channel: CLIChannel, dream: DeepDream) -> None:
-    """执行已初始化的记忆蒸馏任务。"""
-    try:
-        result = await dream.run()
-        channel.print_info(f"Dream: {result}")
-    except Exception as e:
-        channel.print_error(f"Dream 失败: {e}")
 
 
 async def _resolve_pending_approvals(

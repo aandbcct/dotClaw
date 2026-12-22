@@ -35,13 +35,13 @@ def test_tool_decorator_attaches_metadata() -> None:
 def test_tool_meta_build_definition_from_args_model() -> None:
     """build_definition 应由 args_model 生成 Schema 并写入 policy_profile。"""
     meta = ToolMeta(
-        name="builtin.memory.read",
-        description="读取记忆",
+        name="builtin.files.read_text",
+        description="读取文件",
         args_model=ReadArgs,
         policy=ToolPolicy.WORKSPACE_READ,
     )
     definition = meta.build_definition()
-    assert definition.name == "builtin.memory.read"
+    assert definition.name == "builtin.files.read_text"
     assert definition.policy_profile == "workspace.read"
     assert definition.source == ToolSource.BUILTIN
     assert definition.parameters["type"] == "object"

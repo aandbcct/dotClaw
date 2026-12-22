@@ -1,6 +1,6 @@
 # Docker 开发与部署
 
-两种模式都只运行一个 dotClaw 容器：开发版运行 Vite 与自动重载的 Python 后端；部署版只运行后端，由后端提供构建后的前端文件。两份 Compose 文件独立使用，不叠加。
+两种模式都只运行一个 dotClaw 容器：开发版运行 Vite 与自动重载的 Python 后端；部署版只运行后端，由后端提供构建后的前端文件。开发与部署两个基础文件独立使用。可在部署版上叠加 [dotMem 联合部署](../docker/shared-memory.md)，个人档案由独立 Hub 独占存储。
 
 需要 Docker Desktop 的 Linux 容器模式和支持可选 `env_file` 的 Docker Compose 2.24+。在仓库根目录执行下文命令。
 
@@ -16,7 +16,7 @@ docker compose -f compose.dev.yml logs -f
 - `src`、`frontend` 绑定到本地源码，修改 Python 文件会触发 Uvicorn 重载，修改前端触发 Vite HMR。Windows Docker Desktop 使用轮询检测修改。
 - Linux `node_modules` 放在独立命名卷，不使用或覆盖 Windows 的 `frontend/node_modules`。
 - Python 虚拟环境在镜像的 `/opt/venv`，不挂载宿主机 `.venv`。
-- `data` 与 `workspace` 绑定到仓库本地同名目录，容器写入的会话、记忆和实验文件可直接在本机查看；它们已加入 Git 忽略规则。
+- `data` 与 `workspace` 绑定到仓库本地同名目录，容器写入的会话、静态知识索引和实验文件可直接在本机查看；它们已加入 Git 忽略规则。
 - Vite 或 Uvicorn 重载管理进程退出时，会关闭另一个服务并让容器以失败状态退出；`stop` 会向服务进程组转发终止信号。热重载时的应用语法错误可能只使健康检查失败，修复源码后重载管理进程会再次启动应用。
 
 ```powershell
@@ -63,7 +63,7 @@ docker compose -f compose.dev.yml up -d --force-recreate
 | `/app/config.yaml`、`/app/model_router_config.yaml` | 宿主配置文件，只读挂载 |
 | `/app/.dotclaw/agentConfig` | 仓库 Agent 配置，只读挂载 |
 | `/app/skills` | 本地 `skills` 目录，只读挂载 |
-| `/app/data` | 开发版为本地 `./data`，部署版为命名卷；保存会话、运行事实、记忆、个人事务数据库和界面设置 |
+| `/app/data` | 开发版为本地 `./data`，部署版为命名卷；保存会话、运行事实、静态知识索引、个人事务数据库和界面设置 |
 | `/workspace` | 开发版为本地 `./workspace`，部署版为命名卷；默认工具读写范围 |
 
 ### 个人助理身份与 SQLite 升级

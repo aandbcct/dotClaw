@@ -25,7 +25,6 @@ from ._host_components import (
     _build_http_client,
     _build_llm,
     _build_mcp,
-    _build_memory,
     _build_knowledge,
     _build_skills,
     _build_tools,
@@ -81,7 +80,6 @@ if TYPE_CHECKING:
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
     from dotclaw.mcp.provider import MCPToolProvider
-    from dotclaw.memory.dream import DeepDream
     from dotclaw.memory.manager import KnowledgeBase
     from dotclaw.shared_memory.port import SharedMemoryPort
     from dotclaw.shared_memory.use import MemoryUse
@@ -110,7 +108,6 @@ class ApplicationHost:
         self._tool_executor: ToolExecutor | None = None
         self._mcp_provider: MCPToolProvider | None = None
         self._skill_registry: SkillRegistry | None = None
-        self._memory_dream: DeepDream | None = None
         self._knowledge_base: KnowledgeBase | None = None
         self._shared_memory: SharedMemoryPort | None = None
         self._memory_dispatch: MemoryDispatch | None = None
@@ -277,9 +274,8 @@ class ApplicationHost:
         self._assistant_service = assistant_service
         history_repository = SqliteAssistantHistoryRepository(task_path)
         shared = config.shared_memory
-        index = config.knowledge if shared is not None else config.memory
         history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
-            embedding_dimensions=index.embedding_dimensions if index is not None else 1024,
+            embedding_dimensions=config.knowledge.embedding_dimensions,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
 
@@ -358,13 +354,7 @@ class ApplicationHost:
         background_model = config.background.model_id or preferred_model
         if background_model not in chat_models:
             raise RuntimeError(f"background.model_id 不属于 active chat 模型: {background_model}")
-        if shared is None:
-            memory_mgr, self._memory_dream = await _init_async(
-                "记忆", _build_memory(config, self._llm_proxy, root)
-            ) or (None, None)
-        else:
-            memory_mgr = None
-            self._knowledge_base = _build_knowledge(config, self._llm_proxy, root)
+        self._knowledge_base = _build_knowledge(config, self._llm_proxy, root)
 
         # MCP 复用 tool_executor 的 registry / policy_engine / capability_broker。
         # 启动就绪语义：直接 await 首次发现完成（provider.start() 内部可并行发现各
@@ -438,7 +428,6 @@ class ApplicationHost:
             tool_executor=self._tool_executor,
             session_manager=self._session_manager,
             skill_registry=self._skill_registry,
-            memory_manager=memory_mgr,
             knowledge_base=self._knowledge_base,
             memory_use=memory_use,
             agent_registry=self._agent_registry,
@@ -679,11 +668,6 @@ class ApplicationHost:
     def skill_registry(self) -> "SkillRegistry | None":
         """返回仅供 CLI 诊断展示的技能目录。"""
         return self._skill_registry
-
-    @property
-    def memory_dream(self) -> "DeepDream | None":
-        """返回可选的记忆蒸馏服务（CLI /dream 使用）。"""
-        return self._memory_dream
 
     @property
     def eval_draft_service(self) -> EvalCaseDraftService:
