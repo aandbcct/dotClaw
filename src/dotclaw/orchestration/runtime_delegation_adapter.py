@@ -7,6 +7,8 @@ import uuid
 from dataclasses import replace
 from typing import Callable, Protocol
 
+from ..config.settings import SharedMemoryConfig
+from ..shared_memory.delivery import target_for
 from ..runtime.application.dto import ConversationMessage, DelegationRequest, DelegationResult, DelegationSubmission, InputSnapshot, RunRequest, RunResult
 from ..runtime.application.ports import DelegationPort, RunRepository
 from ..runtime.domain.cancellation import CancellationOrigin, CancellationReceipt
@@ -35,7 +37,9 @@ class RuntimeDelegationAdapter(DelegationPort):
 
     def __init__(self, agent_registry: AgentRegistry, dispatcher: AgentDispatcher,
                  preferred_model: str, *, run_repository: RunRepository,
-                 granted_tool_names: Callable[[str], tuple[str, ...]] | None = None) -> None:
+                 granted_tool_names: Callable[[str], tuple[str, ...]] | None = None,
+                 shared_memory_config: SharedMemoryConfig | None = None) -> None:
+        self._memory_config = shared_memory_config
         self._granted_tool_names = granted_tool_names
         self._coordinator: DelegationSubmissionPort | None = None
         self._agent_registry = agent_registry
@@ -106,9 +110,21 @@ class RuntimeDelegationAdapter(DelegationPort):
             )
             if slot != "assistant_context"
         ))
+        child_tool_names.discard("builtin.memory.change")
+        memory_input = None
+        if (self._memory_config and self._granted_tool_names and parent.memory
+                and parent.memory["target"] == target_for(self._memory_config)
+                and "builtin.memory.lookup" in child_tool_names):
+            # 交接正文只有任务标题与目标，不能连同父轮原文或维护引用下发。
+            memory_input = {"target": parent.memory["target"], "task": request.input_message.content,
+                            "role": identity.agent_id}
+        else:
+            child_tool_names.discard("builtin.memory.lookup")
         restricted = parent.execution_binding is not None or parent.scope.kind.value == "background"
         if restricted:
             permitted_slots = {"identity", "tools", "conversation", "run_messages", "available_agents"}
+            if memory_input:
+                permitted_slots.add("memory")
             target_slots = tuple(slot for slot in target_slots
                                  if slot in permitted_slots and slot in parent.profile.context_slots)
         profile = RunProfile(
@@ -135,6 +151,7 @@ class RuntimeDelegationAdapter(DelegationPort):
             run_id=child_id,
             model_id=self._preferred_model,
             delegation_task_id=task.task_id,
+            memory_input=memory_input,
             origin=RunOrigin(RunOriginKind.DELEGATION, request.source_tool_call_id or request.input_message.message_id),
         )
         try:

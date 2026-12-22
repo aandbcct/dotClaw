@@ -30,7 +30,7 @@ from .slots import (
 def build_context_provider(dependencies: ContextDependencies) -> ContextProvider:
     """装配内置注册表、解析器、生命周期管理器和 ContextPort。"""
     registry: ContextSlotRegistry = ContextSlotRegistry()
-    _register_defaults(registry)
+    _register_defaults(registry, dependencies)
     signal_bus: ContextSignalBus = ContextSignalBus()
     manager: ContextSlotManager = ContextSlotManager(registry, signal_bus)
     configuration: InMemoryContextPlanConfiguration = default_context_plan_configuration()
@@ -51,7 +51,7 @@ def default_context_plan_configuration() -> InMemoryContextPlanConfiguration:
     ))
 
 
-def _register_defaults(registry: ContextSlotRegistry) -> None:
+def _register_defaults(registry: ContextSlotRegistry, dependencies: ContextDependencies) -> None:
     """注册内置 Slot；新增 Slot 只需在此组合根声明并由 Agent 启用。"""
     registry.register(_descriptor("identity", ContextOwner.AGENT, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.AGENT, 10), IdentitySlot)
     registry.register(_descriptor("tools", ContextOwner.AGENT, ContextContributionKind.TOOL_DEFINITIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.NONE, 20), ToolsSlot)
@@ -60,7 +60,7 @@ def _register_defaults(registry: ContextSlotRegistry) -> None:
     registry.register(_descriptor("user_info", ContextOwner.SCOPE, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SCOPE, 50), UserInfoSlot)
     registry.register(_descriptor("history_compressions", ContextOwner.SCOPE, ContextContributionKind.HISTORY_COMPRESSIONS, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.SCOPE, 60), HistoryCompressionsSlot)
     registry.register(_descriptor("conversation", ContextOwner.RUN, ContextContributionKind.CONVERSATION_MESSAGES, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 70), ConversationSlot)
-    registry.register(_descriptor("memory", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 80), MemorySlot)
+    registry.register(_descriptor("memory", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 80), lambda: MemorySlot(dependencies.memory_use))
     registry.register(_descriptor("knowledge", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.RUN, 90), KnowledgeSlot)
     registry.register(_descriptor("run_messages", ContextOwner.RUN, ContextContributionKind.RUN_MESSAGE_REFERENCES, ContextPersistenceMode.FACT_REFERENCE, ContextCacheScope.RUN, 100), RunMessagesSlot)
     registry.register(_descriptor("assistant_context", ContextOwner.RUN, ContextContributionKind.SYSTEM_CONTENT, ContextPersistenceMode.SNAPSHOT, ContextCacheScope.NONE, 65), AssistantContextSlot)

@@ -263,7 +263,7 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, agent_registry, preferred_model):
+                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -296,7 +296,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, agent_registry, preferred_model):
+                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -351,7 +351,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _fake_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, memory_manager, knowledge_base, agent_registry, preferred_model):
+                                      session_manager, skill_registry, memory_manager, knowledge_base, memory_use, agent_registry, preferred_model):
         raise RuntimeError("注入 Runtime 装配故障")
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)

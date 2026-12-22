@@ -2315,9 +2315,8 @@ class RuntimeEngine:
         ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
         execution.loaded_tool_names = _loaded_tool_names(ledger)
         context: ContextBundle = await self._context_port.build(execution.request, execution.view())
-        decision: ContextBudgetDecision = await self._budget_planner.plan(
-            _token_request(context, execution.request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
-            _context_window(execution.policy.policy_data),
+        context, decision = await self._measure_context(
+            context, execution.request, execution.policy.policy_data, messages,
         )
         execution.record_context_budget_decision(decision)
         if decision.status is ContextBudgetStatus.WITHIN_BUDGET:
@@ -2330,6 +2329,23 @@ class RuntimeEngine:
             )
             raise ContextBudgetRejected(f"{code.value}：{decision.reason}", code)
         return await self._compact_and_rebuild(execution, run, messages)
+
+    async def _measure_context(
+        self, context: ContextBundle, request: RunRequest, policy: JSONMap, messages: list[RunMessage],
+    ) -> tuple[ContextBundle, ContextBudgetDecision]:
+        """保留原精确计数；只有超限且确有新增材料时才重算一次。"""
+        async def measure(bundle: ContextBundle) -> ContextBudgetDecision:
+            return await self._budget_planner.plan(
+                _token_request(bundle, request, tuple(messages), _tokenizer_encoding(policy)),
+                _context_window(policy),
+            )
+
+        decision = await measure(context)
+        if decision.status is ContextBudgetStatus.COMPACTION_REQUIRED and request.memory_input:
+            reduced = self._context_port.reduce_memory(context, tuple(messages))
+            if reduced is not context:
+                return reduced, await measure(reduced)
+        return context, decision
 
     async def _compact_and_rebuild(
         self,
@@ -2366,9 +2382,8 @@ class RuntimeEngine:
         )
         execution.request = rebuilt_request
         rebuilt_context: ContextBundle = await self._context_port.build(rebuilt_request, execution.view())
-        rebuilt_decision: ContextBudgetDecision = await self._budget_planner.plan(
-            _token_request(rebuilt_context, rebuilt_request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
-            _context_window(execution.policy.policy_data),
+        rebuilt_context, rebuilt_decision = await self._measure_context(
+            rebuilt_context, rebuilt_request, execution.policy.policy_data, messages,
         )
         execution.record_context_budget_decision(rebuilt_decision)
         if rebuilt_decision.status is not ContextBudgetStatus.WITHIN_BUDGET:
@@ -2874,6 +2889,16 @@ def _token_request(
     input_run_messages: tuple[RunMessage, ...] = tuple(
         message for message in run_messages if message.message_id != request.user_message.message_id
     )
+    if request.memory_input:
+        # 快照事实保留原始结果，计数必须使用本次实际送模的工具正文。
+        displayed = {m.tool_call_id: m.content for m in context.messages
+                     if m.role is MessageRole.TOOL and m.name == "builtin.memory.lookup"}
+        if displayed:
+            input_run_messages = tuple(
+                replace(m, content=displayed[m.tool_call_id])
+                if m.role is MessageRole.TOOL and m.tool_call_id in displayed else m
+                for m in input_run_messages
+            )
     return TokenCountRequest(
         tokenizer_encoding=tokenizer_encoding,
         system_contents=system_contents,

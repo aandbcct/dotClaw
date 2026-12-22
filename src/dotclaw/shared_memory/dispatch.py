@@ -12,7 +12,7 @@ from ..runtime.domain.state import RunOutcome
 from .capture import auto_request_id, build_auto, pending_writes, rebuild_write
 from .delivery import deliver
 from .port import HubError
-from .use import MemoryInputError, MemoryUse
+from .use import MemoryInputError, MemoryUse, visible_memory
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,8 @@ class MemoryDispatch:
                     finished = await self._projection(latest, messages)
                     if finished is None:
                         raise MemoryInputError("缺少原始对话")
-                    request = build_auto(self.use, latest, messages, finished_at=finished)
+                    visible, _ = await visible_memory(self.runs, latest, messages)
+                    request = build_auto(self.use, latest, messages, finished_at=finished, visible=visible)
                 else:
                     if latest.projection_session_id:
                         if await self.sessions.load(latest.projection_session_id) is None:

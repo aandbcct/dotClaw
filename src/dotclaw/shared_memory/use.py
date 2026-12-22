@@ -1,5 +1,6 @@
 """从已持久化的真实运行还原引用与请求，不猜测用户意图。"""
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -10,6 +11,7 @@ from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.trace.redaction import CREDENTIAL_PATTERNS, REDACTED_MARKER, SENSITIVE_FIELD_NAMES
 
 from .delivery import check_target, deliver
+from .task import task_query
 from .port import (
     HubError, MemoryItem, Message, ReadRequest, RecallRequest, Source, SourceRequest, WriteRequest,
 )
@@ -23,6 +25,29 @@ _FIELD = re.compile(
     r'''(?i)(?<![a-z0-9])(?:''' + "|".join(SENSITIVE_FIELD_NAMES) +
     r''')["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,，;；。}]+)'''
 )
+
+
+async def visible_memory(runs, run, messages):
+    """只在任务有首查或本轮确有查询结果时读活动快照，筛去未送模的引用。"""
+    task = run.memory.get("task")
+    if run.active_context_version is None or not (task or any(
+        m.name == "builtin.memory.lookup" and m.kind == RunMessageKind.TOOL_RESULT and '"notice":' in m.content
+        for m in messages
+    )):
+        return messages, None
+    versions = await runs.load_context_versions(run.scope, run.run_id)
+    active = next(v for v in versions if v.version == run.active_context_version)
+    batch = None
+    for slot in active.slots:
+        if task and slot.slot_id == "memory" and slot.content.text:
+            batch = json.loads(slot.content.text)
+        if slot.slot_id == "memory_omissions":
+            # 只保留查重标识，不能从被裁掉的原始工具消息重新取得维护依据。
+            messages = tuple(
+                replace(m, content=json.dumps({"truncated": True, "lookup_key": json.loads(m.content).get("lookup_key")}))
+                if m.message_id in slot.content.message_ids else m for m in messages
+            )
+    return messages, batch
 
 
 def _results(messages):
@@ -138,7 +163,9 @@ class MemoryUse:
         if not run or not run.memory or run.input_message_id != context.input_message_id:
             raise MemoryInputError("此运行没有获准的记忆来源")
         check_target(self.config, run.memory["target"])
-        return run, await runs.load_messages(context.scope, context.agentrun_id)
+        messages = await runs.load_messages(context.scope, context.agentrun_id)
+        visible, batch = await visible_memory(runs, run, messages)
+        return run, visible, batch
 
     def _locate(self, text, quote):
         start, end = _position(text, quote)
@@ -185,7 +212,7 @@ class MemoryUse:
         )
 
     async def change(self, args, context):
-        run, messages = await self._load(context)
+        run, messages, _ = await self._load(context)
         request = self.build_write(run, messages, args, context.idempotency_key)
         try:
             receipt = await deliver(
@@ -208,8 +235,10 @@ class MemoryUse:
         return value
 
     async def lookup(self, args, context):
-        run, messages = await self._load(context)
+        run, messages, batch = await self._load(context)
         results = list(_results(messages))
+        if batch:
+            results.insert(0, batch)
         refs = _references(run, results)
         purpose = "auto"
         if args.named or args.history_quote:
@@ -231,18 +260,14 @@ class MemoryUse:
             known.update(obj["id"] for result in results for obj in result.get("objects", ()))
             if args.objects and not known.issuperset(args.objects):
                 raise MemoryInputError("请先查找对象依据")
-            query = RecallRequest(
-                query=self.clean(args.query), limit=5, raw_limit=3 if args.raw else 0, purpose=purpose,
-                context={"objects": args.objects} if args.objects is not None else None,
-            )
-            key = hashlib.sha256(query.model_dump_json().encode()).hexdigest()
-            for prior in reversed(results):
-                if "request_id" in prior:
-                    break
-                if prior.get("lookup_key") == key:
-                    return prior
-            result = (await self.hub.recall(query)).model_dump(mode="json", by_alias=True, exclude_unset=True)
-            result["lookup_key"] = key
+            if run.memory.get("task"):
+                query = task_query(self, run.memory, query=args.query, objects=args.objects, raw=args.raw)
+            else:
+                query = RecallRequest(
+                    query=self.clean(args.query), limit=5, raw_limit=3 if args.raw else 0, purpose=purpose,
+                    context={"objects": args.objects} if args.objects is not None else None,
+                )
+            return await self.recall(query, results, refs)
         else:
             item = _resolve(refs, args.ref)
             if args.view in ("source", "file"):
@@ -262,6 +287,20 @@ class MemoryUse:
                     result = {"items": [result]}
                 if args.view == "history":
                     result["history_ref"] = args.ref
+        return self._present(result, refs)
+
+    async def recall(self, query: RecallRequest, results: list[dict], refs: dict) -> dict:
+        key = hashlib.sha256(query.model_dump_json().encode()).hexdigest()
+        for prior in reversed(results):
+            if "request_id" in prior:
+                break
+            if prior.get("lookup_key") == key:
+                return prior
+        result = (await self.hub.recall(query)).model_dump(mode="json", by_alias=True, exclude_unset=True)
+        result["lookup_key"] = key
+        return self._present(result, refs)
+
+    def _present(self, result, refs):
         _number(_items(result), refs)
         entries = result["items"] if "file_version" in result else _items(result)
         for entry in (*entries, *result.get("conversations", ())):

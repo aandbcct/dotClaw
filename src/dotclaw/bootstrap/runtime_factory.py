@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from ..shared_memory.use import MemoryUse
 
 from ..agent.identity import AgentIdentity
 from ..config.settings import Config
@@ -82,6 +86,7 @@ def build_runtime_services(
     agent_registry: AgentRegistry,
     preferred_model: str,
     knowledge_base: KnowledgeSearchPort | None = None,
+    memory_use: MemoryUse | None = None,
 ) -> RuntimeServices:
     """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
@@ -91,6 +96,7 @@ def build_runtime_services(
         skill_registry=skill_registry,
         memory_manager=memory_manager,
         knowledge_base=knowledge_base,
+        memory_use=memory_use,
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
         granted_tool_names=tool_executor.granted_tool_names,
@@ -107,6 +113,7 @@ def build_runtime_services(
         dispatcher,
         preferred_model,
         run_repository=run_repository,
+        shared_memory_config=config.shared_memory,
         granted_tool_names=tool_executor.granted_tool_names,
     )
     notifier = RunChangeNotifier()

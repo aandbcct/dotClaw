@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
@@ -25,6 +26,8 @@ from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole, RunMes
 from dotclaw.runtime.domain.events import RunEvent, RunEventType
 from dotclaw.runtime.domain.control import AgentAction
 
+from ..shared_memory.delivery import target_for
+from ..shared_memory.task import encode_batch
 from .contracts import ContextContribution, ContextOwnerSnapshot, ContextPlan, ContextSlotBinding
 from .plan_resolver import ContextPlanResolver
 from .ports import ContextDependencies, MemorySearchRecord
@@ -42,9 +45,35 @@ class ContextProvider:
 
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """加载当前有效 Slot，并把事实引用型消息直接还原到本次输入。"""
+        # 工具原件仍在运行账本。恢复或后续调用只重放当时保留的材料。
+        omitted = None
+        if execution.active_context_version and request.memory_input:
+            omitted = next((s for s in execution.active_context_version.slots if s.slot_id == "memory_omissions"), None)
+            if omitted:
+                execution = replace(execution, run_messages=tuple(
+                    replace(m, content='{"truncated":true}') if m.message_id in omitted.content.message_ids else m
+                    for m in execution.run_messages
+                ))
+        task = request.memory_input if request.memory_input and request.memory_input.get("task") else None
+        if task:
+            use = self._dependencies.memory_use
+            if not use or task["target"] != target_for(use.config) or "builtin.memory.lookup" not in effective_tool_names(
+                execution.policy, execution.execution_binding, self._dependencies.granted_tool_names,
+            ):
+                # 权限撤回后保留工具配对，但不再将此前取材展示给模型。
+                task = None
+                execution = replace(execution, run_messages=tuple(
+                    replace(m, content='{"unavailable":true}') if m.name == "builtin.memory.lookup" else m
+                    for m in execution.run_messages
+                ))
+                if execution.active_context_version:
+                    execution = replace(execution, active_context_version=replace(
+                        execution.active_context_version,
+                        slots=tuple(s for s in execution.active_context_version.slots if s.slot_id != "memory"),
+                    ))
         if execution.replay_active_context and execution.active_context_version is not None:
             return _bundle_from_active_version(execution, self._dependencies, request.profile.context_slots)
-        owner_data: dict[ContextOwner, ContextOwnerSnapshot] = await self._owner_data(request, execution)
+        owner_data: dict[ContextOwner, ContextOwnerSnapshot] = await self._owner_data(request, execution, task)
         plan = self._resolver.resolve(owner_data)
         plan = ContextPlan(tuple(
             binding
@@ -70,6 +99,8 @@ class ContextProvider:
             ))
         contributions: tuple[ContextContribution, ...] = await self._manager.load_plan(plan)
         snapshots: tuple[ContextSlotSnapshot, ...] = _snapshots(plan.bindings, contributions)
+        if omitted:
+            snapshots = (*snapshots, omitted)
         context_run_messages = _filter_legacy_approval_results(execution.run_messages, execution.run_events)
         messages: tuple[RunMessage, ...] = _messages_from_contributions(execution.run_id, contributions, context_run_messages)
         if "assistant_context" in request.profile.context_slots:
@@ -87,6 +118,54 @@ class ContextProvider:
         fact_ids: tuple[str, ...] = tuple(message_id for message_id in _fact_reference_ids(contributions) if message_id in visible_ids)
         return ContextBundle(messages, tools, ContextMetadata(0, tuple(binding.descriptor.slot_id for binding in plan.bindings), slot_snapshots=snapshots, fact_reference_message_ids=fact_ids))
 
+    def reduce_memory(self, context: ContextBundle, run_messages: tuple[RunMessage, ...]) -> ContextBundle:
+        """超限时先撤下本次新增的档案批次，不切断条目、路径或工具配对。"""
+        slots = list(context.metadata.slot_snapshots)
+        messages = list(context.messages)
+        changed = False
+        for i, slot in enumerate(slots):
+            if slot.slot_id != "memory" or not isinstance(slot.content, TextSlotContent):
+                continue
+            text = slot.content.text
+            if not text.startswith("{") or '"memories":' not in text:
+                continue
+            value = json.loads(text)
+            shortened = encode_batch({"truncated": True, "lookup_key": value["lookup_key"]})
+            content = TextSlotContent(shortened)
+            contribution = ContextContribution(slot.contribution_kind, slot.status, content)
+            slots[i] = replace(slot, content=content, content_hash=_content_hash(contribution))
+            index = next(j for j, msg in enumerate(messages) if msg.role is MessageRole.SYSTEM and msg.content == text)
+            messages[index] = replace(messages[index], content=shortened)
+            changed = True
+        omitted_calls = set()
+        for index, message in enumerate(messages):
+            if message.role is not MessageRole.TOOL or message.name != "builtin.memory.lookup":
+                continue
+            if not message.content.startswith("{") or '"notice":' not in message.content:
+                continue
+            messages[index] = replace(message, content='{"truncated":true}')
+            omitted_calls.add(message.tool_call_id)
+            changed = True
+        if omitted_calls:
+            # 事实引用槽平常不落快照，仅在缩短时记下被省略的事实号，不注入第二条消息。
+            previous = next((slot for slot in slots if slot.slot_id == "memory_omissions"), None)
+            ids = list(previous.content.message_ids) if previous else []
+            if previous:
+                slots.remove(previous)
+            ids.extend(m.message_id for m in run_messages
+                       if m.role is MessageRole.TOOL and m.tool_call_id in omitted_calls)
+            refs = RunMessageReferencesSlotContent(tuple(ids))
+            marker = ContextContribution(ContextContributionKind.RUN_MESSAGE_REFERENCES, ContextSlotStatus.EMPTY, refs)
+            slots.append(ContextSlotSnapshot(
+                "memory_omissions", ContextOwner.RUN, marker.kind, ContextPersistenceMode.SNAPSHOT,
+                marker.status, 100, refs, _content_hash(marker),
+            ))
+        if not changed:
+            return context
+        return replace(context, messages=tuple(messages), metadata=replace(
+            context.metadata, truncation_applied=True, slot_snapshots=tuple(slots),
+        ))
+
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """由 Owner 生命周期终点释放对应缓存实例。"""
         await self._manager.release_scope(owner, owner_key)
@@ -103,12 +182,17 @@ class ContextProvider:
         """通过 ContextPort 发布类型化刷新事件。"""
         self._manager.publish_signal(signal)
 
-    async def _owner_data(self, request: RunRequest, execution: RunExecutionView) -> dict[ContextOwner, ContextOwnerSnapshot]:
+    async def _owner_data(self, request: RunRequest, execution: RunExecutionView, task: dict | None = None) -> dict[ContextOwner, ContextOwnerSnapshot]:
         """在 Provider 边界读取 Owner 数据；Manager 永不读取外部领域数据。"""
         slots = frozenset(request.profile.context_slots)
         visible = _visible_tool_names(self._dependencies, execution) if "tools" in slots else set()
         policy_tools = [tool for tool in execution.policy.policy_data.get("tools", []) if tool["name"] in visible]
         history_text: str = request.input_snapshot.compressed_history.content if request.input_snapshot.compressed_history is not None else ""
+        memory_text = await _memory_text(self._dependencies, request) if "memory" in slots else ""
+        if task and execution.active_context_version:
+            memory_text = next((s.content.text for s in execution.active_context_version.slots
+                                if s.slot_id == "memory" and isinstance(s.content, TextSlotContent)), "")
+            task = None
         return {
             ContextOwner.AGENT: ContextOwnerSnapshot(request.agent_id, {
                 "system_prompt": _string_value(execution.policy.policy_data, "system_prompt"),
@@ -122,7 +206,8 @@ class ContextProvider:
             ContextOwner.RUN: ContextOwnerSnapshot(execution.run_id, {
                 "conversation_messages": [message.to_dict() for message in request.input_snapshot.messages] if "conversation" in slots else [],
                 "message_ids": [message.message_id for message in execution.run_messages] if "run_messages" in slots else [],
-                "memory_text": await _memory_text(self._dependencies, request) if "memory" in slots else "",
+                "memory_text": memory_text,
+                "memory_task": task,
                 "knowledge_text": await _knowledge_text(self._dependencies, request.user_message.content) if "knowledge" in slots else "",
             }),
             ContextOwner.GLOBAL: ContextOwnerSnapshot("global", {

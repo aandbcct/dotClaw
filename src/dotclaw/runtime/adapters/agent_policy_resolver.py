@@ -51,16 +51,25 @@ class AgentPolicyResolver(RunPolicyPort):
         if request.execution_binding is not None:
             allowed = set(request.execution_binding.allowed_tool_names)
             tools = tuple(tool for tool in tools if tool.name in allowed)
+        if not request.memory_input:
+            tools = tuple(t for t in tools if t.name not in {"builtin.memory.lookup", "builtin.memory.change"})
+        elif not request.memory_input.get("session"):
+            tools = tuple(t for t in tools if t.name != "builtin.memory.change")
         resource_policy = self._executor.policy_snapshot(identity.agent_id)
-        if request.execution_binding is not None and request.parent_run_id is not None:
+        lookup_parents = []
+        if request.parent_run_id is not None and (request.execution_binding is not None or request.memory_input):
             if self._run_repository is None:
                 raise ValueError("无法读取父运行冻结策略")
             parent = await self._run_repository.find_run(request.parent_run_id)
             if parent is None:
                 raise ValueError("找不到委派父运行")
-            parent_policy = dict(parent.policy.policy_data.get("resource_policy", {}))
-            ancestors = parent_policy.pop("parents", [])
-            resource_policy["parents"] = [*ancestors, {**parent_policy, "agent_id": parent.agent_id}]
+            if request.execution_binding is not None:
+                parent_policy = dict(parent.policy.policy_data.get("resource_policy", {}))
+                ancestors = parent_policy.pop("parents", [])
+                resource_policy["parents"] = [*ancestors, {**parent_policy, "agent_id": parent.agent_id}]
+            else:
+                # 前台委派没有文件绑定，仅对记忆查询跟随祖先撤权，保留原业务工具策略。
+                lookup_parents = [*parent.policy.policy_data.get("lookup_parents", []), parent.agent_id]
 
         names = {tool.name for tool in tools}
         if ("tools" in request.profile.context_slots and "available_agents" in request.profile.context_slots
@@ -95,6 +104,7 @@ class AgentPolicyResolver(RunPolicyPort):
                 "tools": [tool.to_dict() for tool in tools],
                 "default_tool_names": [tool.name for tool in tools if tool.name in identity.default_tools],
                 "resource_policy": resource_policy,
+                **({"lookup_parents": lookup_parents} if lookup_parents else {}),
                 "project_root": str(self._project_root),
                 "max_context_tokens": self._config.agent.max_context_tokens,
                 "context_window": context_window,

@@ -10,13 +10,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..agent.identity import AgentIdentity
+from ..config.settings import SharedMemoryConfig
+from ..shared_memory.delivery import target_for
 from ..orchestration.registry import AgentRegistry
 from ..runtime.application.cancellation_service import CancellationService
 from ..runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest, RunResult, ToolRecoveryDecision
 from ..runtime.adapters.checkpoint_repository import CheckpointRepositoryAdapter
 from ..runtime.adapters.approval_repository import ApprovalRepositoryAdapter
 from ..runtime.application.run_coordinator import RunCoordinator
-from ..runtime.application.tool_permissions import can_delegate_to
+from ..runtime.application.tool_permissions import NON_BUSINESS_TOOLS, can_delegate_to
 from ..runtime.application.tool_recovery import ToolRecoveryService
 from ..runtime.adapters.run_repository import RunRepositoryAdapter
 from ..runtime.domain.cancellation import CancellationOrigin, CancellationRecord
@@ -128,6 +130,7 @@ class BackgroundRuntimeAdapter:
         granted_tool_names: Callable[[str], tuple[str, ...]],
         model_id: str,
         workspace_root: Path,
+        shared_memory_config: SharedMemoryConfig | None = None,
     ) -> None:
         self._runs = run_repository
         self._checkpoints = checkpoint_repository
@@ -140,6 +143,7 @@ class BackgroundRuntimeAdapter:
         self._granted_tool_names = granted_tool_names
         self._model_id = model_id
         self._workspace_root = workspace_root.resolve()
+        self._memory_config = shared_memory_config
 
     def build_request(
         self,
@@ -156,7 +160,23 @@ class BackgroundRuntimeAdapter:
         if self._identity.context_slot_ids is not None and "tools" not in self._identity.context_slot_ids:
             slots.remove("tools")
         grants = self._granted_tool_names(self._identity.agent_id) if "tools" in slots else ()
+        grants = tuple(name for name in grants if name != "builtin.memory.change")
         parent_tools = set(grants)
+        memory_input = None
+        if (self._memory_config and "builtin.memory.lookup" in parent_tools
+                and parent_tools - NON_BUSINESS_TOOLS):
+            slots.append("memory")
+            conditions = {"title": job.title}
+            if snapshot.task_title:
+                conditions["task_title"] = snapshot.task_title
+            if previous_progress and previous_progress.remaining_items:
+                conditions["remaining"] = "\n".join(previous_progress.remaining_items)
+            if latest_failure and latest_failure.error_code:
+                conditions["error_code"] = latest_failure.error_code
+            memory_input = {"target": target_for(self._memory_config), "task": job.objective,
+                            "role": self._identity.agent_id, "conditions": conditions}
+        else:
+            grants = tuple(name for name in grants if name != "builtin.memory.lookup")
         if "delegate" in grants and any(
             can_delegate_to(parent_tools, self._identity.agent_id, target.agent_id,
                             target.context_slot_ids, self._granted_tool_names)
@@ -181,6 +201,7 @@ class BackgroundRuntimeAdapter:
             run_id=execution.run_id,
             model_id=self._model_id,
             origin=RunOrigin(RunOriginKind.SCHEDULED, execution.id),
+            memory_input=memory_input,
         )
 
     async def prepare(self, request: RunRequest) -> str:

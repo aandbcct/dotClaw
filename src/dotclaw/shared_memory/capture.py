@@ -61,6 +61,7 @@ def auto_request_id(run: AgentRun) -> str:
 
 def build_auto(
     use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...], *, finished_at: int,
+    visible: tuple[RunMessage, ...] | None = None,
 ) -> WriteRequest:
     """对已投影的本人轮次，只交真实输入及最终展示，忽略工具消息与草稿。"""
     user = use.user_message(run, messages)
@@ -70,7 +71,7 @@ def build_auto(
         raise MemoryInputError("未找到投影对应的最终答复")
     answer = use.clean(final.content)
     refs = {item["memory_id"]: Reference(memory_id=item["memory_id"], span=item["span"])
-            for item in displayed(messages, answer)}
+            for item in displayed(messages if visible is None else visible, answer)}
     # 无法定位的改述只保留限制依赖，不当成对本人展示的维护目标。
     restricted = {item["memory_id"] for item in run.memory.get("previous", ())
                   if item["use"] != "normal" or item["state"] == "historical"}

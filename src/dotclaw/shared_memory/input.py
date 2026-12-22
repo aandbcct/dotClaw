@@ -7,7 +7,7 @@ from ..runtime.domain.facts import JSONMap, MessageRole
 from ..runtime.domain.scope import RunScope
 from ..runtime.domain.state import RunOutcome
 from .delivery import target_for
-from .use import _results, displayed
+from .use import _results, displayed, visible_memory
 
 
 async def direct_input(
@@ -47,7 +47,8 @@ async def direct_input(
                 {k: value[k] for k in ("ref", "request_id", "status", "outcome", "retryable", "mode") if k in value}
                 for value in receipts.values()
             ]
-        references = displayed(messages, answer.content)
+        visible, _ = await visible_memory(runs, previous, messages)
+        references = displayed(visible, answer.content)
         if references:
             data["previous"] = references
     return data

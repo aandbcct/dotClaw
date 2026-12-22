@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Protocol, Sequence
+
+if TYPE_CHECKING:
+    from ..shared_memory.use import MemoryUse
 
 from ..runtime.application.ports import ContextPort
 from ..runtime.application.dto import ContextMetadata
@@ -97,3 +100,4 @@ class ContextDependencies:
     agent_registry: AgentDirectoryPort | None = None
     plan_configuration: ContextPlanConfigurationPort | None = None
     granted_tool_names: Callable[[str], tuple[str, ...]] | None = None
+    memory_use: MemoryUse | None = None

@@ -344,13 +344,13 @@ class ApplicationHost:
             names = set(self._tool_executor.registry.all_names())
             default_tools = (
                 "builtin.tools.discover", "builtin.tools.load",
-                "builtin.files.read_text", "builtin.background.save_artifact",
+                "builtin.files.read_text", "builtin.background.save_artifact", "builtin.memory.lookup",
             )
             background_identity = AgentIdentity(
                 agent_id="background-default",
                 agent_name="后台执行",
                 default_tools=[name for name in default_tools if name in names],
-                agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
+                agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。档案只作背景，需要新线索时可按授权补查。",
                 max_loop_steps=20,
                 context_slot_ids=("identity", "tools"),
             )
@@ -440,6 +440,7 @@ class ApplicationHost:
             skill_registry=self._skill_registry,
             memory_manager=memory_mgr,
             knowledge_base=self._knowledge_base,
+            memory_use=memory_use,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
         )
@@ -458,6 +459,7 @@ class ApplicationHost:
                 agent_registry=self._agent_registry,
                 background_identity=background_identity,
                 granted_tool_names=self._tool_executor.granted_tool_names,
+                shared_memory_config=shared,
                 model_id=background_model,
                 workspace_root=background_root,
             ),
@@ -569,6 +571,9 @@ class ApplicationHost:
 
         runner = RuntimeFollowupRunner(
             self._runtime_services.coordinator, self._followup_service, preferred_model, review_store=review_store,
+            memory_use=lambda: memory_use if "builtin.memory.lookup" in self._tool_executor.granted_tool_names(
+                assistant_identity.agent_id
+            ) else None,
         )
         # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。
         self._followup_coordinator = FollowupCoordinator(

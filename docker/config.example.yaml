@@ -150,6 +150,7 @@ rbac:
       rules: {}
     worker:
       tools:
+        - builtin.memory.lookup
         - builtin.tools.discover
         - builtin.tools.load
         - builtin.files.read_text

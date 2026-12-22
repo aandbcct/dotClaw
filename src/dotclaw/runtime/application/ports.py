@@ -241,6 +241,10 @@ class ContextPort(Protocol):
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """构造完整模型消息、工具定义和上下文元数据。"""
 
+    def reduce_memory(self, context: ContextBundle, run_messages: tuple[RunMessage, ...]) -> ContextBundle:
+        """超限时缩减可选记忆材料，不提供此类材料的端口保持原样。"""
+        return context
+
     async def release_scope(self, owner: ContextOwner, owner_key: str) -> None:
         """在指定 Owner 生命周期结束时释放其 Slot 实例缓存。"""
 
