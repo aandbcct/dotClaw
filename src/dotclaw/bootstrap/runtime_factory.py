@@ -10,6 +10,7 @@ from uuid import uuid4
 from ..agent.identity import AgentIdentity
 from ..config.settings import Config
 from ..config.settings import load_router_config
+from ..context.ports import KnowledgeSearchPort
 from ..context import (
     ContextDependencies,
     build_context_provider,
@@ -80,6 +81,7 @@ def build_runtime_services(
     memory_manager: MemoryManager | None,
     agent_registry: AgentRegistry,
     preferred_model: str,
+    knowledge_base: KnowledgeSearchPort | None = None,
 ) -> RuntimeServices:
     """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
@@ -88,6 +90,7 @@ def build_runtime_services(
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
         memory_manager=memory_manager,
+        knowledge_base=knowledge_base,
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
         granted_tool_names=tool_executor.granted_tool_names,

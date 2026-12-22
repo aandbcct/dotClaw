@@ -185,6 +185,10 @@ def _build_tools(
     # Discovery 完成后才应用 disabled_tools（使用迁移后的新规范名）。
     if config.tools.builtin_enabled:
         for handler in ToolDiscovery.discover_builtin():
+            if config.shared_memory is not None and handler.definition().name in {
+                "builtin.memory.read", "builtin.memory.write",
+            }:
+                continue
             registry.register(handler)
         register_discovery_tools(registry)
 
@@ -264,6 +268,28 @@ def _build_tools(
         file_access_guard=file_access_guard,
     )
     return executor
+
+
+def _build_knowledge(config: Config, llm_proxy, project_root: Path):
+    """仅从静态文件建库，不打开旧的混合索引。"""
+    from dotclaw.memory.chunker import TextChunker
+    from dotclaw.memory.embedding import EmbeddingCache
+    from dotclaw.memory.manager import KnowledgeBase
+    from dotclaw.memory.storage import MemoryStorage
+
+    settings = config.knowledge
+    path = settings.get_db_path(project_root).resolve()
+    old = config.memory.get_db_path(project_root).resolve()
+    if path == old or (path.exists() and old.exists() and path.samefile(old)):
+        raise ValueError("knowledge.db_path 不得与 memory.db_path 共用文件")
+    return KnowledgeBase(
+        project_root, MemoryStorage(path),
+        TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
+        llm_proxy=llm_proxy, embedding_cache=EmbeddingCache(),
+        embedding_dimensions=settings.embedding_dimensions,
+        vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
+        max_results=settings.max_results, min_score=settings.min_score,
+    )
 
 
 def _build_memory(config: Config, llm_proxy, project_root: Path):

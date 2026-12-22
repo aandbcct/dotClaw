@@ -72,6 +72,20 @@ tools:
 skills:
   directory: ./skills
 
+knowledge:
+  db_path: ./data/knowledge/knowledge.db
+  embedding_dimensions: 1024
+
+# 启用前填写实际实例和本安装唯一标识，令牌只放在指定环境变量中。
+# 此段生效后关闭原生长期记忆，Hub 离线也不会回退旧库。
+# shared_memory:
+#   base_url: http://127.0.0.1:8765/v1/hub
+#   instance_id: <Hub 实例号>
+#   app_id: default
+#   user_id: default
+#   client_id: dotclaw-<安装号>
+#   token_env: DOTCLAW_HUB_TOKEN
+
 memory:
   long_term_file: ./data/memory/MEMORY.md
 

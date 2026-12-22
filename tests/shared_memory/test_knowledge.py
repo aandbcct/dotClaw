@@ -1,0 +1,104 @@
+"""独立知识库只使用合成项目，绝不挂载日常索引。"""
+
+from hashlib import sha256
+from unittest.mock import AsyncMock
+
+import pytest
+
+from dotclaw.memory.chunker import TextChunker
+from dotclaw.memory.manager import KnowledgeBase, MemoryManager
+from dotclaw.memory.storage import MemoryStorage
+
+
+async def test_knowledge_isolated_from_mixed_index(tmp_path):
+    directory = tmp_path / "skills" / "knowledge"
+    directory.mkdir(parents=True)
+    note = directory / "manual.md"
+    note.write_text("旧版说明书", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    private = workspace / "memory" / "MEMORY.md"
+    private.parent.mkdir(parents=True)
+    private.write_text("私有合成记录", encoding="utf-8")
+    old_db = tmp_path / "old.db"
+    old_storage = MemoryStorage(old_db)
+    try:
+        old = MemoryManager(old_storage, TextChunker(), workspace=workspace)
+        await old.sync(force=True)
+        assert old_storage.search_keyword("私有合成记录")
+        assert old_storage.search_keyword("旧版说明书")
+    finally:
+        old_storage.close()
+    original = sha256(old_db.read_bytes()).digest()
+    copy = tmp_path / "renamed.db"
+    copy.write_bytes(old_db.read_bytes())
+    mixed = MemoryStorage(copy)
+    try:
+        with pytest.raises(ValueError, match="历史记忆"):
+            KnowledgeBase(tmp_path, mixed, TextChunker())
+        assert mixed.search_keyword("私有合成记录")
+    finally:
+        mixed.close()
+
+    note.write_text("新版说明书包含路由设置", encoding="utf-8")
+    (directory / "draft.txt").write_text("隐藏草稿", encoding="utf-8")
+    (directory / "nested").mkdir()
+    (directory / "nested" / "extra.md").write_text("嵌套文件", encoding="utf-8")
+    db = tmp_path / "knowledge.db"
+    knowledge = KnowledgeBase(tmp_path, MemoryStorage(db), TextChunker())
+    try:
+        assert "新版说明书" in await knowledge.search("说明书")
+        assert "manual.md" in await knowledge.search("路由")
+        for query in ("私有合成记录", "旧版说明书", "隐藏草稿", "嵌套文件"):
+            assert await knowledge.search(query) is None
+    finally:
+        knowledge.close()
+    assert sha256(old_db.read_bytes()).digest() == original
+
+    note.unlink()
+    (directory / "other.md").write_text("其他资料", encoding="utf-8")
+    storage = MemoryStorage(db)
+    knowledge = KnowledgeBase(tmp_path, storage, TextChunker())
+    try:
+        assert await knowledge.search("新版说明书") is None
+        assert storage.get_file_state(str(note.relative_to(tmp_path))) is None
+        assert "其他资料" in await knowledge.search("其他资料")
+    finally:
+        knowledge.close()
+
+
+async def test_knowledge_incremental_embedding_and_removal(tmp_path):
+    llm = AsyncMock()
+    llm.embed.side_effect = lambda texts, dimensions: [[1.0, 0.0] for _ in texts]
+    storage = MemoryStorage(tmp_path / "knowledge.db")
+    knowledge = KnowledgeBase(tmp_path, storage, TextChunker(), llm, embedding_dimensions=2)
+    try:
+        assert await knowledge.search("空目录") is None
+        llm.embed.assert_not_awaited()
+        directory = tmp_path / "skills" / "knowledge"
+        directory.mkdir(parents=True)
+        note = directory / "manual.md"
+        note.write_text("第一版", encoding="utf-8")
+        await knowledge.sync()
+        await knowledge.sync()
+        llm.embed.assert_awaited_once_with(["第一版"], dimensions=2)
+        note.write_text("第二版", encoding="utf-8")
+        assert "第二版" in await knowledge.search("语义匹配")
+        assert llm.embed.await_count == 3
+        note.unlink()
+        assert await knowledge.search("语义匹配") is None
+        assert not storage.search_vector([1.0, 0.0])
+    finally:
+        knowledge.close()
+
+
+async def test_knowledge_without_embedding_route(tmp_path):
+    directory = tmp_path / "skills" / "knowledge"
+    directory.mkdir(parents=True)
+    (directory / "guide.md").write_text("配置合成网关", encoding="utf-8")
+    llm = AsyncMock()
+    llm.embed.side_effect = RuntimeError("无可用 embedding 模型")
+    knowledge = KnowledgeBase(tmp_path, MemoryStorage(tmp_path / "knowledge.db"), TextChunker(), llm)
+    try:
+        assert "配置合成网关" in await knowledge.search("合成网关")
+    finally:
+        knowledge.close()

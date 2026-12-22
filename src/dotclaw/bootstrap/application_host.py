@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from dataclasses import replace
 from zoneinfo import ZoneInfo
@@ -25,6 +26,7 @@ from ._host_components import (
     _build_llm,
     _build_mcp,
     _build_memory,
+    _build_knowledge,
     _build_skills,
     _build_tools,
     _init_async,
@@ -80,6 +82,8 @@ if TYPE_CHECKING:
     from dotclaw.llm.proxy import LLMProxy
     from dotclaw.mcp.provider import MCPToolProvider
     from dotclaw.memory.dream import DeepDream
+    from dotclaw.memory.manager import KnowledgeBase
+    from dotclaw.shared_memory.port import SharedMemoryPort
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.executor import ToolExecutor
 
@@ -105,6 +109,8 @@ class ApplicationHost:
         self._mcp_provider: MCPToolProvider | None = None
         self._skill_registry: SkillRegistry | None = None
         self._memory_dream: DeepDream | None = None
+        self._knowledge_base: KnowledgeBase | None = None
+        self._shared_memory: SharedMemoryPort | None = None
         self._context_port: ContextPort | None = None
         self._runtime_services: RuntimeServices | None = None
         self._session_interaction: SessionInteractionService | None = None
@@ -151,6 +157,19 @@ class ApplicationHost:
             await host.shutdown()
             raise
         return host
+
+    async def _connect_shared_memory(self) -> None:
+        """缺令牌或离线时保留独立业务，客户端负责后续连接状态。"""
+        from ..shared_memory.hub import HubClient
+        from ..shared_memory.port import HubError
+
+        settings = self._config.shared_memory
+        token = os.environ.get(settings.token_env, "")
+        self._shared_memory = HubClient(settings, token=token)
+        try:
+            await self._shared_memory.connect()
+        except HubError as error:
+            logger.warning("共享记忆连接失败：%s", error.code)
 
     async def initialize(self) -> None:
         """按关键/可降级策略装配全部基础设施与 Runtime（总体设计 §5.3）。"""
@@ -248,8 +267,10 @@ class ApplicationHost:
         )
         self._assistant_service = assistant_service
         history_repository = SqliteAssistantHistoryRepository(task_path)
+        shared = config.shared_memory
+        index = config.knowledge if shared is not None else config.memory
         history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
-            embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
+            embedding_dimensions=index.embedding_dimensions if index is not None else 1024,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
 
@@ -257,6 +278,8 @@ class ApplicationHost:
         self._skill_registry = _init_sync("技能", lambda: _build_skills(config, root))
         # 工具缺失将明确终止启动（ToolExecutor 是 Runtime 必要依赖）。
         # 受控 HTTP 客户端作为共享只读依赖随工具一同装配（网络工具关闭时亦可降级）。
+        if shared is not None:
+            await self._connect_shared_memory()
         self._http_client = _build_http_client()
         self._tool_executor = _init_sync(
             "工具",
@@ -326,9 +349,13 @@ class ApplicationHost:
         background_model = config.background.model_id or preferred_model
         if background_model not in chat_models:
             raise RuntimeError(f"background.model_id 不属于 active chat 模型: {background_model}")
-        memory_mgr, self._memory_dream = await _init_async(
-            "记忆", _build_memory(config, self._llm_proxy, root)
-        ) or (None, None)
+        if shared is None:
+            memory_mgr, self._memory_dream = await _init_async(
+                "记忆", _build_memory(config, self._llm_proxy, root)
+            ) or (None, None)
+        else:
+            memory_mgr = None
+            self._knowledge_base = _build_knowledge(config, self._llm_proxy, root)
 
         # MCP 复用 tool_executor 的 registry / policy_engine / capability_broker。
         # 启动就绪语义：直接 await 首次发现完成（provider.start() 内部可并行发现各
@@ -403,6 +430,7 @@ class ApplicationHost:
             session_manager=self._session_manager,
             skill_registry=self._skill_registry,
             memory_manager=memory_mgr,
+            knowledge_base=self._knowledge_base,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
         )
@@ -837,7 +865,20 @@ class ApplicationHost:
             except Exception as e:
                 logger.warning("HTTP 客户端关闭异常: %s", e)
             self._http_client = None
-        # 4) 其他可关闭资源（当前无进程级资源需显式释放）
+        if self._shared_memory is not None:
+            try:
+                await self._shared_memory.close()
+            except Exception as error:
+                shutdown_error = shutdown_error or error
+                logger.error("共享记忆客户端关闭失败")
+            self._shared_memory = None
+        if self._knowledge_base is not None:
+            try:
+                self._knowledge_base.close()
+            except sqlite3.Error as error:
+                shutdown_error = shutdown_error or error
+                logger.error("静态知识库关闭失败")
+            self._knowledge_base = None
         logger.info("ApplicationHost 已关闭")
         if shutdown_error is not None:
             raise RuntimeError("ApplicationHost 资源关闭未完整成功") from shutdown_error

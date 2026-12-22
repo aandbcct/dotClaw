@@ -307,6 +307,36 @@ class SkillsConfig:
     skip_prefix: str = "_"
 
 
+@dataclass(frozen=True)
+class SharedMemoryConfig:
+    base_url: str
+    instance_id: str
+    app_id: str
+    user_id: str
+    client_id: str
+    token_env: str
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"shared_memory.{name} 必须是非空字符串")
+
+
+@dataclass
+class KnowledgeConfig:
+    db_path: str = "./data/knowledge/knowledge.db"
+    chunk_max_tokens: int = 500
+    chunk_overlap_tokens: int = 50
+    embedding_dimensions: int = 1024
+    max_results: int = 5
+    min_score: float = 0.1
+    vector_weight: float = 0.7
+    keyword_weight: float = 0.3
+
+    def get_db_path(self, project_root: Path) -> Path:
+        return _resolve_memory_path(self.db_path, project_root)
+
+
 @dataclass
 class MemoryConfig:
     # P1 已有
@@ -512,6 +542,8 @@ class Config:
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    knowledge: KnowledgeConfig = field(default_factory=KnowledgeConfig)
+    shared_memory: SharedMemoryConfig | None = None
     session: SessionConfig = field(default_factory=SessionConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     personal_tasks: PersonalTaskConfig = field(default_factory=PersonalTaskConfig)
@@ -1005,6 +1037,8 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         awareness=AwarenessConfig.model_validate(raw.get("awareness", {})),
         skills=skills,
         memory=memory,
+        knowledge=KnowledgeConfig(**raw.get("knowledge", {})),
+        shared_memory=SharedMemoryConfig(**raw["shared_memory"]) if "shared_memory" in raw else None,
         session=session,
         runtime=runtime,
         personal_tasks=personal_tasks,
