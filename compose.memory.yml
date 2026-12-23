@@ -1,7 +1,7 @@
 # 与 compose.yml 叠加。Hub 单独启动，宿主不等待其就绪。
 services:
   dotmem-hub:
-    image: dotmem-hub:2554e16
+    image: dotmem-hub:2022cac
     pull_policy: never
     env_file:
       - ${DOTMEM_MODEL_ENV:?请指定仅供 Hub 使用的模型环境文件}

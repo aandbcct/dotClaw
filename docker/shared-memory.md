@@ -27,11 +27,11 @@ docker compose -f compose.yml up -d --build
 
 ## 同机联合启动
 
-联合配置只使用本机 `dotmem-hub:2554e16`，不自动拉取。先在 dotMem 提交 `2554e16ebbceca3d69f4b2777b49366a79c6afe9` 的干净源码目录执行以下命令，记录镜像 ID。本次联调使用 `sha256:3e212efc6cf3270529894f8e410901a65633281ea9bf272dec982c9b864ed3a9`。不同时间重新解析依赖的构建可能生成不同 ID。
+联合配置只使用本机 `dotmem-hub:2022cac`，不自动拉取。先在 dotMem 提交 `2022cac64d204c64dc80f02958e041fe28ee0c3d` 的干净源码目录构建，再用 `docker image inspect` 核实并记录本地镜像 ID。不同时间重新解析依赖的构建可能生成不同 ID。
 
 ```sh
-docker build -t dotmem-hub:2554e16 .
-docker image inspect dotmem-hub:2554e16 --format '{{.Id}}'
+docker build -t dotmem-hub:2022cac .
+docker image inspect dotmem-hub:2022cac --format '{{.Id}}'
 ```
 
 回到 dotClaw 根目录，在本机 `.env` 另加 `DOTMEM_MODEL_ENV`，值为仓库外仅供 Hub 使用的模型配置文件绝对路径。空卷初始化后必须保留原项目名、实例号与令牌。宿主使用示例内网地址，Hub 不发布宿主端口。
@@ -65,6 +65,7 @@ docker compose -f compose.yml -f compose.memory.yml up -d --build
 
 ## 故障和切换
 
+- 升级旧试验版 dotClaw 前，先等使用共享记忆的跟进判断完成。恢复在途判断时会逐字校验冻结的提示词，旧版提示词与新版不一致会导致校验失败。
 - 端口占用时换未占用的 `DOTCLAW_PORT` 并重建宿主。Hub 无需换内网端口，也不必另开一份库。
 - Hub 不在线不阻塞宿主独立业务。取材失败应说明无法核实。待确认操作保留原请求号，恢复同一实例和本人分区后先按原号查回，不能手动换号重复写入。身份不符、令牌失效或服务缺少 `shared_memory` 时先核对目标和凭据，修正后重新创建宿主，不自动换库或回退。
 - 切换前结束或取消尚未完成的旧工具调用，停旧服务。按原配置找齐配置、长期记忆原文、旧索引、引用资料和静态知识，独立保全冷副本。记录相对路径、大小与 SHA-256，在另一空目录恢复并核对全量文件。仅用副本检查旧索引可读，另验新静态知识能查手册、不能查旧私人原文。保全件不挂载给新 Hub，不自动上传。

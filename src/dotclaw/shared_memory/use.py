@@ -262,12 +262,12 @@ class MemoryUse:
                 raise MemoryInputError("请先查找对象依据")
             if run.memory.get("task"):
                 query = task_query(self, run.memory, query=args.query, objects=args.objects, raw=args.raw)
-            else:
-                query = RecallRequest(
-                    query=self.clean(args.query), limit=5, raw_limit=3 if args.raw else 0, purpose=purpose,
-                    context={"objects": args.objects} if args.objects is not None else None,
-                )
-            return await self.recall(query, results, refs)
+                return await self.recall(query, results, refs)
+            query = RecallRequest(
+                query=self.clean(args.query), limit=5, raw_limit=3 if args.raw else 0, purpose=purpose,
+                context={"objects": args.objects} if args.objects is not None else None,
+            )
+            return await self.recall(query, results, refs, direct=True)
         else:
             item = _resolve(refs, args.ref)
             if args.view in ("source", "file"):
@@ -289,7 +289,7 @@ class MemoryUse:
                     result["history_ref"] = args.ref
         return self._present(result, refs)
 
-    async def recall(self, query: RecallRequest, results: list[dict], refs: dict) -> dict:
+    async def recall(self, query: RecallRequest, results: list[dict], refs: dict, *, direct: bool = False) -> dict:
         key = hashlib.sha256(query.model_dump_json().encode()).hexdigest()
         for prior in reversed(results):
             if "request_id" in prior:
@@ -298,7 +298,10 @@ class MemoryUse:
                 return prior
         result = (await self.hub.recall(query)).model_dump(mode="json", by_alias=True, exclude_unset=True)
         result["lookup_key"] = key
-        return self._present(result, refs)
+        self._present(result, refs)
+        if direct:
+            result["notice"] += "旧约定不能证明事项仍待办。提醒或建议履约前，先核实约定要办的那件事，包含已结束记录。只查过触发事件不算核实。"
+        return result
 
     def _present(self, result, refs):
         _number(_items(result), refs)

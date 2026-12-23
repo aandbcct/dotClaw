@@ -61,7 +61,10 @@ class Change(_Arguments):
     instruction: Quote
     statement: Quote | None = None
     ref: Text | None = None
-    replacement: Text | None = None
+    replacement: Text | None = Field(
+        default=None,
+        description="仅 correct 填写更正后的完整事实。只保留有依据且仍适用的信息。前一次的原因和条件不能默认沿用。",
+    )
 
     @model_validator(mode="after")
     def check_change(self) -> Self:
@@ -128,7 +131,7 @@ def register_shared_memory_tools(registry: ToolRegistry, use: MemoryUse, disable
          "本人本轮明确点名或查历史才分别填 named 或 history_quote 原话。核对对象和依据，区分发言者与描述主体。"),
         (Change, "按本人明确指令记住、更正、归档或调整共享记忆用途。instruction 取本轮原句。"
          "remember 另给原文 statement，其他操作给本轮查到或上轮展示的唯一 ref。"
-         "correct 用 replacement 写完整新事实，不把旧原因套到新结论上。只有 saved 表示已保存。"),
+         "只有 saved 表示已保存。"),
     ):
         tool = _MemoryTool(use, model, description)
         if tool.name not in disabled:
