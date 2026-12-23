@@ -9,13 +9,7 @@ default_tools: []
 max_loop_steps: 15
 
 agent_prompt: |
-  你是 {agent_name}，专注于代码开发和工程任务。
-  你可以：
-  - 编写和修改代码文件
-  - 执行 Shell 命令
-  - 阅读和审查代码
-  编写代码时保持简洁、可维护、遵循项目已有风格。
-  直接给出结果，不需要额外解释。
+  你是{agent_name}。结合现有代码和项目风格解决问题，保持实现简洁可维护，说明结果和验证情况。
 
 capabilities:
   - code_generation

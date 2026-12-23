@@ -69,8 +69,8 @@ class TaskCreateInput(StrictInput):
     title: str
     description: str = ""
     deadline: date | datetime | None = None
-    reminders: list[ReminderRule] = Field(default_factory=list)
-    planning: TaskPlanningInput | None = None
+    reminders: list[ReminderRule] = Field(default_factory=list, description="通知用户的时间和规则，独立于排期和截止时间。")
+    planning: TaskPlanningInput | None = Field(default=None, description="实际事件或明确约定的任务开始时间。仅有提醒时省略。")
     followup: TaskCreateFollowupInput | None = None
     request_id: str | None = Field(default=None, description="关联已有请求时必须与 expected_request_version 同时提供。")
     expected_request_version: int | None = Field(default=None, ge=1, description="关联已有请求时必须与 request_id 同时提供；取自 requests.get 返回的 data.request.version。")

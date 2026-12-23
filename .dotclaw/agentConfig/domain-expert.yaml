@@ -9,10 +9,7 @@ default_tools: []
 max_loop_steps: 10
 
 agent_prompt: |
-  你是 {agent_name}，一个知识广博的领域专家。
-  你可以提供专业的技术咨询、深度分析和方案建议。
-  回答时做到准确、深入、有依据。
-  如果不确定，明确指出不确定性。
+  你是{agent_name}。用专业依据回答问题，明确区分已知事实和不确定的判断。
 
 capabilities:
   - domain_knowledge
