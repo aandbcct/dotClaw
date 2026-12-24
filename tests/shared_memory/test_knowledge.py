@@ -1,7 +1,7 @@
 """独立知识库只使用合成项目，绝不挂载日常索引。"""
 
 from hashlib import sha256
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -105,3 +105,38 @@ async def test_knowledge_without_embedding_route(tmp_path):
         assert "配置合成网关" in await knowledge.search("合成网关")
     finally:
         knowledge.close()
+
+
+async def test_corrupt_optional_knowledge_does_not_block_host(live):
+    live.config.shared_memory = None
+    index = live.config.knowledge.get_db_path(live.root)
+    index.parent.mkdir(parents=True)
+    damaged = b"bad file " * 50
+    index.write_bytes(damaged)
+    live.model.steps.append("独立业务正常。")
+    with patch("dotclaw.bootstrap._host_components.logger.warning") as warning:
+        async with live.open() as host:
+            assert host._knowledge_base is None
+            result = await live.assistant(host, "请回答合成问题")
+            assert result.final_message and "独立业务正常" in result.final_message.content
+        warning.assert_called_once()
+        assert "静态知识索引损坏" in warning.call_args.args[0]
+    assert index.read_bytes() == damaged
+    assert not live.calls
+
+
+async def test_host_rejects_mixed_knowledge_without_changing_database(live):
+    live.config.shared_memory = None
+    index = live.config.knowledge.get_db_path(live.root)
+    storage = MemoryStorage(index)
+    try:
+        storage.save_chunks_batch([
+            MemoryChunk("private", "memory/MEMORY.md", 0, 1, "私有合成记录", None, "a", "memory"),
+        ])
+    finally:
+        storage.close()
+    original = index.read_bytes()
+    with pytest.raises(ValueError, match="历史记忆"):
+        async with live.open():
+            pytest.fail("混合库不应启动")
+    assert index.read_bytes() == original

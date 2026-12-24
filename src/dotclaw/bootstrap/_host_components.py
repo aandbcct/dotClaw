@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 from ..common.logging_setup import exception_diagnostic
@@ -284,14 +285,27 @@ def _build_knowledge(config: Config, llm_proxy, project_root: Path):
     old = (project_root / "data/memory/memory.db").resolve()
     if path == old or (path.exists() and old.exists() and path.samefile(old)):
         raise ValueError("knowledge.db_path 不得与旧记忆索引共用文件")
-    return KnowledgeBase(
-        project_root, MemoryStorage(path),
-        TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
-        llm_proxy=llm_proxy, embedding_cache=EmbeddingCache(),
-        embedding_dimensions=settings.embedding_dimensions,
-        vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
-        max_results=settings.max_results, min_score=settings.min_score,
-    )
+    storage = None
+    try:
+        storage = MemoryStorage(path)
+        return KnowledgeBase(
+            project_root, storage,
+            TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
+            llm_proxy=llm_proxy, embedding_cache=EmbeddingCache(),
+            embedding_dimensions=settings.embedding_dimensions,
+            vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
+            max_results=settings.max_results, min_score=settings.min_score,
+        )
+    except (ValueError, sqlite3.DatabaseError) as error:
+        if storage is not None:
+            storage.close()
+        # 仅损坏的可选索引可停用；混合库和其他初始化错误继续阻断启动。
+        if isinstance(error, sqlite3.DatabaseError) and error.sqlite_errorcode & 0xFF in (
+            sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB,
+        ):
+            logger.warning("静态知识索引损坏，已停用静态知识: %s", path)
+            return None
+        raise
 
 
 def _build_mcp(config: Config, tool_executor):
