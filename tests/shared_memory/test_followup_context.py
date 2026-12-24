@@ -101,9 +101,11 @@ async def test_frozen_review_replay(live, hub_examples, scenario, online):
         assert [path for path, _ in live.calls] == ["identity", "recall"]
 
 
-@pytest.mark.parametrize("scenario", ["fixed", "completed", "cancelled", "disabled"])
+@pytest.mark.parametrize("scenario", ["fixed", "completed", "cancelled", "disabled", "task", "event"])
 async def test_skip_unneeded_or_ungranted_review(live, scenario):
     live.config.scheduler.enabled = False
+    if scenario in ("task", "event"):
+        live.config.tools.approval_commands = [LOOKUP]
     store, service, check = await _check(live.root / "review.db", scenario)
     async with live.open() as host:
         if scenario == "disabled":

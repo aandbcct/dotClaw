@@ -129,6 +129,18 @@ async def test_revoke_before_replay_removes_snapshot(tmp_path, fake_hub, hub_exa
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("parent", [False, True])
+async def test_frozen_approval_blocks_prefetch_after_policy_relaxed(tmp_path, fake_hub, parent):
+    engine, _, _, _ = setup_task(tmp_path, fake_hub, ScriptedCounter(8), FinalLLM())
+    request = task_request()
+    policy = await Policy().resolve(request)
+    frozen = {"global_rules": {}, "approval_commands": [LOOKUP]}
+    policy.policy_data["resource_policy"] = {"parents": [frozen]} if parent else frozen
+    execution = RunExecution("task", request, policy, AgentRunState(Running(RunStage.CALLING_LLM)), RunBudget(4))
+    await engine._context_port.build(request, execution.view())
+    assert not fake_hub[2]
+
+
 async def test_no_task_or_permission_no_prefetch(tmp_path, fake_hub):
     engine, _, _, _ = setup_task(tmp_path, fake_hub, ScriptedCounter(8), FinalLLM(), lambda _: ())
     for data in (DATA, {"target": target_for(CONFIG), "session": "S"}):

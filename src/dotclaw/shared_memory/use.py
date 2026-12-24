@@ -147,15 +147,31 @@ class MemoryUse:
         self.hub = hub
         self.config = config
         self._runs = runs
-        self._secrets = sorted({s for s in secrets if s}, key=len, reverse=True)
+        self._secrets = sorted({s for s in secrets if s}, key=lambda s: (-len(s), s))
 
-    def clean(self, text: str) -> str:
+    def redactions(self, text: str) -> list[list[int]]:
+        """只记每个配置凭据首次出现的码点位置。重建时沿原顺序替换所有出现处。"""
+        return [[pos, pos + len(s)] for s in self._secrets if (pos := text.find(s)) >= 0]
+
+    def source_secrets(self, run, text: str) -> list[str]:
+        if "redactions" not in run.memory:
+            return self._secrets
+        return [text[start:end] for start, end in run.memory["redactions"]]
+
+    def clean(self, text: str, *, secrets=None) -> str:
         for pattern in CREDENTIAL_PATTERNS:
             text = pattern.sub(REDACTED_MARKER, text)
         text = _FIELD.sub(REDACTED_MARKER, text)
-        for secret in self._secrets:
+        for secret in self._secrets if secrets is None else secrets:
             text = text.replace(secret, REDACTED_MARKER)
         return text
+
+    def original_content(self, text, secrets):
+        cleaned = self.clean(text, secrets=secrets)
+        # 新配置把原来可见的文字识别为凭据时，既不能明发，也不能同号改文。
+        if any(secret in cleaned for secret in self._secrets):
+            raise HubError("redaction_changed")
+        return cleaned
 
     async def _load(self, context):
         runs = self._runs() if callable(self._runs) else self._runs
@@ -167,43 +183,52 @@ class MemoryUse:
         visible, batch = await visible_memory(runs, run, messages)
         return run, visible, batch
 
-    def _locate(self, text, quote):
+    def _locate(self, text, quote, *, secrets=None):
         start, end = _position(text, quote)
-        if self.clean(text[start:end]) != text[start:end]:
+        if self.clean(text[start:end], secrets=secrets) != text[start:end]:
             raise MemoryInputError("所选内容含敏感凭据，请重新定位")
-        clean_start = len(self.clean(text[:start]))
+        clean_start = len(self.clean(text[:start], secrets=secrets))
         clean_end = clean_start + end - start
-        if self.clean(text)[clean_start:clean_end] != text[start:end]:
+        if self.clean(text, secrets=secrets)[clean_start:clean_end] != text[start:end]:
             raise MemoryInputError("定位与脱敏范围重叠，请重新定位")
         return clean_start, clean_end
 
     def user_message(self, run, messages) -> Message:
         """明确维护与轮末交接共用唯一的本人原文和时间来源。"""
+        text = _input(run, messages)
         return Message(
             message=f"{run.run_id}:{run.input_message_id}", role="user",
             at=run.memory["at"] if "at" in run.memory else int(datetime.fromisoformat(run.started_at).timestamp()),
-            content=self.clean(_input(run, messages)),
+            content=self.original_content(text, self.source_secrets(run, text)),
         )
 
-    def build_write(self, run, messages, args, idempotency_key: str) -> WriteRequest:
+    def _request_id(self, run, idempotency_key: str) -> str:
         if not run.memory.get("session") or not idempotency_key:
             raise MemoryInputError("只有本人当前对话允许维护记忆")
+        return f"{self.config.client_id}:{run.run_id}:{idempotency_key}"
+
+    def build_write(self, run, messages, args, idempotency_key: str) -> WriteRequest:
+        request_id = self._request_id(run, idempotency_key)
         text = _input(run, messages)
-        span = self._locate(text, args.instruction)
+        secrets = self.source_secrets(run, text)
+        span = self._locate(text, args.instruction, secrets=secrets)
         fields = {}
         if args.mode == "remember":
-            span = self._locate(text, args.statement)
+            span = self._locate(text, args.statement, secrets=secrets)
         else:
             item = _resolve(_references(run, _results(messages)), args.ref)
             fields["target"] = item["memory_id"]
             if args.mode != "correct" or item["use"] == "outdated":
                 fields["expected_use"] = item["use"]
             if args.mode == "correct":
-                fields["replacement"] = self.clean(args.replacement)
+                replacement = self.clean(args.replacement, secrets=secrets)
+                if any(secret in replacement for secret in self._secrets):
+                    raise MemoryInputError("更正内容含敏感凭据，请重新定位")
+                fields["replacement"] = replacement
         client = self.config.client_id
         user = self.user_message(run, messages)
         return WriteRequest(
-            request_id=f"{client}:{run.run_id}:{idempotency_key}", mode=args.mode, wait=True,
+            request_id=request_id, mode=args.mode, wait=True,
             source=Source(
                 client=client, session=run.memory["session"], role=user.role,
                 message=user.message, at=user.at,
@@ -213,19 +238,27 @@ class MemoryUse:
 
     async def change(self, args, context):
         run, messages, _ = await self._load(context)
-        request = self.build_write(run, messages, args, context.idempotency_key)
+        retry = context.attempt > 1
+
+        async def build():
+            if retry and "redactions" not in run.memory:
+                raise HubError("redaction_unknown")
+            return self.build_write(run, messages, args, context.idempotency_key)
+
+        # 已发调用先查回执。新配置禁止重发时也能取得原提交结果。
+        request = self._request_id(run, context.idempotency_key) if retry else await build()
         try:
             receipt = await deliver(
                 self.hub, self.config, run.memory["target"], request,
-                sent=context.attempt > 1, cancelled=run.state.outcome() == RunOutcome.CANCELLED,
+                sent=retry, cancelled=run.state.outcome() == RunOutcome.CANCELLED, before_submit=build,
             )
         except HubError as exc:
             if exc.code not in ("unavailable", "protocol_error"):
                 raise
-            value = {"request_id": request.request_id, "status": "unknown"}
+            value = {"request_id": request if retry else request.request_id, "status": "unknown"}
         else:
             value = _receipt(receipt)
-        value["mode"] = request.mode
+        value["mode"] = args.mode
         if "current" in value:
             value["current"]["content"] = self.clean(value["current"]["content"])
         if value["status"] != "done":

@@ -13,10 +13,13 @@ from .use import _results, displayed, visible_memory
 async def direct_input(
     config: SharedMemoryConfig, runs: RunRepository | None, scope: RunScope, session: str,
     snapshot: InputSnapshot, previous_run_id: str | None, *, at: int | None = None,
+    redactions: list[list[int]] | None = None,
 ) -> JSONMap:
     """只承接同一聊天中、仍有原文的相邻答复，不能从压缩摘要或更早的轮次推算。"""
     target = target_for(config)
     data: JSONMap = {"target": target, "session": session, "auto": True}
+    if redactions is not None:
+        data["redactions"] = redactions
     if at is not None:
         data["at"] = at
     if not previous_run_id or runs is None or not snapshot.messages:

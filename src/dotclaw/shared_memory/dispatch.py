@@ -9,6 +9,7 @@ import time
 
 from ..runtime.domain.facts import AgentRun
 from ..runtime.domain.state import RunOutcome
+from ..tools.base import ToolExecutionContext
 from .capture import auto_request_id, build_auto, denied_spans, pending_writes, rebuild_write
 from .delivery import deliver
 from .port import HubError
@@ -20,8 +21,9 @@ logger = logging.getLogger(__name__)
 class MemoryDispatch:
     """每个运行只有一个发送者。持锁登记和回写，网络期间允许删除原会话。"""
 
-    def __init__(self, use: MemoryUse, runs, coordinator, sessions, history):
+    def __init__(self, use: MemoryUse, runs, coordinator, sessions, history, executor):
         self.use = use
+        self.executor = executor
         self.runs = runs
         self.coordinator = coordinator
         self.sessions = sessions
@@ -109,13 +111,17 @@ class MemoryDispatch:
                 if ledger and ledger.pending_projection:
                     self._due[key] = time.time() + 15
                     return
-                messages = await self.runs.load_messages(*key) if ledger else ()
+                messages = await self.runs.load_messages(*key)
                 entries = pending_writes(run, messages, ledger) if ledger else []
                 for entry in entries:
                     if entry["status"] in ("pending", "running") and not recovering:
                         entry["retry_at"] = time.time() + 15
                 if run.memory["auto"] and run.state.outcome() is RunOutcome.COMPLETED:
                     auto = {"mode": "auto", "request_id": auto_request_id(run), "status": "unknown", "sent": False}
+                    for message in messages:
+                        if message.message_id == run.final_message_id:
+                            auto["answer_redactions"] = self.use.redactions(message.content)
+                            break
                     try:
                         if ledger and (spans := denied_spans(self.use, run, messages, ledger)):
                             auto["denied_spans"] = spans
@@ -146,6 +152,8 @@ class MemoryDispatch:
                 latest = await self.runs.load_run(*key)
                 if latest is None:
                     raise MemoryInputError("原会话已移除")
+                if "redactions" not in latest.memory:
+                    raise HubError("redaction_unknown")
                 messages = await self.runs.load_messages(*key)
                 if entry["mode"] == "auto":
                     finished = await self._projection(latest, messages)
@@ -155,6 +163,7 @@ class MemoryDispatch:
                     request = build_auto(
                         self.use, latest, messages, finished_at=finished, visible=visible,
                         denied_spans=entry.get("denied_spans"),
+                        answer_redactions=entry["answer_redactions"],
                     )
                 else:
                     if latest.projection_session_id:
@@ -163,7 +172,14 @@ class MemoryDispatch:
                     elif await self.history.find_turn(latest.scope.owner_id, run_id=latest.run_id) is None:
                         raise MemoryInputError("原始轮次已移除")
                     ledger = await self.runs.load_tool_ledger(*key)
-                    request = rebuild_write(self.use, latest, messages, ledger, entry)
+                    name = "builtin.memory.change"
+                    if name not in self.executor.granted_tool_names(latest.agent_id):
+                        raise HubError("unauthorized")
+                    context = ToolExecutionContext(agent_id=latest.agent_id, scope=latest.scope)
+                    request = rebuild_write(
+                        self.use, latest, messages, ledger, entry,
+                        require_approval=self.executor.requires_approval(name, context),
+                    )
                 if not sent:
                     sent = await self._replace(latest, entry, {**entry, "sent": True})
                     if not sent:

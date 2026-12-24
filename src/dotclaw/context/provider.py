@@ -193,6 +193,14 @@ class ContextProvider:
             memory_text = next((s.content.text for s in execution.active_context_version.slots
                                 if s.slot_id == "memory" and isinstance(s.content, TextSlotContent)), "")
             task = None
+        if task:
+            # 只停首查。重启后仍遵守运行及祖先冻结的审批要求，显式查询照常走工具。
+            policy = execution.policy.policy_data.get("resource_policy", {})
+            if self._dependencies.memory_requires_approval or any(
+                "builtin.memory.lookup" in snapshot.get("approval_commands", ())
+                for snapshot in (policy, *policy.get("parents", ()))
+            ):
+                task = None
         return {
             ContextOwner.AGENT: ContextOwnerSnapshot(request.agent_id, {
                 "system_prompt": _string_value(execution.policy.policy_data, "system_prompt"),

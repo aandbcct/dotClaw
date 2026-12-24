@@ -94,6 +94,7 @@ def build_runtime_services(
         skill_registry=skill_registry,
         knowledge_base=knowledge_base,
         memory_use=memory_use,
+        memory_requires_approval=memory_use is not None and tool_executor.requires_approval("builtin.memory.lookup"),
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
         granted_tool_names=tool_executor.granted_tool_names,

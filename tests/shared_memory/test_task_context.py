@@ -66,9 +66,33 @@ async def test_background_uses_only_goal_and_relevant_context(live, hub_examples
         assert not denied.execution_binding.allowed_tool_names
 
 
-@pytest.mark.parametrize("revoke", [False, True])
-async def test_delegation_freezes_child_target_without_personal_authority(live, hub_examples, revoke, monkeypatch):
+async def test_background_lookup_waits_for_approval_before_first_recall(live, hub_examples):
+    live.config.tools.approval_commands = [LOOKUP]
+    copyfile(ROOT / ".dotclaw/agentConfig/background-default.yaml",
+             live.root / ".dotclaw/agentConfig/background-default.yaml")
+    _, _, execution = await _claim_immediate(live.root)
+    live.responses.append(hub_examples["recall"])
+    live.model.steps.extend([(LOOKUP, {"query": "补查另一项"}), "任务结束"])
+    async with live.open() as host:
+        request = host._background_coordinator._runtime.build_request(execution, None)
+        coordinator = host._runtime_services.coordinator
+        pending = await coordinator.submit(request)
+        assert pending.approval_id
+        assert [path for path, _ in live.calls] == ["identity"]
+        messages, tools = live.model.inputs[0]
+        assert LOOKUP in tools and not any("青禾周五开始试用" in m.content for m in messages)
+        assert (await coordinator.resolve_approval(pending.approval_id, True)).final_message
+        assert [path for path, _ in live.calls] == ["identity", "recall"]
+        assert live.calls[-1][1]["query"] == "补查另一项"
+        assert any("青禾周五开始试用" in m.content for m in live.model.inputs[-1][0])
+
+
+@pytest.mark.parametrize("access", ["default", "revoked", "approval"])
+async def test_delegation_freezes_child_target_without_personal_authority(live, hub_examples, access, monkeypatch):
     _enable_workers(live)
+    revoke = access == "revoked"
+    if access == "approval":
+        live.config.tools.approval_commands = [LOOKUP]
     async with live.open() as host:
         coordinator = host._runtime_services.coordinator
         desk = host.session_interaction
@@ -85,7 +109,7 @@ async def test_delegation_freezes_child_target_without_personal_authority(live, 
             monkeypatch.setattr(delegation, "prepare", revoke_before_start)
 
         for role in ("developer", "reviewer"):
-            if not revoke:
+            if access == "default":
                 live.responses.append(hub_examples["recall"])
             live.model.steps.extend([
                 ("delegate", {"target_agent_id": role, "title": "验收", "objective": "验证青禾进度"}),
@@ -103,13 +127,13 @@ async def test_delegation_freezes_child_target_without_personal_authority(live, 
             messages, tools = live.model.inputs[-1]
             assert (LOOKUP in tools) == (not revoke)
             assert CHANGE not in tools
-            assert any("青禾周五开始试用" in m.content for m in messages) == (not revoke)
+            assert any("青禾周五开始试用" in m.content for m in messages) == (access == "default")
             if child.memory:
                 assert set(child.memory) == {"target", "task", "role"}
                 assert child.memory["role"] == role
             assert (await coordinator.resume_delegation(parent.child_run_id)).final_message
         await host._memory_dispatch.drain()
         queries = [body for path, body in live.calls if path == "recall"]
-        assert [q["context"]["role"] for q in queries] == ([] if revoke else ["developer", "reviewer"])
+        assert [q["context"]["role"] for q in queries] == (["developer", "reviewer"] if access == "default" else [])
         assert all("本人原话" not in str(q) and "验证青禾进度" in q["query"] for q in queries)
         assert len(live.automatic) == 2

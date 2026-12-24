@@ -62,6 +62,7 @@ class AssistantEntryService:
         clock: Callable[[], datetime] | None = None,
         execution_binding: ExecutionBinding | None = None,
         shared_memory_config: SharedMemoryConfig | None = None,
+        memory_redactions: Callable[[str], list[list[int]]] | None = None,
         on_projected: Callable[[AgentRun], None] | None = None,
     ) -> None:
         self._history = history_repository
@@ -83,6 +84,7 @@ class AssistantEntryService:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._binding = execution_binding
         self._memory_config = shared_memory_config
+        self._memory_redactions = memory_redactions
         self._on_projected = on_projected
         self._lock = asyncio.Lock()
         self._accepting = True
@@ -145,6 +147,7 @@ class AssistantEntryService:
                 memory_input=await direct_input(
                     self._memory_config, self._runs, self._scope, f"{self._assistant_id}:{episode.id}",
                     prepared.snapshot, prepared.previous_run_id, at=int(now.timestamp()),
+                    redactions=self._memory_redactions(content) if self._memory_redactions else None,
                 ) if self._memory_config else None,
             )
             frozen = json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))

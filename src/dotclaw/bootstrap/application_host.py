@@ -467,7 +467,7 @@ class ApplicationHost:
 
             runs = self._runtime_services.run_repository
             dispatch = MemoryDispatch(memory_use, runs, self._runtime_services.coordinator,
-                                      self._session_manager, history_repository)
+                                      self._session_manager, history_repository, self._tool_executor)
             self._memory_dispatch = dispatch
             self._shared_memory.on_reconnected = dispatch.connected
             runs.on_ended = lambda run: dispatch.wake(run) if run.projection_session_id else None
@@ -492,6 +492,7 @@ class ApplicationHost:
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
             shared_memory_config=shared,
+            memory_redactions=memory_use.redactions if memory_use else None,
         )
         def assistant_default_tools() -> tuple[ToolDefinition, ...]:
             """首轮仅为当前获准的常驻工具预留预算，加载后的定义由运行上下文计费。"""
@@ -518,6 +519,7 @@ class ApplicationHost:
         self._assistant_entry_service = AssistantEntryService(
             history_repository=history_repository,
             shared_memory_config=shared,
+            memory_redactions=memory_use.redactions if memory_use else None,
             on_projected=(lambda run: dispatch.wake(run)) if memory_use else None,
             coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository,
@@ -560,8 +562,9 @@ class ApplicationHost:
 
         runner = RuntimeFollowupRunner(
             self._runtime_services.coordinator, self._followup_service, preferred_model, review_store=review_store,
-            memory_use=lambda: memory_use if "builtin.memory.lookup" in self._tool_executor.granted_tool_names(
-                assistant_identity.agent_id
+            memory_use=lambda: memory_use if (
+                "builtin.memory.lookup" in self._tool_executor.granted_tool_names(assistant_identity.agent_id)
+                and not self._tool_executor.requires_approval("builtin.memory.lookup")
             ) else None,
         )
         # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。

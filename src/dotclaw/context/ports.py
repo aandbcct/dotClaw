@@ -82,3 +82,4 @@ class ContextDependencies:
     plan_configuration: ContextPlanConfigurationPort | None = None
     granted_tool_names: Callable[[str], tuple[str, ...]] | None = None
     memory_use: MemoryUse | None = None
+    memory_requires_approval: bool = False

@@ -32,17 +32,17 @@ async def runtime(fake_hub):
     hub, _, _ = fake_hub
     scope = RunScope(RunScopeKind.SESSION, "desk", "S")
     runs = InMemoryRunRepository()
+    use = MemoryUse(hub, CONFIG, lambda: runs, secrets=("synthetic",))
     run = AgentRun(
         "run", scope, "helper", AgentRunState(Running(RunStage.EXECUTING_TOOLS)),
         "2026-12-21T12:00:00+00:00", AgentPolicySnapshot("helper", "v1", "test", 4), "input",
-        memory={"target": target_for(CONFIG), "session": "S", "auto": True},
+        memory={"target": target_for(CONFIG), "session": "S", "auto": True, "redactions": use.redactions(INPUT)},
     )
     await runs.create_run(run)
     await runs.save_messages(scope, "run", (
         RunMessage("input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, INPUT),
     ))
     registry = ToolRegistry()
-    use = MemoryUse(hub, CONFIG, lambda: runs, secrets=("synthetic",))
     register_shared_memory_tools(registry, use, set())
     executor = ToolExecutor(registry)
     context = ToolExecutionContext(
@@ -80,6 +80,23 @@ async def test_first_write_and_reentry(runtime, fake_hub, hub_examples):
     responses.extend([httpx.Response(404), receipt])
     await executor.execute_for_runtime(CHANGE, REMEMBER, retry, approved=False)
     assert calls[-2].method == "GET" and calls[-1].content == calls[1].content
+
+
+@pytest.mark.parametrize("found", [True, False])
+async def test_old_inflight_write_without_redactions_only_reads_receipt(runtime, fake_hub, hub_examples, found):
+    executor, context, runs, run = runtime
+    _, responses, calls = fake_hub
+    original = dict(run.memory)
+    del original["redactions"]
+    await runs.save_run(replace(run, memory=original))
+    responses.append(dict(hub_examples["saved"], request_id="desk:run:key") if found else httpx.Response(404))
+    result = await executor.execute_for_runtime(CHANGE, REMEMBER, replace(context, attempt=2), approved=False)
+    assert [r.method for r in calls] == ["GET", "GET"]
+    assert calls[-1].url.path.endswith("/writes/desk:run:key")
+    if found:
+        assert json.loads(result.output)["outcome"] == "saved"
+    else:
+        assert result.is_error and "redaction_unknown" in result.output
 
 
 async def test_cancel_and_changed_target(runtime, fake_hub):
@@ -202,7 +219,7 @@ async def test_change_uses_seen_version_and_use(runtime, fake_hub, hub_examples,
     executor, context, runs, run = runtime
     _, responses, calls = fake_hub
     previous = [{"ref": "M1", "memory_id": "V1", "fact_id": "F1", "use": use}]
-    await runs.save_run(replace(run, memory={**run.memory, "previous": previous}))
+    await runs.save_run(replace(run, memory={**run.memory, "previous": previous, "redactions": []}))
     text = "请按我的原话更新这条"
     await runs.save_messages(run.scope, run.run_id, (
         RunMessage("input", 1, RunMessageKind.USER_INPUT, MessageRole.USER, text),

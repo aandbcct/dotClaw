@@ -6,7 +6,7 @@ from dotclaw.runtime.domain.facts import AgentRun, RunMessage, RunMessageKind
 from dotclaw.runtime.domain.tool_recovery import ToolCallLedger, ToolCallState
 from dotclaw.tools.shared_memory import Change
 
-from .port import Message, Reference, Session, WriteRequest
+from .port import HubError, Message, Reference, Session, WriteRequest
 from .use import MemoryInputError, MemoryUse, _input, _items, _results, displayed
 
 
@@ -35,7 +35,7 @@ def pending_writes(
 
 def rebuild_write(
     use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...],
-    ledger: ToolCallLedger | None, pending: dict,
+    ledger: ToolCallLedger | None, pending: dict, *, require_approval: bool = False,
 ) -> WriteRequest:
     """只重放调用当时已见的材料，同轮后续工具不能改写原请求。"""
     if ledger:
@@ -44,6 +44,8 @@ def rebuild_write(
                 continue
             if record.call.name != "builtin.memory.change" or record.state != ToolCallState.SUCCEEDED:
                 break
+            if require_approval and record.approval_decision is not True:
+                raise HubError("approval_required")
             for index, message in enumerate(messages):
                 if message.message_id == record.result.message_id:
                     args = Change.model_validate(record.call.arguments)
@@ -56,8 +58,10 @@ def rebuild_write(
 
 def denied_spans(use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...], ledger: ToolCallLedger):
     """只依照本人已经作出的拒批决议，定位整条维护指令。"""
+    text = _input(run, messages)
+    secrets = use.source_secrets(run, text)
     return sorted({
-        use._locate(_input(run, messages), Change.model_validate(record.call.arguments).instruction)
+        use._locate(text, Change.model_validate(record.call.arguments).instruction, secrets=secrets)
         for record in ledger.calls
         if record.call.name == "builtin.memory.change" and record.approval_decision is False
     })
@@ -71,6 +75,7 @@ def auto_request_id(run: AgentRun) -> str:
 def build_auto(
     use: MemoryUse, run: AgentRun, messages: tuple[RunMessage, ...], *, finished_at: int,
     visible: tuple[RunMessage, ...] | None = None, denied_spans: list | None = None,
+    answer_redactions: list | None = None,
 ) -> WriteRequest:
     """对已投影的本人轮次，只交真实输入及最终展示，忽略工具消息与草稿。"""
     user = use.user_message(run, messages)
@@ -80,7 +85,11 @@ def build_auto(
                   and m.kind == RunMessageKind.FINAL_RESPONSE), None)
     if not final:
         raise MemoryInputError("未找到投影对应的最终答复")
-    answer = use.clean(final.content)
+    # 启动恢复可能早于答复登记，答复复述的原输入凭据也须继续遮蔽。
+    secrets = use.source_secrets(run, _input(run, messages))
+    if answer_redactions is not None:
+        secrets = sorted({*secrets, *(final.content[a:b] for a, b in answer_redactions)}, key=lambda s: (-len(s), s))
+    answer = use.original_content(final.content, secrets)
     refs = {item["memory_id"]: Reference(memory_id=item["memory_id"], span=item["span"])
             for item in displayed(messages if visible is None else visible, answer)}
     # 无法定位的改述只保留限制依赖，不当成对本人展示的维护目标。
