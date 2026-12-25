@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -16,6 +17,29 @@ from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.config import load_router_config
 
 
+@pytest.fixture
+def isolated_source(tmp_path, monkeypatch):
+    """基准读取独立的合成配置，即使来源启用共享记忆也不让基准连接。"""
+    root = tmp_path / "source"
+    agents = root / ".dotclaw/agentConfig"
+    agents.mkdir(parents=True)
+    repo = Path(__file__).parents[2]
+    for name in ("default.yaml", "personal-assistant.yaml"):
+        copyfile(repo / ".dotclaw/agentConfig" / name, agents / name)
+    copyfile(repo / "config.example.yaml", root / "config.example.yaml")
+    (root / "config.yaml").write_text(
+        "shared_memory: {base_url: http://fixture.invalid, instance_id: fixture, app_id: default, "
+        "user_id: default, client_id: test, token_env: SYNTHETIC_TOKEN}\n", encoding="utf-8",
+    )
+    (root / "model_router_config.yaml").write_text(
+        "providers:\n  qwen: {driver: openai_chat_completions, base_url: 'http://fixture.invalid', api_key: fixture-secret}\n"
+        "models:\n  qwen3.7-plus: {provider: qwen, model_id: qwen3.7-plus, tokenizer_encoding: cl100k_base}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("dotclaw.benchmark_runner._find_project_root", lambda: root)
+    monkeypatch.delenv("DOTCLAW_BENCHMARK_API_KEY", raising=False)
+
+
 def test_require_inside_rejects_workspace_escape(tmp_path: Path) -> None:
     """适配入口不得接受 benchmark sandbox 外部路径。"""
     sandbox = tmp_path / "sandbox"
@@ -26,7 +50,7 @@ def test_require_inside_rejects_workspace_escape(tmp_path: Path) -> None:
 
 
 def test_isolated_profile_uses_proxy_and_never_persists_api_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_source
 ) -> None:
     """临时路由只保存环境变量引用，并把真实上游注册到 usage proxy。"""
     sandbox = tmp_path / "sandbox"
@@ -50,7 +74,9 @@ def test_isolated_profile_uses_proxy_and_never_persists_api_key(
     assert [entry.model for entry in router.purposes["chat"].priority] == ["qwen3.7-plus"]
     assert routes["/dotclaw/qwen"]["framework"] == "dotclaw"
     assert config.session.directory.startswith(str(sandbox))
-    assert config.memory.workspace.startswith(str(sandbox))
+    assert config.shared_memory is None
+    assert Path(config.knowledge.db_path).is_relative_to(sandbox)
+    assert "fixture-secret" not in router_text
     assert config.tools.policy.workspace_root == str(workspace)
     assert config.tools.policy.rules["workspace.write"] == "allow"
     assert config.tools.policy.rules["process.exec"] == "allow"
@@ -62,7 +88,7 @@ def test_isolated_profile_uses_proxy_and_never_persists_api_key(
 
 
 async def test_session_mapping_survives_application_host_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_source
 ) -> None:
     """两轮独立 Host 生命周期必须重新加载同一个持久化 Session。"""
     sandbox = tmp_path / "sandbox"

@@ -51,7 +51,6 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
     config.tools.mcp_enabled = False
     config.tools.network.tavily.enabled = False
     config.skills.enabled = False
-    config.memory = None
     config.scheduler.enabled = False
     config.debug.log_file = str(tmp_path / "host.log")
     monkeypatch.setattr(application_host, "_build_llm", lambda *_: _HostModel())
@@ -62,8 +61,12 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
         identity = host._agent_registry.get("background-default")
         assert set(identity.default_tools) == {
             "builtin.tools.discover", "builtin.tools.load", "builtin.files.read_text", "builtin.background.save_artifact",
+            "builtin.memory.lookup",
         }
-        assert {"delegate", "builtin.files.list_directory", *identity.default_tools} <= set(host.tool_executor.granted_tool_names(identity.agent_id))
+        grants = set(host.tool_executor.granted_tool_names(identity.agent_id))
+        # 常驻偏好不构成授权，未配置共享记忆时没有档案工具。
+        assert {"delegate", "builtin.files.list_directory", *identity.default_tools} - {"builtin.memory.lookup"} <= grants
+        assert not {"builtin.memory.lookup", "builtin.memory.change"} & grants
         assert host._tool_executor.registry.get("builtin.web.search") is not None
         assert "tavily" not in host._tool_executor.policy_engine.scope.network_services
         assistant = host._agent_registry.get("personal-assistant")

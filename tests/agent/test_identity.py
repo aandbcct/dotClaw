@@ -1,5 +1,7 @@
 """测试 AgentIdentity —— 纯 dataclass 声明式约束。"""
 
+from pathlib import Path
+
 import pytest
 
 from dotclaw.agent.identity import AgentIdentity, load_agent_config
@@ -50,19 +52,16 @@ class TestAgentIdentity:
         path.write_text("agent_id: ${DOTCLAW_TEST_WORKER_ID}", encoding="utf-8")
         assert load_agent_config("worker", path).agent_id == "expanded-worker"
 
-    def test_personal_assistant_prompt_resolves_json_literals(self) -> None:
-        identity = load_agent_config("personal-assistant")
 
-        prompt = identity.resolve_system_prompt()
+@pytest.mark.parametrize("path", sorted((Path(__file__).parents[2] / ".dotclaw/agentConfig").glob("*.yaml")), ids=lambda p: p.stem)
+def test_role_prompt_renders_without_embedding_tool_names(path):
+    identity = load_agent_config(path.stem, path)
+    prompt = identity.resolve_system_prompt()
+    assert identity.agent_name in prompt
+    assert "{agent_name}" not in prompt and "{workspace}" not in prompt
+    assert "builtin." not in prompt
+    assert all(name not in prompt for name in identity.default_tools)
 
-        assert "你是 个人助理" in prompt
-        assert 'event_time={"kind":"date","value":"YYYY-MM-DD"}' in prompt
-        assert "assistant_context.time.date_weekday_reference" in prompt
-        assert "即使 pending_contacts 还有其他候选、用户没重复标题，也不得追问对象" in prompt
-        assert "不确定判断不能推成事务已完成" in prompt
-        assert "不得重叠" in prompt
-        assert "列出实际任务及其日期/时段" in prompt
-        assert "event_time={{" not in prompt
 
 class TestAgentIdentityCard:
     """对标 A2A AgentCard 的新字段：capabilities / input_modes / output_modes。"""

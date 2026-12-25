@@ -313,20 +313,13 @@ async def test_background_prompt_requires_string_arrays_and_plain_text_conclusio
 
 
 @pytest.mark.asyncio
-async def test_background_prompt_explains_how_to_request_original_file_approval(tmp_path):
+async def test_background_prompt_keeps_instructions_separate_from_tool_definitions(tmp_path):
     _, _, execution = await _claim_immediate(tmp_path)
     job = replace(execution.job_snapshot.job, instructions="按资料修改原稿，改写前请我审批")
     prompt = build_background_prompt(job, None, None)
-    assert job.instructions in prompt
-    assert "本次运行中先用 builtin.files.read_text 读取原稿" in prompt
-    assert "不要在同一条模型响应中加载并调用新工具" in prompt
-    assert "收到 loaded 或 already_loaded 回执后，直接调用当前已提供定义的工具继续任务" in prompt
-    assert "不等待用户再发消息，不用最终答复代替调用" in prompt
-    assert "builtin.tools.load 加载 builtin.files.write_text，收到回执且已有定义后直接调用" in prompt
-    assert "builtin.files.write_text(path, content) 提交原路径和拟写入的完整内容" in prompt
-    assert "系统会自动挂起等待审批，无需查找独立审批工具" in prompt
-    assert "不得把自然语言当作批准，不得绕过拒绝" in prompt
-    assert "只有收到写入成功回执才能报告修改完成" in prompt
+    assert prompt.count(job.instructions) == 1
+    assert "builtin.tools." not in prompt
+    assert "builtin.files." not in prompt
 
 
 @pytest.mark.parametrize("mode", ["each", "silent"])

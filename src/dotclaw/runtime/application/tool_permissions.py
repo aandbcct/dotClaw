@@ -6,7 +6,9 @@ from ..domain.facts import AgentPolicySnapshot
 from ..domain.scope import ExecutionBinding
 
 
-NON_BUSINESS_TOOLS = frozenset({"delegate", "builtin.tools.discover", "builtin.tools.load"})
+NON_BUSINESS_TOOLS = frozenset({
+    "delegate", "builtin.tools.discover", "builtin.tools.load", "builtin.memory.lookup", "builtin.memory.change",
+})
 
 
 def effective_tool_names(
@@ -20,6 +22,10 @@ def effective_tool_names(
         names.intersection_update(binding.allowed_tool_names)
     if grants is not None:
         names.intersection_update(grants(policy.agent_id))
+        if "builtin.memory.lookup" in names and any(
+            "builtin.memory.lookup" not in grants(parent) for parent in policy.policy_data.get("lookup_parents", ())
+        ):
+            names.remove("builtin.memory.lookup")
         resource_policy = policy.policy_data.get("resource_policy")
         if isinstance(resource_policy, dict):
             for parent in resource_policy.get("parents", []):

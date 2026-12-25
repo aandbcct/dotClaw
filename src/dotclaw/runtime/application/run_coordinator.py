@@ -26,7 +26,7 @@ class RuntimeExecutionPort(Protocol):
     async def get_run_result(self, run_id: str) -> RunResult | None: ...
     async def recover_success_commit(self, run_id: str) -> RunResult | None: ...
     async def list_runs(self) -> tuple[AgentRun, ...]: ...
-    async def recover_cancellations(self) -> tuple[str, ...]: ...
+    async def recover_cancellations(self, *, ended: list[AgentRun] | None = None) -> tuple[str, ...]: ...
     async def confirm_cancellation_cleanup(self, run_id: str, reason: str) -> RunResult: ...
 
 
@@ -103,6 +103,13 @@ class RunCoordinator:
             raise SessionBusyError("会话正在运行，请结束后再修改")
         async with lock:
             yield
+
+    @asynccontextmanager
+    async def terminal_update(self, scope: RunScope) -> AsyncIterator[None]:
+        """短暂串行化终态摘要更新，和会话删除、运行控制采用相同锁序。"""
+        async with await self._get_lock(scope):
+            async with await self._get_scope_lock(scope.key):
+                yield
 
     async def is_session_executing(self, scope: RunScope) -> bool:
         """判断当前进程是否正持有 Session 执行租约。"""
@@ -280,9 +287,10 @@ class RunCoordinator:
                 return result
             await self._notifier.wait(run_id, version, 15)
 
-    async def recover_cancellations(self) -> None:
+    async def recover_cancellations(self, *, ended: list[AgentRun] | None = None) -> None:
         """先注册所有可观察的恢复作业；资源未知的运行不会阻塞宿主启动。"""
-        for run_id in await self._engine.recover_cancellations():
+        recovery = self._engine.recover_cancellations() if ended is None else self._engine.recover_cancellations(ended=ended)
+        for run_id in await recovery:
             self._schedule_cancellation_drain(run_id)
 
     async def confirm_cancellation_cleanup(self, run_id: str, reason: str) -> RunResult:

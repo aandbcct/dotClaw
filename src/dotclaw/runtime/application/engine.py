@@ -8,6 +8,7 @@ import time
 import logging
 import uuid
 from datetime import UTC, datetime
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from collections.abc import Awaitable
 from hashlib import sha256
@@ -239,9 +240,9 @@ class RuntimeEngine:
                     if (existing.scope, existing.agent_id, existing.input_message_id,
                         existing.parent_run_id, existing.root_run_id, existing.delegation_task_id,
                         existing.projection_session_id, existing.profile, existing.execution_binding,
-                        existing.origin) != (request.scope, request.agent_id, request.user_message.message_id,
+                        existing.origin, existing.memory) != (request.scope, request.agent_id, request.user_message.message_id,
                         request.parent_run_id, request.root_run_id, request.delegation_task_id,
-                        request.projection_session_id, request.profile, request.execution_binding, request.origin):
+                        request.projection_session_id, request.profile, request.execution_binding, request.origin, request.memory_input):
                         raise ValueError("冻结准备请求与既有运行归属不一致")
                     messages = await self._run_repository.load_messages(existing.scope, run_id)
                     if messages and messages != (message,):
@@ -254,7 +255,8 @@ class RuntimeEngine:
                         root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
                         latest_checkpoint_id=f"checkpoint-{run_id}", origin=request.origin,
                         projection_session_id=request.projection_session_id, profile=request.profile,
-                        execution_binding=request.execution_binding, prepared_request_hash=prepared_request_hash)
+                        execution_binding=request.execution_binding, prepared_request_hash=prepared_request_hash,
+                        memory=deepcopy(request.memory_input))
                     await self._run_repository.create_run(run)
                 # 摘要先落盘；同一冻结请求重试只补缺少的输入与检查点，不再解析策略。
                 if not messages:
@@ -300,7 +302,9 @@ class RuntimeEngine:
                 if checkpoint is None or "prepared_request" not in checkpoint.pending:
                     raise ValueError("Created 运行缺少冻结准备请求")
                 request = _prepared_request_from_dict(require_json_map(checkpoint.pending["prepared_request"]))
-                if (request.run_id, request.scope, request.agent_id, request.parent_run_id, request.root_run_id, request.delegation_task_id) != (run_id, run.scope, run.agent_id, run.parent_run_id, run.root_run_id, run.delegation_task_id):
+                if (request.run_id, request.scope, request.agent_id, request.parent_run_id, request.root_run_id,
+                    request.delegation_task_id, request.memory_input) != (run_id, run.scope, run.agent_id,
+                    run.parent_run_id, run.root_run_id, run.delegation_task_id, run.memory):
                     raise ValueError("准备请求与运行归属不一致")
                 messages = await self._run_repository.load_messages(run.scope, run_id)
                 initial = next((message for message in messages if message.message_id == run.input_message_id), None)
@@ -766,6 +770,7 @@ class RuntimeEngine:
             execution_binding=parent_run.execution_binding,
             model_id=parent_run.policy.model_id,
             parent_run_id=parent_run.parent_run_id, root_run_id=parent_run.root_run_id, delegation_task_id=parent_run.delegation_task_id, origin=parent_run.origin,
+            memory_input=parent_run.memory,
         )
         if parent_run.profile is None:
             raise RunPersistenceError("父运行缺少冻结 RunProfile，不能恢复委派")
@@ -864,9 +869,11 @@ class RuntimeEngine:
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         return run.scope if run is not None else None
 
-    async def recover_cancellations(self) -> tuple[str, ...]:
+    async def recover_cancellations(self, *, ended: list[AgentRun] | None = None) -> tuple[str, ...]:
         """宿主已补偿冻结意图；本阶段恢复投影并登记取消，不自动恢复业务。"""
         runs = await self._run_repository.list_runs()
+        if ended is not None:
+            ended.extend(run for run in runs if run.state.is_ended())
         requested = {}
         for run in runs:
             record = await self._run_repository.load_cancellation(run.scope, run.run_id)
@@ -906,7 +913,7 @@ class RuntimeEngine:
                         elif event.event_type is RunEventType.LLM_COMPLETED:
                             open_llm = False
                     known_io = {"builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-                        "builtin.memory.read", "builtin.memory.write", "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time"}
+                        "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time"}
                     remote = lambda name: isinstance(name, str) and name.startswith(("mcp.", "builtin.web.", "builtin.weather."))
                     known_local = known_io | {"builtin.process.execute"}
                     if ledger is None:
@@ -1119,6 +1126,7 @@ class RuntimeEngine:
             run_id=run.run_id,
             model_id=run.policy.model_id,
             parent_run_id=run.parent_run_id, root_run_id=run.root_run_id, delegation_task_id=run.delegation_task_id, origin=run.origin,
+            memory_input=run.memory,
         )
         resumed: AgentRun = replace(
             run,
@@ -1178,6 +1186,9 @@ class RuntimeEngine:
 
     async def _validate_frozen_resume_request(self, request: RunRequest, run: AgentRun) -> None:
         """核对外部持久化的完整请求与 Runtime 已创建运行事实一致。"""
+        frozen_input = run.memory
+        if run.state.is_ended() and frozen_input is not None:
+            frozen_input = {key: value for key, value in frozen_input.items() if key != "delivery"}
         messages = await self._run_repository.load_messages(run.scope, run.run_id)
         initial = next((message for message in messages if message.message_id == run.input_message_id), None)
         if (
@@ -1189,6 +1200,7 @@ class RuntimeEngine:
             or request.delegation_task_id != run.delegation_task_id
             or request.model_id != run.policy.model_id
             or request.origin != run.origin
+            or request.memory_input != frozen_input
             or initial is None
             or request.user_message.message_id != run.input_message_id
             or request.user_message.role != initial.role
@@ -1244,7 +1256,7 @@ class RuntimeEngine:
                 run.profile,
                 run.projection_session_id,
                 run.execution_binding,
-                origin=run.origin,
+                origin=run.origin, memory_input=run.memory,
             ),
             run.policy,
             run.state,
@@ -1332,7 +1344,7 @@ class RuntimeEngine:
                 events = await self._run_repository.load_events(run.scope, run_id)
                 names = {event.data.get("call_id"): event.data.get("tool_name") for event in events if event.event_type is RunEventType.TOOL_STARTED}
                 local_tools = {"builtin.process.execute", "builtin.files.read_text", "builtin.files.write_text",
-                    "builtin.files.list_directory", "builtin.memory.read", "builtin.memory.write",
+                    "builtin.files.list_directory",
                     "builtin.system.get_info", "builtin.system.get_time", "builtin.math.calculate"}
                 if any(operation.kind is not RunOperationKind.TOOL or names.get(operation.call_id) not in local_tools for operation in operations):
                     # 只声明已知的本地清理范围；不承诺撤销命令已发出的远端副作用。
@@ -2303,9 +2315,8 @@ class RuntimeEngine:
         ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
         execution.loaded_tool_names = _loaded_tool_names(ledger)
         context: ContextBundle = await self._context_port.build(execution.request, execution.view())
-        decision: ContextBudgetDecision = await self._budget_planner.plan(
-            _token_request(context, execution.request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
-            _context_window(execution.policy.policy_data),
+        context, decision = await self._measure_context(
+            context, execution.request, execution.policy.policy_data, messages,
         )
         execution.record_context_budget_decision(decision)
         if decision.status is ContextBudgetStatus.WITHIN_BUDGET:
@@ -2318,6 +2329,23 @@ class RuntimeEngine:
             )
             raise ContextBudgetRejected(f"{code.value}：{decision.reason}", code)
         return await self._compact_and_rebuild(execution, run, messages)
+
+    async def _measure_context(
+        self, context: ContextBundle, request: RunRequest, policy: JSONMap, messages: list[RunMessage],
+    ) -> tuple[ContextBundle, ContextBudgetDecision]:
+        """保留原精确计数；只有超限且确有新增材料时才重算一次。"""
+        async def measure(bundle: ContextBundle) -> ContextBudgetDecision:
+            return await self._budget_planner.plan(
+                _token_request(bundle, request, tuple(messages), _tokenizer_encoding(policy)),
+                _context_window(policy),
+            )
+
+        decision = await measure(context)
+        if decision.status is ContextBudgetStatus.COMPACTION_REQUIRED and request.memory_input:
+            reduced = self._context_port.reduce_memory(context, tuple(messages))
+            if reduced is not context:
+                return reduced, await measure(reduced)
+        return context, decision
 
     async def _compact_and_rebuild(
         self,
@@ -2354,9 +2382,8 @@ class RuntimeEngine:
         )
         execution.request = rebuilt_request
         rebuilt_context: ContextBundle = await self._context_port.build(rebuilt_request, execution.view())
-        rebuilt_decision: ContextBudgetDecision = await self._budget_planner.plan(
-            _token_request(rebuilt_context, rebuilt_request, tuple(messages), _tokenizer_encoding(execution.policy.policy_data)),
-            _context_window(execution.policy.policy_data),
+        rebuilt_context, rebuilt_decision = await self._measure_context(
+            rebuilt_context, rebuilt_request, execution.policy.policy_data, messages,
         )
         execution.record_context_budget_decision(rebuilt_decision)
         if rebuilt_decision.status is not ContextBudgetStatus.WITHIN_BUDGET:
@@ -2862,6 +2889,16 @@ def _token_request(
     input_run_messages: tuple[RunMessage, ...] = tuple(
         message for message in run_messages if message.message_id != request.user_message.message_id
     )
+    if request.memory_input:
+        # 快照事实保留原始结果，计数必须使用本次实际送模的工具正文。
+        displayed = {m.tool_call_id: m.content for m in context.messages
+                     if m.role is MessageRole.TOOL and m.name == "builtin.memory.lookup"}
+        if displayed:
+            input_run_messages = tuple(
+                replace(m, content=displayed[m.tool_call_id])
+                if m.role is MessageRole.TOOL and m.tool_call_id in displayed else m
+                for m in input_run_messages
+            )
     return TokenCountRequest(
         tokenizer_encoding=tokenizer_encoding,
         system_contents=system_contents,

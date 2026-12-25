@@ -14,6 +14,7 @@ from dotclaw.runtime.domain.context import (
 )
 from dotclaw.runtime.domain.facts import JSONMap, JSONValue, MessageRole
 
+from ..shared_memory.task import encode_batch, task_recall
 from .contracts import ContextContribution, ContextSlotBinding
 from .signals import ContextRefreshSignal
 
@@ -91,8 +92,20 @@ class UserInfoSlot(_TextOwnerSlot):
 
 class MemorySlot(_TextOwnerSlot):
     """读取 Run 检索出的相关记忆。"""
-    def __init__(self) -> None:
+    def __init__(self, use=None) -> None:
         super().__init__("memory_text")
+        self._use = use
+        self._batch: str | None = None
+
+    async def load(self, binding: ContextSlotBinding) -> ContextContribution:
+        data = binding.owner_data.get("memory_task")
+        if not data:
+            return await super().load(binding)
+        # 同一运行在首次压缩重建前尚无活动快照，沿用该运行槽已取回的材料。
+        if self._batch is None:
+            self._batch = encode_batch(await task_recall(self._use, data))
+        return ContextContribution(ContextContributionKind.SYSTEM_CONTENT, ContextSlotStatus.INCLUDED,
+                                   TextSlotContent(self._batch))
 
 
 class KnowledgeSlot(_TextOwnerSlot):

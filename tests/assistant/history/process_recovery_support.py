@@ -73,7 +73,6 @@ async def boot(root):
     config.tools.policy.workspace_root = str(root / "workspace")
     config.tools.mcp_enabled = False
     config.skills.enabled = False
-    config.memory = None
     config.scheduler.enabled = False
     config.debug.level = "WARNING"
     config.debug.log_file = str(root / "host.log")

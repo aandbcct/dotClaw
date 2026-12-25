@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from dataclasses import replace
 from zoneinfo import ZoneInfo
@@ -24,7 +25,7 @@ from ._host_components import (
     _build_http_client,
     _build_llm,
     _build_mcp,
-    _build_memory,
+    _build_knowledge,
     _build_skills,
     _build_tools,
     _init_async,
@@ -79,7 +80,10 @@ if TYPE_CHECKING:
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
     from dotclaw.mcp.provider import MCPToolProvider
-    from dotclaw.memory.dream import DeepDream
+    from dotclaw.memory.manager import KnowledgeBase
+    from dotclaw.shared_memory.port import SharedMemoryPort
+    from dotclaw.shared_memory.use import MemoryUse
+    from dotclaw.shared_memory.dispatch import MemoryDispatch
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.executor import ToolExecutor
 
@@ -104,7 +108,9 @@ class ApplicationHost:
         self._tool_executor: ToolExecutor | None = None
         self._mcp_provider: MCPToolProvider | None = None
         self._skill_registry: SkillRegistry | None = None
-        self._memory_dream: DeepDream | None = None
+        self._knowledge_base: KnowledgeBase | None = None
+        self._shared_memory: SharedMemoryPort | None = None
+        self._memory_dispatch: MemoryDispatch | None = None
         self._context_port: ContextPort | None = None
         self._runtime_services: RuntimeServices | None = None
         self._session_interaction: SessionInteractionService | None = None
@@ -151,6 +157,25 @@ class ApplicationHost:
             await host.shutdown()
             raise
         return host
+
+    async def _connect_shared_memory(self) -> MemoryUse:
+        """缺令牌或离线时保留独立业务，客户端负责后续连接状态。"""
+        from ..shared_memory.hub import HubClient
+        from ..shared_memory.port import HubError
+        from ..shared_memory.use import MemoryUse
+
+        settings = self._config.shared_memory
+        token = os.environ.get(settings.token_env, "")
+        self._shared_memory = HubClient(settings, token=token)
+        try:
+            await self._shared_memory.connect()
+        except HubError as error:
+            logger.warning("共享记忆连接失败：%s", error.code)
+        secrets = {token, *(provider.api_key for provider in self.router_config.providers.values()),
+                   *(client.api_key for client in self._config.llm.clients.values())}
+        # 工具先注册，运行仓储在同一宿主稍后完成装配。
+        return MemoryUse(self._shared_memory, settings, lambda: self._runtime_services.run_repository,
+                         secrets=tuple(filter(None, secrets)))
 
     async def initialize(self) -> None:
         """按关键/可降级策略装配全部基础设施与 Runtime（总体设计 §5.3）。"""
@@ -248,8 +273,9 @@ class ApplicationHost:
         )
         self._assistant_service = assistant_service
         history_repository = SqliteAssistantHistoryRepository(task_path)
+        shared = config.shared_memory
         history_service = AssistantHistoryService(history_repository, llm=self._llm_proxy,
-            embedding_dimensions=config.memory.embedding_dimensions if config.memory is not None else 1024,
+            embedding_dimensions=config.knowledge.embedding_dimensions,
             tokenizer_encoding=self.router_config.models[preferred_model].tokenizer_encoding)
         self._assistant_history_service = history_service
 
@@ -257,6 +283,7 @@ class ApplicationHost:
         self._skill_registry = _init_sync("技能", lambda: _build_skills(config, root))
         # 工具缺失将明确终止启动（ToolExecutor 是 Runtime 必要依赖）。
         # 受控 HTTP 客户端作为共享只读依赖随工具一同装配（网络工具关闭时亦可降级）。
+        memory_use = await self._connect_shared_memory() if shared is not None else None
         self._http_client = _build_http_client()
         self._tool_executor = _init_sync(
             "工具",
@@ -266,6 +293,7 @@ class ApplicationHost:
                 http_client=self._http_client,
                 assistant_service=assistant_service,
                 assistant_history_service=history_service,
+                memory_use=memory_use,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
             ),
@@ -312,13 +340,13 @@ class ApplicationHost:
             names = set(self._tool_executor.registry.all_names())
             default_tools = (
                 "builtin.tools.discover", "builtin.tools.load",
-                "builtin.files.read_text", "builtin.background.save_artifact",
+                "builtin.files.read_text", "builtin.background.save_artifact", "builtin.memory.lookup",
             )
             background_identity = AgentIdentity(
                 agent_id="background-default",
                 agent_name="后台执行",
                 default_tools=[name for name in default_tools if name in names],
-                agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。",
+                agent_prompt="你负责执行已授权的后台委托。只使用本次任务提供的输入和已授权工具。档案只作背景，需要新线索时可按授权补查。",
                 max_loop_steps=20,
                 context_slot_ids=("identity", "tools"),
             )
@@ -326,9 +354,7 @@ class ApplicationHost:
         background_model = config.background.model_id or preferred_model
         if background_model not in chat_models:
             raise RuntimeError(f"background.model_id 不属于 active chat 模型: {background_model}")
-        memory_mgr, self._memory_dream = await _init_async(
-            "记忆", _build_memory(config, self._llm_proxy, root)
-        ) or (None, None)
+        self._knowledge_base = _build_knowledge(config, self._llm_proxy, root)
 
         # MCP 复用 tool_executor 的 registry / policy_engine / capability_broker。
         # 启动就绪语义：直接 await 首次发现完成（provider.start() 内部可并行发现各
@@ -402,7 +428,8 @@ class ApplicationHost:
             tool_executor=self._tool_executor,
             session_manager=self._session_manager,
             skill_registry=self._skill_registry,
-            memory_manager=memory_mgr,
+            knowledge_base=self._knowledge_base,
+            memory_use=memory_use,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
         )
@@ -421,6 +448,7 @@ class ApplicationHost:
                 agent_registry=self._agent_registry,
                 background_identity=background_identity,
                 granted_tool_names=self._tool_executor.granted_tool_names,
+                shared_memory_config=shared,
                 model_id=background_model,
                 workspace_root=background_root,
             ),
@@ -434,7 +462,19 @@ class ApplicationHost:
         # Host 启动时补偿未决成功提交（总体设计 §5.3）。
         await self._runtime_services.run_repository.recover_pending_success_commits()
         await self._runtime_services.run_repository.recover_pending_cancellation_commits()
-        await self._runtime_services.coordinator.recover_cancellations()
+        if memory_use:
+            from ..shared_memory.dispatch import MemoryDispatch
+
+            runs = self._runtime_services.run_repository
+            dispatch = MemoryDispatch(memory_use, runs, self._runtime_services.coordinator,
+                                      self._session_manager, history_repository, self._tool_executor)
+            self._memory_dispatch = dispatch
+            self._shared_memory.on_reconnected = dispatch.connected
+            runs.on_ended = lambda run: dispatch.wake(run) if run.projection_session_id else None
+            ended = []
+            await self._runtime_services.coordinator.recover_cancellations(ended=ended)
+        else:
+            await self._runtime_services.coordinator.recover_cancellations()
         await assistant_service.reconcile_controls("personal")
         self._context_port = self._runtime_services.context_port
 
@@ -451,6 +491,8 @@ class ApplicationHost:
             chat_models=chat_models,
             run_watch_service=self._runtime_services.run_watch_service,
             system_prompt=config.agent.system_prompt,
+            shared_memory_config=shared,
+            memory_redactions=memory_use.redactions if memory_use else None,
         )
         def assistant_default_tools() -> tuple[ToolDefinition, ...]:
             """首轮仅为当前获准的常驻工具预留预算，加载后的定义由运行上下文计费。"""
@@ -476,6 +518,9 @@ class ApplicationHost:
 
         self._assistant_entry_service = AssistantEntryService(
             history_repository=history_repository,
+            shared_memory_config=shared,
+            memory_redactions=memory_use.redactions if memory_use else None,
+            on_projected=(lambda run: dispatch.wake(run)) if memory_use else None,
             coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository,
             assistant_service=assistant_service,
@@ -491,6 +536,8 @@ class ApplicationHost:
             model_settings=assistant_model_settings, timezone=task_timezone, tools=assistant_default_tools,
         )
         await self._assistant_entry_service.recover()
+        if memory_use:
+            await dispatch.recover(ended)
         self._assistant_history_organizer = AssistantHistoryOrganizer(
             history_repository, history_service, coordinator=self._runtime_services.coordinator,
             run_repository=self._runtime_services.run_repository, agent_id=assistant_identity.agent_id,
@@ -515,6 +562,10 @@ class ApplicationHost:
 
         runner = RuntimeFollowupRunner(
             self._runtime_services.coordinator, self._followup_service, preferred_model, review_store=review_store,
+            memory_use=lambda: memory_use if (
+                "builtin.memory.lookup" in self._tool_executor.granted_tool_names(assistant_identity.agent_id)
+                and not self._tool_executor.requires_approval("builtin.memory.lookup")
+            ) else None,
         )
         # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。
         self._followup_coordinator = FollowupCoordinator(
@@ -620,11 +671,6 @@ class ApplicationHost:
     def skill_registry(self) -> "SkillRegistry | None":
         """返回仅供 CLI 诊断展示的技能目录。"""
         return self._skill_registry
-
-    @property
-    def memory_dream(self) -> "DeepDream | None":
-        """返回可选的记忆蒸馏服务（CLI /dream 使用）。"""
-        return self._memory_dream
 
     @property
     def eval_draft_service(self) -> EvalCaseDraftService:
@@ -742,6 +788,8 @@ class ApplicationHost:
         while True:
             await asyncio.sleep(15)
             try:
+                if self._memory_dispatch:
+                    self._memory_dispatch.tick()
                 await self.assistant_entry_service.tick()
             except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
                 logger.exception("助理接入补偿失败")
@@ -837,7 +885,23 @@ class ApplicationHost:
             except Exception as e:
                 logger.warning("HTTP 客户端关闭异常: %s", e)
             self._http_client = None
-        # 4) 其他可关闭资源（当前无进程级资源需显式释放）
+        if self._memory_dispatch is not None:
+            await self._memory_dispatch.close()
+            self._memory_dispatch = None
+        if self._shared_memory is not None:
+            try:
+                await self._shared_memory.close()
+            except Exception as error:
+                shutdown_error = shutdown_error or error
+                logger.error("共享记忆客户端关闭失败")
+            self._shared_memory = None
+        if self._knowledge_base is not None:
+            try:
+                self._knowledge_base.close()
+            except sqlite3.Error as error:
+                shutdown_error = shutdown_error or error
+                logger.error("静态知识库关闭失败")
+            self._knowledge_base = None
         logger.info("ApplicationHost 已关闭")
         if shutdown_error is not None:
             raise RuntimeError("ApplicationHost 资源关闭未完整成功") from shutdown_error

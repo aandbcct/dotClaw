@@ -69,11 +69,8 @@ def register_discovery_tools(registry: ToolRegistry) -> None:
     """宿主统一注册前后台共用的只读入口，不执行任何候选工具。"""
     discover, load = DISCOVERY_TOOL_NAMES
     for name, handler, description in (
-        (discover, _discover, "按名称或描述搜索已授权的非常驻工具，最多返回 10 项及其加载状态。"
-         "建议用单个短关键词（如“目录”），多个关键词用空格分隔，匹配任一即可。未命中可传空串列出候选。"),
-        (load, _load, "按准确名称加载一个或多个已授权工具，加载本身不执行目标工具。"
-         "不要在同一条模型响应中加载并调用新工具。收到 loaded 或 already_loaded 回执后，"
-         "直接调用当前已提供定义的工具继续任务，不等待用户再发消息，不用最终答复代替调用。"),
+        (discover, _discover, "查找未展示的授权工具。缺少所需操作时先查再判断能否办理。用一个短词搜名称或描述，多词匹配任一，只返回前十项。"),
+        (load, _load, "用完整名称列表加载工具。加载不执行操作，下一轮拿到定义后直接调用，继续完成任务。"),
     ):
         meta = ToolMeta(
             name=name, description=description, args_style="fields", args_model=_infer_args_model(handler, name),

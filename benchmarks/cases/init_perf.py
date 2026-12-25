@@ -26,7 +26,7 @@ async def run(
     component_labels = [
         "config_load", "llm_build", "skill_scan",
         "tool_build", "session_mgr", "prompt_builder",
-        "memory_build", "agent_full",
+        "agent_full",
     ]
     for name in component_labels:
         results[name] = []
@@ -58,8 +58,6 @@ async def run(
         session_mgr_p95_ms=p95(results.get("session_mgr", [])),
         prompt_builder_ms=p50(results.get("prompt_builder", [])),
         prompt_builder_p95_ms=p95(results.get("prompt_builder", [])),
-        memory_build_ms=p50(results.get("memory_build", [])),
-        memory_build_p95_ms=p95(results.get("memory_build", [])),
         agent_full_ms=p50(results.get("agent_full", [])),
         agent_full_p95_ms=p95(results.get("agent_full", [])),
     )
@@ -79,7 +77,7 @@ async def _measure_one_iteration(root: Path) -> dict[str, float]:
     times: dict[str, float] = {}
 
     from dotclaw.config.settings import load_config
-    from dotclaw.bootstrap._host_components import _build_llm, _build_tools, _build_memory
+    from dotclaw.bootstrap._host_components import _build_llm, _build_tools
     from dotclaw.memory.store import SessionManager
 
     t0 = time.perf_counter()
@@ -105,10 +103,6 @@ async def _measure_one_iteration(root: Path) -> dict[str, float]:
     t0 = time.perf_counter()
     prompt_builder = _build_prompt_builder()
     times["prompt_builder"] = (time.perf_counter() - t0) * 1000
-
-    t0 = time.perf_counter()
-    await _build_memory(config, llm, root)
-    times["memory_build"] = (time.perf_counter() - t0) * 1000
 
     t0 = time.perf_counter()
     await _assemble_agent(root, config, llm, session_mgr, skill_registry)
@@ -153,18 +147,16 @@ def _build_tools(config, skill_registry):
 async def _assemble_agent(root, config, llm, session_mgr, skill_registry):
     """测量 Agent 完整装配耗时。"""
     from dotclaw.agent import Agent, load_agent_config
-    from dotclaw.bootstrap._host_components import _build_memory
 
     agent_config = load_agent_config(agent_id="default")
     tool_executor = _build_tools(config, skill_registry)
-    mem_mgr, mem_dream = await _build_memory(config, llm, root)
 
     return Agent(
         agent_config=agent_config, config=config, llm=llm,
         session_mgr=session_mgr, channel=None,
         tool_executor=tool_executor, prompt_builder=None,
-        memory_mgr=mem_mgr, skill_registry=skill_registry,
-        mcp_provider=None, memory_dream=mem_dream,
+        skill_registry=skill_registry,
+        mcp_provider=None,
         mcp_task=None,
     )
 
@@ -183,7 +175,6 @@ def _print_stats(results: dict[str, list[float]]) -> None:
         ("tool_build", "ToolExecutor"),
         ("session_mgr", "SessionManager"),
         ("prompt_builder", "PromptBuilder"),
-        ("memory_build", "MemoryManager"),
         ("agent_full", "Agent (complete)"),
     ]
 
@@ -214,7 +205,6 @@ def describe(perf: InitPerfMetrics) -> str:
         f"| ToolExecutor | {perf.tool_build_ms:.1f} ms | {perf.tool_build_p95_ms:.1f} ms |",
         f"| SessionManager | {perf.session_mgr_ms:.1f} ms | {perf.session_mgr_p95_ms:.1f} ms |",
         f"| PromptBuilder | {perf.prompt_builder_ms:.1f} ms | {perf.prompt_builder_p95_ms:.1f} ms |",
-        f"| MemoryManager | {perf.memory_build_ms:.1f} ms | {perf.memory_build_p95_ms:.1f} ms |",
         f"| **Agent Total** | **{perf.agent_full_ms:.1f} ms** | **{perf.agent_full_p95_ms:.1f} ms** |",
     ]
     return "\n".join([

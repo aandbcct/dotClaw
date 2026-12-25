@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from ..runtime.domain.cancellation import CancellationReceipt, CancellationDisposition, CancellationOrigin
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+
+from ..config.settings import SharedMemoryConfig
+from ..shared_memory.input import direct_input
 
 from ..agent.identity import AgentIdentity
 from ..orchestration.registry import AgentRegistry
@@ -62,6 +66,8 @@ class SessionInteractionService:
         chat_models: tuple[str, ...] = (),
         run_watch_service: RunWatchService | None = None,
         system_prompt: str = "",
+        shared_memory_config: SharedMemoryConfig | None = None,
+        memory_redactions: Callable[[str], list[list[int]]] | None = None,
     ) -> None:
         """绑定路由所需的会话管理与身份目录。
 
@@ -69,6 +75,8 @@ class SessionInteractionService:
         Session 删除协调流程所需；缺省为 None 时对应步骤被跳过（兼容既有仅做
         交互路由的构造场景）。
         """
+        self._memory_config = shared_memory_config
+        self._memory_redactions = memory_redactions
         self._session_manager: SessionManager = session_manager
         self._agent_registry: AgentRegistry = agent_registry
         self._coordinator: RunCoordinator = coordinator
@@ -229,6 +237,13 @@ class SessionInteractionService:
                 True,
             )
             request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
+            if self._memory_config:
+                projected = latest_session.conversations[-1].agent_run_ids if latest_session.conversations else []
+                request = replace(request, memory_input=await direct_input(
+                    self._memory_config, self._run_repository, scope, session_id, request.input_snapshot,
+                    projected[0] if len(projected) == 1 else None,
+                    redactions=self._memory_redactions(request.user_message.content) if self._memory_redactions else None,
+                ))
             return request
 
         scope = _scope_for_session(session_id)

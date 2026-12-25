@@ -56,6 +56,7 @@ async def test_background_artifact_tool_is_visible_only_with_frozen_artifact_roo
         model_id="test-model",
         profile=SimpleNamespace(system_instructions="", max_iterations=8, allow_model_fallback=True, context_slots=("tools",)),
         parent_run_id=None,
+        memory_input=None,
         execution_binding=None,
     )
     ordinary_snapshot = await resolver.resolve(base_request)

@@ -80,7 +80,7 @@ async def test_shared_role_distinct_defaults_and_parent_snapshot(tmp_path: Path)
     resolver = AgentPolicyResolver(a, Config(), executor, tmp_path, registry,
                                    run_repository=SimpleNamespace(find_run=AsyncMock(return_value=parent)))
     request = SimpleNamespace(profile=RunProfile(("tools", "available_agents"), "", 1, False),
-                              model_id="model", agent_id="a", parent_run_id=None,
+                              model_id="model", agent_id="a", parent_run_id=None, memory_input=None,
                               execution_binding=ExecutionBinding(".", None, ("read", "delegate"), (), False))
     first = (await resolver.resolve(request)).policy_data
     request.agent_id, request.parent_run_id = "b", "parent-run"

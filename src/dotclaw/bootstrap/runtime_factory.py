@@ -5,11 +5,16 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from ..shared_memory.use import MemoryUse
 
 from ..agent.identity import AgentIdentity
 from ..config.settings import Config
 from ..config.settings import load_router_config
+from ..context.ports import KnowledgeSearchPort
 from ..context import (
     ContextDependencies,
     build_context_provider,
@@ -39,7 +44,6 @@ from ..session.session import SessionManager
 from ..llm.proxy import LLMProxy
 from ..tools.executor import ToolExecutor
 from ..skills.registry import SkillRegistry
-from ..memory.manager import MemoryManager
 from ..orchestration.registry import AgentRegistry
 from ..orchestration.dispatcher import AgentDispatcher
 from ..orchestration.message_broker import TaskMessageBroker
@@ -77,9 +81,10 @@ def build_runtime_services(
     tool_executor: ToolExecutor,
     session_manager: SessionManager,
     skill_registry: SkillRegistry | None,
-    memory_manager: MemoryManager | None,
     agent_registry: AgentRegistry,
     preferred_model: str,
+    knowledge_base: KnowledgeSearchPort | None = None,
+    memory_use: MemoryUse | None = None,
 ) -> RuntimeServices:
     """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
@@ -87,7 +92,9 @@ def build_runtime_services(
     storage_root: Path = _storage_root(project_root, config.runtime.directory)
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
-        memory_manager=memory_manager,
+        knowledge_base=knowledge_base,
+        memory_use=memory_use,
+        memory_requires_approval=memory_use is not None and tool_executor.requires_approval("builtin.memory.lookup"),
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
         granted_tool_names=tool_executor.granted_tool_names,
@@ -104,6 +111,7 @@ def build_runtime_services(
         dispatcher,
         preferred_model,
         run_repository=run_repository,
+        shared_memory_config=config.shared_memory,
         granted_tool_names=tool_executor.granted_tool_names,
     )
     notifier = RunChangeNotifier()

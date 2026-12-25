@@ -74,15 +74,17 @@ async def test_submit_writes_conversation_through_coordinator_and_projector(tmp_
     session_manager = SessionManager(tmp_path)
     channel: ChannelCollector = ChannelCollector()
     proxy = FinalProxy()
+    (tmp_path / "model_router_config.yaml").write_text(
+        "models:\n  qwen3.7-max: {model_id: fixture, tokenizer_encoding: cl100k_base}\n", encoding="utf-8",
+    )
     services = build_runtime_services(
         config=config,
-        project_root=PROJECT_ROOT,
+        project_root=tmp_path,
         identity=identity,
         llm_proxy=proxy,
         tool_executor=ToolExecutor(ToolRegistry()),
         session_manager=session_manager,
         skill_registry=None,
-        memory_manager=None,
         agent_registry=AgentRegistry(),
         preferred_model="qwen3.7-max",
     )

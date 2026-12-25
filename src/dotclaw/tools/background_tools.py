@@ -138,15 +138,15 @@ class UpdateJobArgs(UpdateJobInput):
 def register_background_tools(registry: ToolRegistry, service: BackgroundService) -> tuple[str, ...]:
     """注册共享业务工具；后台 scope 在执行边界被拒绝。"""
     tools = (
-        ("builtin.background.jobs.create", "创建一次性或周期后台任务。attention_ids 和 origin_check_id 仅用于明确归属整项委托。constraints 是工作指令，input_refs 是资料引用，均不改变系统权限。continuity=independent 每轮从新上下文开始；continue 只把上轮输出交接到新上下文。valid_until 是任务硬截止，occurrence_ttl_seconds 是单轮最长时长。notification_mode=silent 关闭推送但仍保留站内通知。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
-        ("builtin.background.jobs.update", "按明确任务 ID 和当前版本局部修改定义；工作指令和资料引用不改变系统权限；时间安排变更只影响未来轮次，不取消已领取执行。显式 null 可清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
-        ("builtin.background.jobs.stop_schedule", "停止未来安排并保留当前执行；这是停止后续安排，不会取消已经领取的执行。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "stop", True),
+        ("builtin.background.jobs.create", "创建一次性或周期后台任务。保留委托的完整目标和审批条件，需审批的操作由后台提交审批。登记不代表已经执行。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
+        ("builtin.background.jobs.update", "按当前版本局部修改后台任务。改期只影响未来执行，显式 null 清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
+        ("builtin.background.jobs.stop_schedule", "停止后续调度，保留已领取的执行。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "stop", True),
         ("builtin.background.jobs.cancel_execution", "提交停止指定执行的持久化意图；回执表示请求已记录，不代表执行已停止。", ExecutionIdInput, ToolPolicy.ASSISTANT_WRITE, "cancel", True),
         ("builtin.background.jobs.archive", "归档已停止或结束的任务；保留任务和执行历史。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "archive", True),
         ("builtin.background.jobs.list", "按状态或关联事务分页查询后台任务。", JobListInput, ToolPolicy.ASSISTANT_READ, "list", False),
         ("builtin.background.jobs.get", "读取指定后台任务的定义、状态和最近执行摘要。", JobIdInput, ToolPolicy.ASSISTANT_READ, "get", False),
         ("builtin.background.executions.list", "查询指定任务的历史执行记录。", ExecutionListInput, ToolPolicy.ASSISTANT_READ, "list_executions", False),
-        ("builtin.background.executions.get", "读取指定后台执行的结果、状态或错误详情。", ExecutionIdInput, ToolPolicy.ASSISTANT_READ, "get_execution", False),
+        ("builtin.background.executions.get", "按执行 ID 查看后台运行状态、结果、产物或错误。只有任务 ID 时先查后台任务详情。", ExecutionIdInput, ToolPolicy.ASSISTANT_READ, "get_execution", False),
         ("builtin.background.executions.link", "查到同一任务的真实执行后，按明确依据只为这一轮追加关注或判断，至少提供一项。可关联已结束执行，不启动、恢复或审批。", LinkExecutionInput, ToolPolicy.ASSISTANT_WRITE, "link", True),
         ("builtin.background.executions.resume", "仅在用户明确要求继续且执行详情含 resume 时，申请继续原执行。受理不代表完成，不能代替审批。", ResumeExecutionArgs, ToolPolicy.ASSISTANT_WRITE, "resume", True),
     )

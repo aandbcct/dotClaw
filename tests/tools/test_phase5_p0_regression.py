@@ -5,7 +5,7 @@
   NameError（旧签名 `(config, tool_registry)` 内部引用 `tool_executor`）。
 - P0-2a：文件安全策略路径逃逸检测未展开 `~`，导致 `~/.ssh/id_rsa` 等被误判为
   工作区内路径。
-- P0-2b：memory 工具参数名 `long_term_file` 未被 Broker 读取，任意记忆路径被误判
+- P0-2b：自定义文件工具参数名 `document_path` 未被 Broker 读取，任意文件路径被误判
   为工作区根目录 `.`。
 - P0-3：`mcp.connect: ask` 在无交互审批通道时等同拒绝（fail-closed），不在
   allowed_mcp_servers 的 server 必须被拒绝。
@@ -44,18 +44,18 @@ from dotclaw.tools.registry import ToolRegistry
 # 工具构造辅助
 # ============================================================================
 
-class LongTermArgs(BaseModel):
-    long_term_file: str = "."
+class DocumentArgs(BaseModel):
+    document_path: str = "."
 
 
 @tool(
-    name="mem.read",
-    description="读记忆（回归用镜像）",
+    name="document.read",
+    description="读取文档",
     policy=ToolPolicy.WORKSPACE_READ,
-    path_param="long_term_file",
-    args_model=LongTermArgs,
+    path_param="document_path",
+    args_model=DocumentArgs,
 )
-async def mem_read(args, context):
+async def read_document(args, context):
     return "ok"
 
 
@@ -159,37 +159,28 @@ def test_normalize_tilde_escapes_workspace_root():
 
 
 # ============================================================================
-# P0-2b：memory 工具 path_param 读取
+# P0-2b：自定义文件工具 path_param 读取
 # ============================================================================
 
-def test_memory_path_param_detects_escape_outside_workspace():
-    """P0-2b 回归：memory 工具参数名为 `long_term_file`（非默认 `path`），Broker 必须
+def test_custom_path_param_detects_escape_outside_workspace():
+    """P0-2b 回归：自定义文件工具参数名为 `document_path`（非默认 `path`），Broker 必须
     读取该参数做逃逸检测。工作区外的绝对路径应判定为逃逸。"""
     broker = CapabilityBroker()
     with tempfile.TemporaryDirectory() as root:
-        outside = os.path.abspath(os.path.join(root, "..", "outside_mem.md"))
-        reqs = broker.resolve(_defn(mem_read), LongTermArgs(long_term_file=outside), root)
+        outside = os.path.abspath(os.path.join(root, "..", "outside.md"))
+        reqs = broker.resolve(_defn(read_document), DocumentArgs(document_path=outside), root)
         assert len(reqs) == 1
         assert reqs[0].kind is ResourceKind.FILE_READ
         assert reqs[0].escaped is True
 
 
-def test_memory_path_param_allows_inside_workspace():
-    """对照：工作区内的相对记忆路径不应被判定为逃逸。"""
+def test_custom_path_param_allows_inside_workspace():
+    """对照：工作区内的相对文件路径不应被判定为逃逸。"""
     broker = CapabilityBroker()
     with tempfile.TemporaryDirectory() as root:
-        reqs = broker.resolve(_defn(mem_read), LongTermArgs(long_term_file="notes/mem.md"), root)
+        reqs = broker.resolve(_defn(read_document), DocumentArgs(document_path="notes/report.md"), root)
         assert len(reqs) == 1
         assert reqs[0].escaped is False
-
-
-def test_real_memory_tool_declares_path_param():
-    """真实 `builtin.memory.read` 必须声明 `path_param="long_term_file"`，
-    否则 Broker 读不到 `long_term_file` 字段，任意记忆路径会被误判为工作区根目录。"""
-    from dotclaw.tools.builtin.memory_tool import read as memory_read
-
-    meta = get_tool_meta(memory_read)
-    assert meta.path_param == "long_term_file"
 
 
 # ============================================================================

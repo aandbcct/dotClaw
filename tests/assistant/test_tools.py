@@ -1,11 +1,14 @@
 import json
 import sqlite3
 from datetime import date, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from dotclaw.tools.assistant_tools import register_assistant_tools
+from dotclaw.tools.awareness_tools import register_awareness_tools
+from dotclaw.tools.discovery import register_discovery_tools
 from dotclaw.tools.registry import ToolRegistry
 from dotclaw.assistant.schemas import TaskCreateInput
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
@@ -49,19 +52,34 @@ async def test_registered_tool_executes_for_bound_agent_without_fixed_session(tm
 
 
 @pytest.mark.asyncio
-async def test_followup_tool_descriptions_prioritize_explicit_single_member_reference(tmp_path):
+async def test_business_tools_discoverable_by_user_vocabulary(tmp_path):
     service, _, _ = await make_service(tmp_path / "assistant.sqlite3")
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
-
-    get_description = registry.get("builtin.assistant.followups.get").definition().description
-    feedback_description = registry.get("builtin.assistant.followups.feedback").definition().description
-
-    assert "事务询问通知只有一名有效成员、用户没有另指对象" in get_description
-    assert "感知消息或历史失联通知不能据此写反馈" in feedback_description
-    assert "即使 pending_contacts 有多项或用户未复述标题，也不得追问对象" in feedback_description
-    assert "source_quote 必须逐字取自当前用户输入" in feedback_description
-    assert "不确定判断（如‘估计没后续’）不得推断事务已完成/取消" in feedback_description
+    register_awareness_tools(registry, SimpleNamespace(db_path=tmp_path / "assistant.sqlite3"), set())
+    register_discovery_tools(registry)
+    ctx = make_context()
+    ctx.default_tool_names = ("builtin.assistant.tasks.query",)
+    ctx.granted_tool_descriptions = {d.name: d.description for d in registry.get_definitions()}
+    discover = registry.get("builtin.tools.discover")
+    for query, target in (
+        ("待办", "assistant.tasks.create"),
+        ("修改提醒", "assistant.reminders.update"),
+        ("跟进", "assistant.followups.feedback"),
+        ("计划", "assistant.plans.save"),
+        ("批量", "assistant.batch.prepare"),
+        ("持续读取", "awareness.sources.list"),
+        ("主动汇报", "awareness.reports.search"),
+    ):
+        result = await discover.execute({"query": query}, ctx)
+        assert not result.is_error
+        names = {item["name"] for item in json.loads(result.output)}
+        assert f"builtin.{target}" in names
+        assert not names.intersection(ctx.default_tool_names)
+    feedback = registry.get("builtin.assistant.followups.feedback").definition()
+    assert {"source_quote", "report", "expected_task_version", "expected_followup_version", "update_fields"} <= set(
+        feedback.parameters["required"]
+    )
 
 
 @pytest.mark.asyncio
@@ -79,19 +97,10 @@ async def test_batch_tool_contract_applies_without_runtime_approval(tmp_path):
     apply_handler = registry.get("builtin.assistant.batch.apply")
     prepare_definition = prepare_handler.definition()
     apply_definition = apply_handler.definition()
-    query_definition = registry.get("builtin.assistant.tasks.query").definition()
 
     assert not prepare_definition.needs_approval
     assert not apply_definition.needs_approval
-    assert "batch.apply" in prepare_definition.description
-    assert "request_id 与 expected_request_version 必须同时提供" in prepare_definition.description
-    assert "requests.get 返回的 data.request.version" in prepare_definition.description
-    assert "执行" in apply_definition.description
-    assert "filter=all" in query_definition.description
-    assert "由运行时暂停并请求结构化批准" not in prepare_definition.description
-    assert "data.request.id" in registry.get("builtin.assistant.plans.save").definition().description
-    assert "data.request.version" in registry.get("builtin.assistant.plans.apply").definition().description
-    assert "filter=all" in query_definition.description
+    assert {"request_id", "expected_version", "proposal_hash"} <= set(apply_definition.parameters["required"])
 
     prepared = await prepare_handler.execute(
         {
@@ -124,16 +133,11 @@ async def test_batch_tool_contract_applies_without_runtime_approval(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_requests_save_describes_required_payload_and_saves_unresolved_reminder(tmp_path):
+async def test_requests_save_validates_payload_and_saves_unresolved_reminder(tmp_path):
     service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     handler = registry.get("builtin.assistant.requests.save")
-
-    description = handler.definition().description
-    assert "payload.temporal_values传[]" in description
-    assert "source_refs可传[]" in description
-    assert "不要自行填写运行或消息ID" in description
 
     payload = {
         "intent_args": {"action": "reminder", "task_id": None, "reminder_id": None, "rule": None},

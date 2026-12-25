@@ -90,7 +90,6 @@ async def live_client(tmp_path, monkeypatch):
     config.rbac.role_for("background-default").rules["background.artifact.create"] = "allow"
     config.tools.mcp_enabled = False
     config.skills.enabled = False
-    config.memory = None
     config.debug.log_file = str(tmp_path / "host.log")
     (tmp_path / "model_router_config.yaml").write_text(
         "models:\n  e2e-model:\n    model_id: e2e-model\n    tokenizer_encoding: cl100k_base\n    context_window: 64000\n", encoding="utf-8",

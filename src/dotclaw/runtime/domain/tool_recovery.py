@@ -727,4 +727,6 @@ def _agent_run_from_dict(data: JSONMap) -> AgentRun:
         _optional_string(data.get("projection_session_id"), "projection_session_id"),
         None if data.get("profile") is None else RunProfile.from_dict(_required_map(data.get("profile"), "profile")),
         None if data.get("execution_binding") is None else ExecutionBinding.from_dict(_required_map(data.get("execution_binding"), "execution_binding")),
+        prepared_request_hash=_optional_string(data.get("prepared_request_hash"), "prepared_request_hash"),
+        memory=require_json_map(data["memory"]) if "memory" in data else None,
     )

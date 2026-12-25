@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Protocol
+
+if TYPE_CHECKING:
+    from ..shared_memory.use import MemoryUse
 
 from ..runtime.application.ports import ContextPort
 from ..runtime.application.dto import ContextMetadata
@@ -17,27 +20,9 @@ __all__ = [
     "ContextMetadata",
     "ContextPort",
     "KnowledgeSearchPort",
-    "MemorySearchPort",
-    "MemorySearchRecord",
     "SkillRegistryPort",
     "UserProfile",
 ]
-
-
-class MemorySearchRecord(Protocol):
-    """记忆检索结果中 ContextSlot 需要的只读字段。"""
-
-    path: str
-    snippet: str
-    source: str
-    title: str
-
-
-class MemorySearchPort(Protocol):
-    """为 MemorySlot 提供语义检索能力。"""
-
-    async def search(self, query: str) -> Sequence[MemorySearchRecord]:
-        """按用户输入检索相关记忆。"""
 
 
 class KnowledgeSearchPort(Protocol):
@@ -91,9 +76,10 @@ class ContextDependencies:
     """ContextPort 可使用的可选外部内容来源。"""
 
     skill_registry: SkillRegistryPort | None = None
-    memory_manager: MemorySearchPort | None = None
     knowledge_base: KnowledgeSearchPort | None = None
     user_profile: UserProfile | None = None
     agent_registry: AgentDirectoryPort | None = None
     plan_configuration: ContextPlanConfigurationPort | None = None
     granted_tool_names: Callable[[str], tuple[str, ...]] | None = None
+    memory_use: MemoryUse | None = None
+    memory_requires_approval: bool = False

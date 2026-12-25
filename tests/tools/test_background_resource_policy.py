@@ -148,16 +148,14 @@ async def test_explicit_approval_and_denied_paths_survive_restart(worker):
     assert not worker.root.exists()
 
 
-async def test_background_write_definition_distinguishes_loading_from_submission(worker):
+async def test_background_write_requires_loading_before_approval(worker):
     identity = load_agent_config(path=Path(__file__).parents[2] / ".dotclaw/agentConfig/background-default.yaml")
-    prompt = identity.resolve_system_prompt()
     assert WRITE not in identity.default_tools
-    assert "加载工具不会提交审批" in prompt
-    assert f"收到 {WRITE} 定义后须调用它提交拟稿，不得用最终回复代替" in prompt
-    assert "审批期间由系统暂停，不得以等待审批为由结束任务，拒绝后不得重发" in prompt
-    definition = worker.executor.registry.get(WRITE).definition()
-    assert definition.needs_approval
-    assert "后台修改原稿时，调用本工具即提交审批，批准后才实际写入" in definition.description
+    assert worker.executor.registry.get(WRITE).definition().needs_approval
+    ctx = replace(worker.context, available_tool_names=tuple(identity.default_tools))
+    result = await worker.executor.preflight_for_runtime(WRITE, {"path": "draft.md", "content": "拟稿"}, ctx)
+    assert result.error_code == "POLICY_DENIED"
+    assert not result.approval_required
 
 
 async def test_regular_background_write_needs_approval_and_cannot_target_managed_files(worker, tmp_path):

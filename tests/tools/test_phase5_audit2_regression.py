@@ -33,7 +33,7 @@ from dotclaw.tools.registry import ToolRegistry
 
 
 def _builtin_registry() -> ToolRegistry:
-    """注册全部 builtin 工具（含文件读写、memory），便于端到端执行。"""
+    """注册全部 builtin 工具（含文件读写），便于端到端执行。"""
     registry = ToolRegistry()
     for handler in ToolDiscovery.discover_builtin():
         registry.register(handler)

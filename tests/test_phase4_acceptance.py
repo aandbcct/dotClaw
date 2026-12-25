@@ -10,8 +10,8 @@ import pytest
 from dotclaw.context import ContextDependencies, build_context_provider
 from dotclaw.memory.chunker import TextChunker
 from dotclaw.memory.embedding import EmbeddingCache
-from dotclaw.memory.manager import MemoryManager
-from dotclaw.memory.storage import MemoryChunk, MemoryStorage, SearchResult
+from dotclaw.memory.manager import KnowledgeBase
+from dotclaw.memory.storage import MemoryChunk, MemoryStorage
 from dotclaw.runtime.domain.context import ContextSlotStatus
 from dotclaw.runtime.domain.facts import MessageRole
 from tests.runtime_v2.test_context_port import _execution, _request
@@ -135,33 +135,22 @@ def test_3_chunker():
 
 
 # ============================================================
-# 场景 4：MemoryManager 无 embedding 降级
+# 场景 4：KnowledgeBase 无 embedding 降级
 # ============================================================
 
 async def test_4_manager_fallback():
-    print("\n=== 场景 4：MemoryManager 无 embedding 降级 ===")
+    print("\n=== 场景 4：KnowledgeBase 无 embedding 降级 ===")
     with tempfile.TemporaryDirectory() as td:
         db = Path(td) / "test.db"
         s = MemoryStorage(db)
         chunker = TextChunker(max_tokens=100)
 
-        # 写入测试数据
-        chunks = [
-            MemoryChunk(id="m1", path="m.md", start_line=0, end_line=1,
-                        text="模型路由使用优先级制选择", embedding=None,
-                        hash="x", source="memory"),
-        ]
-        s.save_chunks_batch(chunks)
-
-        manager = MemoryManager(
-            storage=s, chunker=chunker,
-            llm_proxy=None,  # 无 embedding → 降级
-            sync_on_search=False,
-        )
-
-        # 两字短查询走关键词回退，验证检索入口而非向量相似度阈值。
-        results = await manager.search("路由", max_results=5, min_score=0)
-        assert [result.snippet for result in results] == ["模型路由使用优先级制选择"]
+        manual = Path(td) / "skills" / "knowledge" / "manual.md"
+        manual.parent.mkdir(parents=True)
+        manual.write_text("模型路由使用优先级制选择", encoding="utf-8")
+        knowledge = KnowledgeBase(Path(td), s, chunker)
+        # 两字短查询走关键词回退，验证真实静态检索入口。
+        assert "模型路由使用优先级制选择" in await knowledge.search("路由")
 
         s.close()
         print(f"  ✅ embedding=None 降级为纯关键词搜索, 不抛异常")
@@ -204,24 +193,23 @@ def test_5_embedding_cache():
 # 场景 6：检索结果注入运行上下文
 # ============================================================
 
-@pytest.mark.parametrize("has_memory", [False, True])
-async def test_6_memory_provider(has_memory):
-    request = _request(("memory",))
-    record = SearchResult("m.md", 0, 1, 1.0, "API 设计原则", "memory")
-    manager = AsyncMock()
-    manager.search.return_value = [record] if has_memory else []
-    provider = build_context_provider(ContextDependencies(memory_manager=manager))
+@pytest.mark.parametrize("has_knowledge", [False, True])
+async def test_6_knowledge_provider(has_knowledge):
+    request = _request(("knowledge",))
+    knowledge = AsyncMock()
+    knowledge.search.return_value = "API 设计原则" if has_knowledge else None
+    provider = build_context_provider(ContextDependencies(knowledge_base=knowledge))
 
     bundle = await provider.build(request, _execution(request).view())
 
-    manager.search.assert_awaited_once_with(request.user_message.content)
+    knowledge.search.assert_awaited_once_with(request.user_message.content)
     snapshot, = bundle.metadata.slot_snapshots
-    assert snapshot.slot_id == "memory"
-    if not has_memory:
+    assert snapshot.slot_id == "knowledge"
+    if not has_knowledge:
         assert snapshot.status is ContextSlotStatus.EMPTY
         assert bundle.messages == ()
     else:
         assert snapshot.status is ContextSlotStatus.INCLUDED
         message, = bundle.messages
         assert message.role is MessageRole.SYSTEM
-        assert message.content == "## 相关记忆\n\n- (memory:m.md) API 设计原则"
+        assert message.content == "## 相关知识\n\nAPI 设计原则"

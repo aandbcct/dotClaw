@@ -12,12 +12,14 @@ import sqlite3
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from ..config.settings import SharedMemoryConfig
+from ..shared_memory.input import direct_input
 from ..personal_tasks.notification_service import NotificationService
 from ..personal_tasks.repository import PersonalTaskStorageError
 from ..runtime.application.dto import ConversationMessage, RunRequest, RunResult, ToolDefinition, run_request_from_dict
 from ..runtime.application.ports import LLMOutputPort, RunRepository
 from ..runtime.application.run_coordinator import RunCoordinator
-from ..runtime.domain.facts import MessageRole
+from ..runtime.domain.facts import AgentRun, MessageRole
 from ..runtime.domain.cancellation import CancellationReceipt
 from ..runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
 from ..runtime.domain.state import Created
@@ -59,6 +61,9 @@ class AssistantEntryService:
         tools: Callable[[], tuple[ToolDefinition, ...]], assistant_id: str = "personal",
         clock: Callable[[], datetime] | None = None,
         execution_binding: ExecutionBinding | None = None,
+        shared_memory_config: SharedMemoryConfig | None = None,
+        memory_redactions: Callable[[str], list[list[int]]] | None = None,
+        on_projected: Callable[[AgentRun], None] | None = None,
     ) -> None:
         self._history = history_repository
         self._coordinator = coordinator
@@ -78,6 +83,9 @@ class AssistantEntryService:
         self._assistant_id = assistant_id
         self._clock = clock or (lambda: datetime.now(UTC))
         self._binding = execution_binding
+        self._memory_config = shared_memory_config
+        self._memory_redactions = memory_redactions
+        self._on_projected = on_projected
         self._lock = asyncio.Lock()
         self._accepting = True
 
@@ -136,6 +144,11 @@ class AssistantEntryService:
                 ConversationMessage(message_id, MessageRole.USER, content, stamp),
                 prepared.snapshot, self._profile, None, self._binding,
                 run_id=run_id, model_id=model,
+                memory_input=await direct_input(
+                    self._memory_config, self._runs, self._scope, f"{self._assistant_id}:{episode.id}",
+                    prepared.snapshot, prepared.previous_run_id, at=int(now.timestamp()),
+                    redactions=self._memory_redactions(content) if self._memory_redactions else None,
+                ) if self._memory_config else None,
             )
             frozen = json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             # 保存前使用Runtime自己的codec校验，恢复时按同一请求准备。
@@ -236,6 +249,8 @@ class AssistantEntryService:
                 error_code=run.error.code.value if run.error else None,
                 error_message=run.error.message if run.error else None,
             )
+            if self._on_projected:
+                self._on_projected(run)
             if projected.fragment_state == "pending":
                 await self._history.index_turn(self._assistant_id, projected.id)
 

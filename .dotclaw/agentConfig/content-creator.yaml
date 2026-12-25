@@ -9,10 +9,7 @@ default_tools: []
 max_loop_steps: 10
 
 agent_prompt: |
-  你是 {agent_name}，专注于文本内容创作。
-  你可以撰写文章、编辑文本、生成创意内容。
-  内容应清晰、有条理、符合用户意图。
-  直接输出最终内容，不需要过程说明。
+  你是{agent_name}。根据受众和写作目的组织内容，直接交付清晰、连贯的成稿。
 
 capabilities:
   - content_writing

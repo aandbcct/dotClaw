@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 from ..common.logging_setup import exception_diagnostic
@@ -14,10 +15,11 @@ from ..common.logging_setup import exception_diagnostic
 if TYPE_CHECKING:
     from dotclaw.channel.base import Channel
     from dotclaw.config.settings import Config
-    from dotclaw.context.ports import AgentDirectoryPort, MemorySearchPort, SkillRegistryPort
+    from dotclaw.context.ports import AgentDirectoryPort, SkillRegistryPort
     from dotclaw.runtime.application.ports import ContextPort
     from dotclaw.skills.registry import SkillRegistry
     from dotclaw.tools.http_client import HttpClient
+    from dotclaw.shared_memory.use import MemoryUse
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.history.service import AssistantHistoryService
     from dotclaw.background.artifacts import BackgroundArtifactService
@@ -157,6 +159,7 @@ def _build_tools(
     background_service: "BackgroundService | None" = None,
     background_artifact_service: "BackgroundArtifactService | None" = None,
     assistant_history_service: "AssistantHistoryService | None" = None,
+    memory_use: MemoryUse | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -187,6 +190,10 @@ def _build_tools(
         for handler in ToolDiscovery.discover_builtin():
             registry.register(handler)
         register_discovery_tools(registry)
+        if memory_use is not None:
+            from dotclaw.tools.shared_memory import register_shared_memory_tools
+
+            register_shared_memory_tools(registry, memory_use, set(config.tools.disabled_tools))
 
     if assistant_service is not None:
         from dotclaw.tools.assistant_tools import register_assistant_tools
@@ -266,56 +273,39 @@ def _build_tools(
     return executor
 
 
-def _build_memory(config: Config, llm_proxy, project_root: Path):
-    """构建 MemoryManager + DeepDream。"""
+def _build_knowledge(config: Config, llm_proxy, project_root: Path):
+    """仅从静态文件建库，不打开旧的混合索引。"""
+    from dotclaw.memory.chunker import TextChunker
+    from dotclaw.memory.embedding import EmbeddingCache
+    from dotclaw.memory.manager import KnowledgeBase
+    from dotclaw.memory.storage import MemoryStorage
 
-    async def _init():
-        if not (hasattr(config, "memory") and config.memory):
-            return None, None
-
-        from dotclaw.memory.storage import MemoryStorage
-        from dotclaw.memory.chunker import TextChunker
-        from dotclaw.memory.manager import MemoryManager
-        from dotclaw.memory.flush import MemoryFlushManager
-        from dotclaw.memory.dream import DeepDream
-        from dotclaw.memory.embedding import EmbeddingCache
-
-        storage: MemoryStorage = MemoryStorage(config.memory.get_db_path(project_root))
-        chunker: TextChunker = TextChunker(
-            max_tokens=config.memory.chunk_max_tokens,
-            overlap_tokens=config.memory.chunk_overlap_tokens,
+    settings = config.knowledge
+    path = settings.get_db_path(project_root).resolve()
+    old = (project_root / "data/memory/memory.db").resolve()
+    if path == old or (path.exists() and old.exists() and path.samefile(old)):
+        raise ValueError("knowledge.db_path 不得与旧记忆索引共用文件")
+    storage = None
+    try:
+        storage = MemoryStorage(path)
+        return KnowledgeBase(
+            project_root, storage,
+            TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
+            llm_proxy=llm_proxy, embedding_cache=EmbeddingCache(),
+            embedding_dimensions=settings.embedding_dimensions,
+            vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
+            max_results=settings.max_results, min_score=settings.min_score,
         )
-
-        # Embedding 由 llm 模块统一管理，MemoryManager 直接通过 llm_proxy 调用
-        embedding_cache: EmbeddingCache = EmbeddingCache()
-
-        flush_mgr: MemoryFlushManager = MemoryFlushManager(
-            workspace_dir=config.memory.get_workspace(project_root),
-            llm=llm_proxy,
-        )
-
-        memory_mgr: MemoryManager = MemoryManager(
-            storage=storage,
-            chunker=chunker,
-            workspace=config.memory.get_workspace(project_root),
-            llm_proxy=llm_proxy,
-            flush_manager=flush_mgr,
-            embedding_cache=embedding_cache,
-            embedding_dimensions=config.memory.embedding_dimensions,
-            sync_on_search=config.memory.sync_on_search,
-            vector_weight=config.memory.vector_weight,
-            keyword_weight=config.memory.keyword_weight,
-            max_results=config.memory.max_results,
-            min_score=config.memory.min_score,
-        )
-        dream: DeepDream = DeepDream(
-            config.memory.get_workspace(project_root),
-            llm=llm_proxy,
-            memory_manager=memory_mgr,
-        )
-        return memory_mgr, dream
-
-    return _init()
+    except (ValueError, sqlite3.DatabaseError) as error:
+        if storage is not None:
+            storage.close()
+        # 仅损坏的可选索引可停用；混合库和其他初始化错误继续阻断启动。
+        if isinstance(error, sqlite3.DatabaseError) and error.sqlite_errorcode & 0xFF in (
+            sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB,
+        ):
+            logger.warning("静态知识索引损坏，已停用静态知识: %s", path)
+            return None
+        raise
 
 
 def _build_mcp(config: Config, tool_executor):

@@ -60,7 +60,7 @@ flowchart TB
     Facts -.只读重建.-> Trace["Trace<br/>显式查询与导出"]
     Trace --> Eval["Eval<br/>Case / Playback / Gate"]
 
-    Context --> Memory["Memory"]
+    Context --> Memory["静态知识 / 可选个人 Hub"]
     Context --> Skills["Skills"]
     Context --> AgentDir["Agent Directory"]
 
@@ -398,7 +398,7 @@ resume_delegation(child_run_id)
 | Tool 安全策略 | 已接入主链 | Capability、allow/ask/deny、审批与 Agent 级收窄 |
 | MCP Tool | 可选接入 | 当前默认 `mcp_servers: []`，不会连接 Server |
 | Context Slot | 已接入主链 | 多 Owner、缓存、版本、动态事实引用和 Token 预算 |
-| Memory | 可选接入 | 检索进入 Context；Dream 当前通过 CLI 手动触发 |
+| 长期记忆 | 可选接入 | 仅通过个人 dotMem Hub 查用与积累，未配置时关闭 |
 | Skills | 可选接入 | 当前示例目录默认被跳过，Registry 初始可为空 |
 | 多 Agent 委派 | 已接入主链 | 异步 child Run、`Suspended(DELEGATION)` 与结果回灌；Task 和等待映射当前主要在内存 |
 | Trace 与 Eval | 按需入口已装配 | 动态 Trace、人工确认 Dataset、9 类确定性评分、Playback Gate、失败归因与显式 OTLP 导出 |
@@ -588,7 +588,6 @@ Web 工作区提供固定的“个人助理”入口，用于通过对话查询�
 | `/tools` | 查看已注册 Tool |
 | `/mcp` | 查看 MCP Server 状态 |
 | `/skills` | 查看已加载 Skill |
-| `/dream` | 手动触发记忆蒸馏 |
 | `/cancel <run_id>` | 取消指定 Run |
 | `/retry <run_id>` | 按 `Checkpoint.action` 恢复未结束 Run |
 | `/abandon <run_id>` | 显式放弃未结束 Run |
@@ -619,11 +618,17 @@ dotclaw --eval-ci <dataset>
 Agent 默认值
 RBAC 身份绑定、工具授权与资源规则
 Tool / Network / MCP
-Skills / Memory
+Skills / Knowledge / Shared Memory（可选）
 Session
 Eval（Dataset 默认目录：`./data/datasets`）
 Debug
 ```
+
+### 个人记忆与静态知识
+
+需要跨会话记忆时，按[个人 Hub 接入指南](docker/shared-memory.md)联合启动或连接已有实例。原生宿主在 `config.yaml` 填写 `shared_memory`，使用本机可达地址及本安装独有的 `client_id`。启用后普通完整对话会在轮末自动提交，模型可按需查询；本人明确要求时可记住、更正或调整用途。禁用工具和角色授权仍然有效。
+
+未配置时长期记忆关闭。Hub 故障不会回退旧库。会话、个人事务、助理历史和 `skills/knowledge/*.md` 静态知识独立保留。`knowledge.embedding_dimensions` 同时用于本地知识与助理历史，须匹配宿主向量模型。旧 `memory` 段已停用，请先保全资料，再按指南移除失效配置。原文件不会自动上传或删除。
 
 ### `model_router_config.yaml`
 
@@ -727,7 +732,7 @@ rbac:
 
 ## Tool 与 MCP
 
-Builtin Tool 使用 `@tool` 声明并在启动时自动发现，当前覆盖工作区文件、进程执行、系统信息、记忆、计算以及 Tavily、Open-Meteo 等固定网络 Provider。
+Builtin Tool 使用 `@tool` 声明并在启动时自动发现，当前覆盖工作区文件、进程执行、系统信息、计算以及 Tavily、Open-Meteo 等固定网络 Provider。配置个人 Hub 后，宿主另行注册 `builtin.memory.lookup` 与 `builtin.memory.change`。
 
 所有 Tool 都经过统一 Registry、安全策略和执行结果契约。网络工具只访问代码预声明的服务与主机，不提供 Agent 可控的任意 URL 抓取能力。
 
@@ -805,7 +810,8 @@ dotClaw/
 │   ├── eval/            # Fixture 评测、Dataset、Playback、Gate 与失败归因
 │   ├── llm/             # Provider、Router、Proxy 与 Reasoning
 │   ├── mcp/             # MCP Client、Provider 和 Tool Adapter
-│   ├── memory/          # 记忆存储、检索与蒸馏
+│   ├── memory/          # 静态知识分块、索引与检索
+│   ├── shared_memory/   # 个人 Hub 取材、维护与轮末交接
 │   ├── orchestration/   # Task、Broker 与 Delegation
 │   ├── runtime/         # Domain、Application、Ports 与 Adapters
 │   ├── scheduler/       # APScheduler 提醒扫描生命周期

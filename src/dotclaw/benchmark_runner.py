@@ -153,10 +153,8 @@ def _write_isolated_profile(sandbox: Path, workspace: Path, model_name: str) -> 
     if not config.rbac.bindings:
         config.rbac = load_config(source_root / "config.example.yaml").rbac
     config.session.directory = str(data_root / "sessions")
-    config.memory.workspace = str(data_root)
-    config.memory.long_term_file = str(data_root / "memory" / "MEMORY.md")
-    config.memory.db_path = str(data_root / "memory" / "memory.db")
-    config.memory.dream_enabled = False
+    config.shared_memory = None
+    config.knowledge.db_path = str(data_root / "knowledge" / "knowledge.db")
     config.eval.dataset_directory = str(data_root / "datasets")
     config.debug.log_file = str(data_root / "dotclaw.log")
     config.journal.trace_dir = str(data_root / "sessions")

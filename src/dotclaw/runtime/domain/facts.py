@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -311,6 +312,7 @@ class AgentRun:
     execution_binding: ExecutionBinding | None = None
     prepared_request_hash: str | None = None
     """完整冻结准备请求的规范哈希，用于补齐分步持久化。"""
+    memory: JSONMap | None = None
 
     def to_dict(self) -> JSONMap:
         """转换为 JSON 兼容字典。"""
@@ -341,6 +343,8 @@ class AgentRun:
             "statistics": self.statistics.to_dict(),
             "error": None if self.error is None else self.error.to_dict(),
         }
+        if self.memory is not None:
+            result["memory"] = deepcopy(self.memory)
         if self.prepared_request_hash is not None:
             result["prepared_request_hash"] = self.prepared_request_hash
         return result

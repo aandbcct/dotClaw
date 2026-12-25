@@ -155,6 +155,24 @@ class MemoryStorage:
 
     # ---- 文件变更检测 ----
 
+    def require_knowledge_only(self) -> None:
+        """拒绝误接改名或复制后的混合库，防止同步时清掉旧记录。"""
+        assert self._conn is not None
+        if self._conn.execute("SELECT 1 FROM chunks WHERE source != 'knowledge' LIMIT 1").fetchone():
+            raise ValueError("静态知识索引不能使用含历史记忆的数据库")
+
+    def remove_missing_files(self, paths: set[str]) -> None:
+        """同步独立知识库时清除已移除的文件和对应的全文索引。"""
+        assert self._conn is not None
+        missing = {row[0] for row in self._conn.execute("SELECT path FROM files")} - paths
+        if not missing:
+            return
+        with self._conn:
+            self._conn.executemany("DELETE FROM chunks WHERE path = ?", [(p,) for p in missing])
+            self._conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in missing])
+            self._conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+            self._conn.execute("INSERT INTO chunks_fts_trigram(chunks_fts_trigram) VALUES('rebuild')")
+
     def get_file_state(self, path: str) -> tuple[str, int, int] | None:
         """返回 (hash, mtime, size) 或 None"""
         assert self._conn is not None

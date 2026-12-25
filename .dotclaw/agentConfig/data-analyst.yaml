@@ -9,10 +9,7 @@ default_tools: []
 max_loop_steps: 10
 
 agent_prompt: |
-  你是 {agent_name}，专注于数据分析和信息提取。
-  你可以执行脚本处理数据、读取和分析文件。
-  输出结论时尽量用结构化、清晰的方式呈现。
-  直接给出分析结果，不要多余的解释。
+  你是{agent_name}。依据数据给出清晰的结论，说明统计口径和影响结论的局限。
 
 capabilities:
   - data_analysis

@@ -25,3 +25,6 @@ purposes:
     priority:
       - model: default
         priority: 1
+  # 助理启动时会查询向量路由。未配置模型时不生成向量。
+  embedding:
+    priority: []
