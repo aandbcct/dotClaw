@@ -126,7 +126,7 @@ class _MemoryTool(ToolHandler):
 
 def register_shared_memory_tools(registry: ToolRegistry, use: MemoryUse, disabled: set[str]) -> None:
     for model, description in (
-        (Lookup, "查跨会话共享档案。query 保留原问，可补足指代。raw 取原话，objects 可省，辨认对象传 [] 或已知对象 ID。"
+        (Lookup, "查跨会话共享档案。query 保留原问，可补足指代。raw 取原话，retired_claims 只作历史依据，objects 可省，辨认对象传 [] 或已知对象 ID。"
          "按已见 ref 取详情时不填 query。历史翻页用 next_cursor，来源和文件的 evidence 从零计。"
          "本人本轮明确点名或查历史才分别填 named 或 history_quote 原话。核对对象和依据，区分发言者与描述主体。"),
         (Change, "按本人明确指令记住、更正、归档或调整共享记忆用途。instruction 取本轮原句。"

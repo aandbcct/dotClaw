@@ -67,13 +67,17 @@ async def test_another_entry_follows_the_visible_proposal_back_to_its_source(liv
         live.responses.append({
             "memory_id": "R2", "session_id": live.automatic[1]["source"]["session"],
             "conversations": [dict(source_id="R2", role=proposal["role"], memory_at=proposal["at"],
-                                   span=[0, len(proposal["content"])], content=proposal["content"], is_anchor=True)],
+                                   span=[0, len(proposal["content"])], content=proposal["content"], is_anchor=True,
+                                   retired_claims=["曾提议换目录"])],
         })
         live.model.steps.extend([(LOOKUP, {"view": "source", "ref": "M2"}), "当时担心锁竞争，尚未证实已换目录。"])
         traced = await live.assistant(host, "帮我看一下提议的原话。")
         assert traced.final_message and "锁竞争" in traced.final_message.content
         assert [path for path, _ in live.foreground] == ["identity", "recall", "conversations/R2"]
-        assert json.loads(live.model.inputs[-1][0][-1].content)["conversations"][0]["content"] == texts[1]
+        delivered = json.loads(live.model.inputs[-1][0][-1].content)
+        assert delivered["conversations"][0]["content"] == texts[1]
+        assert delivered["conversations"][0]["retired_claims"] == ["曾提议换目录"]
+        assert "已失效" in delivered["notice"]
         await host._memory_dispatch.drain()
         assert len(live.automatic) == 5
 
@@ -140,3 +144,22 @@ async def test_background_and_delegate_receive_same_progress_without_internal_up
             assert all(value in context for value in ("青禾现在已稳定一周", "proposed", "V2", "V3"))
         assert len(live.automatic) == 4 and "内部结论" not in str(live.automatic)
         assert live.automatic[-1]["messages"][1]["content"] == final.final_message.content
+
+
+async def test_raw_query_marks_old_decision_without_rewriting_the_reason(live):
+    text = "因为北楼漏水，摄影展改到东楼。"
+    async with live.open() as host:
+        live.responses.append(dict(
+            conversations=[dict(source_id="R1", role="user", content=text, memory_at=1797800000,
+                                span=[0, len(text)], retired_claims=["摄影展在东楼", "原口令 fixture-token"])],
+            memories=dict(normal=[], profile=[], procedures=[]), truncated=False,
+        ))
+        live.model.steps.extend([(LOOKUP, {"query": "摄影展为什么搬走", "raw": True}), "当时北楼漏水。"])
+        await live.assistant(host, "摄影展为什么搬走？")
+        batch = json.loads(live.model.inputs[-1][0][-1].content)
+        row, = batch["conversations"]
+        assert row["content"] == text
+        assert row["retired_claims"] == ["摄影展在东楼", "原口令 [redacted]"]
+        assert "已失效" in batch["notice"]
+        assert [path for path, _ in live.foreground] == ["identity", "recall"]
+        assert live.foreground[-1][1]["purpose"] == "auto"

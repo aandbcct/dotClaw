@@ -27,12 +27,14 @@ docker compose -f compose.yml up -d --build
 
 ## 同机联合启动
 
-联合配置只使用本机 `dotmem-hub:2022cac`，不自动拉取。先在 dotMem 提交 `2022cac64d204c64dc80f02958e041fe28ee0c3d` 的干净源码目录构建，再用 `docker image inspect` 核实并记录本地镜像 ID。不同时间重新解析依赖的构建可能生成不同 ID。
+联合配置只使用本机 `dotmem-hub:ad108d4`，不自动拉取。先在 dotMem 提交 `ad108d427505eaea39c102679628361a17d342cf` 的干净源码目录构建，再用 `docker image inspect` 核实并记录本地镜像 ID。不同时间重新解析依赖的构建可能生成不同 ID。
 
 ```sh
-docker build -t dotmem-hub:2022cac .
-docker image inspect dotmem-hub:2022cac --format '{{.Id}}'
+docker build -t dotmem-hub:ad108d4 .
+docker image inspect dotmem-hub:ad108d4 --format '{{.Id}}'
 ```
+
+联合部署在 Hub 侧启用 `MEMHUB_REDACT_SECRETS=true`。外接已有 Hub 时由服务端管理此设置。使用更正前的原话追溯原因，需要 Hub 支持 `retired_claims`，旧版响应缺少该字段时，不能据此认定原话仍然有效。
 
 回到 dotClaw 根目录，在本机 `.env` 另加 `DOTMEM_MODEL_ENV`，值为仓库外仅供 Hub 使用的模型配置文件绝对路径。空卷初始化后必须保留原项目名、实例号与令牌。宿主使用示例内网地址，Hub 不发布宿主端口。
 

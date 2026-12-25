@@ -131,6 +131,7 @@ class _Response(BaseModel):
 
 
 class Conversation(_Response):
+    retired_claims: list[str] | None = None
     source_id: Id
     role: str
     memory_at: int | None
