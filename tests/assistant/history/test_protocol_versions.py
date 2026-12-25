@@ -8,6 +8,7 @@ import json
 import pytest
 
 from dotclaw.assistant.history.models import BatchTopic, parse_batch_output
+from dotclaw.runtime.domain.facts import MessageRole
 from .organizer_support import organizer_case, unassigned
 from .process_recovery_support import boot, ControlledOrganizerModel
 
@@ -109,7 +110,8 @@ async def test_legacy_retry_real_coordinator_preserves_model_request_and_uses_ne
         assert error is None
         frozen = batch.frozen_input.model_copy(update={"schema_version": schema, "prompt_version": "old-version"})
         original = organizer._request(batch.id, batch.run_id, frozen, now)
-        original = replace(original, profile=replace(original.profile, system_instructions="旧批次冻结提示词，不得替换"))
+        original = replace(original, profile=replace(original.profile, system_instructions="旧批次冻结提示词，不得替换"),
+                           user_message=replace(original.user_message, role=MessageRole.SYSTEM))
         batch = batch.model_copy(update={"frozen_input": frozen, "frozen_request_json": json.dumps(original.to_dict())})
         await history.claim_batch(batch)
         await organizer._advance(batch, allow_start=True, now=now)
@@ -119,6 +121,7 @@ async def test_legacy_retry_real_coordinator_preserves_model_request_and_uses_ne
         retried = await history.get_batch("personal", batch.id)
         request = json.loads(retried.frozen_request_json)
         assert request["profile"] == original.to_dict()["profile"]
+        assert request["user_message"]["role"] == "user"
         assert request["user_message"]["content"] == original.user_message.content
         assert request["lease_id"] != original.lease_id and request["user_message"]["id"] != original.user_message.message_id
         await asyncio.wait_for(services.coordinator.wait_terminal(retried.run_id), 10)
