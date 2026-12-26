@@ -1,8 +1,10 @@
 """真实运行、工具账本与 SQLite 提案的手机审批。模型与审批策略在临时目录受控。"""
 
 import asyncio
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import sqlite3
 from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -158,6 +160,45 @@ async def test_desktop_decision_first_and_changed_task_never_authorized(mobile, 
     assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
     assert (await case.approvals.load(card["approval_id"])).decision is False
     assert (await case.tasks.get(case.second.id)).task.title == "原名乙"
+
+
+async def test_mobile_approval_checks_one_snapshot_then_reports_later_conflict(mobile, tmp_path, monkeypatch):
+    case = await start_batch(mobile, tmp_path, with_reminder=True)
+    card = (await mobile.phone.get(case.path + "/approval")).json()
+    get = PersonalTaskService.get
+    execute = case.engine._tool_port.execute
+    checked = False
+
+    async def read_second(tasks, task_id):
+        nonlocal checked
+        if task_id == case.second.id and not checked:
+            # 已核对第一项提醒，第二项还没读完。另一个连接此时不能先写入父事务。
+            with closing(sqlite3.connect(mobile.history.db_path, timeout=0)) as desktop:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    desktop.execute("BEGIN IMMEDIATE")
+            checked = True
+        return await get(tasks, task_id)
+
+    async def change_after_approval(invocation, execution):
+        if invocation.call.name == "builtin.assistant.batch.apply":
+            assert checked and invocation.approved
+            assert (await case.approvals.load(card["approval_id"])).decision is True
+            await case.tasks.update(case.first.id, title="电脑调整", description="", deadline=None, expected_version=1)
+        return await execute(invocation, execution)
+
+    monkeypatch.setattr(PersonalTaskService, "get", read_second)
+    monkeypatch.setattr(case.engine._tool_port, "execute", change_after_approval)
+    url = case.path + "/approvals/" + card["approval_id"]
+    assert (await mobile.phone.post(url, json=decision(card))).status_code == 202
+    await asyncio.wait_for(asyncio.gather(*mobile.tasks), 20)
+    assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
+    view, (reminder,) = await case.tasks.get_detail(case.first.id)
+    assert view.task.title == "电脑调整" and view.task.version == 2
+    assert reminder.version == 1 and reminder.status.value == "active"
+    assert (await case.tasks.get(case.second.id)).task.version == 2
+    operations = (await mobile.phone.get(case.path + "/results")).json()["operations"]
+    summary, = [item for item in operations if item["operation"] == "batch.apply"]
+    assert summary["status"] == "partial" and "1/2" in summary["summary"]
 
 
 async def test_desktop_partial_result_keeps_both_outcomes_and_one_mobile_summary(mobile, tmp_path):

@@ -1906,18 +1906,46 @@ class AssistantService:
     ) -> AssistantProposalPreview:
         if assistant_id != ASSISTANT_ID:
             raise AssistantRequestSourceError("批量提案只允许从个人助理归属读取")
-        request = await self._repository.get_request(assistant_id, request_id)
-        if request is None:
-            raise AssistantRequestNotFound(request_id)
-        if request.version != version or request.proposal_hash != proposal_hash or request.proposal is None or request.proposal_run_id is None:
-            raise AssistantRequestConflict(request_id)
-        # 历史回查可读已结束的提案，审批预览只能指向本轮仍待确认的原内容。
-        if pending_run_id is not None and (
-                request.kind != "batch" or request.status != "awaiting_confirmation"
-                or request.proposal_run_id != pending_run_id
-                or sha256(request.proposal.canonical_json().encode("utf-8")).hexdigest() != proposal_hash):
-            raise AssistantRequestConflict(request_id)
-        run = await self._run_repo().find_run(request.proposal_run_id)
-        if run is None:
-            raise AssistantRequestSourceError("批量提案来源运行不存在")
+
+        async def load(connection: sqlite3.Connection | None = None) -> AssistantRequest:
+            request = await self._repository.get_request(assistant_id, request_id, connection=connection)
+            if request is None:
+                raise AssistantRequestNotFound(request_id)
+            if (request.version != version or request.proposal_hash != proposal_hash
+                    or request.proposal is None or request.proposal_run_id is None):
+                raise AssistantRequestConflict(request_id)
+            return request
+
+        async def require_source(run_id: str) -> None:
+            if await self._run_repo().find_run(run_id) is None:
+                raise AssistantRequestSourceError("批量提案来源运行不存在")
+
+        # 历史回查允许已结算的提案。待批卡在同一短事务内核对原提案与所有目标，
+        # 防止读第二项期间另一端先改掉第一项。运行仓储查询不占用业务库写锁。
+        async def pending(connection, tasks, reminder_service, now):
+            request = await load(connection)
+            if (request.kind != "batch" or request.status != "awaiting_confirmation"
+                    or request.proposal_run_id != pending_run_id
+                    or sha256(request.proposal.canonical_json().encode("utf-8")).hexdigest() != proposal_hash):
+                raise AssistantRequestConflict(request_id)
+            for item in request.proposal.items:
+                target = item.target
+                if isinstance(target, AssistantReminderRef):
+                    view, reminders = await tasks.get_detail(target.task_id)
+                    matches = (isinstance(item.command, (ReminderUpdateAction, ReminderStatusAction))
+                               and view.task.version == item.command.expected_task_version
+                               and any(reminder.id == target.id and reminder.version == target.version
+                                       for reminder in reminders))
+                else:
+                    matches = (await tasks.get(target.id)).task.version == target.version
+                if not matches:
+                    raise AssistantRequestConflict(request_id)
+            return request
+
+        if pending_run_id is None:
+            request = await load()
+            await require_source(request.proposal_run_id)
+        else:
+            await require_source(pending_run_id)
+            request = await self._in_transaction(pending)
         return AssistantProposalPreview(request_id=request.id, version=request.version, hash=proposal_hash, items=request.proposal.items)
