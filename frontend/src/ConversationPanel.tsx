@@ -20,6 +20,7 @@ export interface ConversationPanelProps {
   onControl: (messageId: string, runId: string, action: "approve" | "reject" | "delegation" | "resume") => void;
   renderSources?: (message: DisplayMessage) => ReactNode;
   assistantMode?: boolean;
+  screenshotResult?: ReactNode;
   active?: boolean;
   resetErrorKey?: number;
   ready?: boolean;
@@ -144,7 +145,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
     <section className="conversation" aria-label={assistantMode ? "助理对话内容" : "对话内容"} ref={conversationRef} onScroll={onScroll}>
       {statusMessage && <p className="assistant-entry-status" role={ready ? "status" : "alert"}>{statusMessage}{showRetryEntry && onRetryEntry && <button type="button" onClick={onRetryEntry}>重试加载</button>}</p>}
       {loading ? <p className="empty-note muted">正在读取会话…</p> : <div className="message-column">
-        {!messages.length && !activity && <h1 className="welcome-title">{assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
+        {!messages.length && !activity && !props.screenshotResult && <h1 className="welcome-title">{assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
         {messages.map((message) => {
           return <article id={`message-${message.id}`} className={`message message--${message.role} ${highlight === message.id ? "message--highlight" : ""}`} key={`conversation-${message.id}`}>
             <span className="sr-only">{message.role === "user" ? "你" : "dotClaw"}</span>
@@ -181,6 +182,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
             {message.role === "assistant" && !message.pending && renderSources?.(message)}
           </article>;
         })}
+        {assistantMode && props.screenshotResult}
         {creating && <article className="message message--assistant"><div className="execution-status" role="status"><span className="execution-spinner" aria-hidden="true" />正在发送</div></article>}
       </div>}
     </section>

@@ -426,6 +426,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 
 export function getAssistantState(): Promise<AssistantState> { return requestJson(`${API_ROOT}/assistant/state`); }
+export function checkAssistantScreenshot(file: File, expectedModel: string): Promise<{ text: string }> {
+  const query = new URLSearchParams({ expected_model: expectedModel });
+  return requestJson(`${API_ROOT}/assistant/screenshot?${query}`, {
+    method: "POST", headers: { "Content-Type": file.type }, body: file, cache: "no-store", redirect: "error",
+  });
+}
 export function getAssistantEpisodes(before?: string): Promise<AssistantPage<AssistantEpisode>> { return requestJson(`${API_ROOT}/assistant/episodes?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`); }
 export function getAssistantTurns(id: string, beforeSeq?: number): Promise<AssistantTurnPage> { return requestJson(`${API_ROOT}/assistant/episodes/${encodeURIComponent(id)}/turns?${new URLSearchParams({ limit: "30", ...(beforeSeq ? { before_seq: String(beforeSeq) } : {}) })}`); }
 export function getAssistantTopics(query = "", cursor?: string): Promise<AssistantPage<AssistantTopic>> { return requestJson(`${API_ROOT}/assistant/topics?${new URLSearchParams({ query, limit: "20", ...(cursor ? { cursor } : {}) })}`); }

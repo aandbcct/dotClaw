@@ -144,12 +144,17 @@ def test_unknown_provider_fails_during_router_startup() -> None:
         ModelRouter(config, RateLimiter({}), CircuitBreaker({}))
 
 
-def test_unsupported_driver_capability_fails_during_router_startup() -> None:
+def test_vision_capability_is_supported() -> None:
     config = _minimal_router_config(capabilities=["chat", "vision"])
+    ModelRouter(config, RateLimiter({}), CircuitBreaker({}))
+
+
+def test_unsupported_driver_capability_fails_during_router_startup() -> None:
+    config = _minimal_router_config(capabilities=["chat", "unknown"])
 
     with pytest.raises(
         ValueError,
-        match=r"driver 'openai_chat_completions' 不支持能力: vision",
+        match=r"driver 'openai_chat_completions' 不支持能力: unknown",
     ):
         ModelRouter(config, RateLimiter({}), CircuitBreaker({}))
 

@@ -6,12 +6,16 @@ from collections.abc import Awaitable
 import logging
 import sqlite3
 
+import httpx
 from fastapi import APIRouter, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...bootstrap.application_host import ApplicationHost
+from ...config.settings import LLMDriver
+from ...llm.drivers import OpenAIChatCompletionsClient
+from ...llm.reasoning import ReasoningPolicy
 from ...assistant.entry_service import AssistantPrepareError
 from ...assistant.history.models import HistoryReadQuery, HistorySearchQuery
 from ...assistant.history.repository import HistoryConflict, HistoryNotFound, HistoryValidationError
@@ -96,6 +100,63 @@ async def _organizing(host: ApplicationHost) -> dict:
 async def get_state(request: Request) -> JSONResponse:
     """以SQLite原文和真实运行结算恢复工作区，不创建会话或启动整理。"""
     return await _respond(_state(request.app.state.host))
+
+
+_SCREENSHOT_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+
+
+@router.post("/screenshot")
+async def post_screenshot(request: Request) -> JSONResponse:
+    """只读选定模型，图片及结果均不进入助理运行、历史和诊断。"""
+    headers = {"Cache-Control": "no-store"}
+
+    def failure(status: int, code: str, message: str) -> JSONResponse:
+        return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=headers)
+
+    media_type = request.headers.get("content-type", "").lower()
+    if media_type not in _SCREENSHOT_SIGNATURES:
+        return failure(415, "invalid_image", "仅支持一张 PNG 或 JPEG 截图。")
+    image = bytearray()
+    async for chunk in request.stream():
+        if len(image) + len(chunk) > 5 * 1024 * 1024:
+            return failure(413, "image_too_large", "截图不能超过 5 MiB。")
+        image.extend(chunk)
+    if not image.startswith(_SCREENSHOT_SIGNATURES[media_type]):
+        return failure(400, "invalid_image", "截图为空或文件头与图片类型不符。")
+
+    host = request.app.state.host
+    history = host.assistant_history_service
+    try:
+        state = await history.repository.get_state(history.assistant_id)
+    except (HistoryNotFound, sqlite3.Error, OSError, ValueError):
+        return failure(503, "model_unavailable", "无法读取助理模型设置，请稍后重试。")
+    selected = state.model_id or host.preferred_chat_model
+    if request.query_params.get("expected_model") != selected:
+        return failure(409, "model_conflict", "助理模型与选图时不一致，截图未转发。请刷新并确认模型后重新选图。")
+    if selected not in host.chat_models:
+        return failure(409, "model_unavailable", "当前助理模型不可用，请重新选择。")
+    config = host.router_config
+    model = config.models[selected]
+    provider = config.providers[model.provider]
+    if (model.driver or provider.driver) != LLMDriver.OPENAI_CHAT_COMPLETIONS or "vision" not in model.capabilities:
+        return failure(409, "vision_unavailable", "当前模型未启用截图识别，请选择支持图片的模型。")
+    client = OpenAIChatCompletionsClient(
+        api_key=provider.api_key, base_url=provider.base_url, model=model.model_id,
+        policy=ReasoningPolicy.from_config(model.reasoning), parameters=config.defaults.parameters,
+    )
+    try:
+        text = await client.check_screenshot(bytes(image), media_type)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (400, 413, 415, 422):
+            return failure(502, "image_rejected", "模型服务拒绝了截图，请检查图片或更换模型。")
+        return failure(502, "vision_failed", "模型服务暂时无法核对截图，请稍后重试。")
+    except (httpx.RequestError, httpx.InvalidURL, ValueError):
+        return failure(502, "vision_failed", "截图核对失败，请稍后重试。")
+    if text is None:
+        return failure(502, "image_rejected", "模型拒绝核对这张截图，请检查图片或更换模型。")
+    if not text:
+        return failure(502, "empty_result", "模型未返回有效核对内容，请换一张清晰截图或更换模型。")
+    return JSONResponse({"text": text}, headers=headers)
 
 
 @router.post("/messages", response_model=None)
