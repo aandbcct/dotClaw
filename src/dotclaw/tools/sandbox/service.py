@@ -124,7 +124,7 @@ class SandboxService:
 
     @contextmanager
     def _admission(self, run_id: str) -> Iterator[None]:
-        """创建、镜像查询与取消收尾用同一把运行锁，不等待其他宿主放行。"""
+        """容器调用、镜像查询、文件发布与取消收尾共用运行锁，不等待其他宿主放行。"""
         path = self.root / ("admission-" + hashlib.sha256(run_id.encode()).hexdigest())
         try:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -224,19 +224,21 @@ class SandboxService:
 
     async def execute(self, run_id: str, language: str, code: str) -> dict[str, int | str]:
         """每次执行独立进程，程序失败保留工作目录，受控中断则销毁整个环境。"""
-        task = self._current(run_id)
-        script = task.directory / "program"
-        try:
-            timeout = min(60.0, task.deadline - time.monotonic())
-            if timeout <= 0:
-                raise TimeoutError
-            script.write_bytes(code.replace("\r\n", "\n").encode())
-            result = await self.backend.execute(task.container_id, language, script, timeout)
-        except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
-            await self._abort(run_id, error)
-            raise
-        finally:
-            script.unlink(missing_ok=True)
+        with self._admission(run_id):
+            task = self._current(run_id)
+            script = task.directory / "program"
+            try:
+                await self._check_run(run_id, task.permit.sandbox_id)
+                timeout = min(60.0, task.deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError
+                script.write_bytes(code.replace("\r\n", "\n").encode())
+                result = await self.backend.execute(task.container_id, language, script, timeout)
+            except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
+                await self._abort(run_id, error)
+                raise
+            finally:
+                script.unlink(missing_ok=True)
         output: dict[str, int | str] = {"exit_code": result.returncode}
         if task.permit.return_output:
             output["stdout"] = result.stdout.decode(errors="replace")
@@ -245,18 +247,21 @@ class SandboxService:
 
     async def export(self, run_id: str, name: str) -> bytes:
         """只取回白名单中的单个平面文件，不从容器解包目录或归档。"""
-        task = self._current(run_id)
-        if name not in task.permit.outputs:
-            raise PermissionError("该产物未获授权")
-        try:
-            data = await self.backend.read_output(task.container_id, name, OUTPUT_LIMIT)
-            if self.active(run_id) is not task.permit:
-                raise PermissionError("沙箱已结束，无法发布结果")
-            await _await_io_completion(asyncio.to_thread(publish, task.permit.destination / name, data, self.guard))
-            return data
-        except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError) as error:
-            await self._abort(run_id, error)
-            raise
+        with self._admission(run_id):
+            task = self._current(run_id)
+            if name not in task.permit.outputs:
+                raise PermissionError("该产物未获授权")
+            try:
+                await self._check_run(run_id, task.permit.sandbox_id)
+                data = await self.backend.read_output(task.container_id, name, OUTPUT_LIMIT)
+                await self._check_run(run_id, task.permit.sandbox_id)
+                if self.active(run_id) is not task.permit:
+                    raise PermissionError("沙箱已结束，无法发布结果")
+                await _await_io_completion(asyncio.to_thread(publish, task.permit.destination / name, data, self.guard))
+                return data
+            except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError) as error:
+                await self._abort(run_id, error)
+                raise
 
     async def _abort(self, run_id: str, error: BaseException) -> None:
         """先尝试删除容器，不能用删除结果覆盖原命令的客户端清理故障。"""
@@ -358,7 +363,8 @@ class SandboxService:
                     continue
                 if owner_run == run_id:
                     raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "其他宿主的沙箱尚未确认释放")
-            if self._process_marker(run_id) in directories:
+            # 归属消失前可能刚写入故障标记，不能用枚举目录时的旧快照判断。
+            if self._process_marker(run_id).exists():
                 raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
         except (OSError, ValueError) as error:
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "无法核实沙箱归属") from error

@@ -16,8 +16,9 @@ from dotclaw.runtime.domain.cancellation import CancellationPhase
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
+from dotclaw.tools.sandbox import service as sandbox_module
 from dotclaw.tools.sandbox.service import Permit, SandboxService
-from dotclaw.tools.sandbox.tools import EXECUTE, INSPECT
+from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, INSPECT
 from tests.runtime_v2.test_runtime_engine import _engine
 from tests.tools.test_sandbox_runtime import import_call, scenario
 
@@ -27,6 +28,97 @@ _BACKENDS = pytest.mark.parametrize("docker", [False, pytest.param(True, marks=p
 
 def _calls() -> list[ToolCall]:
     return [import_call(), ToolCall("code", EXECUTE, {"language": "python", "code": "print(7)"})]
+
+
+@pytest.mark.parametrize("operation", [EXECUTE, EXPORT])
+async def test_expiry_cannot_settle_before_client_or_publication_finishes(tmp_path: Path, monkeypatch, operation):
+    call = _calls()[1] if operation == EXECUTE else ToolCall("output", EXPORT, {"filename": "result.txt"})
+    engine, request, service, _ = scenario(tmp_path, [import_call(), call])
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    other._release_sandbox = second.release
+    other._confirm_sandbox = second.confirm_cleanup
+    loop = asyncio.get_running_loop()
+    entered, resume = asyncio.Event(), threading.Event()
+    original = sandbox_module.publish
+
+    def publish(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(15)
+        return original(*args)
+
+    async def execute(*args):
+        entered.set()
+        assert await asyncio.to_thread(resume.wait, 15)
+        raise ResourceCleanupError("process_tree", "process_handle_close_failed", "客户端未关闭")
+
+    monkeypatch.setattr(sandbox_module, "publish", publish)
+    service.backend.execute.side_effect = execute
+    first = await engine.execute(request)
+    run_id = first.run_id
+    driver = asyncio.create_task(engine.resolve_approval(first.approval_id, True))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        task = service._tasks[run_id]
+        service._expire(task)
+        await task.cleanup
+        assert not task.directory.exists()
+        await other.request_cancel(run_id, "环境已到期")
+        early = await other.complete_cancellation(run_id)
+        resume.set()
+        await driver
+        assert not early.state.is_ended()
+        result = await other.complete_cancellation(run_id)
+        if operation == EXECUTE:
+            assert not result.state.is_ended()
+            assert (await other.refresh_cancellation_progress(run_id)).diagnostic_code == "sandbox_process_cleanup_unverified"
+            result = await other.confirm_cancellation_cleanup(run_id, "已核实客户端退出")
+        assert result.state.outcome() is RunOutcome.CANCELLED
+    finally:
+        resume.set()
+        if not driver.done():
+            await driver
+        await service.shutdown()
+
+
+async def test_process_marker_after_directory_snapshot_blocks_settlement(tmp_path: Path, monkeypatch):
+    _, _, service, _ = scenario(tmp_path, [])
+    original = Path.iterdir
+
+    def entries(path):
+        yield from original(path)
+        if path == service.root:
+            service._mark_process_failure("run")
+
+    monkeypatch.setattr(Path, "iterdir", entries)
+    with pytest.raises(ResourceCleanupError, match="客户端"):
+        await service.release("run")
+
+
+async def test_cancel_during_output_read_rejects_publish_and_late_execution(tmp_path: Path):
+    engine, request, service, workspace = scenario(tmp_path, _calls())
+    engine._tool_port._executor._approval_commands.add(EXECUTE)
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    first = await engine.execute(request)
+    run_id = first.run_id
+
+    async def cancel_while_reading(*args):
+        await other.request_cancel(run_id, "取回文件时取消")
+        return b"7"
+
+    service.backend.read_output.side_effect = cancel_while_reading
+    try:
+        waiting = await engine.resolve_approval(first.approval_id, True)
+        assert waiting.state.is_waiting_approval()
+        with pytest.raises(PermissionError, match="停止"):
+            await service.export(run_id, "result.txt")
+        assert not (workspace / "sandbox-results").exists()
+        with pytest.raises(PermissionError, match="停止"):
+            await service.execute(run_id, "python", "print(1)")
+        service.backend.execute.assert_not_awaited()
+    finally:
+        await service.shutdown()
 
 
 @_BACKENDS

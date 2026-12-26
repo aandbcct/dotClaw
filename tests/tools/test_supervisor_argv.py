@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -11,6 +13,88 @@ from dotclaw.common.resource_errors import ResourceCleanupError
 from dotclaw.tools import process_supervisor as module
 from dotclaw.tools.process_supervisor import OutputLimitExceeded, ProcessResult, ProcessSupervisor
 from tests.tools.test_process_supervisor import TREE, _assert_stopped, _ready
+
+
+@pytest.mark.skipif(os.name != "nt", reason="模拟 Windows 挂起创建")
+@pytest.mark.parametrize("failure", ["pipe_writer", "pipe_reader", "thread"])
+async def test_argv_close_error_preserves_process_ownership(monkeypatch, failure):
+    supervisor = ProcessSupervisor()
+    supervisor._cleanup = AsyncMock()
+    pipes, closed = [], []
+    original_pipe, original_close = os.pipe, os.close
+
+    def pipe():
+        pair = original_pipe()
+        pipes.append(pair)
+        return pair
+
+    def close(fd):
+        original_close(fd)
+        closed.append(fd)
+        if failure != "thread" and fd == pipes[0][int(failure == "pipe_writer")]:
+            raise OSError("模拟关闭管道报错")
+
+    def close_handle(handle):
+        if failure == "thread" and handle == 102:
+            raise OSError("模拟关闭线程句柄报错")
+
+    # 只创建当前用例自己的管道，进程、作业和线程全部用替身。
+    monkeypatch.setattr(module, "_kernel", SimpleNamespace(
+        CreateJobObjectW=Mock(return_value=100), SetInformationJobObject=Mock(return_value=True),
+        AssignProcessToJobObject=Mock(return_value=True), ResumeThread=Mock(return_value=1),
+    ))
+    monkeypatch.setattr(module, "_winapi", SimpleNamespace(
+        CreateProcess=Mock(return_value=(101, 102, 103, 104)), CloseHandle=close_handle,
+        WaitForSingleObject=Mock(return_value=0), WAIT_TIMEOUT=258, GetExitCodeProcess=Mock(return_value=0),
+    ))
+    monkeypatch.setattr(os, "pipe", pipe)
+    monkeypatch.setattr(os, "close", close)
+    with pytest.raises(ResourceCleanupError) as raised:
+        await supervisor.run_argv(("synthetic",), 5)
+    assert raised.value.resource_kind == "process_tree"
+    assert raised.value.diagnostic_code == "process_handle_close_failed"
+    supervisor._cleanup.assert_awaited_once()
+    owned = supervisor._cleanup.await_args.args[0]
+    assert (owned.pid, owned.process_handle, owned.job_handle) == (103, 101, 100)
+    assert sorted(closed) == sorted(fd for pair in pipes for fd in pair)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 进程与作业句柄")
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_close_failure_does_not_skip_other_handles(monkeypatch, fallback):
+    supervisor = ProcessSupervisor()
+    owned = module._OwnedProcess(103, job_handle=-103, process_handle=-102, stdout_handle=-101)
+    calls = []
+    fail = -103 if fallback else -101
+    original = module._winapi.CloseHandle
+
+    def close(handle):
+        if handle not in {-101, -102, -103}:
+            return original(handle)
+        calls.append(handle)
+        if handle == fail and calls.count(handle) == 1:
+            raise OSError("模拟首次关闭失败")
+
+    monkeypatch.setattr(module._winapi, "CloseHandle", close)
+    if fallback:
+        supervisor._terminate_owned = AsyncMock(side_effect=ResourceCleanupError(
+            "process_tree", "process_termination_failed", "模拟终止失败"))
+        communication = asyncio.create_task(asyncio.Event().wait())
+        try:
+            with pytest.raises(ResourceCleanupError) as raised:
+                await asyncio.wait_for(supervisor._cleanup(owned, communication), 2)
+            assert communication.done()
+        finally:
+            if not communication.done():
+                communication.cancel()
+                await asyncio.gather(communication, return_exceptions=True)
+    else:
+        with pytest.raises(ResourceCleanupError) as raised:
+            await supervisor._close_owned(owned)
+    assert raised.value.resource_kind == "process_tree"
+    assert set(calls) == {-101, -102, -103}
+    await supervisor._close_owned(owned)
+    assert owned.closed and calls.count(fail) == 2 and len(calls) == 4
 
 
 async def test_literal_argv_private_stdin_environment_and_exit_code(tmp_path, monkeypatch):
