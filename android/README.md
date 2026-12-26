@@ -16,6 +16,7 @@
 # 另一个构建终端，按实际安装位置设置 SDK
 .\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
 $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+$env:ANDROID_USER_HOME = Join-Path (Get-Location) 'android\.android-user'
 Set-Location android
 .\gradlew.bat --no-daemon --max-workers=1 testDebugUnitTest assembleDebug
 ```
