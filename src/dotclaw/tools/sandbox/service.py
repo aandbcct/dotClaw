@@ -34,6 +34,10 @@ _PROCESS_UNVERIFIED = "sandbox_process_cleanup_unverified"
 logger = logging.getLogger(__name__)
 
 
+class SandboxExpired(PermissionError):
+    """使用容器前许可已失效，本次执行或导出尚未发起。"""
+
+
 def _claim(path: Path, *, temporary: bool = False) -> BinaryIO | None:
     """以操作系统文件锁区分活跃宿主和异常退出。进程退出自动释放。"""
     flags = os.O_CREAT | os.O_RDWR
@@ -104,7 +108,7 @@ class _Task:
     permit: Permit
     directory: Path
     deadline: float
-    creation_started: bool = False
+    remove_pending: bool = False
     container_id: str | None = None
     lease: BinaryIO | None = None
     expiry: asyncio.TimerHandle | None = None
@@ -204,7 +208,7 @@ class SandboxService:
                 inputs.chmod(0o755)
 
         async def start() -> None:
-            task.creation_started = True
+            task.remove_pending = True
             task.container_id = await self.backend.create(directory.name, permit.image_id, inputs)
             (directory / "container").write_text(task.container_id, encoding="ascii")
 
@@ -225,8 +229,16 @@ class SandboxService:
     def _current(self, run_id: str) -> _Task:
         """后台策略复核中途可能到期，使用容器前再检查一次。"""
         if self.active(run_id) is None:
-            raise PermissionError("沙箱已结束，请重新申请")
+            raise SandboxExpired("沙箱已结束，请重新申请")
         return self._tasks[run_id]
+
+    async def _remaining_before_start(self, task: _Task) -> float:
+        """读取持久状态期间可能已触发回收，启动客户端前以当前许可为准。"""
+        await self._check_run(task.permit.run_id, task.permit.sandbox_id)
+        remaining = task.deadline - time.monotonic()
+        if task.cleanup is not None or remaining <= 0:
+            raise SandboxExpired("沙箱已结束，请重新申请")
+        return remaining
 
     async def execute(self, run_id: str, language: str, code: str) -> dict[str, int | str]:
         """每次执行独立进程，程序失败保留工作目录，受控中断则销毁整个环境。"""
@@ -234,13 +246,11 @@ class SandboxService:
             task = self._current(run_id)
             script = task.directory / "program"
             try:
-                await self._check_run(run_id, task.permit.sandbox_id)
-                timeout = min(60.0, task.deadline - time.monotonic())
-                if timeout <= 0:
-                    raise TimeoutError
+                timeout = min(60.0, await self._remaining_before_start(task))
                 script.write_bytes(code.replace("\r\n", "\n").encode())
                 result = await self.backend.execute(task.container_id, language, script, timeout)
-            except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
+            except (asyncio.CancelledError, TimeoutError, SandboxExpired, DockerError,
+                    OutputLimitExceeded, ResourceCleanupError) as error:
                 await self._abort(run_id, error)
                 raise
             finally:
@@ -260,14 +270,14 @@ class SandboxService:
             if name not in task.permit.outputs:
                 raise PermissionError("该产物未获授权")
             try:
-                await self._check_run(run_id, task.permit.sandbox_id)
+                await self._remaining_before_start(task)
                 data = await self.backend.read_output(task.container_id, name, OUTPUT_LIMIT)
                 await self._check_run(run_id, task.permit.sandbox_id)
                 if self.active(run_id) is not task.permit:
                     raise PermissionError("沙箱已结束，无法发布结果")
                 await _await_io_completion(asyncio.to_thread(publish, task.permit.destination / name, data, self.guard))
                 return data
-            except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError) as error:
+            except (asyncio.CancelledError, TimeoutError, SandboxExpired, OutputLimitExceeded, ResourceCleanupError) as error:
                 await self._abort(run_id, error)
                 raise
 
@@ -300,7 +310,7 @@ class SandboxService:
         self._process_marker(run_id).unlink(missing_ok=True)
 
     async def _remove(
-        self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None, *, creation_started: bool,
+        self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None, *, local: _Task | None = None,
     ) -> None:
         if directory.parent != self.root or directory.resolve() != directory or not re.fullmatch(
             r"dotclaw-sbx-[0-9a-f]{32}", directory.name
@@ -319,8 +329,11 @@ class SandboxService:
             shutil.rmtree(directory)
 
         try:
-            if creation_started:
+            if local is None or local.remove_pending:
                 await self.backend.remove(directory.name, container_id)
+                # 一旦确认容器已删除，目录清理失败也不能在撤下归属后重新启动客户端。
+                if local is not None:
+                    local.remove_pending = False
             await _await_io_completion(asyncio.to_thread(discard))
         except (OSError, ResourceCleanupError) as error:
             if isinstance(error, ResourceCleanupError) and error.resource_kind == "process_tree":
@@ -330,8 +343,7 @@ class SandboxService:
 
     def _begin_cleanup(self, task: _Task) -> asyncio.Task[None]:
         async def finish() -> None:
-            await self._remove(task.permit.run_id, task.directory, task.container_id, task.lease,
-                               creation_started=task.creation_started)
+            await self._remove(task.permit.run_id, task.directory, task.container_id, task.lease, local=task)
             del self._tasks[task.permit.run_id]
 
         # 取消收尾、宿主关闭可能同时到达。回收开始即撤权，失败保留任务供重试。
@@ -414,7 +426,7 @@ class SandboxService:
                     raw = read_regular(identity, 64) if identity.exists() else b""
                     container_id = raw.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", raw) else None
                     # 失主后不能断言尚未创建，标识缺失时仍要按名称和标签回收。
-                    await self._remove(owner[0], directory, container_id, lease, creation_started=True)
+                    await self._remove(owner[0], directory, container_id, lease)
                     self.recovered.add(owner)
             except (ResourceCleanupError, OSError, ValueError) as error:
                 failures.append(error)

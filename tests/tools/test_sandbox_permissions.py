@@ -14,6 +14,7 @@ from dotclaw.background.artifacts import BackgroundArtifactService
 from dotclaw.bootstrap._host_components import _build_tools
 from dotclaw.bootstrap import application_host
 from dotclaw.common.resource_errors import ResourceCleanupError
+from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.config.settings import Config, PermissionRole, SandboxJobGrant
 from dotclaw.runtime.application.sandbox import SANDBOX_TOOLS, requests_sandbox, sandbox_binding
 from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunScopeKind
@@ -205,6 +206,35 @@ async def test_frozen_and_parent_policy_cannot_be_loosened(rig):
         result = await preflight(rig, replace(rig.context, frozen_policy=policy))
         assert result.is_error and not result.approval_required
     rig.service.backend.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("tool", "args", "operation"), [
+    (EXECUTE, CODE, "execute"), (EXPORT, {"filename": "sum.txt"}, "read_output"),
+])
+@pytest.mark.parametrize("during", ["binding", "run"])
+async def test_expiry_during_background_check_allows_authorized_retry(rig, monkeypatch, tool, args, operation, during):
+    assert not (await invoke(rig, rig.background)).is_error
+    target, method = ((rig.service.guard.artifacts, "resolve_execution") if during == "binding"
+                      else (rig.service, "_check_run"))
+    check = getattr(target, method)
+
+    async def expire(run_id, *rest):
+        task = rig.service._tasks[run_id]
+        task.deadline = 0
+        rig.service._expire(task)
+        await task.cleanup
+        return await check(run_id, *rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, method, expire)
+        failed = await invoke(rig, rig.background, tool, args)
+    backend = getattr(rig.service.backend, operation)
+    backend.assert_not_awaited()
+    assert failed.execution_evidence is ToolExecutionEvidence.NOT_STARTED
+    assert failed.error_code == "POLICY_DENIED"
+    assert not (await invoke(rig, rig.background)).is_error
+    assert not (await invoke(rig, rig.background, tool, args)).is_error
+    backend.assert_awaited_once()
 
 
 async def test_background_grant_exact_scope_reconcile_and_revocation(rig):

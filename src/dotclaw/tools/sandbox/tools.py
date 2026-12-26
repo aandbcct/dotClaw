@@ -26,7 +26,7 @@ from ..process_supervisor import OutputLimitExceeded
 from ..schema import to_json_schema, validate_args
 from .docker_backend import DockerError
 from .files import INPUT_LIMIT, MEDIA_TYPES, TEXT_TYPES, input_snapshot, relative_file, require_file_policy
-from .service import Permit, SandboxService
+from .service import Permit, SandboxExpired, SandboxService
 
 INSPECT, IMPORT, EXECUTE, EXPORT = SANDBOX_TOOLS
 
@@ -71,17 +71,7 @@ _OPERATIONS = {
 }
 
 
-class _SnapshotReadError(OSError):
-    """只标记导入前读取输入失败，保留原文件错误的类别。"""
-
-    def __init__(self, cause: OSError):
-        super().__init__("沙箱输入读取失败")
-        self.cause = cause
-
-
 def _failure(error: Exception) -> ToolResult:
-    if isinstance(error, _SnapshotReadError):
-        return replace(_failure(error.cause), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
     if isinstance(error, PermissionError):
         code, message = ToolErrorCode.POLICY_DENIED, str(error) if error.errno is None else "文件访问被拒绝"
     elif isinstance(error, TimeoutError):
@@ -142,12 +132,9 @@ class SandboxHandler(ToolHandler):
         self, context: ToolExecutionContext, source: Path, remaining: int, expected: str | None,
     ) -> bytes:
         async with self.service.operation(context.agentrun_id, context.execution_binding.sandbox_id):
-            try:
-                return await _await_io_completion(asyncio.to_thread(
-                    input_snapshot, source, self.service.guard, remaining, expected,
-                ))
-            except OSError as error:
-                raise _SnapshotReadError(error) from error
+            return await _await_io_completion(asyncio.to_thread(
+                input_snapshot, source, self.service.guard, remaining, expected,
+            ))
 
     async def _locations(self, context: ToolExecutionContext) -> tuple[Path, Path, int | None]:
         binding = context.execution_binding
@@ -285,16 +272,18 @@ class SandboxHandler(ToolHandler):
                 if permit is None or permit.sandbox_id != identity:
                     raise PermissionError("没有有效的沙箱环境，请先申请导入")
                 await self._check_active(permit, context)
+                # 读取后台绑定会让出执行权，原许可可能已到期或被替换。
+                if self.service.active(run_id) is not permit:
+                    raise PermissionError("沙箱已结束，请重新申请")
                 if isinstance(arguments, ExportArgs):
                     name = relative_file(arguments.filename, flat=True).name
                     if name not in permit.outputs:
                         raise PermissionError("该产物未获授权")
-        except (PermissionError, ValueError) as error:
+        except (OSError, ValueError, DockerError, OutputLimitExceeded) as error:
+            # 此前只读核对授权、输入和镜像，尚未创建环境、执行程序或发布文件。
             return replace(_failure(error), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-        except (OSError, DockerError, OutputLimitExceeded) as error:
-            return _failure(error)
 
-        # 进入服务后即使遇到同类权限或参数错误，也不能断言尚未创建、执行或发布。
+        # 发起操作后即使遇到同类错误，也不能断言尚未创建、执行或发布。
         try:
             if isinstance(arguments, ImportArgs):
                 await self.service.open(permit, snapshots)
@@ -326,5 +315,7 @@ class SandboxHandler(ToolHandler):
                               "href": f"/api/v1/sessions/{session}/runs/{quote(run_id, safe='')}/sandbox/{token}",
                               "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mime_type": media_type}
             return ToolResult(output=json.dumps(result, ensure_ascii=False), execution_evidence=ToolExecutionEvidence.RETURNED)
+        except SandboxExpired as error:
+            return replace(_failure(error), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         except (OSError, ValueError, DockerError, OutputLimitExceeded) as error:
             return _failure(error)

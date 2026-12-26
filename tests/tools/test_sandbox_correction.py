@@ -11,6 +11,7 @@ from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.runtime.domain.tool_recovery import ToolCallState
 from dotclaw.tools.policy import PolicyDecision
+from dotclaw.tools.sandbox.docker_backend import DockerError
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, IMPORT
 from tests.tools.test_sandbox_runtime import import_call, scenario
 
@@ -115,23 +116,25 @@ async def test_backend_failure_still_blocks_retry(tmp_path, first, operation, er
         await service.shutdown()
 
 
-async def test_changed_image_after_preflight_requires_new_approval(tmp_path):
+@pytest.mark.parametrize("missing", [False, True], ids=["changed", "missing"])
+async def test_changed_image_after_preflight_requires_new_approval(tmp_path, missing):
     calls = [import_call(), replace(import_call(), call_id="retry")]
     engine, request, service, _ = scenario(tmp_path, calls)
     try:
         waiting = await engine.execute(request)
         assert waiting.state.is_waiting_approval()
-        # 审批恢复时复检仍通过，实际导入前镜像更换，下一次申请绑定新版本。
+        # 审批复检通过后镜像被移除或更换，下一次申请必须绑定新版本。
         image_id = service.backend.image_id
         changed = "sha256:" + "d" * 64
-        image_id.side_effect = [image_id.return_value, changed, changed]
+        image_id.side_effect = [image_id.return_value, DockerError("缺少本地镜像") if missing else changed, changed]
         pending = await engine.resolve_approval(waiting.approval_id, True)
-        assert pending.state.is_waiting_approval() and pending.approval_id != waiting.approval_id
         service.backend.create.assert_not_awaited()
         ledger = await engine._run_repository.load_tool_ledger(request.scope, pending.run_id)
         refused, retry = ledger.calls
-        assert refused.attempt == 1 and refused.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED
-        assert (refused.result.tool_error_code, refused.result.tool_error_type) == ("POLICY_DENIED", "policy")
+        assert refused.attempt == 1 and refused.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED, retry.result
+        assert pending.state.is_waiting_approval() and pending.approval_id != waiting.approval_id
+        expected = ("EXECUTION_ERROR", "execution") if missing else ("POLICY_DENIED", "policy")
+        assert (refused.result.tool_error_code, refused.result.tool_error_type) == expected
         assert refused.approval_operation_keys != retry.approval_operation_keys
         image_id.side_effect = None
         image_id.return_value = changed

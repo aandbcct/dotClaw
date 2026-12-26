@@ -103,6 +103,48 @@ async def test_recovery_cannot_reclaim_while_owner_removes_private_files(tmp_pat
         await service.shutdown()
 
 
+async def test_directory_retry_does_not_start_an_unowned_client(tmp_path: Path, monkeypatch):
+    owner, request, service, _ = scenario(tmp_path, _calls())
+    owner._tool_port._executor._approval_commands.add(EXECUTE)
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    other._release_sandbox = second.release
+    first = await owner.execute(request)
+    waiting = await owner.resolve_approval(first.approval_id, True)
+    run_id = waiting.run_id
+    task = service._tasks[run_id]
+    original = sandbox_module.shutil.rmtree
+    early = []
+
+    def occupied(path, *args, **kwargs):
+        if path == task.directory:
+            raise PermissionError("模拟目录短暂被占用")
+        return original(path, *args, **kwargs)
+
+    async def unexpected_remove(*args):
+        # 没有归属记录时，另一宿主无法知道又有新的客户端在运行。
+        early.append((await other.complete_cancellation(run_id)).state.outcome())
+        raise ResourceCleanupError("process_tree", "process_handle_close_failed", "重复查询未收尾")
+
+    try:
+        await owner.request_cancel(run_id, "回收中停止")
+        with monkeypatch.context() as patch:
+            patch.setattr(sandbox_module.shutil, "rmtree", occupied)
+            assert not (await owner.complete_cancellation(run_id)).state.is_ended()
+        assert task.lease.closed and not (task.directory / "owner").exists()
+        service.backend.remove.side_effect = unexpected_remove
+        result = await owner.complete_cancellation(run_id)
+        assert not early, early
+        assert result.state.outcome() is RunOutcome.CANCELLED
+        assert not task.directory.exists()
+        service.backend.remove.assert_awaited_once()
+    finally:
+        service.backend.remove.side_effect = None
+        service.confirm_cleanup(run_id)
+        await service.shutdown()
+
+
 @pytest.mark.parametrize("operation", [EXECUTE, EXPORT])
 async def test_expiry_cannot_settle_before_client_or_publication_finishes(tmp_path: Path, monkeypatch, operation):
     call = _calls()[1] if operation == EXECUTE else ToolCall("output", EXPORT, {"filename": "result.txt"})
