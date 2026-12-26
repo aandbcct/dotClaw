@@ -168,3 +168,29 @@ async def test_discovery_returns_ten_sorted_and_does_not_leak_across_runs():
     assert forged.error_code == "INVALID_ARGUMENTS"
     denied = await executor.execute_for_runtime(LOAD, {"names": []}, replace(new_run, available_tool_names=()), approved=True)
     assert denied.error_code == "POLICY_DENIED"
+
+
+@pytest.mark.asyncio
+async def test_discovery_prioritizes_casefold_exact_name_within_authorized_nonresident_tools():
+    registry = ToolRegistry()
+    register_discovery_tools(registry)
+    weak_candidates = [f"weak.{n:02}" for n in reversed(range(12))]
+    exact_name = "z.Exact.Tool"
+    resident_name = "a.resident"
+    for name in (*weak_candidates, exact_name, resident_name):
+        registry.register(_StubHandler(name))
+    executor = ToolExecutor(registry)
+    context = ToolExecutionContext(
+        available_tool_names=(DISCOVER, LOAD), default_tool_names=(DISCOVER, LOAD, resident_name),
+        granted_tool_descriptions={
+            **{name: "weak match" for name in weak_candidates},
+            exact_name: "other description",
+            resident_name: "resident match",
+        },
+    )
+
+    result = await executor.execute_for_runtime(
+        DISCOVER, {"query": "weak Z.EXACT.TOOL resident"}, context, approved=False,
+    )
+
+    assert [item["name"] for item in json.loads(result.output)] == [exact_name, *sorted(weak_candidates)[:9]]

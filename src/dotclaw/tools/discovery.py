@@ -40,15 +40,19 @@ DISCOVERY_TOOL_NAMES = ("builtin.tools.discover", "builtin.tools.load")
 async def _discover(query: str, *, context: ToolExecutionContext) -> str:
     """只在有效授权的非常驻项中检索，描述沿用本次运行冻结版本。"""
     terms = query.casefold().split()
-    matches = []
+    exact_matches = []
+    other_matches = []
     for name, description in sorted(context.granted_tool_descriptions.items()):
         if name in context.default_tool_names:
             continue
         folded_name, folded_description = name.casefold(), description.casefold()
         if not terms or any(term in folded_name or term in folded_description for term in terms):
-            matches.append({"name": name, "description": description, "loaded": name in context.available_tool_names})
-            if len(matches) == 10:
-                break
+            match = {"name": name, "description": description, "loaded": name in context.available_tool_names}
+            if any(term == folded_name for term in terms):
+                exact_matches.append(match)
+            else:
+                other_matches.append(match)
+    matches = (exact_matches + other_matches)[:10]
     return json.dumps(matches, ensure_ascii=False, separators=(",", ":"))
 
 
