@@ -240,7 +240,11 @@ class McpClient:
                     streams = await stack.enter_async_context(streamable_http_client(self._config.url, http_client=http_client))
                 self._transport = streams
                 self._session = await stack.enter_async_context(ClientSession(*streams))
-                await self._session.initialize()
+                if self.server_name == "github_issues":
+                    # 官方服务会在旧协议下移除结构化结果，专用连接不降级。
+                    await self._session.discover()
+                else:
+                    await self._session.initialize()
                 await self._discover()
                 self._state = McpClientState.CONNECTED
                 self._failure_count = 0

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from typing import Any
 
 from ..config.settings import Config, ReadGrant
@@ -29,6 +30,10 @@ class GrantBinding:
     grant_fingerprint: str
     scope_key: str
     output_schema: dict | None
+
+    @property
+    def github_issues(self) -> bool:
+        return self.grant.server == "github_issues" and self.grant.original_tool == "list_issues"
 
 
 def _digest(value: object) -> str:
@@ -105,7 +110,20 @@ class AwarenessReader:
         definition_hash = _digest([
             name, grant.original_tool, definition.description, definition.parameters, handler.output_schema,
         ])
-        return GrantBinding(grant, name, definition_hash, fingerprint, scope_key, handler.output_schema), handler
+        binding = GrantBinding(grant, name, definition_hash, fingerprint, scope_key, handler.output_schema)
+        if binding.github_issues:
+            # 探查结构时也必须限制仓库和参数，禁止额外过滤条件缩小快照。
+            args = grant.fixed_args
+            fields = ["number", "title", "state", "updated_at"]
+            owner, repo = args.get("owner"), args.get("repo")
+            if (not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9-]+", owner)
+                    or not isinstance(repo, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", repo)
+                    or repo in (".", "..") or args.keys() - {"owner", "repo", "perPage", "fields"}
+                    or ("perPage" in args and (type(args["perPage"]) is not int or not 1 <= args["perPage"] <= 100))
+                    or args.get("fields", fields) != fields or set(grant.allowed_item_fields) != set(fields)
+                    or grant.page_arg != "after" or grant.sync_arg is not None):
+                raise SourceReadError("grant_mismatch")
+        return binding, handler
 
     async def read(
         self, actor: str, grant_id: str, *, definition_hash: str, grant_fingerprint: str,
