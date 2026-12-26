@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, askMedia, deleteMedia, downloadMedia, listMedia, mediaOptions, type MediaItem, type MediaOptions, type MediaQuestion } from "./api";
 import { Dialog } from "./Dialog";
+import { desktopConnected, displayModel, saveDesktopFile } from "./desktop/transport";
 import { ReadAloud } from "./VoiceControls";
 import "./media.css";
 
@@ -195,13 +196,18 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
     try {
       const blob = await downloadMedia(owner, id, signal);
       if (signal.aborted) return;
+      if (desktopConnected()) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (!signal.aborted) await saveDesktopFile(name, bytes);
+        return;
+      }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = name;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (reason) {
-      if (!signal.aborted) setError(reason instanceof ApiError ? reason.message : "下载原件失败，请检查连接。");
+        if (!signal.aborted) setError(reason instanceof ApiError ? reason.message : desktopConnected() ? "下载或保存原件失败，请检查连接和保存位置。" : "下载原件失败，请检查连接。");
     } finally { if (!signal.aborted) setBusy(false); }
   }
 
@@ -230,7 +236,7 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
       onPaste={(event) => {
         if (event.clipboardData.files.length) { event.preventDefault(); choose(Array.from(event.clipboardData.files)); }
       }}>
-      <p className="muted">只读核对，不执行操作。材料和问题将发送给模型 <strong>{expected || (loading ? "读取中…" : "不可用")}</strong>。</p>
+      <p className="muted">只读核对，不执行操作。材料和问题将发送给模型 <strong>{(expected && displayModel(expected)) || (loading ? "读取中…" : "不可用")}</strong>。</p>
       {loadError && <p role="alert">{loadError}</p>}
       <label className="media-upload">选择、粘贴或拖入一份材料 · 最多 5 MiB
         <input type="file" aria-label="选择附件" accept={options?.file_extensions.join(",")} disabled={busy} onChange={(event) => {
@@ -272,7 +278,7 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
           {pdf && <label>指定 PDF 页码（可选，扫描页需要视觉模型）
             <input type="number" min="1" step="1" value={page} disabled={busy} onChange={(event) => setPage(event.target.value)} />
           </label>}
-          {noVision && options && <p role="alert">当前模型不支持读图。{options.vision_models.length ? "请切换至 " + options.vision_models.join("、") : "未配置视觉模型。"}</p>}
+          {noVision && options && <p role="alert">当前模型不支持读图。{options.vision_models.length ? "请切换至 " + options.vision_models.map(displayModel).join("、") : "未配置视觉模型。"}</p>}
           <textarea aria-label="附件问题" autoComplete="off" rows={3} value={question} disabled={busy}
             placeholder={item ? "继续追问…" : "想核对什么？留空则概述内容并核对时间与事项。"}
             onChange={(event) => setQuestion(event.target.value)} />

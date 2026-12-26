@@ -1,0 +1,309 @@
+/* 使用工作区实际宽度，侧栏展开与折叠时分别计算可用空间。 */
+.desktop-shell .desktop-page > :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) {
+  --work-pad: clamp(14px, 2vw, 28px);
+  container: work-page / inline-size;
+  width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0;
+  background: var(--canvas); color: var(--text); font-size: 13px; line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) button:where(:not(.menu-button)) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-width: 0; min-height: 30px; max-width: 100%; padding: 5px 9px;
+  border: 0; border-radius: 6px; background: transparent; color: inherit;
+  font-size: 13px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) button:hover:not(:disabled) { background: var(--soft); }
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) svg { flex: none; stroke-width: 1.75; }
+.desktop-shell :is(.personal-tasks, .background-workspace, .background-detail) :is(select, input:not([type=checkbox]), textarea) {
+  min-height: 30px; min-width: 0; max-width: 100%; padding: 5px 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); font-size: 13px;
+}
+.desktop-shell :is(.personal-tasks, .background-workspace) input[type=checkbox] {
+  width: 14px; height: 14px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent);
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  min-height: 48px; padding: 9px var(--work-pad); border: 0; background: var(--canvas);
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header h1 {
+  font-size: 16px; font-weight: 600; line-height: 1.5; margin: 0;
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header > button:not(.menu-button) {
+  flex: none; min-height: 30px; padding: 5px 8px; border: 0; color: var(--muted); background: transparent;
+}
+.desktop-shell :is(.desk-task-toolbar, .background-workspace, .notification-workspace) button[aria-pressed=true],
+.desktop-shell .desk-task-toolbar button[aria-expanded=true] {
+  background: var(--soft); color: var(--text); font-weight: 600;
+}
+.desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) [role=alert] { color: var(--danger); }
+.desktop-shell :is(.work-empty, .notification-workspace__empty, .notification-workspace__placeholder) {
+  display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0;
+  min-height: clamp(128px, 36dvh, 320px); font-size: 13px; color: var(--muted);
+}
+
+/* 事务的常用操作直接放在列表，关联记录和完整编辑只在选中后显示。 */
+.desktop-shell .personal-tasks { display: flex; flex-direction: column; overflow: hidden; }
+.desktop-shell .personal-tasks > header h1 { margin-right: auto; flex: none; }
+.desktop-shell .personal-tasks > header small { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.desktop-shell .personal-tasks > header .desk-task-saved { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.desktop-shell .desk-task-saved svg { margin-right: 4px; vertical-align: -3px; color: var(--accent); }
+.desktop-shell .personal-tasks > header > button.desk-task-create:not(.menu-button),
+.desktop-shell .personal-tasks .modal .reminder-primary,
+.desktop-shell .personal-tasks .desk-followup-dialog .followup-details__form button[type=submit] {
+  padding-inline: 11px; font-weight: 500; background: var(--accent); color: var(--accent-ink);
+}
+.desktop-shell .personal-tasks > header > button.desk-task-create:hover:not(:disabled),
+.desktop-shell .personal-tasks .modal .reminder-primary:hover:not(:disabled),
+.desktop-shell .personal-tasks .desk-followup-dialog .followup-details__form button[type=submit]:hover:not(:disabled) { background: var(--accent); filter: brightness(.93); }
+.desktop-shell .desk-task-toolbar, .desktop-shell .desk-task-advanced, .desktop-shell .desk-task-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.desktop-shell .desk-task-toolbar {
+  flex: none; padding: 2px var(--work-pad) 10px; border-bottom: 1px solid var(--line);
+  max-height: 40dvh; overflow: auto;
+}
+.desktop-shell .desk-task-toolbar nav { display: flex; gap: 2px; margin-right: auto; }
+.desktop-shell .desk-task-toolbar > form { position: relative; width: clamp(148px, 25cqi, 260px); }
+.desktop-shell .desk-task-toolbar > form input[type=search] { width: 100%; padding-right: 32px; height: 30px; background: var(--surface); border-color: transparent; }
+.desktop-shell .desk-task-toolbar > form button { position: absolute; inset: 0 0 0 auto; color: var(--muted); }
+.desktop-shell .desk-task-advanced { width: 100%; align-items: flex-end; gap: 8px 14px; padding: 4px 0 2px; }
+.desktop-shell .desk-task-advanced label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.desktop-shell .desk-task-advanced label:has(input[type=checkbox]) { display: flex; align-items: center; gap: 6px; min-height: 30px; cursor: pointer; }
+.desktop-shell .desk-task-advanced > span { align-self: center; grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
+.desktop-shell .personal-tasks > p { margin: 0; padding: 6px var(--work-pad); border-radius: 0; font-size: 12px; max-height: 18dvh; overflow: auto; }
+.desktop-shell .desk-task-browser {
+  flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0;
+}
+.desktop-shell .desk-task-browser[data-open=true] { grid-template-columns: minmax(0, 1fr) minmax(356px, 42%); }
+.desktop-shell .desk-task-list, .desktop-shell .desk-task-detail { min-width: 0; overflow: auto; padding: 8px calc(var(--work-pad) - 8px) 24px; }
+.desktop-shell .desk-task-list { container: task-list / inline-size; }
+.desktop-shell .personal-tasks .task-list { margin: 0; }
+.desktop-shell .personal-tasks .desk-task-row {
+  flex-wrap: nowrap; gap: 0; padding: 2px 4px; border: 0; border-radius: 7px; color: var(--muted);
+}
+.desktop-shell .desk-task-row:hover { background: var(--surface); }
+.desktop-shell .desk-task-row[data-current=true] { background: var(--soft); }
+.desktop-shell .personal-tasks .desk-task-open {
+  display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) auto; justify-items: start;
+  gap: 3px 12px; padding: 8px; text-align: left; font-size: 12px;
+}
+.desktop-shell .personal-tasks .desk-task-open:hover:not(:disabled) { background: transparent; }
+.desktop-shell .desk-task-open strong, .desktop-shell .desk-task-open > span {
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.desktop-shell .desk-task-open strong { color: var(--text); font-size: 14px; font-weight: 500; }
+.desktop-shell .desk-task-open > span { grid-column: 1; }
+.desktop-shell .desk-task-open > .desk-task-due { grid-column: 2; grid-row: 1 / 3; font-variant-numeric: tabular-nums; }
+.desktop-shell .desk-task-due[data-overdue=true], .desktop-shell .desk-task-detail .task-row-heading b { color: var(--danger); }
+.desktop-shell .desk-task-check:has(svg + svg) svg:last-child { display: none; }
+.desktop-shell .desk-task-check:has(svg + svg):is(:hover, :focus-visible) svg:first-child { display: none; }
+.desktop-shell .desk-task-check:has(svg + svg):is(:hover, :focus-visible) svg:last-child { display: block; color: var(--accent); }
+.desktop-shell .personal-tasks .desk-task-more { width: 100%; color: var(--accent); }
+.desktop-shell .personal-tasks .task-focus-results { margin: 0 0 6px; padding: 4px 8px 8px; background: var(--accent-soft); border: 0; }
+.desktop-shell .task-focus-results h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.desktop-shell .task-focus-results p { margin: 6px 0; }
+.desktop-shell .personal-tasks .task-focus-results > button { display: block; text-align: left; }
+.desktop-shell .task-focus-results > button[aria-current=true] { color: var(--accent); }
+.desktop-shell .desk-task-detail { border-left: 1px solid var(--line); padding-inline: var(--work-pad); }
+.desktop-shell .personal-tasks .desk-task-back { margin-left: -8px; color: var(--muted); }
+.desktop-shell .desk-task-detail .task-row-heading { gap: 4px 12px; padding-block: 12px; }
+.desktop-shell .desk-task-detail .task-row-heading > strong { flex-basis: 100%; margin: 0 0 4px; font-size: 17px; font-weight: 600; }
+.desktop-shell .desk-task-detail .task-status { min-height: 0; padding: 0; background: transparent; }
+.desktop-shell .desk-task-actions { gap: 4px; margin-bottom: 12px; }
+.desktop-shell .personal-tasks .desk-task-actions button:last-child { margin-left: auto; color: var(--muted); }
+.desktop-shell .personal-tasks .desk-task-actions button:last-child:hover { color: var(--danger); }
+.desktop-shell .desk-task-detail > p { white-space: pre-wrap; margin: 8px 0; line-height: 1.7; }
+.desktop-shell .desk-task-detail :is(.followup-details, details) { border-top: 1px solid var(--line); }
+.desktop-shell .desk-task-detail > details > summary,
+.desktop-shell .personal-tasks .desk-task-detail .followup-details__toggle {
+  min-height: 36px; padding: 8px 2px; color: var(--text); cursor: pointer; font-size: 13px;
+}
+.desktop-shell .desk-task-detail summary::marker { color: var(--muted); font-size: 11px; }
+.desktop-shell .desk-task-detail .followup-details__form { padding: 10px; border: 0; border-radius: 6px; }
+.desktop-shell .desk-task-detail .followup-date-fields { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); }
+.desktop-shell .desk-task-detail .followup-details__form textarea { min-height: 64px; }
+.desktop-shell .personal-tasks .desk-task-detail li { padding: 6px 0; border-color: var(--line); }
+.desktop-shell .personal-tasks .desk-task-detail :is(li, .task-attentions, .followup-details__content) button { color: var(--accent); }
+
+/* 编辑表单沿用原生对话框和焦点管理。 */
+.desktop-shell .personal-tasks > .modal, .desktop-shell .desk-followup-dialog { width: min(536px, calc(100vw - 32px)); padding: 20px; max-height: calc(100dvh - 36px); }
+.desktop-shell .personal-tasks .modal-header { margin-bottom: 14px; }
+.desktop-shell .personal-tasks .modal-header > button { height: 30px; min-width: 30px; font-size: 20px; }
+.desktop-shell .personal-tasks .task-editor > h2 { display: none; }
+.desktop-shell .personal-tasks .task-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.desktop-shell .personal-tasks .task-editor > :not(.task-plan-option) { grid-column: 1 / -1; }
+.desktop-shell .personal-tasks .task-editor label { min-width: 0; gap: 4px; }
+.desktop-shell .personal-tasks .task-editor textarea { min-height: 66px; resize: vertical; }
+.desktop-shell .personal-tasks .task-editor .initial-reminder { padding: 8px 0 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+.desktop-shell .personal-tasks .reminder-date-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.desktop-shell .personal-tasks .modal footer {
+  position: sticky; bottom: -20px; display: flex; justify-content: flex-end; gap: 8px;
+  margin-bottom: -10px; padding-block: 10px; background: var(--raised);
+}
+.desktop-shell .personal-tasks .modal > footer > button:last-child { color: var(--danger); }
+
+/* 后台列表和委托详情各自滚动，反向导航时保留已展开的列表。 */
+.desktop-shell .background-workspace, .desktop-shell .background-detail { display: block; overflow: auto; scroll-padding-top: 72px; }
+.desktop-shell .background-workspace[hidden] { display: none; }
+.desktop-shell :is(.background-workspace, .background-detail) > header {
+  position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line);
+}
+.desktop-shell .background-workspace > header { border: 0; }
+.desktop-shell .background-workspace nav {
+  gap: 2px; padding: 2px var(--work-pad) 6px; color: var(--muted);
+}
+.desktop-shell .background-workspace .work-filter {
+  gap: 6px 16px; padding: 4px var(--work-pad) 10px; color: var(--accent);
+}
+.desktop-shell .background-workspace .work-filter label { gap: 6px; font-size: 12px; }
+.desktop-shell .background-workspace .work-filter label:has(input) { cursor: pointer; }
+.desktop-shell .background-workspace .work-filter button:last-child { margin-left: auto; }
+.desktop-shell :is(.background-workspace, .background-detail) > :is(p, button) { margin: 12px var(--work-pad); }
+.desktop-shell .background-workspace > .work-group { padding: 0 calc(var(--work-pad) - 8px) 8px; }
+.desktop-shell .background-workspace > .work-group:last-of-type { padding-bottom: 24px; }
+.desktop-shell .work-group h2 {
+  display: flex; align-items: center; gap: 7px; margin: 14px 8px 5px; color: var(--muted); font-size: 12px; font-weight: 500;
+}
+.desktop-shell .background-workspace__list { gap: 0; }
+.desktop-shell .background-workspace__list > li {
+  align-items: center; flex-direction: row; gap: 6px; padding: 3px 8px;
+  border: 0; border-radius: 7px; background: transparent;
+}
+.desktop-shell .background-workspace__list > li:hover { background: var(--surface); }
+.desktop-shell .background-workspace button.background-workspace__job {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; justify-content: stretch; padding: 8px 0; gap: 4px 18px; color: var(--text);
+}
+.desktop-shell .background-workspace .background-workspace__job:hover:not(:disabled) { background: transparent; }
+.desktop-shell .background-workspace__job-heading { grid-column: 1 / -1; }
+.desktop-shell .background-workspace__job-heading strong {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 14px; font-weight: 500;
+}
+.desktop-shell .background-workspace__job-heading span { font-size: 12px; color: var(--muted); }
+.desktop-shell .background-workspace__job-heading [data-status=active] { color: var(--accent); }
+.desktop-shell .background-workspace__job-heading [data-status=blocked],
+.desktop-shell .background-workspace .background-workspace__job > .work-warning:not(.background-workspace__job-heading) { color: var(--danger); }
+.desktop-shell .background-workspace__job .work-relations { grid-column: 1; }
+.desktop-shell .background-workspace__job .work-relations:empty { display: none; }
+.desktop-shell .background-workspace__job .work-totals { grid-column: 2; grid-row: 2; justify-self: end; }
+.desktop-shell .background-workspace__job :is(.work-dates, .work-warning) { grid-column: 1 / -1; font-variant-numeric: tabular-nums; }
+.desktop-shell .background-workspace .background-workspace__task { flex: none; color: var(--accent); }
+.desktop-shell .background-detail > header > div { order: initial; flex: 1; min-width: 0; margin-inline: 6px; }
+.desktop-shell .background-detail > header h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.desktop-shell .background-detail > header p { margin: 1px 0 0; font-size: 12px; }
+.desktop-shell .background-detail .background-detail__actions { align-items: center; gap: 6px; }
+.desktop-shell .background-detail > .background-detail__actions { margin: 10px var(--work-pad) 0; }
+.desktop-shell .background-detail__actions label { display: flex; align-items: center; gap: 8px; margin-right: auto; }
+.desktop-shell .background-detail > section, .desktop-shell .background-detail .background-execution {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; min-width: 0; padding: 16px 0;
+  border: 0; border-radius: 0; background: transparent;
+}
+.desktop-shell .background-detail > section { margin: 0 var(--work-pad); }
+.desktop-shell .background-detail > section + section, .desktop-shell .background-detail .background-execution { border-top: 1px solid var(--line); }
+.desktop-shell .background-detail section h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.desktop-shell .background-detail section h3 { font-size: 14px; font-weight: 600; }
+.desktop-shell .background-detail section p { margin: 3px 0; line-height: 1.65; }
+.desktop-shell .background-detail section > button:not(.background-detail__history-item) { justify-self: start; }
+.desktop-shell .background-detail :is(.work-refs, .work-row, section p, .work-history, .work-actions) button { color: var(--accent); }
+.desktop-shell .background-detail .work-confirm button:last-child { color: var(--danger); }
+.desktop-shell .background-detail .work-counts strong { font-size: 15px; font-weight: 600; }
+.desktop-shell .background-detail :is(.work-refs, .work-row, .work-link) { min-width: 0; gap: 4px; }
+.desktop-shell .desk-executions {
+  display: grid; align-items: start; grid-template-columns: minmax(232px, 28%) minmax(0, 1fr); gap: var(--work-pad);
+  margin-inline: var(--work-pad); padding-block: 16px 28px; border-top: 1px solid var(--line);
+}
+.desktop-shell .background-detail__history {
+  position: sticky; top: 76px; display: grid; gap: 3px; max-height: 55dvh; overflow: auto;
+  padding-right: 10px; border-right: 1px solid var(--line);
+}
+.desktop-shell .background-detail .background-detail__history h2 { margin-bottom: 6px; }
+.desktop-shell .background-detail button.background-detail__history-item {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 10px; padding: 6px; font-size: 12px;
+}
+.desktop-shell .background-detail .background-detail__history-item[aria-current=true] { background: var(--accent-soft); color: var(--accent); }
+.desktop-shell .desk-execution { display: grid; gap: 14px; min-width: 0; }
+.desktop-shell .desk-execution:focus, .desktop-shell .desk-task-detail:focus, .desktop-shell .notification-workspace__detail:focus { outline: none; }
+.desktop-shell .background-detail .desk-execution .background-execution__control { padding: 10px; }
+.desktop-shell .desk-execution .background-execution__control button { background: var(--raised); }
+
+/* 通知状态留在底部，列表和阅读区单独滚动。 */
+.desktop-shell .notification-workspace {
+  grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); overflow: hidden;
+}
+.desktop-shell .notification-workspace__header > div { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.desktop-shell .notification-workspace__header p { margin: 0; font-size: 12px; }
+.desktop-shell .notification-workspace > header > button[aria-pressed=true]:not(.menu-button) { background: var(--accent-soft); color: var(--accent); }
+.desktop-shell .notification-workspace__status {
+  grid-row: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0;
+  min-height: 34px; max-height: 25dvh; padding: 4px var(--work-pad); overflow: auto;
+  border-top: 1px solid var(--line); font-size: 12px;
+}
+.desktop-shell .notification-workspace__status > span { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.desktop-shell .notification-workspace__status > span[role=alert] { flex-basis: 100%; }
+.desktop-shell .notification-workspace .notification-workspace__status button { flex: none; min-height: 26px; padding: 4px 6px; font-size: 12px; color: var(--accent); }
+.desktop-shell .notification-workspace__body {
+  grid-row: 2; display: grid; grid-template-columns: clamp(302px, 35%, 446px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); min-width: 0; overflow: hidden;
+}
+/* 恢复标签时等待服务重新确认访问权限，保留原来的滚动位置。 */
+.desktop-shell .notification-workspace__body[aria-busy=true] { visibility: hidden; }
+.desktop-shell .notification-workspace .notification-workspace__list-pane { display: block; min-height: 0; padding: 8px; border-right: 1px solid var(--line); }
+.desktop-shell .notification-workspace__list > li { border: 0; margin-bottom: 2px; }
+.desktop-shell .notification-workspace__list > li > button {
+  display: grid; position: relative; grid-template-columns: minmax(0, 1fr); gap: 3px;
+  padding: 10px 12px 10px 20px; border: 0; background: transparent; text-align: left;
+}
+.desktop-shell .notification-workspace__list > li.is-unread > button { background: transparent; }
+.desktop-shell .notification-workspace__list > li.is-unread > button::before {
+  content: ""; position: absolute; top: 17px; left: 7px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+}
+.desktop-shell .notification-workspace__list > li > button[aria-current=true] { background: var(--soft); }
+.desktop-shell .notification-workspace__item-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 14px; }
+.desktop-shell .is-unread .notification-workspace__item-heading strong { font-weight: 600; }
+.desktop-shell .notification-workspace__item-heading > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.desktop-shell .notification-workspace__list time { grid-row: 3; }
+.desktop-shell .notification-workspace__list small { color: var(--muted); font-size: 12px; }
+.desktop-shell .notification-workspace__summary { grid-row: 2; font-size: 13px; }
+.desktop-shell .notification-workspace .notification-workspace__detail {
+  display: block; padding: 12px var(--work-pad) 28px; min-height: 0; font-size: 14px;
+}
+.desktop-shell .notification-workspace .notification-workspace__back {
+  display: flex; margin: 0 0 12px -8px; padding: 5px 8px; color: var(--muted);
+}
+.desktop-shell .notification-workspace__detail h2 { font-size: 17px; line-height: 1.5; margin: 0 0 4px; font-weight: 600; }
+.desktop-shell .notification-workspace__detail .notification-workspace__body-copy { max-width: 72ch; margin: 16px 0; line-height: 1.75; }
+.desktop-shell .notification-workspace__detail .notification-workspace__read-status { font-size: 12px; }
+.desktop-shell .notification-workspace .notification-workspace__detail > button:not(.notification-workspace__back) {
+  min-height: 32px; margin: 6px 6px 0 0; padding: 5px 10px; border: 0; background: var(--surface); color: var(--text); font-weight: 500; text-align: left;
+}
+.desktop-shell .notification-workspace .notification-workspace__detail > button.notification-workspace__primary-action:not(.notification-workspace__back) { color: var(--accent); background: var(--accent-soft); }
+.desktop-shell .notification-workspace .notification-workspace__detail > button:hover:not(:disabled) { background: var(--soft); }
+.desktop-shell .notification-workspace__detail > details { margin-top: 12px; font-size: 13px; }
+.desktop-shell .notification-workspace__detail > details > summary { min-height: 34px; padding: 8px 0; color: var(--muted); }
+.desktop-shell .notification-workspace__detail li button, .desktop-shell .notification-workspace .followup-evidence button { color: var(--accent); text-align: left; }
+.desktop-shell .notification-workspace:not(.notification-workspace--detail):has(.notification-workspace__empty) .notification-workspace__body { grid-template-columns: minmax(0, 1fr); }
+.desktop-shell .notification-workspace:not(.notification-workspace--detail):has(.notification-workspace__empty) .notification-workspace__list-pane { border-right: 0; }
+.desktop-shell .notification-workspace:not(.notification-workspace--detail):has(.notification-workspace__empty) .notification-workspace__detail { display: none; }
+
+@container work-page (max-width: 740px) {
+  .desktop-shell .desk-task-browser[data-open=true], .desktop-shell .notification-workspace__body, .desktop-shell .desk-executions { grid-template-columns: minmax(0, 1fr); }
+  .desktop-shell .desk-task-browser[data-open=true] .desk-task-list, .desktop-shell .notification-workspace--detail .notification-workspace__list-pane,
+  .desktop-shell .notification-workspace:not(.notification-workspace--detail) .notification-workspace__detail { display: none; }
+  .desktop-shell .desk-task-detail { border-left: 0; }
+  .desktop-shell .notification-workspace .notification-workspace__list-pane { border-right: 0; }
+  .desktop-shell .background-detail__history { position: static; max-height: 28dvh; border: 0; padding-right: 0; }
+  .desktop-shell .background-workspace button.background-workspace__job { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .desktop-shell .background-workspace__job .work-totals { grid-column: 1; grid-row: auto; justify-self: start; }
+}
+@container work-page (max-width: 570px) {
+  .desktop-shell .desk-task-toolbar nav { flex-basis: 100%; }
+  .desktop-shell .desk-task-toolbar > form { flex: 1; min-width: 0; }
+  .desktop-shell .desk-task-advanced { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .desktop-shell .background-workspace nav button { font-size: 12px; padding-inline: 7px; }
+  .desktop-shell .background-workspace .work-filter { gap: 5px 10px; }
+  .desktop-shell .background-workspace .work-filter button { font-size: 12px; padding-inline: 4px; }
+  .desktop-shell .background-detail .background-detail__actions button { padding-inline: 6px; }
+}
+@container task-list (max-width: 498px) {
+  .desktop-shell .personal-tasks .desk-task-open { grid-template-columns: minmax(0, 1fr); }
+  .desktop-shell .desk-task-open > .desk-task-due { grid-column: 1; grid-row: auto; }
+}

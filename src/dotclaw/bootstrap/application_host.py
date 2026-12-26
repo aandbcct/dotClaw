@@ -16,7 +16,7 @@ import sqlite3
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO, Callable
 
 from ..common.logging_setup import configure_logging
 
@@ -24,6 +24,7 @@ from ._host_components import (
     CRITICAL,
     _build_http_client,
     _build_llm,
+    _create_llm,
     _build_mcp,
     _build_knowledge,
     _build_skills,
@@ -32,6 +33,7 @@ from ._host_components import (
     _init_sync,
 )
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
+from .storage_lock import acquire_storage
 from ..runtime.adapters import RunRepositoryAdapter
 from ..runtime.application.dto import ToolDefinition
 from ..runtime.application.sandbox import SANDBOX_TOOLS
@@ -81,7 +83,7 @@ if TYPE_CHECKING:
     from dotclaw.awareness.reports import ReportService
     from dotclaw.connectors.manager import ConnectorManager
     from dotclaw.awareness.work_service import WorkService
-    from dotclaw.config.settings import Config
+    from dotclaw.config.settings import Config, RouterConfig
     from dotclaw.context.ports import ContextPort
     from dotclaw.llm.proxy import LLMProxy
     from dotclaw.mcp.provider import MCPToolProvider
@@ -100,11 +102,17 @@ AGENT_CONFIG_DIRNAME = ".dotclaw/agentConfig"
 class ApplicationHost:
     """唯一公开启动对象：创建并持有全部应用级资源，统一生命周期。"""
 
-    def __init__(self, config: Config, project_root: Path, channel: "Channel | None" = None) -> None:
+    def __init__(
+        self, config: Config, project_root: Path, channel: "Channel | None" = None, *,
+        router_config: RouterConfig | None = None, desktop_activation: bool = False,
+    ) -> None:
         """绑定配置与项目根；实际资源在 ``initialize()`` 中装配。"""
         self._config: Config = config
         self._project_root: Path = project_root
         self._channel: Channel | None = channel
+        self._router_config = router_config
+        self._desktop_activation = desktop_activation
+        self._storage_lock: BinaryIO | None = None
 
         # 运行期资源（由 initialize 填充）
         self._llm_proxy: LLMProxy | None = None
@@ -186,16 +194,20 @@ class ApplicationHost:
         return MemoryUse(self._shared_memory, settings, lambda: self._runtime_services.run_repository,
                          secrets=tuple(filter(None, secrets)))
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, prepare_storage: Callable[[], None] | None = None) -> None:
         """按关键/可降级策略装配全部基础设施与 Runtime（总体设计 §5.3）。"""
         config = self._config
         root = self._project_root
+        task_path = root / config.personal_tasks.database_path
+        self._storage_lock = acquire_storage(task_path)
+        if prepare_storage is not None:
+            await asyncio.to_thread(prepare_storage)
         configure_logging(config.debug.level, config.debug.log_file, root)
         # 即使本次关闭所有工具，旧容器和文件仍由宿主负责回收。
         await self._sandbox.recover()
 
         # ── 关键组件 ──
-        self._llm_proxy = _build_llm(config, root)
+        self._llm_proxy = _create_llm(self._router_config) if self._router_config else _build_llm(config, root)
         self._session_manager = SessionManager(config.session.directory)
         session_root = _storage_root(root, config.session.directory).resolve()
         runtime_root = _storage_root(root, config.runtime.directory).resolve()
@@ -212,9 +224,6 @@ class ApplicationHost:
                     "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
                     ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
                 )
-        task_path = Path(config.personal_tasks.database_path)
-        if not task_path.is_absolute():
-            task_path = root / task_path
         # 迁移/会话补写之前，只读核对旧前台已收尾；不能在升级后才发现仍有活动工作。
         await preflight_history_upgrade(task_path, RunRepositoryAdapter(runtime_root))
         chat_models = self._llm_proxy.models_for_purpose("chat")
@@ -462,6 +471,7 @@ class ApplicationHost:
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
             sandbox=self._sandbox,
+            router_config=self.router_config,
         )
         if self._runtime_services.cancellation_service is None or self._runtime_services.tool_recovery is None:
             raise RuntimeError("Runtime 后台恢复依赖未装配")
@@ -605,7 +615,9 @@ class ApplicationHost:
             from ..channel.windows_notifications import WindowsNotificationDelivery
 
             try:
-                self._native_delivery = await asyncio.to_thread(WindowsNotificationDelivery, web_origin)
+                self._native_delivery = await asyncio.to_thread(
+                    WindowsNotificationDelivery, web_origin, desktop_activation=self._desktop_activation,
+                )
             except ImportError as error:
                 raise RuntimeError("Windows 原生通知已启用，但可选依赖未安装；请安装项目 windows 依赖或关闭该配置") from error
             self._native_dispatcher = NativeNotificationDispatcher(self._notification_service, self._native_delivery, web_origin)
@@ -841,6 +853,15 @@ class ApplicationHost:
                 logger.exception("助理历史整理推进失败")
 
     async def shutdown(self) -> None:
+        """所有资源收尾后释放独占锁，初始化失败也走同一条关闭链。"""
+        try:
+            await self._shutdown_resources()
+        finally:
+            if self._storage_lock is not None:
+                self._storage_lock.close()
+                self._storage_lock = None
+
+    async def _shutdown_resources(self) -> None:
         """按依赖逆序关闭资源（总体设计 §5.3，启动就绪语义）。
 
         顺序：拒绝新运行并等待取消 → 关闭 MCP Provider → 释放 Context 缓存

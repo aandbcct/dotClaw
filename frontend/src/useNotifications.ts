@@ -7,6 +7,7 @@ import type { NotificationCapabilities, NotificationItem } from "./types";
 export function useNotifications(delivery: NotificationDeliveryPort, onNavigate: (item: NotificationItem) => void) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [connectionError, setConnectionError] = useState("");
+  const [capabilityError, setCapabilityError] = useState("");
   const [permission, setPermission] = useState(delivery.permission());
   const [permissionPending, setPermissionPending] = useState(false);
   const [permissionError, setPermissionError] = useState("");
@@ -28,13 +29,20 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     finally { setPermissionPending(false); }
   }, [capabilities, delivery, refresh]);
   useEffect(() => {
-    let active = true;
-    void getNotificationCapabilities().then((value) => { if (active) setCapabilities(value); })
-      .catch((error) => { if (active) setConnectionError(error instanceof Error ? error.message : "读取通知能力失败"); });
-    return () => { active = false; };
-  }, []);
-  useEffect(() => {
     let disposed = false;
+    let readingCapabilities = false;
+    async function readCapabilities() {
+      if (capabilitiesRef.current || readingCapabilities) return;
+      readingCapabilities = true;
+      try {
+        const value = await getNotificationCapabilities();
+        if (disposed) return;
+        capabilitiesRef.current = value;
+        setCapabilities(value); setCapabilityError("");
+      } catch (error) {
+        if (!disposed) setCapabilityError(error instanceof Error ? error.message : "读取通知能力失败");
+      } finally { readingCapabilities = false; }
+    }
     let timer = 0;
     let previousPoll = Date.now();
     let lastRevision = previousPoll;
@@ -62,6 +70,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
       }
     }
     async function poll() {
+      void readCapabilities();
       if (disposed || busy.current) return;
       busy.current = true;
       try {
@@ -101,5 +110,5 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     void poll(); timer = window.setInterval(() => void poll(), 5000);
     return () => { disposed = true; controller.abort(); window.clearInterval(timer); };
   }, [delivery]);
-  return { unreadCount, connectionError, permission, permissionPending, permissionError, revision, capabilities, enableSystemNotifications, refresh };
+  return { unreadCount, connectionError: connectionError || capabilityError, permission, permissionPending, permissionError, revision, capabilities, enableSystemNotifications, refresh };
 }

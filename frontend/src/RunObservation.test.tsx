@@ -17,7 +17,7 @@ function channel(signal: AbortSignal) {
     push(activity: RunActivity) { controller.enqueue(new TextEncoder().encode(`id: e${activity.event_sequence}-c${activity.control_revision}\nevent: run.snapshot\ndata: ${JSON.stringify(activity)}\n\n`)); },
     close() { controller.close(); }, fail() { controller.error(new Error("断流")); } };
 }
-function setup(captureSubmissions = false) {
+function setup(captureSubmissions = false, savedMessages: unknown[] = []) {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   const channels: ReturnType<typeof channel>[] = [];
@@ -37,7 +37,7 @@ function setup(captureSubmissions = false) {
       return json(activity);
     }
     if (url.endsWith("/cancel")) return json({ run_id: "run-a", disposition: "accepted", control_revision: 1, request_id: "cancel-one", outcome: null, requested_at: "time" }, 202);
-    return json({ ...session, id: url.endsWith("/b") ? "b" : "a", messages: [] });
+    return json({ ...session, id: url.endsWith("/b") ? "b" : "a", messages: activity?.status === "completed" ? savedMessages : [] });
   });
   vi.stubGlobal("fetch", fetcher);
   return { channels, submissions, fetcher, setActivity(value: RunActivity | null) { activity = value; }, deferActivity(value: Promise<Response>) { nextActivity = value; } };
@@ -89,6 +89,28 @@ it("提交拒绝时保留引用并通知调用方可重试", async () => {
   await act(async () => { await result.current.send("a", "稍后重试", 42, accepted, { notification_id: 42, title: "准备验收", body: "请告知准备进度" }); });
   expect(accepted).toHaveBeenCalledWith(false);
   expect(result.current.views.a.messages[0].reply_to_notification).toMatchObject({ notification_id: 42, body: "请告知准备进度" });
+});
+
+it("运行状态流先确认完成并替换本地消息编号时，原文仍可复制和引用", async () => {
+  const state = setup(true, [{ id: "saved", role: "assistant", content: "已归档的回答", run_ids: ["run-a"] }]);
+  state.setActivity(null);
+  const { result } = renderHook(useSessionWorkspace);
+  await flush();
+  let sent: Promise<void>;
+  act(() => { sent = result.current.send("a", "查看进度"); });
+  await flush();
+  await act(async () => { state.submissions[0].event("run.accepted", { session_id: "a", run_id: "run-a" }); });
+  await flush();
+  const completed = { ...initial, status: "completed", event_sequence: 4 };
+  state.setActivity(completed);
+  await act(async () => { state.channels[0].push(completed); });
+  await flush();
+  await act(async () => {
+    state.submissions[0].event("run.completed", { run_id: "run-a" });
+    state.submissions[0].close();
+    await sent;
+  });
+  expect(result.current.views.a.messages).toMatchObject([{ id: "saved", pending: false }]);
 });
 
 it("正常60秒只有一条状态流且零周期activity请求，202保持正在停止直到真实终态", async () => {

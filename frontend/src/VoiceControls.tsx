@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, mediaOptions, transcribeMedia } from "./api";
 import { Dialog } from "./Dialog";
+import { Mic, Volume2 } from "lucide-react";
+import { desktopConnected, displayModel } from "./desktop/transport";
 import "./voice-controls.css";
 
 type VoiceProps = { active: boolean; disabled: boolean; onInsert: (text: string) => void };
@@ -13,7 +15,7 @@ export function VoiceInput({ active, disabled, onInsert }: VoiceProps) {
   const [open, setOpen] = useState(false);
   useEffect(() => { if (!active || disabled) setOpen(false); }, [active, disabled]);
   return <>
-    <button type="button" disabled={disabled || !active} onClick={() => setOpen(true)}>语音输入</button>
+    <button type="button" title="语音输入" aria-label="语音输入" disabled={disabled || !active} onClick={() => setOpen(true)}>{desktopConnected() ? <Mic /> : "语音输入"}</button>
     {open && active && !disabled && <RecordingDialog onInsert={onInsert} onClose={() => setOpen(false)} />}
   </>;
 }
@@ -129,7 +131,7 @@ function RecordingDialog({ onInsert, onClose }: Pick<VoiceProps, "onInsert"> & {
     {stage === "loading" && <p role="status">正在检查转写服务…</p>}
     {stage === "error" && <p role="alert">{error}</p>}
     {model && stage !== "editing" && stage !== "error" &&
-      <p>录音最多 2 分钟。点击「发送转写」才会把音频发送给 {model}，本应用不保存录音。</p>}
+      <p>录音最多 2 分钟。点击「发送转写」才会把音频发送给 {displayModel(model)}，本应用不保存录音。</p>}
     {stage === "ready" && <button className="voice-primary" type="button" onClick={() => void start()}>开始录音</button>}
     {stage === "permission" && <p role="status">等待麦克风授权…</p>}
     {stage === "recording" && <button className="voice-stop" type="button" onClick={() => {
@@ -235,7 +237,7 @@ export function ReadAloud({ active, text, rendered = false }: { active: boolean;
   }
 
   return <>
-    {state === "idle" ? <button type="button" disabled={!active} onClick={(event) => play(event.currentTarget)}>朗读</button> : state === "loading" ? <>
+    {state === "idle" ? <button type="button" title="朗读" aria-label="朗读" disabled={!active} onClick={(event) => play(event.currentTarget)}>{desktopConnected() && rendered ? <Volume2 /> : "朗读"}</button> : state === "loading" ? <>
       <span role="status">正在加载本机声音…</span>
       <button type="button" onClick={() => ownStop.current?.()}>取消朗读</button>
     </> : <>

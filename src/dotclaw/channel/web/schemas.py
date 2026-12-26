@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from ...runtime.domain.facts import JSONMap, MessageRole, RunError
 from ...runtime.domain.cancellation import CancellationPhase, CancellationEffect
 from ...assistant.history.models import HistoryTarget
+from ..workspace_options import AgentOptionResponse, WorkspaceOptionsResponse
 
 
 class SSEEventType(StrEnum):
@@ -262,23 +263,6 @@ class SessionDetailResponse(SessionSummaryResponse):
     """会话详情与已完成历史消息。"""
 
     messages: list[SessionMessageResponse]
-
-
-class AgentOptionResponse(BaseModel):
-    """新建会话可选的 Agent 摘要。"""
-
-    id: str
-    name: str
-    description: str
-
-
-class WorkspaceOptionsResponse(BaseModel):
-    """GUI 新建会话所需的静态选项。"""
-
-    agents: list[AgentOptionResponse]
-    models: list[str]
-    default_agent_id: str
-    default_model: str
 
 
 class ModelSettingResponse(BaseModel):

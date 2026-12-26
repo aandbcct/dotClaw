@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type MouseEvent } from "react";
+import { Dialog } from "./Dialog";
+import { desktopConnected } from "./desktop/transport";
 import { ApiError, getTaskFollowup, recordTaskFollowupFeedback, retryTaskFollowup, setTaskFollowup, stopTaskFollowup } from "./api";
 import { CalendarReviewCard, webReviewFromError } from "./CalendarReviewCard";
 import { CalendarTimeFields } from "./CalendarTimeFields";
@@ -255,11 +257,7 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
   const retrying = retryAction !== null;
   const isEnded = taskStatus === "completed" || taskStatus === "cancelled";
 
-  return <section className="followup-details">
-    <button className="followup-details__toggle" type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
-      {expanded ? "收起跟进" : "跟进设置"}
-    </button>
-    {expanded && <div className="followup-details__content">
+  const content = expanded && <div className="followup-details__content">
       {schedulerEnabled === false && <p className="followup-details__notice" role="status">调度器已关闭。当前可读取和修改跟进，但后台检查暂不会运行。</p>}
       {loading && !loaded && <p role="status">正在读取跟进…</p>}
       {error && <p className="followup-details__error" role="alert">{error}{conflict && <span> 请刷新后按最新版本重试。</span>}</p>}
@@ -342,6 +340,13 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
         <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>开启跟进</button>
       </form>}
       {loaded && <button type="button" className="followup-details__refresh" disabled={busy || loading} onClick={() => void reload(false, false)}>{loading ? "正在刷新…" : "刷新跟进"}</button>}
-    </div>}
+    </div>;
+  return <section className="followup-details">
+    <button className="followup-details__toggle" type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+      {expanded ? "收起跟进" : "跟进设置"}
+    </button>
+    {expanded && desktopConnected()
+      ? <Dialog title="跟进设置" className="desk-followup-dialog" onClose={() => { if (!busy) setExpanded(false); }}>{content}</Dialog>
+      : content}
   </section>;
 }

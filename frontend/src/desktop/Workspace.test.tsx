@@ -1,0 +1,165 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { DesktopLayout } from "./DesktopLayout";
+import type { DesktopControls } from "./DesktopRoot";
+import { bindDesktop } from "./transport";
+
+const desktop: DesktopControls = {
+  mode: "local", connection: <div>本机连接表单</div>, options: <div>系统行为设置</div>,
+  layout: (props) => <DesktopLayout {...props} local host="" notice="" clearNotice={vi.fn()} />,
+};
+const time = "2026-09-01T09:00:00Z";
+const session = { id: "s1", title: "准备材料", agent_id: "default", model: "desktop-chat", created_at: time, updated_at: time };
+const note = { id: 81, kind: "background", title: "后台已结束", read_at: time, created_at: time, body: "查看演示材料", members: [], deliveries: [], background_job_id: "job1" };
+const result = (body: unknown, status = 200) => Response.json(body, { status });
+
+beforeAll(() => bindDesktop({ port: 31233, token: "isolated", scope: "local", settings: { model: "sample-model" } }));
+afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
+
+function fixture(handleSessions?: (path: string, init: RequestInit) => Response | Promise<Response> | undefined) {
+  const access = { allowed: true };
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    const { pathname, searchParams } = new URL(url);
+    const path = pathname.replace("/api/v1", "");
+    if (path.startsWith("/sessions")) {
+      const override = handleSessions?.(path, init);
+      if (override) return override;
+    }
+    if (path === "/options") return result({ models: ["desktop-chat"], agents: [], default_agent_id: "default", default_model: "desktop-chat" });
+    if (path === "/sessions") return result([session, { ...session, id: "archived", title: "历史对话", archived: true }]);
+    if (path === "/sessions/s1") return result({ ...session, messages: [
+      { id: "a", role: "assistant", created_at: time, content: "已完成 [打开任务](/?workspace=background&job=job1) ![流程图](https://assets.example/diagram.png)" },
+    ] });
+    if (path.endsWith("/activity")) return result(null);
+    if (path === "/assistant/state") return result({ current_episode: null, active_turn: null, focus: null, model_id: "desktop-chat",
+      organizing: { pending: 0, failed: 0, running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, blocked_batch_id: null, failed_batch_ids: [] } });
+    if (path === "/notifications/capabilities") return result({ system_channel: "windows", native_enabled: true });
+    if (path === "/notifications/81") return access.allowed ? result(note) : result({ message: "无权查看" }, 403);
+    if (path === "/notifications") return result({
+      items: access.allowed && !searchParams.has("limit") ? [note] : [], unread_count: 0, watermark: 81, next_before_id: null,
+    });
+    if (path.startsWith("/background/")) return result({ message: "工作记录已删除" }, 404);
+    if (init.method === "POST") throw new Error("导航不允许提交写入");
+    return result({ items: [], next_cursor: null, next_before_id: null, unread_count: 0, watermark: 81 });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return { access, fetcher };
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+const key = (key: string) => fireEvent.keyDown(window, { ctrlKey: true, key });
+
+it("首次列表到达前主动新建对话，不能改选历史会话", async () => {
+  let finish!: (response: Response) => void;
+  fixture((path) => path === "/sessions" ? new Promise((resolve) => { finish = resolve; }) : undefined);
+  render(<App desktop={desktop} />);
+  key("n");
+  finish(result([session]));
+  await screen.findByRole("button", { name: "准备材料" });
+  expect(screen.queryByRole("button", { name: "当前会话更多操作" })).toBeNull();
+});
+
+it("首次列表失败保留置顶，主动重试得到空列表后才清理", async () => {
+  const pins = "desktop.local.dotclaw.pins.v1";
+  localStorage.setItem(pins, JSON.stringify(["s1"]));
+  let offline = true;
+  fixture((path) => path === "/sessions" ? offline ? result({}, 503) : result([]) : undefined);
+  render(<App desktop={desktop} />);
+  const retry = await screen.findByRole("button", { name: "重试读取会话" });
+  expect(localStorage.getItem(pins)).toBe('["s1"]');
+  offline = false;
+  fireEvent.click(retry);
+  await waitFor(() => expect(localStorage.getItem(pins)).toBe("[]"));
+});
+
+it.each([true, false])("创建对话期间继续输入，迟到的回执不改选、不清后续输入，切换会话 %s", async (switchChat) => {
+  const created = { ...session, id: "s2", title: "新对话" };
+  let finish!: (response: Response) => void;
+  const sent: string[] = [];
+  fixture((path, init) => {
+    if (path === "/sessions" && init.method === "POST") return new Promise((resolve) => { finish = resolve; });
+    if (path === "/sessions/s2") return result({ ...created, messages: [] });
+    if (path === "/sessions/s2/messages") {
+      sent.push(JSON.parse(String(init.body)).content);
+      return new Response('event: run.cancelled\ndata: {"run_id":"r2"}\n\n', { headers: { "Content-Type": "text/event-stream" } });
+    }
+  });
+  render(<App desktop={desktop} />);
+  await screen.findByRole("button", { name: "准备材料" });
+  key("n");
+  const input = () => screen.getByRole("textbox", { name: "输入消息" }) as HTMLTextAreaElement;
+  fireEvent.change(input(), { target: { value: "第一条" } });
+  fireEvent.click(button("发送消息"));
+  await waitFor(() => expect(finish).toBeDefined());
+  if (switchChat) fireEvent.click(button("准备材料"));
+  fireEvent.change(input(), { target: { value: "后续输入" } });
+  finish(result(created, 201));
+  await waitFor(() => expect(sent).toEqual(["第一条"]));
+  expect(input().value).toBe("后续输入");
+  expect(button("准备材料").getAttribute("aria-current")).toBe(switchChat ? "page" : null);
+});
+
+it("窄窗可从图标栏找到会话、归档和设置，唤起助理收起详情并聚焦", async () => {
+  vi.stubGlobal("innerWidth", 520);
+  fixture();
+  const { rerender } = render(<App desktop={desktop} />);
+  await screen.findByText("今天想安排什么？");
+  fireEvent.click(button("打开会话列表"));
+  const nav = within(await screen.findByRole("dialog", { name: "会话导航" }));
+  fireEvent.click(nav.getByRole("button", { name: "已归档" }));
+  expect(await nav.findByRole("button", { name: "历史对话" })).toBeTruthy();
+  fireEvent.click(nav.getByRole("button", { name: "返回最近会话" }));
+  fireEvent.click(nav.getByRole("button", { name: "准备材料" }));
+  await screen.findByRole("link", { name: "打开任务" });
+  key("k");
+  const query = await screen.findByRole("searchbox");
+  fireEvent.change(query, { target: { value: "个人助理" } });
+  fireEvent.keyDown(query, { key: "Enter" });
+  fireEvent.click(button("事务跟进"));
+  expect(screen.getByRole("complementary", { name: "事务跟进" })).toBeTruthy();
+  rerender(<App desktop={{ ...desktop, action: { kind: "assistant" } }} />);
+  await waitFor(() => expect(document.activeElement?.id).toBe("assistant-message-input"));
+  expect(screen.queryByRole("complementary", { name: "事务跟进" })).toBeNull();
+  key(",");
+  expect(await screen.findByText("本机连接表单")).toBeTruthy();
+  key("n");
+  expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
+});
+
+it("链接留在同一窗口、外部图片只给链接，引用追加原草稿，关闭标签不删除会话", async () => {
+  const { fetcher } = fixture();
+  render(<App desktop={desktop} />);
+  fireEvent.click(await screen.findByRole("button", { name: "准备材料" }));
+  const link = await screen.findByRole("link", { name: "打开任务" });
+  expect(screen.getByRole("link", { name: /在浏览器打开图片（assets.example）/ })).toBeTruthy();
+  expect(screen.queryByRole("img", { name: "流程图" })).toBeNull();
+  fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "继续研究" } });
+  fireEvent.click(button("引用到输入框"));
+  expect(fireEvent.click(link)).toBe(false);
+  await screen.findByRole("button", { name: "重试" });
+  fireEvent.click(button("返回对话"));
+  const input = await screen.findByRole("textbox", { name: "输入消息" }) as HTMLTextAreaElement;
+  expect(input.value.startsWith("继续研究\n\n已完成")).toBe(true);
+  expect(location.search).toBe("");
+  key("w");
+  expect(screen.queryByRole("button", { name: "切换标签：准备材料" })).toBeNull();
+  expect(button("准备材料")).toBeTruthy();
+  expect(fetcher.mock.calls.every(([, init]) => !init.method || init.method === "GET")).toBe(true);
+});
+
+it("后台详情返回通知时重新核对权限，撤权后不保留正文", async () => {
+  const { access } = fixture();
+  render(<App desktop={desktop} />);
+  fireEvent.click(button("通知"));
+  fireEvent.click(await screen.findByRole("button", { name: /后台已结束/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "查看后台执行" }));
+  await screen.findByRole("button", { name: "重试" });
+  fireEvent.click(button("返回通知"));
+  await screen.findByRole("button", { name: "查看后台执行" });
+  fireEvent.click(button("个人助理"));
+  access.allowed = false;
+  fireEvent.click(button("通知"));
+  await waitFor(() => expect(screen.queryAllByText("后台已结束")).toHaveLength(0));
+  expect(screen.queryByRole("button", { name: "查看后台执行" })).toBeNull();
+});

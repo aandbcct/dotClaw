@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { scopedKey } from "./desktop/transport";
 
 const DRAFTS_KEY = "dotclaw.drafts";
 
 function readDrafts(): Record<string, string> | null {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(DRAFTS_KEY) || "{}");
+    const value: unknown = JSON.parse(localStorage.getItem(scopedKey(DRAFTS_KEY)) || "{}");
     if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
     return Object.fromEntries(Object.entries(value).filter((entry) => typeof entry[1] === "string"));
   } catch (error) {
@@ -28,7 +29,7 @@ export function useDraft(sessionId: string | undefined) {
       else delete saved[id];
     }
     try {
-      localStorage.setItem(DRAFTS_KEY, JSON.stringify(saved));
+      localStorage.setItem(scopedKey(DRAFTS_KEY), JSON.stringify(saved));
       changed.current.clear();
       setStorageFailed(false);
     } catch {

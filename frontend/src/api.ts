@@ -1,3 +1,4 @@
+import { apiFetch } from "./desktop/transport";
 import type { AssistantTurnPage, AssistantState, AssistantEpisode, AssistantPage, AssistantMessageRequest, AssistantTopic, AssistantTopicDetail, AssistantReadRecord, AssistantHistoryRead, AssistantHistorySearch, AssistantHistoryTarget, AssistantBatchStatus } from "./types";
 import type {
   ErrorEnvelope, AwarenessEvent, AwarenessReport, GroupKind, WorkGroup, WorkRecord, WorkDetailMap, WorkPage, WorkFilter, WorkReceipt,
@@ -64,7 +65,7 @@ export function getPersonalTask(id: string): Promise<PersonalTaskDetail> { retur
 export function createPersonalTask(input: PersonalTaskInput, reminders: ReminderRule[] = []): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reminders.length ? { ...input, reminders } : input) }); }
 export function updatePersonalTask(id: string, input: PersonalTaskInput, expectedVersion: number): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, expected_version: expectedVersion }) }); }
 export function changePersonalTaskStatus(id: string, status: PersonalTaskStatus, expectedVersion: number, operationId: string): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, expected_version: expectedVersion, operation_id: operationId }) }); }
-export async function deletePersonalTask(id: string, expectedVersion: number): Promise<void> { const response = await fetch(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}?${new URLSearchParams({ expected_version: String(expectedVersion) })}`, { method: "DELETE" }); if (!response.ok) throw await responseError(response); }
+export async function deletePersonalTask(id: string, expectedVersion: number): Promise<void> { const response = await apiFetch(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}?${new URLSearchParams({ expected_version: String(expectedVersion) })}`, { method: "DELETE" }); if (!response.ok) throw await responseError(response); }
 
 export function listTaskReminders(taskId: string): Promise<ReminderList> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/reminders`); }
 export function createTaskReminder(taskId: string, rule: ReminderRule, taskVersion: number): Promise<Reminder> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/reminders`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rule, expected_task_version: taskVersion }) }); }
@@ -178,7 +179,7 @@ export async function requestJson<T>(
   input: string,
   init?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(input, init);
+  const response = await apiFetch(input, init);
   if (!response.ok) {
     throw await responseError(response);
   }
@@ -224,7 +225,7 @@ export function switchSessionModel(sessionId: string, model: string): Promise<Se
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
-  const response = await fetch(`${API_ROOT}/sessions/${sessionId}`, { method: "DELETE" });
+  const response = await apiFetch(`${API_ROOT}/sessions/${sessionId}`, { method: "DELETE" });
   if (!response.ok) throw await responseError(response);
 }
 
@@ -402,7 +403,7 @@ async function streamRequest(
   onEvent: (event: StreamEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(url, { ...init, signal });
+  const response = await apiFetch(url, { ...init, signal });
   if (!response.ok) {
     throw await responseError(response);
   }
@@ -516,13 +517,13 @@ function mediaFileUrl(owner: string, id: string) {
   return mediaUrl(owner, `items/${encodeURIComponent(id)}/file`);
 }
 export async function downloadMedia(owner: string, id: string, signal: AbortSignal) {
-  const response = await fetch(mediaFileUrl(owner, id), { ...mediaInit, signal });
+  const response = await apiFetch(mediaFileUrl(owner, id), { ...mediaInit, signal });
   if (!response.ok) throw await responseError(response);
   return response.blob();
 }
 export async function deleteMedia(owner: string, id: string, fileOnly: boolean, signal: AbortSignal) {
   const url = fileOnly ? mediaFileUrl(owner, id) : mediaUrl(owner, `items/${encodeURIComponent(id)}`);
-  const response = await fetch(url, { ...mediaInit, signal, method: "DELETE" });
+  const response = await apiFetch(url, { ...mediaInit, signal, method: "DELETE" });
   if (!response.ok) throw await responseError(response);
 }
 export function getAssistantEpisodes(before?: string): Promise<AssistantPage<AssistantEpisode>> { return requestJson(`${API_ROOT}/assistant/episodes?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`); }

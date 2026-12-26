@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { ArrowLeft, RefreshCw } from "lucide-react";
+import { desktopConnected } from "./desktop/transport";
 import { ApiError, changeWork, getAwarenessEvent, getAwarenessReport, getBackgroundJob, getWorkDetail, listTaskAttentions, listWorkHistory } from "./api";
 import { EventText } from "./FollowupEvidence";
 import { useWorkPages } from "./useBackgroundTasks";
@@ -162,7 +164,8 @@ async function loadDetail(target: WorkTarget, signal: AbortSignal) {
 const titles = { source: "来源采集", attention: "持续关注", check: "判断详情", collection: "采集详情",
   event: "事件依据", report: "主动消息", job: "后台委托" };
 
-export function WorkDetail({ target, group, filter, onBack, onOpenNavigation, onFilter, ...nav }: Navigation & {
+export function WorkDetail({ target, group, filter, backLabel, onBack, onOpenNavigation, onFilter, ...nav }: Navigation & {
+  backLabel?: string;
   target: WorkTarget; group?: WorkGroup; filter: WorkFilter; onBack: () => void; onOpenNavigation: () => void; onFilter: (filter: WorkFilter, label: string) => void;
 }) {
   const [data, setData] = useState<Awaited<ReturnType<typeof loadDetail>> | null>(null);
@@ -192,11 +195,11 @@ export function WorkDetail({ target, group, filter, onBack, onOpenNavigation, on
   return <section className="background-detail">
     <header className="background-detail__header">
       <button className="menu-button" type="button" onClick={onOpenNavigation}>☰</button>
-      <button type="button" onClick={onBack}>返回</button>
+      <button type="button" onClick={onBack}>{desktopConnected() && <ArrowLeft size={16} aria-hidden />}{backLabel || "返回"}</button>
       <div><h1>{info?.title || job?.title || titles[kind]}</h1>
         {status && <p>{titles[kind]} · {workStatus(status)}</p>}
       </div>
-      <button type="button" onClick={refresh}>刷新</button>
+      <button type="button" onClick={refresh} aria-label="刷新" title="刷新">{desktopConnected() ? <RefreshCw size={16} aria-hidden /> : "刷新"}</button>
     </header>
     {error && <p className="background-detail__error" role="alert">{error}<button type="button" onClick={refresh}>重新读取</button></p>}
     {!data && !error && <p role="status">正在读取详情…</p>}

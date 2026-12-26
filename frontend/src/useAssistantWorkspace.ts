@@ -1,3 +1,4 @@
+import { scopedKey } from "./desktop/transport";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { abandonAssistantRun, ApiError, cancelAssistantRun, getAssistantRunActivity, getAssistantState, getAssistantTurns, resolveApproval, resumeDelegation, resumeRun, submitAssistantMessage, updateAssistantModel, watchRunActivity } from "./api";
 import type { AssistantAccepted, AssistantHistoryTarget, AssistantMessageRequest, AssistantState, AssistantTurn, DisplayMessage, MessageExecution, RunActivity, RunPhase, StreamEvent } from "./types";
@@ -7,7 +8,7 @@ const textOf = (error: unknown) => error instanceof Error ? error.message : "请
 const ended = (activity: RunActivity) => !activity.committing && ["completed", "failed", "cancelled", "abandoned"].includes(activity.status) && !activity.error?.retryable;
 function readPending(): AssistantMessageRequest | null {
   try {
-    const raw = sessionStorage.getItem(REQUEST_KEY);
+    const raw = sessionStorage.getItem(scopedKey(REQUEST_KEY));
     if (!raw) return null;
     const value = JSON.parse(raw) as AssistantMessageRequest;
     return typeof value.client_request_id === "string" && typeof value.content === "string" ? value : null;
@@ -53,7 +54,7 @@ export function useAssistantWorkspace(active = true) {
   function savePending(value: AssistantMessageRequest | null): void {
     pendingRef.current = value; setPending(value);
     try {
-      if (value) sessionStorage.setItem(REQUEST_KEY, JSON.stringify(value)); else sessionStorage.removeItem(REQUEST_KEY);
+      if (value) sessionStorage.setItem(scopedKey(REQUEST_KEY), JSON.stringify(value)); else sessionStorage.removeItem(scopedKey(REQUEST_KEY));
       setRequestStorageError("");
     } catch { setRequestStorageError("重试请求保存失败，请保持本页打开"); }
   }

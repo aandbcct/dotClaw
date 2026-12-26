@@ -48,6 +48,7 @@ gui = [
 ]
 windows = [
     "Windows-Toasts==1.4.0; sys_platform == 'win32'",
+    "pywin32>=312; sys_platform == 'win32'",
 ]
 
 [project.scripts]

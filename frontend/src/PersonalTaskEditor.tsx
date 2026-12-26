@@ -3,6 +3,7 @@ import { ApiError, checkCalendarTask } from "./api";
 import { CalendarReviewCard, CalendarReviewContent, webReviewFromError } from "./CalendarReviewCard";
 import { CalendarTimeFields } from "./CalendarTimeFields";
 import { addMicros, draftTime, elapsedMicros, plannedStart, shiftEnd, showTime, timeDraft, validOrder } from "./calendarTime";
+import { desktopConnected } from "./desktop/transport";
 import { RelatedEventField } from "./RelatedEventField";
 import { addDaysToDateInput, dateTimeInputValue } from "./reminderTime";
 import type { AssistantOperationResult, CalendarCheck, CalendarDecision, CalendarSelection, CalendarReview, PersonalTask, PersonalTaskInput, ReminderRule, TaskDeadline } from "./types";
@@ -168,7 +169,7 @@ export function PersonalTaskEditor({ task, timezone, pending, onSave, onReload, 
   return <form className="task-editor reminder-form" onChange={() => setCheck(null)} onSubmit={(event) => void submit(event)}>
     <p className="reminder-note">应用时区 · {timezone}</p>
     {review && <p>正在改选「{review.summary}」 · v{review.version} <button type="button" disabled={pending} onClick={() => setRevising(false)}>返回确认</button></p>}
-    <label>标题<input required disabled={pending} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
+    <label>标题<input data-initial-focus={desktopConnected() ? "" : undefined} required disabled={pending} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
     <label>说明<textarea disabled={pending} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
     <label>事务种类<select disabled={pending} value={planKind} onChange={(event) => { setPlanKind(event.target.value as typeof planKind); setReported(false); }}><option value="task">任务</option><option value="event">事件</option></select></label>
     <label>安排类型<select disabled={pending} value={precision} onChange={(event) => selectPrecision(event.target.value as Precision)}><option value="none">未安排</option><option value="date">日期</option><option value="datetime">具体时刻</option></select></label>

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Activity, useCallback, useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
+import type { DesktopControls } from "./desktop/DesktopRoot";
 import { deleteSession, getRuntimeSettings, getSession, reconnectMcp, toggleSkill, toggleTool, updateSession } from "./api";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { BackgroundTasks } from "./BackgroundTasks";
@@ -15,12 +16,13 @@ import { useDraft } from "./useDraft";
 import { useNotifications } from "./useNotifications";
 import { useSessionWorkspace } from "./useSessionWorkspace";
 import { exportMarkdown, readPreference, writePreference } from "./preferences";
-import type { RuntimeSettings, SearchHit, SessionSummary, WorkTarget } from "./types";
+import type { NotificationItem, RuntimeSettings, SearchHit, SessionSummary, WorkTarget } from "./types";
 
 type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications" | "background";
 
-function backgroundLocation() {
-  const url = new URL(window.location.href);
+const backLabels = { assistant: "返回助理", chat: "返回对话", notifications: "返回通知", tasks: "返回事务", background: "返回上一级" };
+
+function backgroundLocation(url = new URL(window.location.href)) {
   const kind = url.searchParams.get("work");
   const id = url.searchParams.get("work_id");
   const target: WorkTarget | null = id && (kind === "source" || kind === "attention" || kind === "job" ||
@@ -33,17 +35,24 @@ function backgroundLocation() {
   };
 }
 
-export function App() {
+export function App({ desktop }: { desktop?: DesktopControls } = {}) {
   const workspace = useSessionWorkspace();
   const { selected, selectedId } = workspace;
   const { draft, setDraft, storageFailed } = useDraft(selectedId || undefined);
-  const [theme, setTheme] = useState<"light" | "dark">(() => { try { return localStorage.getItem("dotclaw.theme") === "dark" ? "dark" : "light"; } catch { return "light"; } });
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    const fallback = desktop ? "dark" : "light";
+    try { return (localStorage.getItem("dotclaw.theme") ?? fallback) === "dark" ? "dark" : "light"; }
+    catch { return fallback; }
+  });
   const [collapsed, setCollapsed] = useState(() => readPreference("dotclaw.sidebar.v1", window.innerWidth < 1024));
   const [mobileNav, setMobileNav] = useState(false);
-  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>(() => backgroundLocation().active ? "background" : "chat");
+  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>(() => backgroundLocation().active ? "background" : desktop ? "assistant" : "chat");
   const [backgroundJobId, setBackgroundJobId] = useState<string | null>(() => backgroundLocation().jobId);
   const [backgroundExecutionId, setBackgroundExecutionId] = useState<string | null>(() => backgroundLocation().executionId);
   const [workTarget, setWorkTarget] = useState<WorkTarget | null>(() => backgroundLocation().target);
+  const [trail, setTrail] = useState<Array<{ page: ActiveWorkspace; jobId: string | null; executionId: string | null; target: WorkTarget | null }>>([]);
+  const [assistantWake, setAssistantWake] = useState(0);
+  const [locateId, setLocateId] = useState<number | null>(null);
   const [chatResetKey, setChatResetKey] = useState(0);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
   const [focusNotificationId, setFocusNotificationId] = useState<number | null>(null);
@@ -55,16 +64,41 @@ export function App() {
   const handleTargetMessageHandled = useCallback(() => setTargetMessage(null), []);
   const handleHighlighted = useCallback((id: string) => setHighlight(id || null), []);
   const delivery = useMemo(() => new BrowserNotificationDelivery(), []);
-  const notifications = useNotifications(delivery, (item) => {
-    if (item.kind === "followup") { setActiveWorkspace("assistant"); setFollowupTargetId(item.id); return; }
+  function openNotification(item: NotificationItem) {
+    if (item.kind === "followup") { setActiveWorkspace("assistant");
+      if (desktop) setLocateId(item.id); else setFollowupTargetId(item.id);
+      return; }
     if (item.kind === "background" && item.background_job_id) { selectBackground(item.background_job_id, item.background_execution_id || null); return; }
     setActiveWorkspace("tasks");
     if (item.kind === "reminder" && item.members[0]) setFocusTaskId(item.members[0].task_id);
     if (item.kind === "recovery_summary") setFocusNotificationId(item.id);
+  }
+  const notifications = useNotifications(delivery, openNotification);
+  const onWake = useEffectEvent(() => {
+    const action = desktop?.action;
+    if (!action) return;
+    setMobileNav(false);
+    if (action.kind === "settings") void loadSettings();
+    else if (action.item) openNotification(action.item);
+    else if (action.kind === "notifications") setActiveWorkspace("notifications");
+    else {
+      setActiveWorkspace("assistant");
+      setAssistantWake((value) => value + 1);
+    }
   });
+  useEffect(() => { onWake(); }, [desktop?.action]);
   function selectBackground(jobId: string | null, executionId: string | null, push = true, target: WorkTarget | null = null): void {
     setWorkTarget(target);
     setBackgroundJobId(jobId); setBackgroundExecutionId(executionId); setActiveWorkspace("background");
+    // 桌面在当前连接内返回，避免把上一台服务的对象编号带入新服务。
+    if (desktop) {
+      if (!jobId && !executionId && !target) setTrail([]);
+      else if (push) {
+        const previous = { page: activeWorkspace, jobId: backgroundJobId, executionId: backgroundExecutionId, target: workTarget };
+        setTrail((stack) => activeWorkspace === "background" ? [...stack, previous] : [previous]);
+      }
+      return;
+    }
     const url = new URL(window.location.href);
     url.searchParams.set("workspace", "background");
     if (jobId) url.searchParams.set("job", jobId); else url.searchParams.delete("job");
@@ -78,11 +112,20 @@ export function App() {
     selectBackground(null, null, true, target);
   }
   function backToWork() {
+    if (desktop) {
+      const last = trail.at(-1);
+      if (!last) { selectBackground(null, null, false); return; }
+      setTrail(trail.slice(0, -1));
+      setActiveWorkspace(last.page);
+      setBackgroundJobId(last.jobId); setBackgroundExecutionId(last.executionId); setWorkTarget(last.target);
+      return;
+    }
     if (window.history.state?.fromWork) window.history.back();
     else selectBackground(null, null, false);
   }
   function openTask(taskId: string): void {
     setFocusTaskId(taskId); setActiveWorkspace("tasks");
+    if (desktop) return;
     const url = new URL(window.location.href);
     url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
     url.searchParams.delete("work"); url.searchParams.delete("work_id");
@@ -96,7 +139,7 @@ export function App() {
     } catch (error) { setSearchError(error instanceof Error ? error.message : "无法打开来源会话"); }
   }
   useEffect(() => {
-    if (activeWorkspace === "background") return;
+    if (desktop || activeWorkspace === "background") return;
     const url = new URL(window.location.href);
     if (url.searchParams.get("workspace") !== "background" && !url.searchParams.has("job") && !url.searchParams.has("execution")) return;
     url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
@@ -106,7 +149,7 @@ export function App() {
   }, [activeWorkspace]);
   useEffect(() => {
     const url = new URL(window.location.href);
-    if (url.searchParams.get("workspace") !== "assistant") return;
+    if (desktop || url.searchParams.get("workspace") !== "assistant") return;
     const rawId = url.searchParams.get("notification");
     if (!rawId || !/^\d+$/.test(rawId) || Number(rawId) < 1) return;
     setActiveWorkspace("assistant"); setFollowupTargetId(Number(rawId));
@@ -114,6 +157,7 @@ export function App() {
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   }, []);
   useEffect(() => {
+    if (desktop) return;
     const onPopState = () => {
       const location = backgroundLocation();
       setWorkTarget(location.target);
@@ -143,9 +187,9 @@ export function App() {
   useEffect(() => { writePreference("dotclaw.sidebar.v1", collapsed); }, [collapsed]);
   useEffect(() => { writePreference("dotclaw.pins.v1", pinned); }, [pinned]);
   useEffect(() => {
-    if (workspace.loading) return;
+    if (workspace.loading || workspace.loadError) return;
     setPinned((current) => current.filter((id) => workspace.sessions.some((session) => session.id === id)));
-  }, [workspace.loading, workspace.sessions]);
+  }, [workspace.loading, workspace.loadError, workspace.sessions]);
 
   function startNew(): void {
     setActiveWorkspace("chat");
@@ -182,7 +226,7 @@ export function App() {
   }
   async function exportSession(session: SessionSummary): Promise<void> {
     setActionError("");
-    try { exportMarkdown(await getSession(session.id), ["running", "stopping"].includes(workspace.views[session.id]?.phase)); setMenu(null); }
+    try { await exportMarkdown(await getSession(session.id), ["running", "stopping"].includes(workspace.views[session.id]?.phase)); setMenu(null); }
     catch (error) { setActionError(error instanceof Error ? error.message : "导出会话失败"); }
   }
   async function selectSearch(hit: SearchHit): Promise<void> {
@@ -208,34 +252,32 @@ export function App() {
     finally { setSettingsBusy(null); }
   }
 
-  const navigation = <>
-    <div className="brand-row"><strong className="brand-name">dotClaw</strong><button type="button" aria-label="折叠侧栏" onClick={() => { setCollapsed(!collapsed); setMobileNav(false); }}>◧</button></div>
-    <button className="nav-action" type="button" aria-label="新对话" onClick={startNew}><span aria-hidden="true">＋</span><span>新对话</span></button>
-    <button className="nav-action" type="button" aria-label="搜索对话" onClick={() => { setSearchOpen(true); setMobileNav(false); }}><span aria-hidden="true">⌕</span><span>搜索对话</span></button>
-    <button className="nav-action" type="button" aria-label="个人助理" aria-pressed={activeWorkspace === "assistant"} onClick={() => { setActiveWorkspace("assistant"); setMobileNav(false); }}><span aria-hidden="true">✦</span><span>个人助理</span></button>
-    <button className="nav-action" type="button" aria-label="事务" onClick={() => { setActiveWorkspace("tasks"); setMobileNav(false); }}><span aria-hidden="true">✓</span><span>事务</span></button>
-    <button className="nav-action" type="button" aria-label="后台任务" aria-pressed={activeWorkspace === "background"} onClick={() => { selectBackground(null, null); setMobileNav(false); }}><span aria-hidden="true">◷</span><span>后台任务</span></button>
-    <button className="nav-action" type="button" aria-label={`通知${notifications.unreadCount ? `，${notifications.unreadCount} 条未读` : ""}`} onClick={() => { setActiveWorkspace("notifications"); setMobileNav(false); }}><span aria-hidden="true">♢</span><span>通知 {notifications.unreadCount > 0 ? `(${notifications.unreadCount})` : ""}</span></button>
-    <SessionList sessions={workspace.sessions} selectedId={selectedId || undefined} pinned={pinned}
-      activeIds={Object.entries(workspace.views).filter(([, value]) => ["running", "stopping", "suspended", "recoverable"].includes(value.phase)).map(([id]) => id)}
-      onSelect={(session) => void open(session)} onMenu={(session) => { setActionError(""); setMenu(session); }} />
-    <button className="nav-action settings-entry" type="button" aria-label="设置" onClick={() => void loadSettings()}><span aria-hidden="true">⚙</span><span>设置</span></button>
-  </>;
-
-  return <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`} data-theme={theme}>
-    <aside className="sidebar" aria-label="工作区导航">{navigation}</aside>
-    {mobileNav && <Dialog title="会话导航" className="mobile-navigation" onClose={() => setMobileNav(false)}>{navigation}</Dialog>}
-    <main className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
-      {activeWorkspace === "tasks" && <PersonalTasks onNavigateWork={openWork} onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />}
-      {activeWorkspace === "background" && <BackgroundTasks target={workTarget} onWork={openWork} onBack={backToWork} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || (jobId !== backgroundJobId && !(backgroundExecutionId && !backgroundJobId)))} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />}
-      {activeWorkspace === "notifications" && <NotificationCenter onNavigateWork={openWork} onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />}
-      <div className="workspace-panel" hidden={activeWorkspace !== "chat"}>
+  const activeIds = Object.entries(workspace.views).filter(([, value]) => ["running", "stopping", "suspended", "recoverable"].includes(value.phase)).map(([id]) => id);
+  const origin = trail.at(-1);
+  function page(id: ActiveWorkspace, children: ReactNode) {
+    if (!desktop) return activeWorkspace === id && children;
+    return <Activity mode={activeWorkspace === id ? "visible" : "hidden"}><div className="desktop-page">{children}</div></Activity>;
+  }
+  const content = <>
+    <main onClick={desktop ? (event) => {
+      if (event.defaultPrevented || !(event.target instanceof Element)) return;
+      const link = event.target.closest<HTMLAnchorElement>("a[href]");
+      if (!link) return;
+      const url = new URL(link.href, location.href);
+      if (url.origin !== location.origin || url.pathname !== "/") return;
+      const next = backgroundLocation(url);
+      if (next.active) { event.preventDefault(); selectBackground(next.jobId, next.executionId, true, next.target); }
+    } : undefined} className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
+      {page("tasks", <PersonalTasks onNavigateWork={openWork} onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />)}
+      {page("background", <BackgroundTasks backLabel={origin ? backLabels[origin.page] : undefined} target={workTarget} onWork={openWork} onBack={backToWork} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || (jobId !== backgroundJobId && !(backgroundExecutionId && !backgroundJobId)))} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />)}
+      {page("notifications", <NotificationCenter desktopMode={desktop?.mode} onOpenConnection={() => void loadSettings()} onNavigateWork={openWork} onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />)}
+      <div className={desktop ? "desktop-conversation" : "workspace-panel"} hidden={activeWorkspace !== "chat"}>
         <ChatWorkspace workspace={workspace} active={activeWorkspace === "chat"} resetErrorKey={chatResetKey} draft={draft} setDraft={setDraft} storageFailed={storageFailed} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onOpenSessionMenu={(session) => { setActionError(""); setMenu(session); }} externalError={searchError} targetMessage={targetMessage} highlight={highlight}
           onTargetMessageHandled={handleTargetMessageHandled} onHighlighted={handleHighlighted} />
       </div>
-      <div className="workspace-panel" hidden={activeWorkspace !== "assistant"}>
-        <AssistantWorkspace onNavigateWork={openWork} controlExecutionId={controlExecutionId} onControlExecution={setControlExecutionId} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
+      <div className={desktop ? "desktop-conversation" : "workspace-panel"} hidden={activeWorkspace !== "assistant"}>
+        <AssistantWorkspace wakeRevision={assistantWake} locateNotificationId={locateId} onLocated={() => setLocateId(null)} onNavigateWork={openWork} controlExecutionId={controlExecutionId} onControlExecution={setControlExecutionId} active={activeWorkspace === "assistant"} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onFocusTask={(id) => { setFocusTaskId(id); setActiveWorkspace("tasks"); }}
           onOpenWork={(ref) => { if (ref.kind === "personal_task") openTask(ref.entity_id); else if (ref.kind === "reminder") { if (ref.task_id) openTask(ref.task_id); else setActiveWorkspace("tasks"); } else if (ref.kind === "background_job") selectBackground(ref.entity_id, null); else if (ref.kind === "background_execution") selectBackground(null, ref.entity_id); }}
           onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} notificationRevision={notifications.revision} targetNotificationId={followupTargetId} onTargetNotificationHandled={() => setFollowupTargetId(null)} />
@@ -250,7 +292,36 @@ export function App() {
       {actionError && <p className="inline-error" role="alert">{actionError}</p>}
       <footer className="dialog-actions"><button data-initial-focus autoFocus type="button" className="secondary-button" disabled={actionBusy} onClick={() => setDeleting(null)}>取消</button>{actionError && <button type="button" onClick={() => { void open(deleting); setDeleting(null); }}>打开会话处理运行</button>}<button type="button" className="danger-button" disabled={actionBusy} onClick={() => void confirmDelete()}>确认删除</button></footer>
     </Dialog>}
-    {settingsOpen && <SettingsPanel settings={settings} loading={settingsLoading} busyKey={settingsBusy} error={settingsError} onRetry={() => void loadSettings()} onClose={() => setSettingsOpen(false)} onToggleTool={(name, enabled) => void settingAction(name, () => toggleTool(name, enabled))} onToggleSkill={(name, enabled) => void settingAction(name, () => toggleSkill(name, enabled))} onReconnectMcp={() => void settingAction("mcp", reconnectMcp)} />}
+    {settingsOpen && <SettingsPanel desktop={desktop} settings={settings} loading={settingsLoading} busyKey={settingsBusy} error={settingsError} onRetry={() => void loadSettings()} onClose={() => setSettingsOpen(false)} onToggleTool={(name, enabled) => void settingAction(name, () => toggleTool(name, enabled))} onToggleSkill={(name, enabled) => void settingAction(name, () => toggleSkill(name, enabled))} onReconnectMcp={() => void settingAction("mcp", reconnectMcp)} />}
     {activeWorkspace === "assistant" && <GoogleConfirmation />}
+  </>;
+  if (desktop) return desktop.layout({
+    children: content, active: activeWorkspace, selectedId, theme, sessions: workspace.sessions, pinned, activeIds,
+    preview: (id) => workspace.views[id]?.messages.find((item) => item.role === "user")?.content,
+    unread: notifications.unreadCount, syncError: notifications.connectionError, loading: workspace.loading,
+    sessionError: workspace.loadError, onRetrySessions: workspace.loadSessions,
+    onNew: startNew, onOpen: (session) => void open(session), onMenu: (session) => { setActionError(""); setMenu(session); },
+    onNavigate: setActiveWorkspace, onSettings: () => void loadSettings(), onSelectHit: (hit) => void selectSearch(hit),
+    onTheme: () => setTheme(theme === "light" ? "dark" : "light"),
+  });
+
+  const navigation = <>
+    <div className="brand-row"><strong className="brand-name">dotClaw</strong><button type="button" aria-label="折叠侧栏" onClick={() => { setCollapsed(!collapsed); setMobileNav(false); }}>◧</button></div>
+    <button className="nav-action" type="button" aria-label="新对话" onClick={startNew}><span aria-hidden="true">＋</span><span>新对话</span></button>
+    <button className="nav-action" type="button" aria-label="搜索对话" onClick={() => { setSearchOpen(true); setMobileNav(false); }}><span aria-hidden="true">⌕</span><span>搜索对话</span></button>
+    <button className="nav-action" type="button" aria-label="个人助理" aria-pressed={activeWorkspace === "assistant"} onClick={() => { setActiveWorkspace("assistant"); setMobileNav(false); }}><span aria-hidden="true">✦</span><span>个人助理</span></button>
+    <button className="nav-action" type="button" aria-label="事务" aria-pressed={activeWorkspace === "tasks"} onClick={() => { setActiveWorkspace("tasks"); setMobileNav(false); }}><span aria-hidden="true">✓</span><span>事务</span></button>
+    <button className="nav-action" type="button" aria-label="后台任务" aria-pressed={activeWorkspace === "background"} onClick={() => { selectBackground(null, null); setMobileNav(false); }}><span aria-hidden="true">◷</span><span>后台任务</span></button>
+    <button className="nav-action" type="button" aria-pressed={activeWorkspace === "notifications"} aria-label={`通知${notifications.unreadCount ? `，${notifications.unreadCount} 条未读` : ""}`} onClick={() => { setActiveWorkspace("notifications"); setMobileNav(false); }}><span aria-hidden="true">♢</span><span>通知 {notifications.unreadCount > 0 ? `(${notifications.unreadCount})` : ""}</span></button>
+    <SessionList sessions={workspace.sessions} selectedId={selectedId || undefined} pinned={pinned}
+      activeIds={activeIds}
+      onSelect={(session) => void open(session)} onMenu={(session) => { setActionError(""); setMenu(session); }} />
+    <button className="nav-action settings-entry" type="button" aria-label="设置" onClick={() => void loadSettings()}><span aria-hidden="true">⚙</span><span>设置</span></button>
+  </>;
+
+  return <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`} data-theme={theme}>
+    <aside className="sidebar" aria-label="工作区导航">{navigation}</aside>
+    {mobileNav && <Dialog title="会话导航" className="mobile-navigation" onClose={() => setMobileNav(false)}>{navigation}</Dialog>}
+    {content}
   </div>;
 }
