@@ -675,3 +675,25 @@ async def test_g23_confirmation_clock_is_sampled_after_obtaining_the_write_lock(
     assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_time", response.text
     assert len(await repo.list(None)) == 1
     assert (await client.get(CAL + "/reviews")).json()["items"] == [pending]
+
+
+@pytest.mark.parametrize("changed", [{}, {"constraints": {}}, {"constraints": {"until": at("19:00")}},
+                                    {"constraints": {"duration_minutes": 30}}])
+async def test_g09_reselection_cannot_broaden_original_window_or_change_duration(web, changed):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("busy", "组会", "14:30", "15:30"))
+    rules = {"from": at("13:00"), "until": at("16:00"), "duration_minutes": 60}
+    response = await client.post(TASKS, json=create("first", "面试", "15:00", "16:00", constraints=rules))
+    review = response.json()["error"]["details"]
+    assert all(datetime.fromisoformat(c["end"]) <= datetime.fromisoformat(at("16:00")) for c in review["alternatives"])
+    await present(client, review)
+    await restart()
+    link = {"review_id": review["request_id"], "review_version": review["version"]}
+    start, end = ("13:00", "13:30") if changed.get("constraints", {}).get("duration_minutes") else ("16:00", "17:00")
+    later = await client.post(TASKS, json=create("later", "面试", start, end, **link, **changed))
+    assert later.status_code == 422, later.text
+    assert len(await repo.list(None)) == 1
+    assert (await client.get(CAL + "/reviews")).json()["items"] == [review]
+    valid = await client.post(TASKS, json=create("earlier", "面试", "13:00", "14:00", **link))
+    assert valid.status_code == 201, valid.text
+    assert len(await repo.list(None)) == 2

@@ -426,3 +426,23 @@ async def test_g20_specified_move_does_not_authorize_other_fields(chat, extra):
     await chat.call("tasks.update", {"task_id": task_id, "expected_version": 1, "source_quote": quote,
                     "patch": {"planning": plan("14:00", "15:00"), **extra}}, error="forbidden")
     assert (await chat.tasks.get_detail(task_id))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g09_empty_constraints_cannot_clear_a_previously_approved_limit(chat):
+    await chat.create("会议", "14:30", "15:30")
+    quote = chat.turn("明天15点安排面试一小时，16点前结束")
+    item = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("15:00", "16:00", event=True), "constraints": {"until": at("16:00")}},
+        error="calendar_conflict")
+    card = item["calendar_review"]
+    await chat.show(card)
+    link = {"review_id": card["request_id"], "review_version": card["version"]}
+    quote = chat.turn("把面试改到明天16点")
+    await chat.call("tasks.create", {"title": "面试", "source_quote": quote, "constraints": {},
+        "planning": plan("16:00", "17:00", event=True), **link}, error="invalid_time")
+    assert len(await chat.tasks.list(None)) == 1
+    quote = chat.turn("把面试改到明天13点")
+    await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("13:00", "14:00", event=True), **link})
+    assert len(await chat.tasks.list(None)) == 2

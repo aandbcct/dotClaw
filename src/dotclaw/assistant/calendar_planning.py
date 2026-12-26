@@ -160,9 +160,11 @@ def _ordered_placements(snapshot: CalendarSnapshot, tasks: list[PersonalTask], r
     return unplaced, selections
 
 
-def _rules(shared: Constraints, local: Constraints | None) -> Constraints:
-    if not local:
+def combine_constraints(shared: Constraints, local: Constraints | None, *, reselect: bool = False) -> Constraints:
+    if not local or shared == local:
         return shared
+    if reselect and shared.duration_minutes and local.duration_minutes not in (None, shared.duration_minutes):
+        raise InvalidPersonalTaskInput("改选须保持原时长，如需改变请另行安排")
     # 行内硬限制与整组取交集，空数组或省略字段不能扩大委托范围。
     start = max((v for v in (shared.from_, local.from_) if v is not None), default=None)
     end = min((v for v in (shared.until, local.until) if v is not None), default=None)
@@ -195,7 +197,8 @@ def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Con
         if key in keys:
             raise InvalidPersonalTaskInput("锁定事项不能同时列为待改目标")
         locked[key] = items[key].version
-    rules = {key: _rules(shared, getattr(command, "constraints", None)) for key, command in zip(keys, commands, strict=True)}
+    rules = {key: combine_constraints(shared, getattr(command, "constraints", None))
+             for key, command in zip(keys, commands, strict=True)}
     priorities = {key: getattr(command, "priority", "normal") for key, command in zip(keys, commands, strict=True)}
     tasks = [_target(snapshot, items, cmd, key, rules[key]) for key, cmd in zip(keys, commands, strict=True)]
     estimated = {key for key, cmd in zip(keys, commands, strict=True)

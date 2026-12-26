@@ -25,7 +25,7 @@ from .calendar_inputs import (
 )
 from .calendar_approvals import reconcile
 from .calendar_groups import save_group
-from .calendar_planning import PreparedCalendar, check_proposal, derive_planning, prepare
+from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, derive_planning, prepare
 from .calendar_reviews import CalendarFailure, allocated, display, inverse, load_review, presented_at, receipts
 from .calendar_service import CalendarCaller
 from .models import (
@@ -270,8 +270,8 @@ class CalendarTools:
                         ids = state.allocated_ids
                         if caller.current.created_at <= presented_at(db, display(previous)):
                             raise CalendarFailure("forbidden", "须在完整展示后再明确改选")
-                        if getattr(value, "constraints", None) is None:
-                            command = command.model_copy(update={"constraints": state.constraints})
+                        command = command.model_copy(update={
+                            "constraints": combine_constraints(state.constraints, submission.constraints, reselect=True)})
                         if isinstance(value, TaskCreateInput):
                             old = previous.payload.intent_args
                             if (any(getattr(old, field) != getattr(value, field) for field in ("description", "reminders")
@@ -312,7 +312,8 @@ class CalendarTools:
                 await self._validate_origin(previous)
             if command.mode == "direct":
                 await preflight(self.executor, caller, prepared.intent, ids, include_original=False)
-            frozen = command.model_copy(update={"intent": prepared.intent, "selections": prepared.selections})
+            frozen = command.model_copy(update={"intent": prepared.intent, "selections": prepared.selections,
+                                                "constraints": submission.constraints})
             if command.undo_of:
                 async def undo_action(db, tasks, reminders, now):
                     verified = inverse(db, caller.origin, command.undo_of)

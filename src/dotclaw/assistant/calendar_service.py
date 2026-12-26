@@ -24,7 +24,7 @@ from .calendar_inputs import (
     CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarResolveInput,
     CalendarSubmission,
 )
-from .calendar_planning import PreparedCalendar, check_proposal, prepare
+from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, prepare
 from .calendar_reviews import (
     CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at, receipts, record_receipt, retire,
     require_independent, same_basis, save_review,
@@ -264,6 +264,10 @@ class CalendarService:
                              previous: AssistantRequest | None) -> AssistantOperationResult:
         snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
         prior = previous.payload.calendar_review if previous else None
+        if prior:
+            # 入锁后按原版本取交集，网页漏传或工具显式传空都不能放宽第一次的约束。
+            submission = submission.model_copy(update={
+                "constraints": combine_constraints(prior.constraints, submission.constraints, reselect=True)})
         if caller.origin == "tool" and not submission.undo_of:
             require_independent(db, title=submission.intent.title if isinstance(submission.intent, RequestCreateIntent) else None,
                                 task_id=getattr(submission.intent, "task_id", None), current=previous.id if previous else None)
