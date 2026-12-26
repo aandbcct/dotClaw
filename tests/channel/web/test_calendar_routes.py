@@ -13,7 +13,7 @@ import pytest
 
 from dotclaw.assistant import calendar_service
 from dotclaw.assistant.service import AssistantService
-from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
+from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository, SqliteAssistantTransaction
 from dotclaw.channel.web.app import create_app
 from dotclaw.personal_tasks.calendar_models import BusySource, Coverage, Interval
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
@@ -295,6 +295,10 @@ async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web):
     review = response.json()["error"]["details"]
     await restart()
     assert (await client.get(f"{CAL}/reviews/{review['request_id']}")).json() == review
+    early = await client.post(url + "/feedback", json={**body, "request_id": "before-show",
+        "scheduled_time": {"kind": "datetime", "value": at("16:00")},
+        "review_id": review["request_id"], "review_version": review["version"]})
+    assert early.status_code == 409 and early.json()["error"]["code"] == "review_not_presented"
     with closing(repo._connect()) as db:
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
     assert (await repo.list_reminders(task_id))[0].version == 1
@@ -642,3 +646,32 @@ async def test_g29_exact_report_limit_rename_and_oversize_refresh_isolated_from_
     assert (await resolve(client, limited, "abandon", "release")).status_code == 200
     assert not (await client.get(CAL, params=query)).json()["uncertain"]
     assert (await client.get(CAL + "/reviews")).json()["items"] == [other]
+
+
+async def test_g23_confirmation_clock_is_sampled_after_obtaining_the_write_lock(web, monkeypatch):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("busy", "开会", "10:00", "11:00"))
+    conflict = await client.post(TASKS, json=create("target", "健身", "10:00", "11:00"))
+    pending = conflict.json()["error"]["details"]
+    await present(client, pending)
+    service = (await restart()).assistant_service
+    current = NOW
+    monkeypatch.setattr(service, "_clock", lambda: current)
+    entering = asyncio.Event()
+    acquire = SqliteAssistantTransaction.__aenter__
+
+    async def wait_for_lock(transaction):
+        entering.set()
+        return await acquire(transaction)
+
+    monkeypatch.setattr(SqliteAssistantTransaction, "__aenter__", wait_for_lock)
+    with closing(repo._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        decision = asyncio.create_task(resolve(client, pending))
+        await asyncio.wait_for(entering.wait(), timeout=3)
+        current = datetime.fromisoformat(at("10:01"))
+        db.rollback()
+    response = await decision
+    assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_time", response.text
+    assert len(await repo.list(None)) == 1
+    assert (await client.get(CAL + "/reviews")).json()["items"] == [pending]

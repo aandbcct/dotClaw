@@ -404,10 +404,10 @@ class AssistantService:
         )
 
     async def _in_transaction(self, action: _TransactionAction[_T]) -> _T:
-        now = self._utc(self._clock())
-
         async def operation() -> _T:
             async with SqliteAssistantTransaction(self._db_path) as connection:
+                # 等待写锁可能跨过开始或提醒时刻。整个写入以取得锁后的同一时刻为准。
+                now = self._utc(self._clock())
                 task_repository = SqlitePersonalTaskRepository(self._db_path, self._timezone, connection=connection)
                 task_service = PersonalTaskService(task_repository, timezone=self._timezone, clock=lambda: now)
                 reminder_service = ReminderService(task_repository, timezone=self._timezone, clock=lambda: now)
