@@ -11,10 +11,11 @@ import os
 import re
 import shutil
 import time
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Iterator
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from ...common.resource_errors import ResourceCleanupError
@@ -153,10 +154,16 @@ class SandboxService:
                     or await self.run_repository.load_cancellation(run.scope, run_id) is not None):
                 raise PermissionError("沙箱任务已停止或绑定失效")
 
-    async def image_id(self, run_id: str, sandbox_id: str, image: str) -> str:
-        """预检早于工具操作登记，查询本地镜像也要保留客户端故障。"""
+    @asynccontextmanager
+    async def operation(self, run_id: str, sandbox_id: str) -> AsyncIterator[None]:
+        """尚未登记容器的操作也必须先持锁核实运行，完成后才允许取消结案。"""
         with self._admission(run_id):
             await self._check_run(run_id, sandbox_id)
+            yield
+
+    async def image_id(self, run_id: str, sandbox_id: str, image: str) -> str:
+        """预检早于工具操作登记，查询本地镜像也要保留客户端故障。"""
+        async with self.operation(run_id, sandbox_id):
             try:
                 return await self.backend.image_id(image)
             except ResourceCleanupError as error:
@@ -165,8 +172,7 @@ class SandboxService:
 
     async def open(self, permit: Permit, snapshots: dict[str, bytes]) -> None:
         """先关闭旧授权，再落盘本次归属。创建期间收到取消也要先取得容器身份。"""
-        with self._admission(permit.run_id):
-            await self._check_run(permit.run_id, permit.sandbox_id)
+        async with self.operation(permit.run_id, permit.sandbox_id):
             await self._release_local(permit.run_id)
             await asyncio.to_thread(self._verify_absent, permit.run_id)
             await self._open(permit, snapshots)
@@ -238,7 +244,9 @@ class SandboxService:
                 await self._abort(run_id, error)
                 raise
             finally:
-                script.unlink(missing_ok=True)
+                # 开始回收后由目录清理统一删除，避免仍在占用的输入文件覆盖进程故障。
+                if task.cleanup is None:
+                    script.unlink(missing_ok=True)
         output: dict[str, int | str] = {"exit_code": result.returncode}
         if task.permit.return_output:
             output["stdout"] = result.stdout.decode(errors="replace")
@@ -298,12 +306,22 @@ class SandboxService:
             r"dotclaw-sbx-[0-9a-f]{32}", directory.name
         ):
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "沙箱清理归属异常")
+
+        def discard() -> None:
+            # 先清空私有数据并撤下归属，再交还租约。此后接管者不得再次操作 Docker。
+            inputs = directory / "input"
+            if inputs.exists():
+                shutil.rmtree(inputs)
+            for name in ("program", "owner.tmp", "container", "owner"):
+                (directory / name).unlink(missing_ok=True)
+            if lease is not None:
+                lease.close()
+            shutil.rmtree(directory)
+
         try:
             if creation_started:
                 await self.backend.remove(directory.name, container_id)
-            if lease is not None:
-                lease.close()
-            await asyncio.to_thread(shutil.rmtree, directory)
+            await _await_io_completion(asyncio.to_thread(discard))
         except (OSError, ResourceCleanupError) as error:
             if isinstance(error, ResourceCleanupError) and error.resource_kind == "process_tree":
                 self._mark_process_failure(run_id)
@@ -381,10 +399,16 @@ class SandboxService:
                 identity = directory / "container"
                 if not (directory / "owner").is_file():
                     continue
-                lease = _claim(directory / "lease")
+                try:
+                    lease = _claim(directory / "lease")
+                except FileNotFoundError:
+                    # 上一个持有者已在检查和取锁之间移除目录。
+                    continue
                 if lease is None:
                     continue
                 with lease:
+                    if not (directory / "owner").is_file():
+                        continue
                     owner = _owner(directory)
                     # 创建后还未写完标识就断电时，改用随机名称和标签重新核对归属。
                     raw = read_regular(identity, 64) if identity.exists() else b""

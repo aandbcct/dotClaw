@@ -4,6 +4,7 @@ import asyncio
 import io
 import stat
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -34,6 +35,26 @@ def run(monkeypatch):
 @pytest.fixture
 def backend(tmp_path, run):
     return docker.DockerBackend(tmp_path)
+
+
+@pytest.mark.parametrize("resource", ["TemporaryDirectory", "NamedTemporaryFile"])
+async def test_temporary_cleanup_does_not_replace_process_failure(backend, run, monkeypatch, resource):
+    original = getattr(docker.tempfile, resource)
+
+    @contextmanager
+    def occupied(*args, **kwargs):
+        try:
+            with original(*args, **kwargs) as temporary:
+                yield temporary
+        finally:
+            raise PermissionError("模拟客户端仍占用临时文件")
+
+    monkeypatch.setattr(docker.tempfile, resource, occupied)
+    run.side_effect = ResourceCleanupError("process_tree", "process_termination_failed", "客户端未退出")
+    with pytest.raises(ResourceCleanupError) as raised:
+        await backend.read_output(CID, "result.txt", 100)
+    assert raised.value.resource_kind == "process_tree"
+    assert raised.value.diagnostic_code == "process_termination_failed"
 
 
 async def test_local_image_and_empty_config(backend, run, tmp_path):

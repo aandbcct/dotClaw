@@ -15,6 +15,30 @@ from dotclaw.tools.process_supervisor import OutputLimitExceeded, ProcessResult,
 from tests.tools.test_process_supervisor import TREE, _assert_stopped, _ready
 
 
+@pytest.mark.parametrize("failed", [True, False])
+async def test_late_cancel_cannot_replace_known_startup_close_failure(failed):
+    supervisor = ProcessSupervisor()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    owned = module._OwnedProcess(123)
+    if failed:
+        owned.startup_handles.callback(Mock(side_effect=ResourceCleanupError(
+            "process_tree", "process_handle_close_failed", "线程句柄未关闭")))
+
+    async def cleanup(process, communication):
+        assert process is owned
+        entered.set()
+        await resume.wait()
+
+    supervisor._cleanup = cleanup
+    driver = asyncio.create_task(supervisor._run_owned(AsyncMock(return_value=owned), AsyncMock(), 5))
+    await asyncio.wait_for(entered.wait(), 5)
+    driver.cancel()
+    await asyncio.sleep(0)
+    resume.set()
+    with pytest.raises(ResourceCleanupError if failed else asyncio.CancelledError):
+        await driver
+
+
 @pytest.mark.skipif(os.name != "nt", reason="模拟 Windows 挂起创建")
 @pytest.mark.parametrize("failure", ["pipe_writer", "pipe_reader", "thread"])
 async def test_argv_close_error_preserves_process_ownership(monkeypatch, failure):

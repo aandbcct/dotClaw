@@ -16,7 +16,7 @@ from dotclaw.runtime.domain.cancellation import CancellationPhase
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
-from dotclaw.tools.sandbox import service as sandbox_module
+from dotclaw.tools.sandbox import files, service as sandbox_module
 from dotclaw.tools.sandbox.service import Permit, SandboxService
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, INSPECT
 from tests.runtime_v2.test_runtime_engine import _engine
@@ -28,6 +28,79 @@ _BACKENDS = pytest.mark.parametrize("docker", [False, pytest.param(True, marks=p
 
 def _calls() -> list[ToolCall]:
     return [import_call(), ToolCall("code", EXECUTE, {"language": "python", "code": "print(7)"})]
+
+
+async def test_cancel_during_first_snapshot_waits_and_stops_next_read(tmp_path: Path, monkeypatch):
+    call = import_call()
+    call = replace(call, arguments={**call.arguments, "inputs": ["数据.csv", "next.csv"]})
+    engine, request, service, workspace = scenario(tmp_path, [call])
+    (workspace / "next.csv").write_bytes(b"n\n9\n")
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    other._release_sandbox = second.release
+    loop = asyncio.get_running_loop()
+    entered, resume = asyncio.Event(), threading.Event()
+    reads = []
+    original = files.read_regular
+
+    def read(path, limit):
+        reads.append(path.name)
+        if len(reads) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(15)
+        return original(path, limit)
+
+    monkeypatch.setattr(files, "read_regular", read)
+    run_id = await engine.prepare_run(request)
+    driver = asyncio.create_task(engine.start_prepared(run_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        await other.request_cancel(run_id, "读取中停止")
+        early = await other.complete_cancellation(run_id)
+        resume.set()
+        await driver
+        assert not early.state.is_ended()
+        assert reads == ["数据.csv"]
+        service.backend.image_id.assert_not_awaited()
+        assert (await other.complete_cancellation(run_id)).state.outcome() is RunOutcome.CANCELLED
+    finally:
+        resume.set()
+        if not driver.done():
+            await driver
+        await service.shutdown()
+
+
+async def test_recovery_cannot_reclaim_while_owner_removes_private_files(tmp_path: Path, monkeypatch):
+    engine, request, service, _ = scenario(tmp_path, _calls())
+    engine._tool_port._executor._approval_commands.add(EXECUTE)
+    first = await engine.execute(request)
+    waiting = await engine.resolve_approval(first.approval_id, True)
+    directory = service._tasks[waiting.run_id].directory
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    second.backend.remove.side_effect = ResourceCleanupError("container", "duplicate", "不能重复接管")
+    entered, resume = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = sandbox_module.shutil.rmtree
+
+    def remove(path, *args, **kwargs):
+        if path == directory:
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(15)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox_module.shutil, "rmtree", remove)
+    releasing = asyncio.create_task(service.release(waiting.run_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        await second.recover()
+        second.backend.remove.assert_not_awaited()
+        assert not second.recovered
+    finally:
+        resume.set()
+        await releasing
+        await service.shutdown()
 
 
 @pytest.mark.parametrize("operation", [EXECUTE, EXPORT])
@@ -361,16 +434,26 @@ async def test_client_failure_before_cancel_still_requires_confirmation(tmp_path
         await service.shutdown()
 
 
-async def test_failed_client_and_failed_removal_keep_process_evidence(tmp_path: Path) -> None:
+async def test_failed_client_and_failed_removal_keep_process_evidence(tmp_path: Path, monkeypatch) -> None:
     engine, request, service, _ = scenario(tmp_path, _calls())
     engine._confirm_sandbox = service.confirm_cleanup
     service.backend.execute.side_effect = ResourceCleanupError("process_tree", "process_termination_failed", "客户端未退出")
     service.backend.remove.side_effect = [ResourceCleanupError("container", "docker_remove_failed", "容器未移除"), None]
+    original = Path.unlink
+
+    def occupied(path, *args, **kwargs):
+        if path.name == "program" and service.backend.remove.await_count == 1:
+            raise PermissionError("客户端仍持有程序输入")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", occupied)
     try:
         first = await engine.execute(request)
         result = await engine.resolve_approval(first.approval_id, True)
         assert not result.state.is_ended() and result.control_status != "cancelling"
         run_id = result.run_id
+        pending, = engine._cancellation_service.pending_operations(run_id)
+        assert pending.cleanup_error == "sandbox_process_cleanup_unverified"
         await engine.request_cancel(run_id, "停止")
         with pytest.raises(ResourceCleanupError, match="客户端"):
             await service.release(run_id)

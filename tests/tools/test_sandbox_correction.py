@@ -1,5 +1,6 @@
 """通过真实运行账本核对沙箱纠错和未知副作用的边界。"""
 
+import hashlib
 import json
 from dataclasses import replace
 
@@ -9,11 +10,39 @@ from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.runtime.domain.tool_recovery import ToolCallState
+from dotclaw.tools.policy import PolicyDecision
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, IMPORT
 from tests.tools.test_sandbox_runtime import import_call, scenario
 
 CODE = {"language": "python", "code": "print('synthetic')"}
 OUTPUT = {"filename": "result.txt"}
+
+
+async def test_missing_deferred_input_can_be_corrected_with_new_approval(tmp_path):
+    source = import_call()
+    digest = hashlib.sha256(b"n\n2\n5\n").hexdigest()
+    first = replace(source, arguments={**source.arguments, "input_sha256": {"数据.csv": digest}})
+    retry = replace(source, call_id="corrected", arguments={
+        **source.arguments, "inputs": ["new.csv"], "input_sha256": {"new.csv": digest},
+    })
+    engine, request, service, workspace = scenario(tmp_path, [first, retry])
+    engine._tool_port._executor.policy_engine.scope.global_rules["workspace.read"] = PolicyDecision.ASK
+    try:
+        pending = await engine.execute(request)
+        assert pending.state.is_waiting_approval()
+        (workspace / "数据.csv").rename(workspace / "new.csv")
+        corrected = await engine.resolve_approval(pending.approval_id, True)
+        ledger = await engine._run_repository.load_tool_ledger(request.scope, pending.run_id)
+        failed, next_call = ledger.calls
+        assert failed.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED, next_call.result
+        assert failed.result.tool_error_code == "EXECUTION_ERROR"
+        assert corrected.state.is_waiting_approval() and corrected.approval_id != pending.approval_id
+        assert failed.approval_operation_keys != next_call.approval_operation_keys
+        service.backend.create.assert_not_awaited()
+        assert (await engine.resolve_approval(corrected.approval_id, True)).state.outcome() is RunOutcome.COMPLETED
+        service.backend.create.assert_awaited_once()
+    finally:
+        await service.shutdown()
 
 
 @pytest.mark.parametrize(("tool", "initial", "corrected", "expected"), [

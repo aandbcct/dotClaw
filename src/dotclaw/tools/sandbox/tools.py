@@ -71,7 +71,17 @@ _OPERATIONS = {
 }
 
 
+class _SnapshotReadError(OSError):
+    """只标记导入前读取输入失败，保留原文件错误的类别。"""
+
+    def __init__(self, cause: OSError):
+        super().__init__("沙箱输入读取失败")
+        self.cause = cause
+
+
 def _failure(error: Exception) -> ToolResult:
+    if isinstance(error, _SnapshotReadError):
+        return replace(_failure(error.cause), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
     if isinstance(error, PermissionError):
         code, message = ToolErrorCode.POLICY_DENIED, str(error) if error.errno is None else "文件访问被拒绝"
     elif isinstance(error, TimeoutError):
@@ -127,6 +137,17 @@ class SandboxHandler(ToolHandler):
             target, profile, self._executor._resource_scopes(context),
             self._executor.capability_broker, self._executor.policy_engine,
         )
+
+    async def _snapshot(
+        self, context: ToolExecutionContext, source: Path, remaining: int, expected: str | None,
+    ) -> bytes:
+        async with self.service.operation(context.agentrun_id, context.execution_binding.sandbox_id):
+            try:
+                return await _await_io_completion(asyncio.to_thread(
+                    input_snapshot, source, self.service.guard, remaining, expected,
+                ))
+            except OSError as error:
+                raise _SnapshotReadError(error) from error
 
     async def _locations(self, context: ToolExecutionContext) -> tuple[Path, Path, int | None]:
         binding = context.execution_binding
@@ -195,9 +216,7 @@ class SandboxHandler(ToolHandler):
                 inputs.append((path, expected))
                 deferred.append((source, expected))
                 continue
-            data = await _await_io_completion(asyncio.to_thread(
-                input_snapshot, source, self.service.guard, remaining, expected,
-            ))
+            data = await self._snapshot(context, source, remaining, expected)
             remaining -= len(data)
             inputs.append((path, hashlib.sha256(data).hexdigest()))
             snapshots[relative.name] = data
@@ -211,9 +230,7 @@ class SandboxHandler(ToolHandler):
                                          or context.approval_operation_keys[-1] != permit.key):
                 raise PermissionError("沙箱授权范围与实际资源不一致")
             for source, expected in deferred:
-                data = await _await_io_completion(asyncio.to_thread(
-                    input_snapshot, source, self.service.guard, remaining, expected,
-                ))
+                data = await self._snapshot(context, source, remaining, expected)
                 remaining -= len(data)
                 snapshots[source.name] = data
         return permit, snapshots

@@ -6,6 +6,8 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 from dotclaw.common.resource_errors import ResourceCleanupError
@@ -35,6 +37,23 @@ class DockerError(RuntimeError):
     """后端固定诊断，不回传引擎原始信息。"""
 
 
+@contextmanager
+def _client_temporary[T](resource: AbstractContextManager[T]) -> Iterator[T]:
+    """客户端未退出时可能占用临时文件，删除失败不能掩盖进程故障。"""
+    with ExitStack() as files:
+        value = files.enter_context(resource)
+        try:
+            yield value
+        except ResourceCleanupError as error:
+            try:
+                files.close()
+            except OSError as cleanup:
+                raise ResourceCleanupError(
+                    error.resource_kind, error.diagnostic_code, str(error),
+                ) from ExceptionGroup("客户端与临时文件清理均失败", [error, cleanup])
+            raise
+
+
 class DockerBackend:
     """本机容器控制与受限文件读取，生命周期由调用方管理。"""
 
@@ -49,7 +68,7 @@ class DockerBackend:
         env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
         try:
             self._config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=self._config_dir) as config:
+            with _client_temporary(tempfile.TemporaryDirectory(dir=self._config_dir)) as config:
                 return await self._supervisor.run_argv(
                     (_CLI, f"--host={_HOST}", "--config", config, *args),
                     timeout, stdin=stdin, max_output_bytes=limit, env=env,
@@ -123,7 +142,7 @@ class DockerBackend:
             or any(c in filename for c in "/\\\0") or limit < 0
         ):
             raise DockerError("隔离输出参数无效")
-        with tempfile.NamedTemporaryFile(dir=self._config_dir, delete_on_close=False) as reader:
+        with _client_temporary(tempfile.NamedTemporaryFile(dir=self._config_dir, delete_on_close=False)) as reader:
             reader.write(_READER)
             reader.close()
             result = await self._run(

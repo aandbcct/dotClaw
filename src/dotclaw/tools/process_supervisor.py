@@ -139,6 +139,7 @@ class ProcessSupervisor:
         creation = asyncio.create_task(spawn())
         owned: _OwnedProcess | None = None
         communication: asyncio.Task[T] | None = None
+        cleanup_failed = False
         try:
             try:
                 owned = await asyncio.wait_for(asyncio.shield(creation), timeout_seconds)
@@ -152,10 +153,14 @@ class ProcessSupervisor:
                     owned.startup_handles.close()
             communication = asyncio.create_task(communicate(owned))
             return await asyncio.wait_for(asyncio.shield(communication), max(0, deadline - time.monotonic()))
+        except ResourceCleanupError:
+            cleanup_failed = True
+            raise
         finally:
             if owned is not None:
                 cleanup = asyncio.create_task(self._cleanup(owned, communication))
-                await _finish_owned_task(cleanup)
+                # 已知句柄故障须上报，不能被清理过程中才到达的取消覆盖。
+                await _finish_owned_task(cleanup, propagate_cancel=not cleanup_failed)
 
     async def _spawn_owned(self, command: str) -> _OwnedProcess:
         """先建立 OS 所有权，之后才允许用户命令运行。"""
