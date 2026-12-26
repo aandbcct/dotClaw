@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -267,10 +268,17 @@ async def test_relay_keeps_cursor_query_auth_and_rejects_redirect() -> None:
                     assert reply.text == "data: /api/v1/events?limit=5&before=2 e2-c4\n\n"
                     assert reply.headers["content-type"].startswith("text/event-stream")
                     assert (await client.get("/api/v1/move")).status_code == 502
-                    for route in ("operations", "operations/health", "%6Fperations%2Fhealth",
-                                  "/operations/health", "connectors", "connectors/google/confirmation"):
-                        assert (await client.get(f"/api/v1/{route}")).status_code == 403
-                    assert (await client.post("/api/v1/operations/backup")).status_code == 403
+                    # 外部工作区即使在同一台电脑上，也不能收到本机专用请求。
+                    with patch.object(Upstream, "log_request") as upstream:
+                        for route in ("operations", "operations/health", "%6Fperations%2Fhealth",
+                                      "/operations/health", "connectors", "connectors/google/confirmation",
+                                      "mobile-admin", "mobile-admin/devices", "mobile-admin%2Faccess"):
+                            assert (await client.get(f"/api/v1/{route}")).status_code == 403
+                        assert (await client.post("/api/v1/operations/backup")).status_code == 403
+                        retry = await client.post("/api/v1/mobile-admin/turns/original/retry-prepare",
+                                                  json={"run_id": "test-run"})
+                        assert retry.status_code == 403
+                        upstream.assert_not_called()
                     created = await client.post(
                         "/api/v1/assistant/messages", content=b'{"key":"one"}',
                         headers={"Authorization": "Bearer temporary", "Cookie": "browser=not-forwarded"},

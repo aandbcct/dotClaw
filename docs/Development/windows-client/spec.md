@@ -32,7 +32,7 @@ flowchart TD
 
 ## 连接权限与共用能力
 
-桌面网关核对当前回环端口的 Host、内置页面 Origin、API 路径和本次的 Bearer 令牌。仅本机托管的请求通过后，由服务端写入 `scope["dotclaw.local_desktop"] = True`。连接器本机管理与后续维护入口仅以严格的布尔值识别该桌面权限。外部代理拒绝 `/api/v1/connectors` 和 `/api/v1/operations` 及其子路径。上游授权取自服务配置，页面请求头仅转发内容类型、Accept 和事件游标。
+桌面网关核对当前回环端口的 Host、内置页面 Origin、API 路径和本次的 Bearer 令牌。仅本机托管的请求通过后，由服务端写入 `scope["dotclaw.local_desktop"] = True`。连接器本机管理与后续维护入口仅以严格的布尔值识别该桌面权限。外部代理拒绝 `/api/v1/connectors`、`/api/v1/operations`、`/api/v1/mobile-admin` 及其子路径，包括恢复手机原轮次的请求。上游授权取自服务配置，页面请求头仅转发内容类型、Accept 和事件游标。
 
 宿主在准备数据、迁移和启动恢复前调用 `acquire_storage(database)`，按事务库的实际路径锁定同目录的 `<库文件名>.host.lock`。资源关闭后在 finally 中释放句柄，启动失败也释放。独立离线操作持同一锁覆盖操作全程，直接复用宿主的在线操作不重复取锁。文件存在不表示仍有人持锁。W 不修改个人事务库版本。
 

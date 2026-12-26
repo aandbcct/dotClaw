@@ -72,8 +72,8 @@ async def relay(profile: Profile) -> AsyncIterator[FastAPI]:
 
         @app.api_route("/api/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
         async def forward(request: Request, path: str) -> Response:
-            # 外部代理即使指向回环地址，也不能代表用户管理本机或更改连接器授权。
-            if path.lstrip("/").partition("/")[0] in {"operations", "connectors"}:
+            # 外部代理即使指向回环地址，也不能执行本机运维、连接器授权或手机管理。
+            if path.lstrip("/").partition("/")[0] in {"operations", "connectors", "mobile-admin"}:
                 return Response(status_code=403)
             if "\\" in path or any(s in {".", ".."} for s in path.split("/")):
                 return Response(status_code=400)
