@@ -324,3 +324,39 @@ async def test_g26_read_only_input_never_authorizes_feedback_or_unasked_followup
     quote = chat.turn("材料改到四点")
     await chat.call("followups.feedback", {**args, "source_quote": quote}, error="invalid_time")
     assert (await chat.tasks.get_detail(task_id))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g26_matching_title_must_identify_exactly_one_pending_change(chat):
+    await chat.create("讨论", "14:00", "16:00")
+    proposals = []
+    for start, end in (("14:00", "15:00"), ("15:00", "16:00")):
+        quote = chat.turn(f"安排明天{start}到{end}的面试")
+        result = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+            "planning": plan(start, end, event=True)}, error="calendar_conflict")
+        proposals.append(result["calendar_review"])
+        await chat.show(proposals[-1])
+    chat.turn("面试保留重叠")
+    await chat.call("calendar.resolve", decision(proposals[0]), error="forbidden")
+    chat.turn("明天14:00的面试保留重叠")
+    await chat.call("calendar.resolve", decision(proposals[1]), error="forbidden")
+    saved = await chat.call("calendar.resolve", decision(proposals[0]))
+    assert saved["task_refs"][0]["id"] == proposals[0]["changes"][0]["task_id"]
+    chat.turn("不要放弃面试")
+    await chat.call("calendar.resolve", decision(proposals[1], "abandon"), error="forbidden")
+    assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+async def test_g09_reselecting_only_the_start_retains_original_duration(chat):
+    await chat.create("会议", "14:30", "15:30")
+    quote = chat.turn("明天15点安排面试一小时")
+    proposal = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("15:00", "16:00", event=True)}, error="calendar_conflict")
+    card = proposal["calendar_review"]
+    await chat.show(card)
+    quote = chat.turn("面试改到明天16:00")
+    result = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": {"kind": "event", "event_time": {"kind": "datetime", "value": at("16:00")}},
+        "review_id": card["request_id"], "review_version": card["version"]})
+    assert result["calendar_receipt"]["changes"][0]["after"]["end"] == at("17:00")

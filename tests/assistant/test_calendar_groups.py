@@ -1,8 +1,14 @@
 """多项安排、重排、冲突与普通批量回归。"""
 
+from hashlib import sha256
+import json
+import sqlite3
+
 import pytest
 
 from dotclaw.assistant.calendar_access import FOREGROUND
+from dotclaw.assistant.models import AssistantProposal
+from dotclaw.assistant.schemas import BatchApplyInput
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.tool_recovery import ToolCallKind, ToolCallLedger, ToolCallRecord, ToolCallState
 from dotclaw.tools.decorator import ToolPolicy
@@ -419,3 +425,100 @@ async def test_g20_g22_legacy_plan_requires_new_display_before_application(chat)
     await chat.show(card)
     chat.turn("同意这份计划")
     assert len((await chat.call("plans.apply", args))["task_refs"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_g26_new_group_cannot_repackage_an_open_plan_for_direct_apply(chat):
+    first = await chat.call("plans.save", plan_args(chat.turn("请规划复习和写作")))
+    await chat.show(first["calendar_review"])
+    quote = chat.turn("把复习和写作直接排好")
+    await chat.call("plans.save", plan_args(quote, mode="direct"), error="request_conflict")
+    assert not await chat.tasks.list(None)
+    chat.turn("确认原计划")
+    assert len((await chat.call("plans.apply", apply_args(first)))["task_refs"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_g31_conflict_does_not_remove_single_preview_protection(chat):
+    task = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    await chat.create("组会", "15:00", "16:00")
+    args = {"task_id": task["id"], "expected_version": 1,
+            "patch": {"planning": plan("15:00", "16:00")}}
+    saved = await chat.call("tasks.update", {**args, "mode": "preview",
+        "source_quote": chat.turn("把阅读重新排好")}, error="calendar_conflict")
+    card = saved["calendar_review"]
+    await chat.show(card)
+    quote = chat.turn("把阅读改到明天16:00")
+    direct = {**args, "patch": {"planning": plan("16:00", "17:00")}, "source_quote": quote}
+    await chat.call("tasks.update", direct, error="request_conflict")
+    revision = {"review_id": card["request_id"], "review_version": card["version"]}
+    await chat.call("tasks.update", {**direct, **revision}, error="request_conflict")
+    updated = await chat.call("tasks.update", {**direct, **revision, "mode": "preview"})
+    assert updated["calendar_review"]["decisions"] == ["accept_change", "abandon"]
+    assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g18_legacy_ordinary_batch_with_a_move_stops_before_the_first_write(chat):
+    first = (await chat.create("资料", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("练习", "14:00", "15:00"))["task_refs"][0]
+    chat.turn("整理资料和练习")
+    prepared = await chat.call("batch.prepare", {"summary": "旧提案", "items": [
+        {"action": "update", "task_id": first["id"], "expected_version": 1, "patch": {"title": "新资料"}},
+        {"action": "update", "task_id": second["id"], "expected_version": 1, "patch": {"title": "新练习"}},
+    ]})
+    request_id = prepared["request_id"]
+    # 还原 v11 允许的普通提案，第二项用五个原字段改到第一项所在时段。
+    with sqlite3.connect(chat.service._db_path) as db:
+        stored, body = db.execute("SELECT proposal_json,payload_json FROM assistant_requests WHERE id=?",
+                                  (request_id,)).fetchone()
+        proposal, payload = json.loads(stored), json.loads(body)
+        item = proposal["items"][1]
+        planning = {**plan("10:00"), "event_time": None, "time_text": "", "related_task_id": None}
+        item["command"]["patch"] = {"planning": planning}
+        item["after"]["planning"] = planning
+        item["after"]["title"] = second["title"]
+        payload["intent_args"]["items"][1] = item["command"]
+        stored = AssistantProposal.model_validate(proposal).canonical_json()
+        digest = sha256(stored.encode()).hexdigest()
+        db.execute("UPDATE assistant_requests SET proposal_json=?,proposal_hash=?,payload_json=? WHERE id=?",
+                   (stored, digest, json.dumps(payload), request_id))
+    chat.turn("应用旧批量")
+    args = {**apply_args(prepared), "proposal_hash": digest}
+    failure = await chat.call("batch.apply", args, error="request_conflict")
+    assert "mode=calendar" in failure["error"]["message"]
+    assert (await chat.tasks.get_detail(first["id"]))[0].version == 1
+    assert (await chat.tasks.get_detail(second["id"]))[0].version == 1
+    assert (await chat.call("batch.apply", args, error="request_conflict", replay=True)) == failure
+
+
+@pytest.mark.asyncio
+async def test_g27_release_only_ordinary_batch_resumes_after_first_child_commit(chat, monkeypatch):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    chat.turn("两项都完成了")
+    prepared = await chat.call("batch.prepare", {"summary": "全部完成", "items": [
+        {"action": "status", "task_id": row["id"], "expected_version": 1, "status": "completed"}
+        for row in (first, second)]})
+    service = chat.service
+    original = service._execute_batch_command
+    calls = []
+
+    async def interrupted(command, tasks, reminders):
+        calls.append(command.task_id)
+        if len(calls) == 2:
+            raise RuntimeError("模拟第二项执行前中断")
+        return await original(command, tasks, reminders)
+
+    monkeypatch.setattr(service, "_execute_batch_command", interrupted)
+    args = apply_args(prepared)
+    with pytest.raises(RuntimeError, match="第二项"):
+        await service.apply_batch(BatchApplyInput(**args), chat.begin("确认执行"))
+    assert (await chat.tasks.get_detail(first["id"]))[0].version == 2
+    assert (await chat.tasks.get_detail(second["id"]))[0].version == 1
+    chat.turn("继续刚才的两项")
+    result = await chat.call("batch.apply", args)
+    assert [item["outcome"] for item in result["items"]] == ["succeeded", "succeeded"]
+    assert calls == [first["id"], second["id"], second["id"]]
+    assert (await chat.tasks.get_detail(first["id"]))[0].version == 2
+    assert (await chat.tasks.get_detail(second["id"]))[0].version == 2

@@ -176,6 +176,10 @@ async def test_review_reselection_retires_old_version_and_keeps_only_the_new_int
     await client.post(TASKS, json=create("meeting", "组会", "14:30", "15:30"))
     first = await client.post(TASKS, json=create("interview", "面试", "15:00", "16:00"))
     review = first.json()["error"]["details"]
+    premature = await client.post(TASKS, json=create("early", "面试", "15:30", "16:30",
+        review_id=review["request_id"], review_version=review["version"]))
+    assert premature.status_code == 409 and premature.json()["error"]["code"] == "review_not_presented"
+    assert len(await repo.list(None)) == 1
     await present(client, review)
     result = await client.post(TASKS, json=create("reselect", "面试", "15:30", "16:30",
         review_id=review["request_id"], review_version=review["version"]))

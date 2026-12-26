@@ -81,7 +81,7 @@ def presented_at(db: sqlite3.Connection, review: CalendarReview) -> datetime:
 
 def require_independent(db: sqlite3.Connection, *, task_id: str | None = None, title: str | None = None,
                         current: str | None = None) -> None:
-    """单项工具不能把待审的计划、重排或整组撤销拆开执行。"""
+    """不能将待审的计划、重排或整组撤销拆开或另组后直接执行。"""
     found = db.execute("""SELECT 1 FROM assistant_requests r,
             json_each(r.payload_json,'$.calendar_review.check.changes') c
         WHERE r.assistant_id='personal' AND r.status IN ('awaiting_input','awaiting_confirmation')

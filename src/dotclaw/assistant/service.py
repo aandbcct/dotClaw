@@ -1410,6 +1410,14 @@ class AssistantService:
             return AssistantProposalItem(target=target, before=before, after=after, command=command), command
         raise TypeError(f"未知助理批量输入：{type(item).__name__}")
 
+    @staticmethod
+    def _adds_occupancy(item: AssistantProposalItem) -> bool:
+        if not isinstance(item.command, TaskUpdateAction) or not item.command.patch.planning:
+            return False
+        before = item.before.planning.to_domain()
+        after = item.command.patch.planning.to_domain(before)
+        return bool(after.busy and after.start and after != before)
+
     async def prepare_batch(self, input: BatchPrepareInput, context: ToolExecutionContext) -> AssistantOperationResult:
         if input.mode == "calendar":
             return await save_group(self.calendar_tools, input, context)
@@ -1421,13 +1429,9 @@ class AssistantService:
             if len(task_ids) != len(set(task_ids)):
                 raise InvalidPersonalTaskInput("同一事务在一个批量提案中只能出现一次")
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
-            for item in input.items:
-                if isinstance(item, BatchUpdateItem) and item.patch.planning is not None:
-                    before = (await task_service.get(item.task_id)).task.planning
-                    after = item.patch.planning.to_domain(before)
-                    if after != before and after.start and after.busy:
-                        raise InvalidPersonalTaskInput("新增或移动占用请使用 mode=calendar，整组尚未执行")
             prepared = [await self._prepare_item(item, task_service) for item in input.items]
+            if any(self._adds_occupancy(item) for item, _ in prepared):
+                raise InvalidPersonalTaskInput("新增或移动占用请使用 mode=calendar，整组尚未执行")
             proposal = AssistantProposal(summary=input.summary, items=[item for item, _ in prepared])
             proposal_hash = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
             commands = [command for _, command in prepared]
@@ -1634,8 +1638,17 @@ class AssistantService:
                 )
                 return summary.result
             request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
-            if request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version or request.proposal_hash != input.proposal_hash or request.proposal is None:
+            conflict = None
+            if (request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version
+                    or request.proposal_hash != input.proposal_hash or request.proposal is None):
                 conflict = AssistantRequestConflict(input.request_id)
+            elif any(self._adds_occupancy(item) for item in request.proposal.items):
+                # v11 的普通提案可能含移动占用。首项未执行时整组拦住，已有子回执则按原键续办并逐项复查。
+                first = await self._repository.get_operation(self._batch_child_key(request.id, input.proposal_hash, 0),
+                                                             connection=connection)
+                if first is None:
+                    conflict = AssistantRequestConflict("旧提案含新增或移动占用，请用 mode=calendar 重新准备")
+            if conflict is not None:
                 failure = self._domain_error_result(tool_name, conflict)
                 await self._repository.insert_operation(
                     AssistantOperation(

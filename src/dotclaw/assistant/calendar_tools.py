@@ -30,7 +30,7 @@ from .calendar_reviews import CalendarFailure, allocated, display, inverse, load
 from .calendar_service import CalendarCaller
 from .models import (
     AssistantOperationName, AssistantOperationResult, AssistantRequest, RequestCreateIntent, RequestFollowupIntent,
-    RequestStatusIntent, RequestUpdateIntent, TaskPatch,
+    RequestStatusIntent, RequestUpdateIntent, TaskPatch, TaskPlanningInput,
 )
 from .schemas import FollowupFeedbackToolInput, TaskCreateInput, TaskStatusInput, TaskUpdateInput
 from .sqlite_repository import AssistantRequestConflict, project_operation_result
@@ -163,10 +163,11 @@ class CalendarTools:
             verify_quote(text, intent.feedback.source_quote)
 
     def _decision(self, db, caller: CalendarCaller, request: AssistantRequest, decision: str) -> None:
-        count = db.execute("""SELECT count(*) FROM assistant_requests WHERE assistant_id='personal'
+        rows = db.execute("""SELECT * FROM assistant_requests WHERE assistant_id='personal'
             AND status IN ('awaiting_input','awaiting_confirmation')
-            AND json_extract(payload_json,'$.calendar_review.origin')='tool'""").fetchone()[0]
-        decision_matches(caller.text, decision, request, ambiguous=count > 1)
+            AND json_extract(payload_json,'$.calendar_review.origin')='tool'""").fetchall()
+        decision_matches(caller.text, decision, request, [self.repo._request(row) for row in rows],
+                         self.calendar.zone)
 
     async def resolve(self, value: CalendarResolveInput, context: ToolExecutionContext):
         async def run(caller):
@@ -271,8 +272,11 @@ class CalendarTools:
                                     or "followup" in value.model_fields_set and old.initial_followup != value.followup
                                     or "deadline" in value.model_fields_set and old.deadline != submission.intent.deadline):
                                 raise CalendarFailure("forbidden", "改选时段不能丢弃或替换原提醒、跟进和事务内容")
+                            if not submission.intent.planning:
+                                raise CalendarFailure("forbidden", "改选必须指定新的安排")
+                            moved = submission.intent.planning.to_domain(old.planning.to_domain())
                             command = command.model_copy(update={
-                                "intent": old.model_copy(update={"planning": submission.intent.planning})})
+                                "intent": old.model_copy(update={"planning": TaskPlanningInput.from_domain(moved)})})
                         elif isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:
                             raise CalendarFailure("forbidden", "改选时段只能调整安排")
                 if isinstance(value, TaskCreateInput) and not previous:

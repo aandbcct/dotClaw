@@ -14,7 +14,10 @@ from .calendar_access import preflight, require_direct, verify_quote
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import prepare
-from .calendar_reviews import CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at, retire, save_review
+from .calendar_reviews import (
+    CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at,
+    require_independent, retire, save_review,
+)
 from .calendar_service import CalendarCaller, _has_conflict, _review_result
 from .models import (
     AssistantOperationResult, AssistantRequest,
@@ -125,6 +128,10 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             snapshot = await asyncio.to_thread(read_snapshot, db, tools.calendar.zone, now)
             ids = allocated(caller.key, len(intent.plan_items)) if plan else []
             prepared = prepare(snapshot, submission, ids, db)
+            if not undo_of:
+                for target in prepared.targets:
+                    require_independent(db, task_id=None if plan else target.id,
+                                        title=target.title if plan else None, current=request_id)
             if plan:
                 events = {t.id for t in snapshot.tasks if t.planning.kind == PersonalTaskKind.EVENT and t.status in ACTIVE}
                 if not set(value.event_ids) <= events or any(t.planning.kind != PersonalTaskKind.TASK for t in prepared.targets):
@@ -139,9 +146,10 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             state = tools.calendar._state(submission, prepared, snapshot, caller, ids)
             conflict = _has_conflict(prepared.check)
             ready = not (conflict or prepared.check.violations or prepared.unplaced)
-            if not undo_of:
+            # 单项重排即使同时有冲突，也必须保留重排资格及原有锁定，改选后仍要展示。
+            if not undo_of and not single:
                 state.reason = ("conflict" if prepared.check.conflicts else "uncertain" if prepared.check.risks
-                                else "plan" if plan else "replan" if single else "batch")
+                                else "plan" if plan else "batch")
             if ready and direct and not existing and not undo_of and value.source_quote:
                 try:
                     candidate = not plan and tools.candidate(db, caller, prepared)

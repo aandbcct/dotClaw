@@ -132,19 +132,28 @@ def matches_group(text: str, count: int) -> bool:
     return bool(choice and _number(choice[1]) == count)
 
 
-def decision_matches(text: str, decision: str, request: AssistantRequest, *, ambiguous: bool) -> None:
+def decision_matches(text: str, decision: str, request: AssistantRequest,
+                     pending: list[AssistantRequest], zone: ZoneInfo) -> None:
     choice = text.strip().rstrip("。！!")
     changes = request.payload.calendar_review.check.changes
-    if decision == "accept_change" and not ambiguous and len(changes) > 1 and matches_group(choice, len(changes)):
+    if decision == "accept_change" and len(pending) == 1 and len(changes) > 1 and matches_group(choice, len(changes)):
         return
     if (not re.search(_DECISIONS[decision], choice) or
             re.search(r"为什么|解释|如果|是否|不是|假如|先等等|稍后|再说|还没|能否|[?？“”「」\"]", choice)
+            or decision == "abandon" and re.search(r"(?:别|不|不要|不想|不用|不能|先不)(?:再|去)?(?:放弃|撤回|作废|取消)", choice)
             or decision != "abandon" and re.search(r"别|不|先等|放弃|算了|没有|暂缓|但|再想|稍等", choice)):
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
     if decision != "abandon" and re.search(r"部分|只办|只排|只要|仅|改到|改成|换到|挪到|除了", choice):
         raise CalendarFailure("forbidden", "修改范围须先展示新版本")
-    if ambiguous and not any(c.title in choice for c in changes):
-        raise CalendarFailure("forbidden", "当前有多个可能的待决，请明确要办理哪一项")
+    if len(pending) > 1:
+        stated = _TIME.search(_WEEKDAY.sub("", choice))
+        matches = {
+            item.id for item in pending for change in item.payload.calendar_review.check.changes
+            if change.title in choice and (not stated or change.after
+                and _matches_time(stated, change.after.start.astimezone(zone)))
+        }
+        if matches != {request.id}:
+            raise CalendarFailure("forbidden", "当前有多个可能的待决，请明确要办理哪一项")
 
 
 def verify_initial(text: str, intent: RequestCreateIntent) -> None:

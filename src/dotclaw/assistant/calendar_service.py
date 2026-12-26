@@ -227,6 +227,8 @@ class CalendarService:
             if old.action != new.action or getattr(old, "task_id", None) not in (None, getattr(new, "task_id", None)):
                 raise AssistantRequestConflict("请接续同一事务的原始请求")
             return previous
+        if caller.origin == "web":
+            presented_at(db, display(previous))
         if state.operation != submission.operation or getattr(old, "task_id", None) != getattr(new, "task_id", None):
             raise CalendarFailure("forbidden", "改选须保留原动作和同一目标")
         if isinstance(new, RequestCreateIntent) and new.title != old.title:
@@ -316,7 +318,7 @@ class CalendarService:
             updated = state.model_copy(update={"check": prepared.check, "direct": False,
                 "preference_version": snapshot.preferences.version, "locked": prepared.locked})
             proposal = None
-            if not state.undo_of:
+            if not state.undo_of and state.reason != "replan":
                 if prepared.check.conflicts or prepared.check.risks:
                     updated.reason = "conflict" if prepared.check.conflicts else "uncertain"
                 elif state.operation in ("plans.apply", "batch.apply"):
