@@ -201,7 +201,7 @@ class SandboxHandler(ToolHandler):
             remaining -= len(data)
             inputs.append((path, hashlib.sha256(data).hexdigest()))
             snapshots[relative.name] = data
-        image_id = await self.service.backend.image_id(image)
+        image_id = await self.service.image_id(context.agentrun_id, context.execution_binding.sandbox_id, image)
         permit = Permit(context.agentrun_id, context.execution_binding.sandbox_id, args.environment, image_id,
                         tuple(inputs), tuple(args.outputs), args.return_output, root, destination, job_version)
         if automatic and self._matches_grant(permit, context) and not context.approved:
@@ -287,7 +287,7 @@ class SandboxHandler(ToolHandler):
                 environments = {}
                 for alias, image in self.service.settings.environments.items():
                     try:
-                        environments[alias] = await self.service.backend.image_id(image)
+                        environments[alias] = await self.service.image_id(run_id, identity, image)
                     except DockerError as error:
                         environments[alias] = str(error)
                 result = {"environments": environments, "network": "none", "timeout_seconds": 60,

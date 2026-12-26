@@ -75,6 +75,8 @@ async def test_backend_failure_still_blocks_retry(tmp_path, first, operation, er
         ledger = await engine._run_repository.load_tool_ledger(request.scope, result.run_id)
         uncertain, blocked = ledger.calls[-2:]
         backend_call.assert_awaited_once()
+        if operation == "create":
+            service.backend.remove.assert_awaited_once_with(backend_call.await_args.args[0], None)
         assert uncertain.state is ToolCallState.UNCERTAIN
         assert uncertain.result.execution_evidence is ToolExecutionEvidence.UNKNOWN
         assert (uncertain.result.tool_error_code, uncertain.result.tool_error_type) == expected

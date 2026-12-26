@@ -107,6 +107,8 @@ def build_runtime_services(
         SessionConversationProjector(session_manager),
         approval_repository=approval_repository,
     )
+    if sandbox is not None:
+        sandbox.run_repository = run_repository
     dispatcher: AgentDispatcher = AgentDispatcher(TaskMessageBroker())
     delegation_port: RuntimeDelegationAdapter = RuntimeDelegationAdapter(
         agent_registry,

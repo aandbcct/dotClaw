@@ -11,9 +11,10 @@ import os
 import re
 import shutil
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO, Iterator
 from uuid import uuid4
 
 from ...common.resource_errors import ResourceCleanupError
@@ -24,14 +25,20 @@ from ..process_supervisor import OutputLimitExceeded, _finish_owned_task
 from .docker_backend import DockerBackend, DockerError
 from .files import OUTPUT_LIMIT, publish, read_regular
 
+if TYPE_CHECKING:
+    from ...runtime.application.ports import RunRepository
+
 ENVIRONMENT_LIFETIME = 1800
 _PROCESS_UNVERIFIED = "sandbox_process_cleanup_unverified"
 logger = logging.getLogger(__name__)
 
 
-def _claim(directory: Path) -> BinaryIO | None:
+def _claim(path: Path, *, temporary: bool = False) -> BinaryIO | None:
     """以操作系统文件锁区分活跃宿主和异常退出。进程退出自动释放。"""
-    lease = (directory / "lease").open("a+b")
+    flags = os.O_CREAT | os.O_RDWR
+    if temporary and os.name == "nt":
+        flags |= os.O_TEMPORARY
+    lease = os.fdopen(os.open(path, flags, 0o600), "r+b")
     try:
         if os.name == "nt":
             import msvcrt
@@ -40,6 +47,10 @@ def _claim(directory: Path) -> BinaryIO | None:
         else:
             import fcntl
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # 前一持有者可能已在本次打开文件后、取得锁前删除了旧路径。
+            if temporary and not os.path.samestat(os.fstat(lease.fileno()), path.stat()):
+                lease.close()
+                return None
     except OSError as error:
         lease.close()
         if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
@@ -92,6 +103,7 @@ class _Task:
     permit: Permit
     directory: Path
     deadline: float
+    creation_started: bool = False
     container_id: str | None = None
     lease: BinaryIO | None = None
     expiry: asyncio.TimerHandle | None = None
@@ -106,12 +118,60 @@ class SandboxService:
         self.settings = settings
         self.guard = guard
         self.backend = DockerBackend(self.root / "client")
+        self.run_repository: RunRepository | None = None
         self._tasks: dict[str, _Task] = {}
         self.recovered: set[tuple[str, str]] = set()
 
+    @contextmanager
+    def _admission(self, run_id: str) -> Iterator[None]:
+        """创建、镜像查询与取消收尾用同一把运行锁，不等待其他宿主放行。"""
+        path = self.root / ("admission-" + hashlib.sha256(run_id.encode()).hexdigest())
+        try:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.root.resolve() != self.root:
+                raise PermissionError("沙箱私有目录被重定向")
+            lease = _claim(path, temporary=True)
+        except OSError as error:
+            raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "无法核实沙箱运行锁") from error
+        if lease is None:
+            raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "沙箱操作尚未结束")
+        with lease:
+            try:
+                yield
+            finally:
+                if os.name != "nt":
+                    path.unlink()
+
+    async def _check_run(self, run_id: str, sandbox_id: str) -> None:
+        """在运行锁内读持久状态，拒绝在其他宿主请求取消后再启动客户端。"""
+        if self._process_marker(run_id).exists():
+            raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
+        if self.run_repository is not None:
+            run = await self.run_repository.find_run(run_id)
+            if (run is None or run.state.is_ended() or not run.execution_binding
+                    or run.execution_binding.sandbox_id != sandbox_id
+                    or await self.run_repository.load_cancellation(run.scope, run_id) is not None):
+                raise PermissionError("沙箱任务已停止或绑定失效")
+
+    async def image_id(self, run_id: str, sandbox_id: str, image: str) -> str:
+        """预检早于工具操作登记，查询本地镜像也要保留客户端故障。"""
+        with self._admission(run_id):
+            await self._check_run(run_id, sandbox_id)
+            try:
+                return await self.backend.image_id(image)
+            except ResourceCleanupError as error:
+                await self._abort(run_id, error)
+                raise
+
     async def open(self, permit: Permit, snapshots: dict[str, bytes]) -> None:
         """先关闭旧授权，再落盘本次归属。创建期间收到取消也要先取得容器身份。"""
-        await self.release(permit.run_id)
+        with self._admission(permit.run_id):
+            await self._check_run(permit.run_id, permit.sandbox_id)
+            await self._release_local(permit.run_id)
+            await asyncio.to_thread(self._verify_absent, permit.run_id)
+            await self._open(permit, snapshots)
+
+    async def _open(self, permit: Permit, snapshots: dict[str, bytes]) -> None:
         directory = self.root / ("dotclaw-sbx-" + uuid4().hex)
         if directory.resolve() != directory:
             raise PermissionError("沙箱私有目录被重定向")
@@ -121,7 +181,7 @@ class SandboxService:
         self._tasks[permit.run_id] = task
 
         def prepare() -> None:
-            task.lease = _claim(directory)
+            task.lease = _claim(directory / "lease")
             if task.lease is None:
                 raise PermissionError("无法取得本次沙箱的所有权")
             pending = directory / "owner.tmp"
@@ -138,11 +198,13 @@ class SandboxService:
                 inputs.chmod(0o755)
 
         async def start() -> None:
+            task.creation_started = True
             task.container_id = await self.backend.create(directory.name, permit.image_id, inputs)
             (directory / "container").write_text(task.container_id, encoding="ascii")
 
         try:
             await _await_io_completion(asyncio.to_thread(prepare))
+            await self._check_run(permit.run_id, permit.sandbox_id)
             await _finish_owned_task(asyncio.create_task(start()))
             task.expiry = asyncio.get_running_loop().call_later(task.deadline - time.monotonic(), self._expire, task)
         except BaseException as error:
@@ -199,7 +261,7 @@ class SandboxService:
     async def _abort(self, run_id: str, error: BaseException) -> None:
         """先尝试删除容器，不能用删除结果覆盖原命令的客户端清理故障。"""
         if not isinstance(error, ResourceCleanupError) or error.resource_kind != "process_tree":
-            await self.release(run_id)
+            await self._release_local(run_id)
             return
         self._mark_process_failure(run_id)
         try:
@@ -224,13 +286,15 @@ class SandboxService:
         """仅在本次运行的客户端人工确认已写入审计后解除标记。"""
         self._process_marker(run_id).unlink(missing_ok=True)
 
-    async def _remove(self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None) -> None:
+    async def _remove(
+        self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None, *, creation_started: bool,
+    ) -> None:
         if directory.parent != self.root or directory.resolve() != directory or not re.fullmatch(
             r"dotclaw-sbx-[0-9a-f]{32}", directory.name
         ):
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "沙箱清理归属异常")
         try:
-            if container_id or (directory / "owner").exists():
+            if creation_started:
                 await self.backend.remove(directory.name, container_id)
             if lease is not None:
                 lease.close()
@@ -243,7 +307,8 @@ class SandboxService:
 
     def _begin_cleanup(self, task: _Task) -> asyncio.Task[None]:
         async def finish() -> None:
-            await self._remove(task.permit.run_id, task.directory, task.container_id, task.lease)
+            await self._remove(task.permit.run_id, task.directory, task.container_id, task.lease,
+                               creation_started=task.creation_started)
             del self._tasks[task.permit.run_id]
 
         # 取消收尾、宿主关闭可能同时到达。回收开始即撤权，失败保留任务供重试。
@@ -268,7 +333,12 @@ class SandboxService:
 
     async def release(self, run_id: str) -> None:
         """删除本地容器后仍要核实同一运行的其他租约及客户端清理证据。"""
-        await self._release_local(run_id)
+        # 取消已持久化。锁释放后，新的创建和查询还会在锁内重查该记录。
+        with self._admission(run_id):
+            task = self._tasks.get(run_id)
+            cleanup = self._begin_cleanup(task) if task is not None else None
+        if cleanup is not None:
+            await _finish_owned_task(cleanup)
         await asyncio.to_thread(self._verify_absent, run_id)
 
     def _verify_absent(self, run_id: str) -> None:
@@ -305,7 +375,7 @@ class SandboxService:
                 identity = directory / "container"
                 if not (directory / "owner").is_file():
                     continue
-                lease = _claim(directory)
+                lease = _claim(directory / "lease")
                 if lease is None:
                     continue
                 with lease:
@@ -313,7 +383,8 @@ class SandboxService:
                     # 创建后还未写完标识就断电时，改用随机名称和标签重新核对归属。
                     raw = read_regular(identity, 64) if identity.exists() else b""
                     container_id = raw.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", raw) else None
-                    await self._remove(owner[0], directory, container_id, lease)
+                    # 失主后不能断言尚未创建，标识缺失时仍要按名称和标签回收。
+                    await self._remove(owner[0], directory, container_id, lease, creation_started=True)
                     self.recovered.add(owner)
             except (ResourceCleanupError, OSError, ValueError) as error:
                 failures.append(error)

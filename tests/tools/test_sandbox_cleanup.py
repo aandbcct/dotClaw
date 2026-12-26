@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -14,18 +16,147 @@ from dotclaw.runtime.domain.cancellation import CancellationPhase
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
-from dotclaw.tools.sandbox.service import SandboxService
-from dotclaw.tools.sandbox.tools import EXECUTE
+from dotclaw.tools.sandbox.service import Permit, SandboxService
+from dotclaw.tools.sandbox.tools import EXECUTE, INSPECT
 from tests.runtime_v2.test_runtime_engine import _engine
 from tests.tools.test_sandbox_runtime import import_call, scenario
+
+_BACKENDS = pytest.mark.parametrize("docker", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not os.getenv("DOTCLAW_TEST_SANDBOX_IMAGE"), reason="未指定本地验收镜像"))])
 
 
 def _calls() -> list[ToolCall]:
     return [import_call(), ToolCall("code", EXECUTE, {"language": "python", "code": "print(7)"})]
 
 
-@pytest.mark.parametrize("docker", [False, pytest.param(True, marks=pytest.mark.skipif(
-    not os.getenv("DOTCLAW_TEST_SANDBOX_IMAGE"), reason="未指定本地验收镜像"))])
+@_BACKENDS
+async def test_other_host_cancels_before_owner_is_published(tmp_path: Path, monkeypatch, docker: bool) -> None:
+    engine, request, service, _ = scenario(tmp_path, [import_call()], docker=docker)
+    if docker:
+        service.backend.create = AsyncMock(wraps=service.backend.create)
+        service.backend.remove = AsyncMock(wraps=service.backend.remove)
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    other._release_sandbox = second.release
+    first = await engine.execute(request)
+    entered, resume = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = Path.replace
+
+    def pause_owner(path, target):
+        if path.name == "owner.tmp":
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(15)
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", pause_owner)
+    driver = asyncio.create_task(engine.resolve_approval(first.approval_id, True))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        await other.request_cancel(first.run_id, "创建期间停止")
+        result = await other.complete_cancellation(first.run_id)
+        resume.set()
+        await driver
+        assert not result.state.is_ended()
+        service.backend.create.assert_not_awaited()
+        service.backend.remove.assert_not_awaited()
+        second.backend.remove.assert_not_awaited()
+        assert (await other.complete_cancellation(first.run_id)).state.outcome() is RunOutcome.CANCELLED
+        assert not list(service.root.glob("admission-*"))
+        assert not list(service.root.glob("dotclaw-sbx-*"))
+    finally:
+        resume.set()
+        if not driver.done():
+            await driver
+        await service.shutdown()
+
+
+async def test_image_check_holds_lease_and_cancel_prevents_late_admission(tmp_path: Path) -> None:
+    engine, request, service, workspace = scenario(tmp_path, [import_call()])
+    first = await engine.execute(request)
+    run_id, identity = first.run_id, request.execution_binding.sandbox_id
+    entered, resume = asyncio.Event(), asyncio.Event()
+    image_id = service.backend.image_id.return_value
+
+    async def lookup(image):
+        entered.set()
+        await resume.wait()
+        return image_id
+
+    service.backend.image_id = AsyncMock(side_effect=lookup)
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    second = SandboxService(service.root, service.settings, FileAccessGuard())
+    second.backend = AsyncMock()
+    other._release_sandbox = second.release
+    query = asyncio.create_task(service.image_id(run_id, identity, "local"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        await other.request_cancel(run_id, "预检期间停止")
+        assert not (await other.complete_cancellation(run_id)).state.is_ended()
+        await second.release("unrelated")
+    finally:
+        resume.set()
+        await query
+    assert (await other.complete_cancellation(run_id)).state.outcome() is RunOutcome.CANCELLED
+    with pytest.raises(PermissionError, match="停止"):
+        await service.image_id(run_id, identity, "local")
+    permit = Permit(run_id, identity, "python", image_id, (), (), False, workspace, workspace, None)
+    with pytest.raises(PermissionError, match="停止"):
+        await service.open(permit, {})
+    service.backend.image_id.assert_awaited_once()
+    service.backend.create.assert_not_awaited()
+    service.backend.remove.assert_not_awaited()
+    assert not list(service.root.glob("admission-*"))
+
+
+@_BACKENDS
+@pytest.mark.parametrize("query", ["preflight", "inspect"])
+async def test_image_check_failure_survives_removal_and_restart(tmp_path: Path, query: str, docker: bool) -> None:
+    next_call = replace(import_call(), call_id="again") if query == "preflight" else ToolCall("inspect", INSPECT, {})
+    engine, request, service, _ = scenario(tmp_path, [import_call(), next_call], docker=docker)
+    if docker:
+        service.backend.create = AsyncMock(wraps=service.backend.create)
+    first = await engine.execute(request)
+    run_id = first.run_id
+    original = service.backend.image_id
+
+    async def lookup(image):
+        ident = await original(image)
+        # 即便使用真实镜像，句柄关闭失败也只通过注入诊断模拟。
+        if service.active(run_id):
+            raise ResourceCleanupError("process_tree", "process_handle_close_failed", "镜像检查句柄未关闭")
+        return ident
+
+    service.backend.image_id = AsyncMock(side_effect=lookup)
+    try:
+        if query == "preflight":
+            with pytest.raises(ResourceCleanupError, match="句柄"):
+                await engine.resolve_approval(first.approval_id, True)
+        else:
+            result = await engine.resolve_approval(first.approval_id, True)
+            assert result.error and not result.state.is_ended()
+        assert await engine._run_repository.load_cancellation(request.scope, run_id) is None
+        assert run_id not in service._tasks
+        assert not list(service.root.glob("dotclaw-sbx-*"))
+        restarted = SandboxService(service.root, service.settings, FileAccessGuard())
+        restarted.backend = service.backend
+        await restarted.recover()
+        other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+        other._release_sandbox = restarted.release
+        other._confirm_sandbox = restarted.confirm_cleanup
+        other._recovered_sandboxes = frozenset(restarted.recovered)
+        await other.request_cancel(run_id, "重启后停止")
+        assert not (await other.complete_cancellation(run_id)).state.is_ended()
+        assert (await other.refresh_cancellation_progress(run_id)).diagnostic_code == "sandbox_process_cleanup_unverified"
+        assert (await other.confirm_cancellation_cleanup(run_id, "已核实镜像客户端退出")).state.outcome() is RunOutcome.CANCELLED
+        assert not list(service.root.glob("dotclaw-sbx-*"))
+        service.backend.create.assert_awaited_once()
+    finally:
+        await service.shutdown()
+
+
+@_BACKENDS
 async def test_other_host_cannot_settle_active_sandbox(tmp_path: Path, docker: bool) -> None:
     owner, request, service, _ = scenario(tmp_path, _calls(), docker=docker)
     owner._tool_port._executor._approval_commands.add(EXECUTE)
