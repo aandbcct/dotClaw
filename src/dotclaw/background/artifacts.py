@@ -76,7 +76,7 @@ class BackgroundArtifactService:
             if ledger is None:
                 continue
             for call in ledger.calls:
-                if call.call.name != "builtin.background.save_artifact" or call.state.value != "succeeded" or call.result is None or call.result.status.value != "completed":
+                if call.call.name not in {"builtin.background.save_artifact", "builtin.sandbox.export"} or call.state.value != "succeeded" or call.result is None or call.result.status.value != "completed":
                     continue
                 try:
                     payload = json.loads(call.result.output)

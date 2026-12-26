@@ -9,9 +9,25 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Coroutine
+from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 
 from ..common.resource_errors import ResourceCleanupError
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    """直启进程的退出码和两路原始输出。"""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
+class OutputLimitExceeded(RuntimeError):
+    """两路输出的合计字节数超过调用方上限。"""
 
 
 @dataclass
@@ -36,12 +52,80 @@ class ProcessSupervisor:
         self._terminate_grace_seconds = float(terminate_grace_seconds)
 
     async def run(self, command: str, timeout_seconds: float) -> str:
+        output = await self._run_owned(lambda: self._spawn_owned(command), self._communicate, timeout_seconds)
+        return output.decode("utf-8", errors="replace") or "(命令无输出)"
+
+    async def run_argv(
+        self, argv: tuple[str, ...], timeout_seconds: float, *, stdin: Path | None = None,
+        max_output_bytes: int = 65536, env: dict[str, str] | None = None,
+    ) -> ProcessResult:
+        """只直启可信程序，输入文件和两路管道均归本次调用所有。"""
+        if not isinstance(argv, tuple) or not argv or not argv[0]:
+            raise ValueError("必须提供可执行程序及参数元组")
+        if max_output_bytes < 0:
+            raise ValueError("输出上限不能为负数")
+        with ExitStack() as readers:
+            pipes: list[int] = []
+
+            async def spawn() -> _OwnedProcess:
+                with ExitStack() as writers:
+                    source = writers.enter_context(open(stdin if stdin is not None else os.devnull, "rb"))
+                    outputs = []
+                    for _ in range(2):
+                        read_fd, write_fd = os.pipe()
+                        readers.callback(os.close, read_fd)
+                        writers.callback(os.close, write_fd)
+                        os.set_blocking(read_fd, False)
+                        pipes.append(read_fd)
+                        outputs.append(write_fd)
+                    if os.name == "nt":
+                        return await asyncio.to_thread(_spawn_windows, argv, (source.fileno(), *outputs), env)
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, stdin=source, stdout=outputs[0], stderr=outputs[1], env=env, start_new_session=True,
+                    )
+                    return _OwnedProcess(process.pid, process=process)
+
+            async def collect(owned: _OwnedProcess) -> ProcessResult:
+                # 每轮各读一次，避免单路持续输出饿死另一路。只多读一个字节判断超限。
+                stdout, stderr = bytearray(), bytearray()
+                pending = dict(zip(pipes, (stdout, stderr), strict=True))
+                remaining = max_output_bytes
+                while pending:
+                    progressed = False
+                    for fd, buffer in tuple(pending.items()):
+                        try:
+                            chunk = os.read(fd, min(65536, remaining + 1))
+                        except BlockingIOError:
+                            continue
+                        progressed = True
+                        if not chunk:
+                            del pending[fd]
+                            continue
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise OutputLimitExceeded("命令输出超过字节上限")
+                        buffer.extend(chunk)
+                    await asyncio.sleep(0 if progressed else .002)
+                if owned.process is not None:
+                    code = await owned.process.wait()
+                else:
+                    while _winapi.WaitForSingleObject(owned.process_handle, 0) == _winapi.WAIT_TIMEOUT:
+                        await asyncio.sleep(.002)
+                    code = _winapi.GetExitCodeProcess(owned.process_handle)
+                return ProcessResult(code, bytes(stdout), bytes(stderr))
+
+            return await self._run_owned(spawn, collect, timeout_seconds)
+
+    async def _run_owned[T](
+        self, spawn: Callable[[], Coroutine[object, object, _OwnedProcess]],
+        communicate: Callable[[_OwnedProcess], Coroutine[object, object, T]], timeout_seconds: float,
+    ) -> T:
         if timeout_seconds <= 0:
             raise ValueError("命令超时必须为正数")
         deadline = time.monotonic() + timeout_seconds
-        creation = asyncio.create_task(self._spawn_owned(command))
+        creation = asyncio.create_task(spawn())
         owned: _OwnedProcess | None = None
-        communication: asyncio.Task[bytes] | None = None
+        communication: asyncio.Task[T] | None = None
         try:
             try:
                 owned = await asyncio.wait_for(asyncio.shield(creation), timeout_seconds)
@@ -49,9 +133,8 @@ class ProcessSupervisor:
                 # 创建线程或系统调用仍可能成功；必须取得所有权对象后再退出。
                 owned = await _finish_owned_task(creation, propagate_cancel=False)
                 raise
-            communication = asyncio.create_task(self._communicate(owned))
-            output = await asyncio.wait_for(asyncio.shield(communication), max(0, deadline - time.monotonic()))
-            return output.decode("utf-8", errors="replace") or "(命令无输出)"
+            communication = asyncio.create_task(communicate(owned))
+            return await asyncio.wait_for(asyncio.shield(communication), max(0, deadline - time.monotonic()))
         finally:
             if owned is not None:
                 cleanup = asyncio.create_task(self._cleanup(owned, communication))
@@ -129,7 +212,7 @@ class ProcessSupervisor:
         except Exception as error:
             raise ResourceCleanupError("process_tree", "process_handle_close_failed", "命令资源句柄关闭失败") from error
 
-    async def _cleanup(self, owned: _OwnedProcess, communication: asyncio.Task[bytes] | None) -> None:
+    async def _cleanup(self, owned: _OwnedProcess, communication: asyncio.Task[object] | None) -> None:
         failure: ResourceCleanupError | None = None
         try:
             try:
@@ -146,6 +229,9 @@ class ProcessSupervisor:
             if communication is not None:
                 try:
                     await communication
+                except OutputLimitExceeded:
+                    # 主管流程已接收超限异常，收尾时不覆盖先发生的取消、超时或清理失败。
+                    pass
                 except asyncio.CancelledError:
                     if failure is None:
                         raise
@@ -244,7 +330,10 @@ if os.name == "nt":
         if not success:
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def _spawn_windows(command: str) -> _OwnedProcess:
+    def _spawn_windows(
+        command: str | tuple[str, ...], descriptors: tuple[int, int, int] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> _OwnedProcess:
         """暂停创建、加入杀死后代的作业，最后恢复主线程。"""
         job = _kernel.CreateJobObjectW(None, None)
         _check_windows(job)
@@ -254,20 +343,28 @@ if os.name == "nt":
             limits = _ExtendedLimitInformation()
             limits.BasicLimitInformation.LimitFlags = 0x2000  # 关闭作业句柄时杀死所有成员，不允许脱离。
             _check_windows(_kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
-            read_handle, write_handle = _winapi.CreatePipe(None, 0)
-            owned.stdout_handle = read_handle
-            os.set_handle_inheritable(read_handle, False)
-            os.set_handle_inheritable(write_handle, True)
-            input_handle = _winapi.CreateFile("NUL", 0x80000000, 3, 0, 3, 0, 0)
-            os.set_handle_inheritable(input_handle, True)
             startup = subprocess.STARTUPINFO()
             startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-            startup.hStdInput, startup.hStdOutput, startup.hStdError = input_handle, write_handle, write_handle
+            if isinstance(command, str):
+                read_handle, write_handle = _winapi.CreatePipe(None, 0)
+                owned.stdout_handle = read_handle
+                os.set_handle_inheritable(read_handle, False)
+                input_handle = _winapi.CreateFile("NUL", 0x80000000, 3, 0, 3, 0, 0)
+                handles = [input_handle, write_handle]
+                startup.hStdInput, startup.hStdOutput, startup.hStdError = input_handle, write_handle, write_handle
+                program = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+                line = f'"{program}" /d /s /c "{command}"'
+            else:
+                import msvcrt
+                handles = [msvcrt.get_osfhandle(fd) for fd in descriptors]
+                startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
+                program, line = command[0], subprocess.list2cmdline(command)
+            for handle in handles:
+                os.set_handle_inheritable(handle, True)
             # 显式继承名单防止并发命令继承另一调用的管道写端，造成相互阻塞。
-            startup.lpAttributeList = {"handle_list": [input_handle, write_handle]}
-            shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
-            process, thread, pid, _ = _winapi.CreateProcess(shell, f'"{shell}" /d /s /c "{command}"',
-                None, None, True, 0x4 | 0x08000000, None, None, startup)
+            startup.lpAttributeList = {"handle_list": handles}
+            process, thread, pid, _ = _winapi.CreateProcess(program, line,
+                None, None, True, 0x4 | 0x08000000, env, None, startup)
             owned.pid, owned.process_handle = pid, process
             _check_windows(_kernel.AssignProcessToJobObject(job, process))
             if _kernel.ResumeThread(thread) == 0xFFFFFFFF:

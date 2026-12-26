@@ -117,7 +117,7 @@ export function BackgroundExecutionControls({ execution, disabled, refresh }: {
         {control.expires_at && <p>{expired ? "已过期" : "有效至"} {new Date(control.expires_at).toLocaleString("zh-CN")}</p>}
         {control.action === "approval" ? <>
           {control.target_path && <p>目标文件：{control.target_path}</p>}
-          {control.preview !== null && <><h4>拟写入内容</h4><pre>{control.preview || "（空文件）"}</pre></>}
+          {control.preview !== null && <><h4>{control.summary.includes("builtin.sandbox.") ? "沙箱授权范围" : "拟写入内容"}</h4><pre>{control.preview || "（空文件）"}</pre></>}
           <div className="background-detail__actions">
             <button type="button" disabled={locked} onClick={() => void submit(`approve:${version}`, (id) => decideBackgroundApproval(execution.id, control.approval_id, id, true, version))}>批准本次</button>
             <button type="button" disabled={locked} onClick={() => void submit(`reject:${version}`, (id) => decideBackgroundApproval(execution.id, control.approval_id, id, false, version))}>拒绝</button>

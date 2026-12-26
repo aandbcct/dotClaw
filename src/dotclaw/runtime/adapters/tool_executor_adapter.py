@@ -9,6 +9,8 @@ from ...common.tool_replay import ToolExecutionEvidence
 from ...orchestration.registry import AgentRegistry
 from ...tools.base import ToolExecutionContext
 from ...tools.executor import ToolExecutor
+from ...tools.sandbox.tools import SandboxHandler
+from ..application.sandbox import SANDBOX_TOOLS
 from ..application.dto import ToolInvocation, ToolResult, ToolResultStatus, ToolRecoveryContract
 from ..application.ports import ToolPort
 from ..application.tool_permissions import can_delegate_to, effective_tool_names
@@ -64,10 +66,16 @@ class ToolExecutorAdapter(ToolPort):
 
     async def preflight(self, invocation: ToolInvocation, execution: RunExecutionView) -> ToolResult:
         """用真实参数和安全策略检查审批需求，不启动处理函数。"""
+        context = self._context(invocation, execution)
         result = await self._executor.preflight_for_runtime(
-            invocation.call.name, invocation.call.arguments, self._context(invocation, execution),
+            invocation.call.name, invocation.call.arguments, context,
             approved=invocation.approved,
         )
+        if not result.is_error and invocation.call.name in SANDBOX_TOOLS:
+            handler = self._executor.get_handler(invocation.call.name)
+            if not isinstance(handler, SandboxHandler):
+                raise RuntimeError("沙箱工具未绑定到受信处理器")
+            result = await handler.preflight(invocation.call.arguments, context, result)
         if result.approval_required:
             return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED,
                 approval_id=_approval_id(invocation.run_id, invocation.call.call_id),
