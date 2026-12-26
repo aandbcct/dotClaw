@@ -25,7 +25,7 @@ from .calendar_inputs import (
 )
 from .calendar_approvals import reconcile
 from .calendar_groups import save_group
-from .calendar_planning import PreparedCalendar, check_proposal, prepare
+from .calendar_planning import PreparedCalendar, check_proposal, derive_planning, prepare
 from .calendar_reviews import CalendarFailure, allocated, display, inverse, load_review, presented_at, receipts
 from .calendar_service import CalendarCaller
 from .models import (
@@ -274,7 +274,8 @@ class CalendarTools:
                                 raise CalendarFailure("forbidden", "改选时段不能丢弃或替换原提醒、跟进和事务内容")
                             if not submission.intent.planning:
                                 raise CalendarFailure("forbidden", "改选必须指定新的安排")
-                            moved = submission.intent.planning.to_domain(old.planning.to_domain())
+                            moved = derive_planning(submission.intent.planning, old.planning.to_domain(),
+                                                    command.constraints, snapshot)
                             command = command.model_copy(update={
                                 "intent": old.model_copy(update={"planning": TaskPlanningInput.from_domain(moved)})})
                         elif isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:

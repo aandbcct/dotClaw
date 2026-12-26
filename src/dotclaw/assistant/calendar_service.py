@@ -17,8 +17,7 @@ from ..personal_tasks.calendar_models import (
 )
 from ..personal_tasks.calendar_store import collect_writes, get_preferences, read_snapshot, set_preferences
 from ..personal_tasks.followup_models import FollowupSetInput, FollowupSource, FollowupSourceKind
-from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind, PersonalTaskStatus
-from ..personal_tasks.repository import PersonalTaskVersionConflict
+from ..personal_tasks.models import PersonalTaskKind
 from ..personal_tasks.service import PersonalTaskService
 from ..tools.base import ToolExecutionContext
 from .calendar_inputs import (
@@ -33,7 +32,7 @@ from .calendar_reviews import (
 from .models import (
     AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
     AssistantSourceRef, CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
-    RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
+    RequestFollowupIntent, RequestStatusIntent, TaskStatusAction,
 )
 from .sqlite_repository import AssistantRequestConflict
 

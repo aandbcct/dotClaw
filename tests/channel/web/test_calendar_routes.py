@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,9 +11,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from dotclaw.assistant import calendar_service
 from dotclaw.assistant.service import AssistantService
 from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.channel.web.app import create_app
+from dotclaw.personal_tasks.calendar_models import BusySource, Coverage, Interval
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.reminder_service import ReminderService
@@ -451,3 +454,97 @@ async def test_g07_g22_g30_business_zone_gap_fold_old_payload_and_corrupt_storag
         db.execute("""UPDATE personal_tasks SET planning_json=json_remove(planning_json,'$.busy') WHERE id=?""", (task.id,))
     broken = await client.get(path)
     assert broken.status_code == 500 and "error" in broken.json()
+
+
+@pytest.mark.parametrize("end", ["delete", "replace", "abandon"])
+async def test_g30_repeated_report_only_marks_the_latest_risk_until_replaced(web, end):
+    client, repo, restart = web
+    task = (await client.post(TASKS, json=create("orig", "面试", "10:00", "11:00",
+        planning=plan("10:00", "11:00", event=True)))).json()
+    await client.post(TASKS, json=create("busy", "会议", "13:00", "17:00"))
+    path = f"{TASKS}/{task['id']}"
+    base = {"title": "面试", "description": "", "deadline": None, "expected_version": 1}
+    cards = []
+    for i in (13, 15):
+        result = await client.put(path, json={**base, "operation_id": f"report-{i}", "change_origin": "reported",
+                                             "planning": plan(f"{i}:00", f"{i + 1}:00", event=True)})
+        assert result.status_code == 409, result.text
+        cards.append(result.json()["error"]["details"])
+        await present(client, cards[-1], f"seen-{i}")
+    await restart()
+    assert (await resolve(client, cards[0])).status_code == 409
+    assert (await client.get(CAL + "/reviews")).json()["items"] == [cards[1]]
+    window = {"from": at("09:00"), "until": at("18:00")}
+    agenda = (await client.get(CAL, params=window)).json()
+    assert [row["start"]["value"] for row in agenda["uncertain"]] == [at("15:00")]
+    if end == "delete":
+        assert (await client.delete(path, params={"expected_version": 1})).status_code == 204
+    elif end == "replace":
+        result = await client.put(path, json={**base, "operation_id": "actual",
+                                              "planning": plan("11:00", "12:00", event=True)})
+        assert result.status_code == 200, result.text
+    else:
+        assert (await resolve(client, cards[1], "abandon", "drop")).status_code == 200
+        assert (await repo.get(task["id"])).version == 1
+    assert not (await client.get(CAL + "/reviews")).json()["items"]
+    assert not (await client.get(CAL, params=window)).json()["uncertain"]
+
+
+async def test_g21_changed_external_version_and_lost_access_invalidate_acceptance(web, monkeypatch):
+    client, repo, _ = web
+    read = calendar_service.read_snapshot
+    source = BusySource(Coverage(source="work", from_=at("09:00"), until=at("18:00"),
+        as_of=NOW, status="complete"), "v1", (Interval(start=at("11:00"), end=at("12:00")),))
+
+    def snapshot(db, zone, now):
+        return replace(read(db, zone, now), sources=(source,))
+
+    monkeypatch.setattr(calendar_service, "read_snapshot", snapshot)
+    body = create("new", "健身", "11:30", "12:30", constraints={"sources": ["work"]})
+    result = await client.post(TASKS, json=body)
+    assert result.status_code == 409, result.text
+    review = result.json()["error"]["details"]
+    assert review["conflicts"][0]["title"] == "外部忙碌"
+    await present(client, review)
+    source = replace(source, version="v2")
+    changed = await resolve(client, review)
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "review_changed"
+    second = changed.json()["error"]["details"]
+    assert second["version"] > review["version"] and second["conflicts"] == review["conflicts"]
+    await present(client, second, "shown-v2")
+    source = replace(source, coverage=source.coverage.model_copy(update={"status": "denied"}))
+    denied = await resolve(client, second, key="accept-v2")
+    assert denied.status_code == 409, denied.text
+    latest = denied.json()["error"]["details"]
+    assert latest["decisions"] == ["abandon"] and not latest["conflicts"]
+    assert any("未完整核对" in reason for reason in latest["risks"])
+    assert not await repo.list(None)
+
+
+async def test_g01_calendar_reads_beyond_task_page_and_keeps_deadline_and_reminder_separate(web):
+    client, repo, _ = web
+    sample = await client.post(TASKS, json={"title": "旧项目", "operation_id": "older",
+        "deadline": {"kind": "datetime", "value": "2026-12-28T12:00:00+08:00"}})
+    older = await repo.get(sample.json()["id"])
+    with repo._connection_scope(write=True) as db:
+        db.executemany("INSERT INTO personal_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       [repo._encode(replace(older, id=f"older-{index}")) for index in range(100)])
+    night = plan("23:00", "01:00", event=True)
+    night["event_time"]["value"] = "2026-12-28T23:00:00+08:00"
+    overnight = (await client.post(TASKS, json={"operation_id": "night", "title": "夜间活动",
+                                                "planning": night})).json()
+    due = (await client.post(TASKS, json={"operation_id": "due", "title": "交材料",
+        "deadline": {"kind": "datetime", "value": at("00:30")},
+        "reminders": [{"kind": "at", "at": at("01:30")}]})).json()
+    first = (await client.get(TASKS, params={"limit": 100})).json()
+    assert len(first["items"]) == 100 and first["has_more"]
+    assert overnight["id"] not in {t["id"] for t in first["items"]}
+    filtered = (await client.get(TASKS, params={"deadline_from": "2026-12-29", "deadline_until": "2026-12-30"})).json()
+    assert [item["id"] for item in filtered["items"]] == [due["id"]]
+    assert filtered["items"][0]["reminder_summary"]["active_count"] == 1
+    scope = {"from": at("00:00"), "until": at("02:00")}
+    result = (await client.get(CAL, params=scope)).json()
+    assert [item["task_id"] for item in result["items"]] == [overnight["id"]]
+    assert [item["task_id"] for item in result["deadlines"]] == [due["id"]]
+    free = (await client.post(CAL + "/freebusy", json=scope)).json()["free"]
+    assert free == [{"start": "2026-12-28T17:00:00Z", "end": "2026-12-28T18:00:00Z"}]

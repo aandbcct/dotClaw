@@ -135,7 +135,8 @@ async def test_g32_initial_followup_and_reminder_share_original_id_and_source(ch
 
 
 @pytest.mark.asyncio
-async def test_g28_original_feedback_mask_and_source_survive_new_decision(chat):
+@pytest.mark.parametrize("changed", [None, "source", "task", "followup"])
+async def test_g28_original_feedback_mask_and_source_survive_new_decision(chat, changed):
     await chat.create("组会", "14:30", "15:30")
     quote = chat.turn("帮我安排明天10点到11点的材料，跟进完成进度")
     task = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"), "source_quote": quote,
@@ -152,7 +153,25 @@ async def test_g28_original_feedback_mask_and_source_survive_new_decision(chat):
     assert (await chat.tasks.get_detail(task_id))[0].version == 1
     card = conflict["calendar_review"]
     await chat.show(card)
+    if changed == "source":
+        del chat.runs.messages[original]
+    elif changed == "task":
+        chat.turn("把材料改名为附件")
+        await chat.call("tasks.update", {"task_id": task_id, "expected_version": 1, "patch": {"title": "附件"}})
+    elif changed == "followup":
+        update = chat.turn("只跟进最后的完成情况")
+        await chat.call("followups.set", {"task_id": task_id, "expected_task_version": 1,
+            "expected_followup_version": version, "agreement": update, "source_quote": update, "update_fields": []})
     chat.turn("保留重叠")
+    if changed:
+        code = {"source": "forbidden", "task": "version_conflict", "followup": "review_changed"}[changed]
+        await chat.call("calendar.resolve", decision(card), error=code)
+        current = (await chat.tasks.get_detail(task_id))[0]
+        assert current.planning.start.value.isoformat() == at("10:00").replace("Z", "+00:00")
+        assert current.version == (2 if changed == "task" else 1)
+        with sqlite3.connect(chat.service._db_path) as db:
+            assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        return
     result = await chat.call("calendar.resolve", decision(card))
     assert await chat.call("calendar.resolve", decision(card), replay=True) == result
     detail = result["data"]["detail"]
@@ -360,3 +379,38 @@ async def test_g09_reselecting_only_the_start_retains_original_duration(chat):
         "planning": {"kind": "event", "event_time": {"kind": "datetime", "value": at("16:00")}},
         "review_id": card["request_id"], "review_version": card["version"]})
     assert result["calendar_receipt"]["changes"][0]["after"]["end"] == at("17:00")
+
+
+@pytest.mark.asyncio
+async def test_g29_assistant_cannot_reopen_a_cancelled_task(chat):
+    current = (await chat.create("报告", "10:00", "11:00"))["task_refs"][0]
+    chat.turn("取消报告")
+    await chat.call("tasks.status", {"task_id": current["id"], "expected_version": 1, "status": "cancelled"})
+    context = chat.begin("重新打开报告")
+    result = await chat.executor.execute_for_runtime("builtin.assistant.tasks.status",
+        {"task_id": current["id"], "expected_version": 2, "status": "pending", "source_quote": chat.text},
+        context, approved=True)
+    assert result.is_error and "status" in result.output
+    saved = (await chat.tasks.get_detail(current["id"]))[0]
+    assert saved.status.value == "cancelled" and saved.version == 2
+
+
+@pytest.mark.asyncio
+async def test_g20_feedback_cannot_end_an_item_without_instruction_and_status_permission(chat):
+    quote = chat.turn("帮我安排明天10点到11点的材料，跟进完成进度")
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进完成进度", "source_quote": "跟进完成进度"}})
+    task_id = created["task_refs"][0]["id"]
+    args = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+            "report": "completed", "scheduled_time": None, "update_fields": ["scheduled_time"]}
+    quote = chat.turn("清空材料的执行时间")
+    await chat.call("followups.feedback", {**args, "source_quote": quote}, error="forbidden")
+    quote = chat.turn("材料已完成，清空执行时间")
+    chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith("tasks.status"))
+    await chat.call("followups.feedback", {**args, "source_quote": quote}, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    chat.turn(quote)
+    saved = await chat.call("followups.feedback", {**args, "source_quote": quote})
+    assert saved["task_refs"][0]["status"] == "completed"

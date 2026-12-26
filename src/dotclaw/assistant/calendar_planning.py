@@ -49,7 +49,7 @@ def _existing(tasks: dict[str, PersonalTask], task_id: str, expected: int) -> Pe
     return item
 
 
-def _derive(plan: TaskPlanningInput | None, old: TaskPlanning | None,
+def derive_planning(plan: TaskPlanningInput | None, old: TaskPlanning | None,
             rule: Constraints, snapshot: CalendarSnapshot) -> TaskPlanning:
     if plan is None:
         return old or TaskPlanning()
@@ -74,7 +74,7 @@ def _target(snapshot: CalendarSnapshot, items: dict[str, PersonalTask], command,
             rule: Constraints) -> PersonalTask:
     now = snapshot.as_of
     if isinstance(command, (PlanItem, RequestCreateIntent)):
-        plan = _derive(command.planning, None, rule, snapshot)
+        plan = derive_planning(command.planning, None, rule, snapshot)
         if not command.title or not command.title.strip():
             raise InvalidPersonalTaskInput("请明确要安排的事项")
         return PersonalTask(key, command.title.strip(), command.description or "", PersonalTaskStatus.PENDING,
@@ -105,7 +105,7 @@ def _target(snapshot: CalendarSnapshot, items: dict[str, PersonalTask], command,
     description = patch.description if "description" in fields else old.description
     if not title or not title.strip() or description is None:
         raise InvalidPersonalTaskInput("标题不能为空且描述不能为 null")
-    plan = _derive(patch.planning, old.planning, rule, snapshot)
+    plan = derive_planning(patch.planning, old.planning, rule, snapshot)
     return replace(old, version=old.version + 1, updated_at=now, title=title.strip(), description=description,
                    deadline=_deadline(patch.deadline) if "deadline" in fields else old.deadline, planning=plan)
 

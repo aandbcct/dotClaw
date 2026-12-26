@@ -2,7 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import re
 from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo
@@ -60,6 +60,26 @@ def _matches_time(match: re.Match, local: datetime) -> bool:
     if not match["period"] and not match["m"] and 1 <= hour <= 12:
         return hour % 12 == local.hour % 12 and minute == local.minute
     return (hour, minute) == (local.hour, local.minute)
+
+
+def _matches_day(text: str, day: date, today: date) -> bool:
+    """按原输入的当地日核对明确日期，周五前等截止表达由期限检查处理。"""
+    for offset, name in enumerate(("今天", "明天", "后天")):
+        if name in text and day != today + timedelta(days=offset):
+            return False
+    weekday = _WEEKDAY.search(text)
+    if weekday and not text[weekday.end():].startswith("前"):
+        index = "一二三四五六日".index(weekday[2].replace("天", "日"))
+        expected = today + timedelta(days=index - today.weekday())
+        if weekday[1] == "下" or (weekday[1] is None and expected < today):
+            expected += timedelta(days=7)
+        if day != expected:
+            return False
+    exact = re.search(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]", text)
+    if exact and (day.month != int(exact[2]) or day.day != int(exact[3]) or exact[1] and day.year != int(exact[1])):
+        return False
+    iso = re.search(r"\d{4}-\d{2}-\d{2}", text)
+    return not iso or iso[0] == day.isoformat()
 
 
 def matches_choice(text: str, choice: Interval | None, alternatives: list[Interval], zone: ZoneInfo) -> bool:
@@ -139,7 +159,7 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
     if decision == "accept_change" and len(pending) == 1 and len(changes) > 1 and matches_group(choice, len(changes)):
         return
     if (not re.search(_DECISIONS[decision], choice) or
-            re.search(r"为什么|解释|如果|是否|不是|假如|先等等|稍后|再说|还没|能否|[?？“”「」\"]", choice)
+            re.search(r"为什么|解释|怎么|如何|哪些|能不能|可以吗|有没有|确认一下|如果|是否|不是|假如|先等等|稍后|再说|还没|能否|[?？“”「」\"]", choice)
             or decision == "abandon" and re.search(r"(?:别|不|不要|不想|不用|不能|先不)(?:再|去)?(?:放弃|撤回|作废|取消)", choice)
             or decision != "abandon" and re.search(r"别|不|先等|放弃|算了|没有|暂缓|但|再想|稍等", choice)):
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
@@ -181,15 +201,25 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
         verify_initial(text, prepared.intent)
     existing = {task.id: task for task in snapshot.tasks}
-    for target in prepared.targets:
+    for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)
         name = before.title if before else target.title
         if name not in text and not candidate:
             raise CalendarFailure("needs_confirmation", "请明确本次委托所含的事项，不能扩大办理范围")
-        if before and before.planning.start and before.planning.start != target.planning.start and target.status in ACTIVE:
+        if before and before.planning.start and target.status in ACTIVE and (
+                before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
             releasing = not target.planning.start and re.search(r"清空|清除|取消.*(?:时间|安排)|暂不定", text)
             if not releasing and (_OPTIMIZE.search(text) or not _TIME.search(text) and not reported):
                 raise CalendarFailure("needs_preview", "由助理重新选择已有时段时，须先展示差异")
+            if change.before and not releasing and len(prepared.targets) == 1:
+                duration_changed = not change.after or (
+                    change.after.end - change.after.start != change.before.end - change.before.start)
+                if duration_changed and not (_DURATION.search(text) or len(_TIME.findall(_WEEKDAY.sub("", text))) >= 2
+                                             or re.search(r"结束|延长|缩短|时长", text)):
+                    raise CalendarFailure("needs_preview", "原时长发生变化，请先核对起止")
+        if target.status == "completed" and (not re.search(r"完成|做完|办完|结束", text)
+                                             or re.search(r"未完成|没(?:有)?(?:完成|做完|办完)|还没|没结束", text)):
+            raise CalendarFailure("forbidden", "未明确说明该事项已经完成")
         if target.status == "cancelled" and not re.search(r"取消|撤掉|撤销", text):
             raise CalendarFailure("forbidden", "未明确授权取消该事项")
         if not target.planning.busy and (not before or before.planning.busy) and not re.search(r"不占|透明|标为空闲", text):
@@ -197,18 +227,33 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if len(prepared.targets) > 1:
         if _OPTIMIZE.search(text) or not re.search(r"直接|都|全部|一起|把|请|同时", text):
             raise CalendarFailure("needs_preview", "没有明确的整组执行委托")
-        moved = [t for t in prepared.targets if t.id in existing and existing[t.id].planning.start and t.status in ACTIVE]
         # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。
         parts = re.split(r"[，,；;。、]", text)
-        for task in moved:
-            title = existing[task.id].title
+        today = caller.current.created_at.astimezone(snapshot.timezone).date()
+        for task, change in zip(prepared.targets, prepared.check.changes, strict=True):
+            prior = existing.get(task.id)
+            title = prior.title if prior else task.title
             clauses = [s for s in parts if title in s]
+            if task.status == "cancelled":
+                if len(clauses) != 1 or not re.search(r"取消|撤掉|撤销", clauses[0]):
+                    raise CalendarFailure("needs_preview", "须逐项明确取消对象")
+                continue
+            if not prior or not prior.planning.start:
+                continue
             if len(clauses) != 1 or not task.planning.start or task.planning.start.kind != "datetime":
                 raise CalendarFailure("needs_preview", "没有逐项指定改期时刻，请先展示重排差异")
             clause = re.split(r"改到|改为|改成|挪到|推迟到|提前到", clauses[0])[-1]
             stated = list(_TIME.finditer(_WEEKDAY.sub("", clause)))
-            if not stated or not _matches_time(stated[0], task.planning.start.value.astimezone(snapshot.timezone)):
-                raise CalendarFailure("needs_preview", "指定时刻与改期对象无法对应，请先展示差异")
+            start = task.planning.start.value.astimezone(snapshot.timezone)
+            if not stated or not _matches_time(stated[0], start) or not _matches_day(clause, start.date(), today):
+                raise CalendarFailure("needs_preview", "指定日期或时刻与改期对象无法对应，请先展示差异")
+            duration = _DURATION.search(clause)
+            if len(stated) == 1 and change.before:
+                expected = change.before.end - change.before.start
+                if duration:
+                    expected = timedelta(minutes=_number(duration[1]) * (60 if duration[2] == "小时" else 1))
+                if not change.after or change.after.end - change.after.start != expected:
+                    raise CalendarFailure("needs_preview", "改期没有保留原时长或指定时长，请先展示差异")
             if (len(stated) > 1 and (not task.planning.end_time or
                     not _matches_time(stated[1], task.planning.end_time.value.astimezone(snapshot.timezone)))):
                 raise CalendarFailure("needs_preview", "结束时刻与改期对象无法对应，请先展示差异")
@@ -220,7 +265,6 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
     text = caller.text
     today = caller.current.created_at.astimezone(zone).date()
     week = today - timedelta(days=today.weekday())
-    weekday_ref = _WEEKDAY.search(text)
     deadline = re.search(r"(本|这|下)?周([一二三四五六日天])前", text)
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         if target.status not in ACTIVE or not target.planning.start:
@@ -241,12 +285,6 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
             if start.date() < week or end > datetime.combine(week + timedelta(days=7), datetime.min.time(), zone):
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
-            if weekday_ref and not deadline:
-                day = week + timedelta(days="一二三四五六日".index(weekday_ref[2].replace("天", "日")))
-                if weekday_ref[1] == "下" or (weekday_ref[1] is None and day < today):
-                    day += timedelta(days=7)
-                if start.date() != day:
-                    raise CalendarFailure("invalid_time", "安排不在用户指定的星期")
             # 提醒、跟进和另一个时刻不属于本次指定的执行区间。
             timing = re.split(r"[，,。；;](?:并|再|请|记得|还要|提前|跟进|提醒)", text, maxsplit=1)[0]
             timing = re.split(r"改到|改为|改成|挪到|推迟到|提前到", timing)[-1]
@@ -261,12 +299,8 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
                 minutes = _number(duration[1]) * (60 if duration[2] == "小时" else 1)
                 if not change.after or change.after.end - change.after.start != timedelta(minutes=minutes):
                     raise CalendarFailure("invalid_time", "安排与委托时长不一致")
-            if "今天" in timing and start.date() != today:
-                raise CalendarFailure("invalid_time", "安排不在用户指定的今天")
-            if "明天" in timing and start.date() != today + timedelta(days=1):
-                raise CalendarFailure("invalid_time", "安排不在用户指定的明天")
-            if "后天" in timing and start.date() != today + timedelta(days=2):
-                raise CalendarFailure("invalid_time", "安排不在用户指定的后天")
+            if not _matches_day(timing, start.date(), today):
+                raise CalendarFailure("invalid_time", "安排不在用户指定的日期")
 
 
 def _subactions(intent, ids: list[str], *, include_original: bool,
@@ -303,6 +337,9 @@ def _subactions(intent, ids: list[str], *, include_original: bool,
         if include_original:
             yield "followups.feedback", {**intent.feedback.model_dump(mode="json", exclude_unset=True),
                 "update_fields": [f for f in fields if f in intent.feedback.model_fields_set]}
+        if intent.feedback.report.value in ("completed", "cancelled"):
+            yield "tasks.status", {"task_id": intent.task_id, "expected_version": intent.feedback.expected_task_version,
+                                   "status": intent.feedback.report.value}
         task_fields = set(fields[2:4]) & intent.feedback.model_fields_set
         if task_fields:
             feedback = intent.feedback

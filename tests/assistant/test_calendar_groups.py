@@ -522,3 +522,73 @@ async def test_g27_release_only_ordinary_batch_resumes_after_first_child_commit(
     assert calls == [first["id"], second["id"], second["id"]]
     assert (await chat.tasks.get_detail(first["id"]))[0].version == 2
     assert (await chat.tasks.get_detail(second["id"]))[0].version == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", ["day", "cancel", "duration"])
+async def test_g13_g31_each_direct_action_must_match_its_own_clause(chat, extra):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("跑步", "11:00", "12:00"))["task_refs"][0]
+    quote = chat.turn("请取消阅读，把跑步改到明天14点")
+    cancel = {"action": "status", "task_id": first["id"], "expected_version": 1, "status": "cancelled"}
+    other = move(second, "14:00", "15:00")
+    if extra == "day":
+        other["patch"]["planning"] = plan("14:00", "15:00", day=7)
+    elif extra == "cancel":
+        other = {**cancel, "task_id": second["id"]}
+    else:
+        other["patch"]["planning"] = plan("14:00", "17:00")
+    result = await chat.call("batch.prepare", batch_args(quote, [cancel, other], direct=True))
+    assert result["calendar_review"] is not None
+    await chat.call("batch.apply", apply_args(result), error="review_not_presented")
+    assert all(t.version == 1 for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+async def test_g13_update_and_cancel_failure_restores_original_intervals_and_reminders(chat, monkeypatch):
+    from dotclaw.personal_tasks.models import PersonalTaskStatus
+    from dotclaw.personal_tasks.service import InvalidPersonalTaskTransition, PersonalTaskService
+
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("跑步", "11:00", "12:00"))["task_refs"][0]
+    chat.turn("阅读提前半小时提醒")
+    await chat.call("reminders.create", {"task_id": first["id"], "expected_task_version": 1,
+        "rule": {"kind": "before_scheduled", "offset_minutes": 30}})
+    originals = [await chat.tasks.get_detail(t["id"]) for t in (first, second)]
+    quote = chat.turn("请把阅读改到明天11点，取消跑步")
+    items = [move(first, "11:00", "12:00"), {"action": "status", "task_id": second["id"],
+             "expected_version": second["version"], "status": "cancelled"}]
+    saved = await chat.call("batch.prepare", batch_args(quote, items, direct=True))
+    assert saved["calendar_review"] is None
+
+    async def reject(self, task_id, **kwargs):
+        assert task_id == second["id"]
+        raise InvalidPersonalTaskTransition(task_id, PersonalTaskStatus.PENDING, kwargs["status"])
+
+    monkeypatch.setattr(PersonalTaskService, "change_status", reject)
+    await chat.call("batch.apply", apply_args(saved), error="invalid_transition")
+    assert originals == [await chat.tasks.get_detail(t["id"]) for t in (first, second)]
+
+
+@pytest.mark.asyncio
+async def test_g12_plan_overlap_and_earlier_exam_never_apply_old_draft(chat):
+    exam = (await chat.create("考试", "15:00", "16:00", event=True))["task_refs"][0]
+    args = {**plan_args(chat.turn("帮我规划考试复习和写作")), "event_ids": [exam["id"]]}
+    for item in args["items"]:
+        item["planning"]["related_task_id"] = exam["id"]
+    args["items"][1]["planning"] = {**plan("10:30", "11:30"), "related_task_id": exam["id"]}
+    overlap = await chat.call("plans.save", args, error="calendar_conflict")
+    await chat.show(overlap["calendar_review"])
+    chat.turn("确认")
+    await chat.call("plans.apply", apply_args(overlap), error="request_conflict")
+    args["items"][1]["planning"] = {**plan("11:00", "12:00"), "related_task_id": exam["id"]}
+    args.update(**apply_args(overlap), source_quote=chat.turn("写作改为11点开始"))
+    clean = await chat.call("plans.save", args)
+    await chat.show(clean["calendar_review"])
+    quote = chat.turn("考试提前到明天11:30")
+    await chat.call("tasks.update", {"task_id": exam["id"], "expected_version": 1, "source_quote": quote,
+        "patch": {"planning": plan("11:30", "12:30", event=True)}})
+    chat.turn("接受计划")
+    changed = await chat.call("plans.apply", apply_args(clean), error="review_changed")
+    assert any("准备" in risk for risk in changed["calendar_review"]["risks"])
+    assert len(await chat.tasks.list(None)) == 1

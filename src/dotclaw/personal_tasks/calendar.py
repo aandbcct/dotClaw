@@ -365,6 +365,30 @@ def _alternatives(snapshot: CalendarSnapshot, task: PersonalTask, period: Interv
     return [Interval(start=c.start, end=c.end) for c in found.candidates]
 
 
+def _late_preparation(snapshot: CalendarSnapshot, final: dict[str, PersonalTask], prep: PersonalTask,
+                      limit: datetime) -> str:
+    """在事件的新安排下试算一个提前候选。每项独立试算，不移动准备项。"""
+    message = f"准备事项“{prep.title}”尚未排好或晚于新事件，未自动改期"
+    original = span(prep.planning, snapshot.timezone)
+    if original is None or prep.planning.start.kind == "date":
+        return message + "，请先明确所需时长"
+    duration = original.end - original.start
+    if duration % timedelta(minutes=1) or duration > 31 * DAY:
+        return message + "，请单独指定准备时间"
+    if prep.deadline:
+        limit = min(limit, deadline_sort_at(prep.deadline, snapshot.timezone))
+    if limit > snapshot.as_of:
+        current = replace(snapshot, tasks=tuple(t for t in final.values() if t.id != prep.id))
+        rule = Constraints(deadline=limit, duration_minutes=duration // timedelta(minutes=1))
+        candidates = find_slots(current, rule, split_days=True).candidates
+        if candidates:
+            first = candidates[0]
+            start = first.start.astimezone(snapshot.timezone).isoformat()
+            end = first.end.astimezone(snapshot.timezone).isoformat()
+            return f"{message}，可单独改到 {start} 至 {end}"
+    return message + "，事件前没有足够的连续空档"
+
+
 def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                   constraints: Constraints | None = None, *,
                   per_task: dict[str, Constraints] | None = None) -> CalendarCheck:
@@ -414,13 +438,17 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
             for prep in final.values():
                 if prep.status in ACTIVE and prep.planning.related_task_id == task.id:
                     if not prep.planning.end_time or boundary(prep.planning.end_time, zone) > limit:
-                        result.impacts.append(f"准备事项“{prep.title}”尚未排好或晚于新事件，未自动改期")
+                        result.impacts.append(_late_preparation(snapshot, final, prep, limit))
                         result.versions[prep.id] = prep.version
         if period is None:
-            if rule.duration_minutes or rule.windows or rule.deadline or rule.sources:
+            if rule.duration_minutes or rule.windows or rule.deadline or rule.sources or rule.from_ or rule.until:
                 result.violations.append(f"{task.title}：缺少完整区间，不能验证委托约束")
-            continue
-        _validate_period(snapshot, task, final, period, rule, result)
+            if not plan.start:
+                continue
+            # 未知结束只能用于相交风险判断，不能生成确定冲突、建议时长或正式结束值。
+            period = span(plan, zone, include_unknown=True)
+        else:
+            _validate_period(snapshot, task, final, period, rule, result)
         if not changed or not plan.busy:
             continue
         coverage, external_busy, versions = _source_data(snapshot, period, rule.sources)
@@ -435,6 +463,9 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
             if (other.id == task.id or other.status not in ACTIVE or not other.planning.busy
                     or not other.planning.start):
                 continue
+            # 两份待补事实都没有确定占用，可以并存；实际排入完整区间时须逐一核对。
+            if not plan.end_time and not other.planning.end_time:
+                continue
             overlap = period.intersect(span(other.planning, zone, include_unknown=True))
             if not overlap:
                 continue
@@ -443,8 +474,8 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                 continue
             compared.add(pair)
             result.versions[other.id] = existing[other.id].version if other.id in existing else other.version
-            if not other.planning.end_time:
-                result.risks.append(f"{task.title} 与“{other.title}”的待补时间相交，原记录没有结束时间")
+            if not plan.end_time or not other.planning.end_time:
+                result.risks.append(f"“{task.title}”与“{other.title}”的时间可能相交，存在待补时间")
             else:
                 result.conflicts.append(Conflict(task_id=other.id, title=other.title, version=other.version,
                     target_id=task.id, target_version=before.version if before else None,
@@ -453,7 +484,7 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
             if report.id != task.id and period.intersect(span(report.planning, zone, include_unknown=True)):
                 result.risks.append(f"“{report.title}”{REPORT_REASON}")
                 result.versions[report.id] = report.version
-        if len(targets) == 1 and not result.violations and (result.conflicts or result.risks):
+        if plan.end_time and len(targets) == 1 and not result.violations and (result.conflicts or result.risks):
             result.alternatives = _alternatives(snapshot, task, period, rule)
     result.conflicts.sort(key=lambda c: (c.start, c.end, c.task_id, c.target_id))
     return result

@@ -123,7 +123,11 @@ def test_alternative_avoids_target_and_preparation_time_is_bounded():
     prep = task("准备", at(14), at(15), related=new.id)
     assert not check_changes(snapshot(new), [prep]).violations
     assert check_changes(snapshot(new), [task("准备", at(14), at(15, 1), related=new.id)]).violations
-    assert check_changes(snapshot(new, prep), [task(new.id, at(9), at(10), event=True)]).impacts
+    earlier = check_changes(snapshot(new, prep), [task(new.id, at(9), at(10), event=True)])
+    assert not earlier.violations and earlier.versions[prep.id] == 1
+    assert any("准备" in line and "未自动改期" in line and "2026-12-28T09:00" in line
+               and "2026-12-28T10:00" in line for line in earlier.impacts)
+    assert prep.planning.start.value == at(14)
     assert check_changes(snapshot(), [new], Constraints(deadline=at(15, 59))).violations
 
 
@@ -184,3 +188,15 @@ def test_g07_long_assignment_combines_the_only_gap_across_a_window_boundary():
     slots = find_slots(snapshot(*occupied), Constraints(from_=start, until=end, duration_minutes=90), split_days=True)
     assert slots.free == [period(left, right)]
     assert [(c.start, c.end) for c in slots.candidates] == [(left, right)]
+
+
+def test_g04_precise_start_without_end_does_not_bypass_a_busy_period():
+    current = snapshot(task("组会", at(15), at(16)))
+    risky = check_changes(current, [task("面试", at(15, 30), event=True)])
+    assert not risky.conflicts and risky.changes[0].after is None
+    assert any("组会" in reason and "面试" in reason for reason in risky.risks)
+    assert not check_changes(current, [task("面试", at(16), event=True)]).risks
+    assert not check_changes(current, [task("纪念日", at(15), event=True, busy=False)]).risks
+    unknown = task("面试", at(15, 30), event=True)
+    assert not check_changes(snapshot(task("约谈", at(15))), [unknown]).risks
+    assert len(check_changes(snapshot(task("约谈", at(15)), unknown), [task("健身", at(16), at(17))]).risks) == 2

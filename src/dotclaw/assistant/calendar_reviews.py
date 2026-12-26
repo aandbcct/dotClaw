@@ -15,7 +15,7 @@ from .calendar_planning import PreparedCalendar
 from .models import (
     AssistantInputRef, AssistantOperationResult, AssistantProposal, AssistantProposalItem, AssistantProposalValues,
     AssistantRequest, AssistantRequestPayload, CalendarReviewState,
-    CalendarWriteGuard, RequestBatchIntent, RequestCreateIntent, RequestStatusIntent, RequestUpdateIntent,
+    CalendarWriteGuard, RequestBatchIntent, RequestStatusIntent, RequestUpdateIntent,
     TaskPlanningInput, TaskStatusAction, TaskUpdateAction, TaskPatch,
 )
 from .sqlite_repository import AssistantRequestConflict, SqliteAssistantRepository
