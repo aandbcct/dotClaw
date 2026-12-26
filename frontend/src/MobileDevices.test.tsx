@@ -8,7 +8,10 @@ const address = "192.168.1.11";
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const button = (name: string) => screen.findByRole("button", { name });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 it("本机选择网卡后才展示邀请，核对设备再绑定，撤销需要二次确认", async () => {
   const user = userEvent.setup();
@@ -151,6 +154,30 @@ it("设备列表读取中仍可停用，迟到的旧列表不会覆盖新状态"
   expect(screen.getByText("已关闭")).toBeTruthy();
   expect(screen.queryByText("旧手机")).toBeNull();
   expect(screen.getByText("新手机")).toBeTruthy();
+});
+
+it("邀请轮询发现另一页已停用时，不能凭旧邀请重新开启访问", async () => {
+  vi.useFakeTimers();
+  let enabled = true;
+  let finish!: (response: Response) => void;
+  const updated = new Promise<Response>((resolve) => { finish = resolve; });
+  vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>(async (url) => {
+    if (url === base + "/access") return json({ enabled, addresses: [address], url: enabled ? "https://" + address : null });
+    if (url === base + "/devices") return enabled
+      ? json({ active: null, invitation: { id: "abc", expires_at: "2027-01-01T00:00:00Z", pending: null } })
+      : updated;
+    throw new Error("未预期的接口");
+  }));
+  render(<MobileDevices />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByText("取消邀请")).toBeTruthy();
+  enabled = false;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+  expect(screen.getByText("已关闭")).toBeTruthy();
+  expect(screen.getByText("开启访问").hasAttribute("disabled")).toBe(true);
+  await act(async () => { finish(json({ active: { id: "phone-1", label: "刚绑定的手机" }, invitation: null })); });
+  expect(screen.getByText("刚绑定的手机")).toBeTruthy();
+  expect(screen.getByText("开启访问").hasAttribute("disabled")).toBe(false);
 });
 
 it("读取设备权限失败时不给出操作入口", async () => {

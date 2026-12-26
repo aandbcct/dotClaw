@@ -43,6 +43,8 @@ export function MobileDevices() {
         if (current !== generation.current || controller.signal.aborted) return;
         accessRead = true;
         setAccess(value);
+        // 轮询期间另一页可能已绑定并停用，旧邀请不能作为重新开启的依据。
+        if (!value.enabled) setDevices(undefined);
         setAddress((old) => value.lan_address || old || value.addresses[0] || "");
         const entries = await requestJson<Directory>(root + "/devices", options);
         if (current !== generation.current || controller.signal.aborted) return;
