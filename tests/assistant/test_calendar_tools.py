@@ -492,3 +492,52 @@ async def test_g26_the_exact_decision_labels_on_the_card_are_actionable(chat, an
     chat.turn(answer)
     await chat.call("calendar.resolve", decision(card, choice))
     assert len(await chat.tasks.list(None)) == (1 if choice == "abandon" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["unknown", "duplicate", "existing", "stale", "new_duplicate"])
+async def test_g02_freebusy_choice_binds_unique_original_id_and_version(chat, scenario):
+    originals = []
+    if scenario != "unknown":
+        for _ in range(2 if scenario == "duplicate" else 1):
+            chat.turn("记下健身")
+            originals.append((await chat.call("tasks.create", {"title": "健身"}))["task_refs"][0]["id"])
+    chat.turn("看看明天16点到18点有没有一个半小时" + ("" if scenario == "unknown" else "健身"))
+    query = {"from": at("16:00"), "until": at("18:00"), "duration_minutes": 90}
+    if scenario != "unknown":
+        query["subject"] = "健身"
+    found = await chat.call("calendar.freebusy", query)
+    if scenario in ("unknown", "duplicate"):
+        assert found["calendar_suggestion"] is None
+        if scenario == "duplicate":
+            assert "同名" in " ".join(found["data"]["reasons"])
+    else:
+        await chat.show(found["calendar_suggestion"])
+    service = PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now)
+    if scenario == "stale":
+        await service.update(originals[0], title="健身", expected_version=1, description="另一个地点", deadline=None)
+    if scenario == "new_duplicate":
+        originals.append((await service.create(title="健身")).task.id)
+    quote = chat.turn("那就四点去")
+    await chat.call("tasks.create", {"title": "健身", "planning": plan("16:00", "17:30"), "source_quote": quote},
+                    error="needs_confirmation")
+    if originals:
+        move = {"task_id": originals[-1], "expected_version": 2 if scenario == "stale" else 1, "source_quote": quote,
+                "patch": {"planning": plan("16:00", "17:30")}}
+        await chat.call("tasks.update", move, error=None if scenario == "existing" else "needs_confirmation")
+    rows = await chat.tasks.list(None)
+    assert {r.id for r in rows} == set(originals)
+    assert [r.id for r in rows if r.planning.start] == (originals if scenario == "existing" else [])
+
+
+@pytest.mark.asyncio
+async def test_g02_g19_same_name_reschedule_needs_the_original_time_not_just_a_model_id(chat):
+    early = (await chat.create("面试", "09:00", "10:00", event=True))["task_refs"][0]
+    late = (await chat.create("面试", "11:00", "12:00", event=True))["task_refs"][0]
+    change = {"task_id": late["id"], "expected_version": 1, "patch": {"planning": plan("14:00", event=True)}}
+    for text in ("面试改到明天14点", "把明天9点的面试改到14点"):
+        await chat.call("tasks.update", {**change, "source_quote": chat.turn(text)}, error="needs_confirmation")
+    quote = chat.turn("把明天11点的面试改到14点")
+    await chat.call("tasks.update", {**change, "source_quote": quote})
+    assert (await chat.tasks.get_detail(early["id"]))[0].version == 1
+    assert (await chat.tasks.get_detail(late["id"]))[0].version == 2

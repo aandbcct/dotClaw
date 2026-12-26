@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
-from ..personal_tasks.calendar import find_slots, query_calendar
+from ..personal_tasks.calendar import ACTIVE, find_slots, query_calendar
 from ..personal_tasks.calendar_models import CalendarCheck, CalendarQuery, CalendarReceipts, CalendarReview, Constraints, Interval
 from ..personal_tasks.calendar_store import get_preferences, read_snapshot
 from ..personal_tasks.followup_models import FollowupFeedbackInput
@@ -95,10 +95,17 @@ class CalendarTools:
                         if value.subject:
                             verify_quote(caller.text, value.subject)
                             data.subject = value.subject
-                            if data.candidates:
+                            matches = [t for t in snapshot.tasks if t.status in ACTIVE and t.title == value.subject]
+                            if len(matches) > 1:
+                                data.reasons.append("有多条同名事项，请先说明要安排哪一条")
+                            elif data.candidates:
+                                if matches:
+                                    data.subject_task_id = matches[0].id
+                                    data.subject_version = matches[0].version
                                 check = CalendarCheck(timezone=data.timezone, alternatives=[
                                     Interval(start=c.start, end=c.end) for c in data.candidates])
-                                suggestion = _suggestion(caller, f"“{value.subject}”可选时段，尚未安排", check)
+                                label = "已有事项" if matches else ""
+                                suggestion = _suggestion(caller, f"{label}“{value.subject}”可选时段，尚未安排", check)
                     else:
                         data = check_proposal(snapshot, value, db)
                         if (len(data.changes) > 1 and not (data.violations or data.conflicts or data.risks)
@@ -154,7 +161,11 @@ class CalendarTools:
         else:
             if result.operation != "calendar.freebusy" or result.data.subject != prepared.targets[0].title:
                 return False
-            if not matches_choice(caller.text, prepared.check.changes[0].after, suggestion.alternatives, self.calendar.zone):
+            change = prepared.check.changes[0]
+            original = (change.task_id if change.before_version else None, change.before_version)
+            if original != (result.data.subject_task_id, result.data.subject_version):
+                return False
+            if not matches_choice(caller.text, change.after, suggestion.alternatives, self.calendar.zone):
                 return False
         return caller.current.created_at > presented_at(db, suggestion)
 

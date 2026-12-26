@@ -37,6 +37,7 @@ _NUMBER = r"(?:\d{1,3}|[零一二两三四五六七八九十]{1,3})"
 _TIME = re.compile(rf"(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*(?P<h>{_NUMBER})"
                    rf"(?:[:：](?P<m>[0-5]\d)|点(?P<cn>半|{_NUMBER}分?)?)")
 _WEEKDAY = re.compile(r"(本|这|下)?周([一二三四五六日天])")
+_MOVE = re.compile(r"改到|改为|改成|挪到|调整到|推迟到|提前到")
 _DURATION = re.compile(rf"({_NUMBER})(?:个)?(小时|分钟)")
 _DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
 _DIGITS["两"] = 2
@@ -209,6 +210,28 @@ def verify_initial(text: str, intent: RequestCreateIntent) -> None:
             raise CalendarFailure("forbidden", "原文中没有明确的跟进约定")
 
 
+def _same_name_target(text: str, snapshot: CalendarSnapshot, caller: CalendarCaller, target_id: str, title: str) -> None:
+    matches = [task for task in snapshot.tasks if task.status in ACTIVE and task.title == title]
+    if len(matches) <= 1:
+        return
+    # 只有改期指令前半句能定位原事项，目标时间不能拿来消除同名歧义。
+    scope = _MOVE.split(text, maxsplit=1)[0]
+    clock = _TIME.search(_WEEKDAY.sub("", scope))
+    today = caller.current.created_at.astimezone(snapshot.timezone).date()
+    selected = []
+    for item in matches:
+        if not item.planning.start:
+            continue
+        raw = item.planning.start.value
+        local = raw.astimezone(snapshot.timezone) if isinstance(raw, datetime) else None
+        if clock and (not local or not _matches_time(clock, local)):
+            continue
+        if _matches_day(scope, local.date() if local else raw, today):
+            selected.append(item.id)
+    if selected != [target_id] or not (clock or re.search(r"今天|明天|后天|周|月|\d{4}-\d\d-", scope)):
+        raise CalendarFailure("needs_confirmation", "有同名事项，请提供原日期或时刻以明确目标")
+
+
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
                    *, reported: bool = False, candidate: bool = False) -> None:
     text = caller.text
@@ -229,6 +252,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         name = before.title if before else target.title
         if name not in text and not candidate:
             raise CalendarFailure("needs_confirmation", "请明确本次委托所含的事项，不能扩大办理范围")
+        if before and not candidate:
+            _same_name_target(text, snapshot, caller, target.id, name)
         if before and isinstance(prepared.intent, RequestUpdateIntent) and (
                 target.title != before.title and target.title not in text
                 or target.description != before.description and not re.search(r"说明|描述|备注", text)
@@ -281,7 +306,7 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 continue
             if len(clauses) != 1 or not task.planning.start or task.planning.start.kind != "datetime":
                 raise CalendarFailure("needs_preview", "须逐项核对安排时间，请先展示差异")
-            clause = re.split(r"改到|改为|改成|挪到|推迟到|提前到", clauses[0])[-1]
+            clause = _MOVE.split(clauses[0])[-1]
             stated = list(_TIME.finditer(_WEEKDAY.sub("", clause)))
             start = task.planning.start.value.astimezone(snapshot.timezone)
             if (prior and prior.planning.start and not stated or stated and not _matches_time(stated[0], start)
@@ -326,7 +351,7 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
         if len(prepared.targets) == 1:
             # 提醒、跟进和另一个时刻不属于本次指定的执行区间。
             timing = re.split(r"[，,。；;](?:并|再|请|记得|还要|提前|跟进|提醒)", text, maxsplit=1)[0]
-            timing = re.split(r"改到|改为|改成|挪到|推迟到|提前到", timing)[-1]
+            timing = _MOVE.split(timing)[-1]
             times = list(_TIME.finditer(_WEEKDAY.sub("", timing)))
             if times and not re.search(r"点前|点后|之前|以后|之内|之间|找.*(?:空|时间)|最晚|截止", timing):
                 if target.planning.start.kind != "datetime" or not _matches_time(times[0], start):

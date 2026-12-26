@@ -168,6 +168,8 @@ class Candidate(Interval):
 class CalendarSlots(CalendarProjection):
     kind: Literal["calendar_slots"] = "calendar_slots"
     subject: str | None = None
+    subject_task_id: str | None = None
+    subject_version: int | None = None
     busy: list[Interval]
     free: list[Interval]
     candidates: list[Candidate]
