@@ -4,17 +4,18 @@ export type PersonalTaskStatus = "pending" | "in_progress" | "completed" | "canc
 export type PersonalTaskFilter = "active" | "all" | "completed" | "cancelled";
 export type TaskDeadline = { kind: "date"; value: string } | { kind: "datetime"; value: string };
 export type PersonalTaskKind = "task" | "event";
-export interface PersonalTaskPlanning { kind: PersonalTaskKind; event_time: TaskDeadline | null; scheduled_time: TaskDeadline | null; time_text: string; related_task_id: string | null; }
+export interface PersonalTaskPlanning { kind: PersonalTaskKind; event_time: TaskDeadline | null; scheduled_time: TaskDeadline | null; end_time?: TaskDeadline | null; busy?: boolean; estimated?: boolean; time_text: string; related_task_id: string | null; }
 export interface ReminderChange { reminder_id: string; action: "rescheduled" | "paused" | "cancelled"; reason: string | null; next_fire_at: string | null; version: number; }
 export interface ReminderSummary { active_count: number; next_fire_at: string | null; }
-export interface PersonalTask { id: string; title: string; description: string; status: PersonalTaskStatus; deadline: TaskDeadline | null; planning: PersonalTaskPlanning; created_at: string; updated_at: string; completed_at: string | null; version: number; is_overdue: boolean; reminder_changes?: ReminderChange[]; }
+export interface PersonalTask { id: string; title: string; description: string; status: PersonalTaskStatus; deadline: TaskDeadline | null; planning: PersonalTaskPlanning; created_at: string; updated_at: string; completed_at: string | null; version: number; is_overdue: boolean; reminder_changes?: ReminderChange[]; receipt_id?: string | null; impacts?: string[]; }
 export interface PersonalTaskDetail extends PersonalTask { reminders: Reminder[]; }
 export interface PersonalTaskListItem extends PersonalTask { reminder_summary: ReminderSummary; }
 export interface PersonalTaskList { items: PersonalTaskListItem[]; timezone: string; as_of: string; total: number; offset: number; limit: number; has_more: boolean; }
 export type PlanFilter = "all" | "unscheduled" | "scheduled" | "ended";
 export interface PersonalTaskQuery { filter: PersonalTaskFilter; plan_filter: PlanFilter; keyword: string; deadline_from: string | null; deadline_until: string | null; overdue_only: boolean; offset: number; limit: number; }
-export interface PersonalTaskInput { title: string; description: string; deadline: TaskDeadline | null; planning?: PersonalTaskPlanning; }
-export type ReminderRule = { kind: "at"; at: string } | { kind: "before_deadline"; offset_minutes: number } | { kind: "before_event"; offset_minutes: number } | { kind: "before_date"; days_before: number; local_time: string } | { kind: "daily"; local_time: string } | { kind: "weekly"; weekdays: number[]; local_time: string } | { kind: "monthly"; day: number; local_time: string } | { kind: "yearly"; month: number; day: number; local_time: string };
+export interface CalendarReviewRef { review_id?: string; review_version?: number; }
+export interface PersonalTaskInput extends CalendarReviewRef { operation_id: string; change_origin?: "reported"; title: string; description: string; deadline: TaskDeadline | null; planning?: PersonalTaskPlanning; }
+export type ReminderRule = { kind: "at"; at: string } | { kind: "before_deadline"; offset_minutes: number } | { kind: "before_event" | "before_scheduled"; offset_minutes: number } | { kind: "before_date"; days_before: number; local_time: string } | { kind: "daily"; local_time: string } | { kind: "weekly"; weekdays: number[]; local_time: string } | { kind: "monthly"; day: number; local_time: string } | { kind: "yearly"; month: number; day: number; local_time: string };
 export interface Reminder { id: string; task_id: string; rule: ReminderRule; timezone: string; status: string; reason: string | null; next_fire_at: string | null; version: number; created_at: string; updated_at: string; }
 export interface ReminderList { items: Reminder[]; timezone: string; scheduler_enabled: boolean; last_scan_at: string | null; scan_lag_seconds: number | null; }
 export interface NotificationMember { task_id: string; title_snapshot: string; missed: boolean; overdue: boolean; current_status: string | null; current_is_overdue: boolean | null; }
@@ -70,7 +71,7 @@ export interface FollowupMessage extends FollowupReference { id: number; kind: "
 export interface FollowupMessagesPage { items: FollowupMessage[]; next_after_id: number | null; next_before_id: number | null; }
 export interface FollowupCheckpointInput { kind: FollowupNodeKind; at: string; purpose: string; explicit_time: boolean; }
 export interface FollowupSetRequest { task_id: string; expected_task_version: number; expected_followup_version: number | null; agreement: string; first_checkpoint?: FollowupCheckpointInput | null; remove_checkpoint_ids?: string[]; min_contact_interval_minutes?: number | null; source_quote: string; request_id: string; }
-export interface FollowupFeedbackRequest { task_id: string; expected_task_version: number; expected_followup_version: number; report: "updated" | "not_done" | "completed" | "cancelled"; source_quote: string; summary?: string | null; blocker?: string | null; contact_after?: string | null; next_contact?: FollowupNextContact | null; scheduled_time?: TaskDeadline | null; deadline?: TaskDeadline | null; request_id: string; }
+export interface FollowupFeedbackRequest extends CalendarReviewRef { task_id: string; expected_task_version: number; expected_followup_version: number; report: "updated" | "not_done" | "completed" | "cancelled"; source_quote: string; summary?: string | null; blocker?: string | null; contact_after?: string | null; next_contact?: FollowupNextContact | null; scheduled_time?: TaskDeadline | null; deadline?: TaskDeadline | null; request_id: string; }
 export interface FollowupStopRequest { task_id: string; expected_task_version: number; expected_followup_version: number; source_quote: string; request_id: string; }
 export interface FollowupRetryRequest { task_id: string; expected_task_version: number; expected_followup_version: number; request_id: string; }
 export interface FollowupPreferencesRequest { window_start: string; window_end: string; expected_version: number; request_id: string; }
@@ -191,7 +192,44 @@ export interface AssistantBatchItemResult {
   reminder_refs: AssistantReminderRef[];
   error: AssistantOperationError | null;
 }
+export interface CalendarInterval { start: string; end: string; }
+export interface CalendarSelection extends CalendarInterval { verifyWallTime?: boolean; }
+export interface CalendarItem {
+  task_id: string; version: number; title: string; kind: PersonalTaskKind; status: PersonalTaskStatus;
+  start: TaskDeadline | null; end: TaskDeadline | null; deadline: TaskDeadline | null;
+  busy: boolean; estimated: boolean; related_task_id: string | null; reason?: string | null;
+}
+export interface CalendarCoverage {
+  source: string; from: string; until: string; as_of: string;
+  status: "complete" | "partial" | "unavailable" | "denied";
+}
+interface CalendarSnapshot {
+  timezone: string; as_of: string; coverage: CalendarCoverage[]; uncertain: CalendarItem[];
+}
+export interface CalendarRange extends CalendarSnapshot { kind: "calendar_range"; items: CalendarItem[]; deadlines: CalendarItem[]; }
+export interface CalendarSlots extends CalendarSnapshot {
+  kind: "calendar_slots"; busy: CalendarInterval[]; free: CalendarInterval[];
+  candidates: Array<CalendarInterval & { reasons: string[] }>; reasons: string[];
+}
+export interface CalendarWindow extends CalendarInterval { weekday: number; mode: "allow" | "block" | "prefer" | "avoid"; }
+export interface CalendarPreferences { kind?: "calendar_preferences"; version: number; timezone: string; windows: CalendarWindow[]; }
+export interface CalendarChange {
+  task_id?: string | null; title: string; before_version?: number | null; after_version?: number | null; before?: CalendarInterval | null; after?: CalendarInterval | null; reason?: string | null;
+}
+export type CalendarDecision = "accept_change" | "accept_overlap" | "accept_risk" | "abandon";
+export interface CalendarCheck {
+  kind: "calendar_check"; changes: CalendarChange[]; conflicts: CalendarReview["conflicts"];
+  risks: string[]; alternatives: CalendarInterval[]; violations: string[]; impacts: string[];
+}
+export interface CalendarReview {
+  request_id: string; version: number; display_digest: string; origin: "web" | "tool"; run_id?: string | null;
+  summary: string; changes: CalendarChange[]; conflicts: Array<CalendarInterval & { task_id: string; title: string; target_id?: string }>;
+  risks: string[]; alternatives: CalendarInterval[]; decisions: CalendarDecision[];
+}
+export interface CalendarReceipt { receipt_id: string; summary: string; changes: CalendarChange[]; can_undo: boolean; }
 export type AssistantOperationName =
+  | "calendar.query" | "calendar.freebusy" | "calendar.check" | "calendar.preferences.get" | "calendar.preferences.set"
+  | "calendar.resolve" | "calendar.receipt" | "calendar.undo" | "calendar.presented"
   | "tasks.query" | "tasks.get" | "tasks.create" | "tasks.update" | "tasks.status"
   | "reminders.create" | "reminders.update" | "reminders.status" | "requests.list"
   | "requests.get" | "requests.save" | "requests.abandon" | "results.get"
@@ -203,6 +241,11 @@ export interface AssistantOperationResult {
   operation: AssistantOperationName;
   outcome: "succeeded" | "failed" | "partial";
   data: unknown;
+  calendar_review?: CalendarReview | null;
+  calendar_suggestion?: CalendarReview | null;
+  receipt_id?: string | null;
+  calendar_receipt?: CalendarReceipt | null;
+  impacts?: string[];
   task_refs: AssistantTaskRef[];
   reminder_refs: AssistantReminderRef[];
   changes: Array<{ id: string; action: "cancelled" | "rescheduled" | "paused"; reason: string | null; next_fire_at: string | null; version: number }>;
@@ -284,6 +327,7 @@ export interface ErrorEnvelope {
     code: string;
     message: string;
     retryable?: boolean;
+    details?: unknown;
   };
 }
 

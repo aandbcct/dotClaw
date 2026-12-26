@@ -109,7 +109,7 @@ it("修改或取消明确联系并清除阻碍时提交显式字段", async () =
   await user.click(screen.getByRole("button", { name: "保存联系时间" }));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0].next_contact).toEqual({ at: "2030-01-04T06:30:00.000Z", purpose: "确认成绩是否公布" });
-  expect(writes[0].contact_after).toBe("2030-01-03T07:00:00.000Z");
+  expect(writes[0].contact_after).toBe(initial.arrangement!.contact_after);
 
   await user.click(await screen.findByRole("button", { name: "清除最早可联系下限" }));
   await user.click(screen.getByRole("button", { name: "保存联系时间" }));
@@ -152,4 +152,51 @@ it("事务版本外部更新时刷新事实但保留跟进说明草稿", async (
   await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
   expect((screen.getByLabelText("跟进说明") as HTMLTextAreaElement).value).toBe("用户正在编辑的说明");
   expect(screen.getByText(/版本 3 的安排/)).toBeTruthy();
+});
+
+it("G18/G28 反馈以双版本一次提交原进展、执行、联系。409 后按展示版本确认，不重发或污染原进展", async () => {
+  const feedback = {
+    task: { id: "t1", version: 4 }, progress: null, recent_contacts: [],
+    arrangement: { status: "active", agreement: "检查材料", version: 3, checkpoints: [], next_contact: null, contact_after: null },
+  };
+  const review = {
+    request_id: "review-feedback", version: 2, display_digest: "display", origin: "web", summary: "材料改期冲突",
+    changes: [{ title: "材料", after: { start: "2026-12-29T15:00:00+08:00", end: "2026-12-29T15:30:00+08:00" } }],
+    conflicts: [{ task_id: "other", title: "组会", start: "2026-12-29T15:00:00+08:00", end: "2026-12-29T15:30:00+08:00" }],
+    risks: [], alternatives: [], decisions: ["accept_overlap", "abandon"],
+  };
+  const writes: Array<{ url: string; body: Record<string, unknown> }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (!init?.method) return new Response(JSON.stringify({ followup: feedback }));
+    writes.push({ url, body: JSON.parse(String(init.body)) });
+    if (url.endsWith("/followup/feedback")) return new Response(JSON.stringify({ error: { code: "calendar_conflict", message: "冲突", details: review } }), { status: 409 });
+    if (url.endsWith("/presented")) return new Response(JSON.stringify({ presented: true }));
+    if (url.endsWith("/resolve")) return new Response(JSON.stringify({ outcome: "succeeded" }));
+    throw new Error("未预期请求 " + url);
+  }));
+  const onChanged = vi.fn();
+  render(<FollowupDetails taskId="t1" taskVersion={4} taskKind="task" taskStatus="pending" timezone="Asia/Shanghai" schedulerEnabled onChanged={onChanged} />);
+  fireEvent.click(screen.getByText("跟进设置"));
+  fireEvent.click(await screen.findByText("记录进展"));
+  fireEvent.click(screen.getByLabelText("同时调整执行时间"));
+  fireEvent.click(screen.getByLabelText("同时约定下次联系"));
+  for (const [label, value] of [["进展", "材料交了一半"], ["反馈执行日期", "2026-12-29"], ["反馈执行时刻", "15:00"],
+    ["反馈联系日期", "2026-12-30"], ["反馈联系时刻", "09:00"], ["本次联系目的", "再问材料"]]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(screen.getByText("保存进展"));
+  const accept = await screen.findByText("保留所列重叠及风险") as HTMLButtonElement;
+  await waitFor(() => expect(accept.disabled).toBe(false));
+  expect(onChanged).not.toHaveBeenCalled();
+  expect(writes[0].body).toEqual({
+    task_id: "t1", expected_task_version: 4, expected_followup_version: 3, request_id: expect.any(String),
+    report: "updated", summary: "材料交了一半", source_quote: "材料交了一半",
+    scheduled_time: { kind: "datetime", value: "2026-12-29T07:00:00.000Z" },
+    next_contact: { at: "2026-12-30T01:00:00.000Z", purpose: "再问材料" },
+  });
+  fireEvent.click(accept);
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(writes.map((entry) => entry.url)).toEqual(["/api/v1/personal-tasks/t1/followup/feedback", "/api/v1/calendar/reviews/review-feedback/presented", "/api/v1/calendar/resolve"]);
+  expect(writes[2].body).toEqual({ operation_id: expect.any(String), request_id: "review-feedback", expected_version: 2, display_digest: "display", decision: "accept_overlap" });
+  expect(writes[2].body.operation_id).not.toBe(writes[0].body.request_id);
 });

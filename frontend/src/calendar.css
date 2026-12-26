@@ -1,0 +1,102 @@
+.personal-tasks:has(.calendar-view) {
+  width: min(1160px, 100%);
+  min-width: 0;
+}
+.calendar-view, .calendar-form, .calendar-form fieldset, .calendar-time-fields, .calendar-form label {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.calendar-view { grid-template-columns: minmax(0, 1fr); }
+.calendar-actions, .calendar-history, .calendar-notes, .task-editor label.calendar-check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.calendar-actions button, .calendar-history button, .calendar-card button, .calendar-relation button, .calendar-notes button, .calendar-receipt {
+  min-height: 40px;
+  padding: 6px 10px;
+}
+.calendar-view input, .calendar-form input, .calendar-form select, .calendar-time-fields input, .calendar-time-fields select {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--raised);
+}
+.calendar-view .primary-button { margin-inline-start: auto; }
+.calendar-help, .calendar-coverage, .calendar-time-fields small, .calendar-form small {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.calendar-coverage summary { cursor: pointer; }
+.calendar-coverage span + span { margin-inline-start: 8px; }
+.calendar-coverage p { margin: 4px 0; overflow-wrap: anywhere; }
+.calendar-notes { font-size: 13px; border-inline-start: 3px solid var(--accent); padding-inline-start: 8px; }
+.calendar-notes button, .calendar-history button, .calendar-card button, .calendar-relation button, .calendar-receipt {
+  background: var(--surface);
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.calendar-history { padding-block: 8px; }
+.calendar-warning, .calendar-history .calendar-warning, .calendar-card [role="alert"], .calendar-view [role="alert"] { color: var(--danger); }
+.calendar-card, .calendar-form fieldset {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+  margin: 8px 0;
+  background: var(--raised);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.calendar-card p { margin: 8px 0; white-space: pre-wrap; }
+.calendar-card > strong { white-space: pre-wrap; }
+.calendar-changes { padding: 0; }
+.calendar-changes li, .personal-tasks .calendar-changes li {
+  display: grid;
+  align-items: start;
+  justify-items: start;
+  gap: 4px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  white-space: pre-wrap;
+}
+.calendar-grid { overflow: auto; min-width: 0; }
+.calendar-grid--week .fc { min-width: 710px; }
+.calendar-grid .fc {
+  --fc-border-color: var(--line);
+  --fc-page-bg-color: var(--raised);
+  --fc-neutral-bg-color: var(--surface);
+  --fc-today-bg-color: color-mix(in srgb, var(--accent) 7%, transparent);
+  --fc-event-bg-color: var(--accent);
+  --fc-event-border-color: var(--accent);
+  --fc-event-text-color: var(--accent-ink);
+  --fc-highlight-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  font-size: 13px;
+}
+.calendar-grid .fc .fc-timegrid-slot { height: 28px; }
+.calendar-grid .fc .fc-col-header-cell-cushion { padding: 10px 2px; }
+.calendar-grid .fc-event { cursor: pointer; padding: 2px; }
+.calendar-grid .fc-event:focus-visible { outline: 3px solid var(--text); outline-offset: 1px; }
+.calendar-grid .fc .calendar-overlap {
+  --fc-event-bg-color: var(--danger);
+  --fc-event-border-color: var(--danger);
+}
+.calendar-grid .fc .calendar-transparent {
+  --fc-event-bg-color: var(--surface);
+  --fc-event-text-color: var(--text);
+  border-style: dashed;
+}
+.calendar-receipt { display: block; width: 100%; margin-bottom: 8px; }
+.modal.calendar-preferences { width: min(690px, calc(100vw - 32px)); }
+.calendar-window { display: grid; grid-template-columns: 1fr 1.25fr 1.4fr 1fr auto; gap: 6px; }
+@media (max-width: 640px) {
+  .personal-tasks:has(.calendar-view) { padding: 12px; }
+  .calendar-window { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-block-end: 1px solid var(--line); padding-bottom: 8px; }
+  .calendar-actions button, .calendar-history button, .calendar-card button, .calendar-notes button { min-height: 44px; }
+  .calendar-time-fields .reminder-date-fields { grid-template-columns: 1fr; }
+}

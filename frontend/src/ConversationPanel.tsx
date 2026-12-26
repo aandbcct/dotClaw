@@ -2,10 +2,11 @@ import { useEffect, useRef, useState, type ReactNode, type KeyboardEvent } from 
 import { CopyButton, MessageContent } from "./MessageContent";
 import { RunActivityPanel } from "./RunActivityPanel";
 import { useConversationScroll } from "./useConversationScroll";
+import { CalendarReviewCard } from "./CalendarReviewCard";
 import { AssistantResults } from "./AssistantResults";
 import { AssistantFollowupMessage } from "./AssistantFollowupMessage";
 import type { ApiError } from "./api";
-import type { AssistantRunResults, DisplayMessage, RunActivity, RunPhase, FollowupMessage, WorkTarget } from "./types";
+import type { CalendarReview, CalendarSlots, AssistantRunResults, DisplayMessage, RunActivity, RunPhase, FollowupMessage, WorkTarget } from "./types";
 import type { AssistantPreviewState } from "./useAssistantResults";
 
 export interface ConversationPanelProps {
@@ -29,6 +30,7 @@ export interface ConversationPanelProps {
   storageFailed: boolean;
   onFocusTask?: (taskId: string) => void;
   results?: AssistantRunResults[];
+  calendarReviews?: CalendarReview[];
   resultErrors?: Array<{ runId: string; message: string }>;
   resultsLoading?: boolean;
   onRetryResults?: (runId: string) => void;
@@ -70,6 +72,16 @@ export function ConversationPanel(props: ConversationPanelProps) {
     onClearReplyReference, onJumpToFollowup, onNavigateWork, onOpenFollowupSettings, onLoadOlderFollowups,
     canLoadOlderFollowups = false, loadingFollowups = false,
   } = props;
+  // 带事项的空闲查询只存在于该轮操作结果中，不纳入待确认请求。
+  const suggestions = results.flatMap((run) => run.operations.flatMap(({ result, origin, run_id }) => {
+    const card = result.calendar_suggestion;
+    if (origin === "web" || result.outcome !== "succeeded" || run_id !== run.run_id ||
+        card?.origin !== "tool" || card.run_id !== run_id) return [];
+    const data = result.data as CalendarSlots | null;
+    const slots = data?.kind === "calendar_slots" ? data : undefined;
+    if (slots && (!slots.coverage.length || slots.coverage.some((source) => source.status !== "complete"))) return [];
+    return [{ card, slots }];
+  }));
   const composing = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
@@ -174,6 +186,13 @@ export function ConversationPanel(props: ConversationPanelProps) {
                 <div className="message-content">{message.content}</div>
               </>}
             </div>
+            {assistantMode && active && !modalOpen && !sidebar && message.role === "assistant" && !message.pending && !message.background_execution_id &&
+              message.run_ids?.flatMap((id) => [
+                ...(props.calendarReviews || []).filter((item) => item.run_id === id).map((review) =>
+                  <CalendarReviewCard origin="tool" key={review.request_id} review={review} runId={id} />),
+                ...suggestions.filter(({ card }) => card.run_id === id).map(({ card, slots }) =>
+                  <CalendarReviewCard origin="tool" key={card.request_id} review={card} runId={id} suggestion slots={slots} timezone={slots?.timezone} />),
+              ])}
             {message.role === "assistant" && !message.pending && <div className="message-actions">
               {message.content && <CopyButton getText={() => message.content} label="复制回答" />}
               {message.content && <button type="button" onClick={() => { setDraft(message.content); inputRef.current?.focus(); }}>引用到输入框</button>}
