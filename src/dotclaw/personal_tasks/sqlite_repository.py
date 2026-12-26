@@ -861,13 +861,21 @@ class SqlitePersonalTaskRepository:
     async def mark_notification_read(self, notification_id: int, *, now: datetime) -> Notification:
         return await asyncio.to_thread(self._mark_notification_read_sync, notification_id, now)
 
+    @classmethod
+    def mark_read_in_connection(cls, connection: sqlite3.Connection, notification_id: int, now: datetime) -> str:
+        """复用调用方的写事务，让渠道可先核对仍有权读取的事件版本。"""
+        row = connection.execute("UPDATE notifications SET read_at=coalesce(read_at,?) WHERE id=? RETURNING read_at",
+                                 (cls._stamp(now), notification_id)).fetchone()
+        if row is None:
+            raise NotificationNotFound(notification_id)
+        return row[0]
+
     def _mark_notification_read_sync(self, notification_id: int, now: datetime) -> Notification:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("UPDATE notifications SET read_at=coalesce(read_at,?) WHERE id=?", (self._stamp(now), notification_id))
+            self.mark_read_in_connection(connection, notification_id, now)
             row = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
-            if row is None: raise NotificationNotFound(notification_id)
             item = self._row_to_notification(connection, row)
             connection.execute("COMMIT")
             return item

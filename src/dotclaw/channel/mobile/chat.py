@@ -26,8 +26,10 @@ from ..web.activity import _observation_activity
 from ..web.assistant_routes import AssistantCancelInput
 from ..web.schemas import AssistantMessageRequest, SSEEvent, SSEEventType
 from ..web.sse import encode_sse_event
+from .approval import Decision, card
 from .boundary import check_device
 from .devices import Device, MobileError
+from .work import MobileWork
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -76,10 +78,7 @@ async def turns(request: Request, episode_id: str, before_seq: int | None = Quer
     host: ApplicationHost = request.app.state.host
     await host.assistant_entry_service.reconcile()
     page = await AssistantHistoryViews(host.assistant_history_service).turns(episode_id, before_seq, limit)
-    for item in page["items"]:
-        item.pop("error_message")
-        item.pop("background_execution_id", None)
-        item["work_refs"] = [ref for ref in item["work_refs"] if ref["kind"] in {"personal_task", "reminder"}]
+    await asyncio.to_thread(MobileWork(host.assistant_history_service).filter_turns, page["items"])
     return page
 
 
@@ -143,14 +142,48 @@ async def observe(host: ApplicationHost, run_id: str) -> RunObservation:
 
 def _activity(observation: RunObservation) -> dict:
     value = _observation_activity(observation)
+    approval_kind = None
+    if value.approval_id:
+        approval_kind = "batch" if any(
+            tool.call_id == value.approval_call_id and tool.name == "builtin.assistant.batch.apply"
+            for tool in value.tools) else "desktop"
     return {"run_id": value.run_id, "status": value.status, "event_sequence": observation.cursor.event_sequence,
             "control_revision": observation.cursor.control_revision, "terminal": observation.terminal,
-            "committing": observation.committing, "approval_kind": "desktop" if value.approval_id else None}
+            "committing": observation.committing, "approval_kind": approval_kind}
 
 
 @router.get("/runs/{run_id}/activity")
 async def activity(run_id: str, request: Request) -> dict:
     return _activity(await observe(request.app.state.host, run_id))
+
+
+@router.get("/runs/{run_id}/approval")
+async def approval(run_id: str, request: Request) -> dict:
+    host: ApplicationHost = request.app.state.host
+    return await card(host, await observe(host, run_id))
+
+
+@router.post("/runs/{run_id}/approvals/{approval_id}", status_code=202)
+async def decide(run_id: str, approval_id: str, request: Request, body: Decision) -> dict:
+    host: ApplicationHost = request.app.state.host
+    proposal = await card(host, await observe(host, run_id))
+    claimed: set[str] = request.app.state.pending_approvals
+    if (approval_id != body.approval_id or approval_id in claimed
+            or any(proposal[key] != value for key, value in body.model_dump(exclude={"approved"}).items())):
+        raise MobileError(409, "approval_changed", "审批目标已变化，请刷新")
+    check_device(request)
+    claimed.add(approval_id)
+
+    async def resolve() -> None:
+        try:
+            await host.session_interaction.resolve_approval(approval_id, body.approved)
+        finally:
+            claimed.discard(approval_id)
+            # 即使原运行拒绝了竞态中较晚的决定，也要同步已生效的电脑决定。
+            await host.assistant_entry_service.reconcile(run_id)
+
+    submit(request, asyncio.create_task(resolve(), name="mobile-approval"))
+    return {"run_id": run_id, "status": "submitted"}
 
 
 async def _events(host: ApplicationHost, device: Device, run_id: str,
@@ -224,15 +257,20 @@ async def results(run_id: str, request: Request) -> dict:
     operations = []
     for item in receipts.operations:
         result = item.result
-        changes = [{"kind": "task", "id": ref.id, "title": ref.title, "status": ref.status}
-                   for ref in result.task_refs]
-        changes.extend({"kind": "reminder", "id": ref.id, "task_id": ref.task_id, "status": ref.status,
-                        "next_fire_at": ref.next_fire_at} for ref in result.reminder_refs)
+        changes = []
+        # 批量操作的实际目标只在逐项回执中，不能把提案预览当作生效结果。
+        for applied in (result, *result.items):
+            changes.extend({"kind": "task", "id": ref.id, "title": ref.title, "status": ref.status}
+                           for ref in applied.task_refs)
+            changes.extend({"kind": "reminder", "id": ref.id, "task_id": ref.task_id, "status": ref.status,
+                            "next_fire_at": ref.next_fire_at} for ref in applied.reminder_refs)
         changes.extend({"kind": "reminder", "id": change.id, "status": change.action,
                         "next_fire_at": change.next_fire_at} for change in result.changes)
         summary = {"succeeded": "操作成功", "partial": "部分完成", "failed": "操作失败"}[result.outcome]
         if result.error:
             summary += f"（{result.error.code}）"
+        if result.items:
+            summary += f"（{sum(sub.outcome == 'succeeded' for sub in result.items)}/{len(result.items)} 项成功）"
         operations.append({"operation": result.operation, "status": result.outcome,
                            "summary": summary, "changes": changes})
     return {"run_id": run_id, "operations": operations}

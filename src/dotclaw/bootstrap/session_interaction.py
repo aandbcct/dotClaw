@@ -27,7 +27,8 @@ from ..runtime.application.request_factory import create_run_request
 from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
 from ..runtime.domain.context import ContextOwner
-from ..runtime.domain.facts import AgentRun, RunErrorCode
+from ..runtime.domain.facts import AgentRun, ApprovalStatus, RunErrorCode, ToolCall
+from ..runtime.domain.tool_recovery import ToolCallState
 from ..runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 from ..context.plan_resolver import build_context_plan_from_registry
 from ..session.session import Session, SessionManager
@@ -252,6 +253,24 @@ class SessionInteractionService:
     async def resolve_approval(self, approval_id: str, approved: bool, output_port: LLMOutputPort | None = None) -> RunResult:
         """提交审批决定并返回恢复后的结构化结果；透传运行级输出端口。"""
         return await self._coordinator.resolve_approval(approval_id, approved, output_port)
+
+    async def pending_approval_call(self, run: AgentRun, approval_id: str) -> ToolCall | None:
+        """从待批记录及当前工具账本核对唯一调用，不从展示文案或请求正文推断。"""
+        if self._approval_repository is None or self._run_repository is None:
+            raise RuntimeError("审批查询仓储未装配")
+        approval = await self._approval_repository.load(approval_id)
+        if (not approval or approval.status is not ApprovalStatus.PENDING or approval.run_id != run.run_id
+                or approval.scope != run.scope or not run.state.is_waiting_approval()
+                or run.state.mode.control_id != approval_id):
+            return None
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+        if not ledger or ledger.pending_projection or await self._run_repository.load_cancellation(run.scope, run.run_id):
+            return None
+        matches = [record for record in ledger.calls if record.approval_id == approval_id]
+        if (len(matches) != 1 or matches[0].state is not ToolCallState.WAITING_APPROVAL
+                or matches[0].approval_decision is not None or matches[0].call.call_id != approval.call_id):
+            return None
+        return matches[0].call
 
     async def get_approval_run(self, approval_id: str) -> AgentRun:
         """预查审批及其运行归属，区分未知审批和持久化损坏。"""

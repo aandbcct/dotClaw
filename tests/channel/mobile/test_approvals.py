@@ -1,0 +1,180 @@
+"""真实运行、工具账本与 SQLite 提案的手机审批。模型与审批策略在临时目录受控。"""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from dotclaw.assistant.context import AssistantContextReader
+from dotclaw.assistant.history.work_refs import AssistantHistoryWorkRefs
+from dotclaw.assistant.service import AssistantService
+from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
+from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
+from dotclaw.bootstrap.session_interaction import SessionInteractionService
+from dotclaw.common.tool_replay import ToolExecutionEvidence
+from dotclaw.personal_tasks.service import PersonalTaskService
+from dotclaw.runtime.application.dto import ToolResult, ToolResultStatus
+from dotclaw.runtime.application.run_coordinator import RunCoordinator
+from dotclaw.runtime.application.run_watch_service import RunWatchService
+from dotclaw.runtime.domain.facts import ApprovalStatus
+from dotclaw.runtime.domain.scope import RunProfile
+from dotclaw.tools.assistant_tools import register_assistant_tools
+from dotclaw.tools.registry import ToolRegistry
+from tests.assistant.test_runtime_integration import BatchApprovalModel, _runtime_engine
+
+
+async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply"):
+    zone = ZoneInfo("UTC")
+    tasks = PersonalTaskService(mobile.db, timezone=zone)
+    first = (await tasks.create(title="原名甲")).task
+    second = (await tasks.create(title="原名乙")).task
+    repo = SqliteAssistantRepository(mobile.history.db_path)
+    service = AssistantService(mobile.history.db_path, timezone=zone, repository=repo)
+    registry = ToolRegistry()
+    register_assistant_tools(registry, service)
+    model = BatchApprovalModel(first.id, second.id)
+    engine = _runtime_engine(tmp_path, registry, model)
+    runs = engine._run_repository
+    service.bind_run_repository(runs)
+    preflight = engine._tool_port.preflight
+
+    async def enforce(invocation, execution):
+        if invocation.call.name == gate and not invocation.approved:
+            return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED,
+                              approval_id="mobile-check", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+        return await preflight(invocation, execution)
+
+    engine._tool_port.preflight = enforce
+    notifier = engine._run_change_notifier
+    coordinator = RunCoordinator(engine, run_change_notifier=notifier)
+    entry = mobile.entry
+    entry._assistant = service
+    entry._reader = AssistantContextReader(repo, zone, False)
+    entry._coordinator = coordinator
+    entry._runs = runs
+    entry._work_refs = AssistantHistoryWorkRefs(repo, runs, SqliteBackgroundRepository(mobile.db))
+    entry._profile = RunProfile(("tools", "assistant_context", "conversation", "run_messages"), "", 8, True)
+    approvals = engine._approval_service._repository
+    mobile.host.personal_task_service = tasks
+    mobile.host.assistant_service = service
+    mobile.host.session_interaction = SessionInteractionService(
+        None, None, coordinator, run_repository=runs, approval_repository=approvals,
+        run_watch_service=RunWatchService(runs, engine._cancellation_service, notifier, "mobile-test"))
+    body = {"client_request_id": str(uuid4()), "content": "把两项事务改名"}
+    posted = await mobile.phone.post("messages", json=body)
+    assert posted.status_code == 200, posted.text
+    initial = json.loads(posted.text.splitlines()[1][6:])
+    await asyncio.wait_for(asyncio.gather(*mobile.tasks), 20)
+    run = initial["run_id"]
+    path = f"runs/{run}"
+    return SimpleNamespace(first=first, second=second, tasks=tasks, model=model, engine=engine,
+                           approvals=approvals, path=path, run=run, repo=repo, body=body, episode=initial["episode_id"])
+
+
+def decision(card, approved=True):
+    return {**{key: card[key] for key in ("approval_id", "call_id", "request_id", "expected_version", "proposal_hash")},
+            "approved": approved}
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_real_pending_batch_bound_to_call_and_proposal(mobile, tmp_path, approved):
+    case = await start_batch(mobile, tmp_path)
+    phone = mobile.phone
+    snapshot = (await phone.get(case.path + "/activity")).json()
+    assert snapshot["approval_kind"] == "batch" and snapshot["status"] == "waiting_approval", snapshot
+    response = await phone.get(case.path + "/approval")
+    assert response.status_code == 200, response.text
+    card = response.json()
+    assert [item["before"]["title"] for item in card["items"]] == ["原名甲", "原名乙"]
+    assert [item["after"]["title"] for item in card["items"]] == ["新标题1", "新标题2"]
+    assert card["call_id"] == "apply-call"
+    url = case.path + "/approvals/" + card["approval_id"]
+    body = decision(card, approved)
+    for change in ({"proposal_hash": "0" * 64}, {"expected_version": 41}, {"call_id": "other"},
+                   {"request_id": "other"}, {"approval_id": "other"}):
+        assert (await phone.post(url, json={**body, **change})).status_code == 409
+    assert (await phone.post(url, json={**body, "tool": "builtin.assistant.batch.apply"})).status_code == 422
+    assert (await case.approvals.load(card["approval_id"])).status == ApprovalStatus.PENDING
+    assert (await phone.post(url, json=body)).status_code == 202
+    await asyncio.wait_for(asyncio.gather(*mobile.tasks), 20)
+    assert (await case.approvals.load(card["approval_id"])).decision is approved
+    assert (await phone.post(url, json=body)).status_code == 409
+    assert (await phone.get(case.path + "/activity")).json()["terminal"]
+    assert (await case.tasks.get(case.first.id)).task.title == ("新标题1" if approved else "原名甲")
+    assert (await case.tasks.get(case.second.id)).task.title == ("新标题2" if approved else "原名乙")
+    receipt = await phone.get("receipts/" + case.body["client_request_id"])
+    assert receipt.json()["phase"] == "ended"
+    assert (await phone.post("messages", json=case.body)).status_code == 200
+    assert len(case.model.call_inputs) == 3
+    if approved:
+        operations = (await phone.get(case.path + "/results")).json()["operations"]
+        applied = next(item for item in operations if item["operation"] == "batch.apply")
+        assert applied["status"] == "succeeded"
+        assert {change["id"] for change in applied["changes"]} == {case.first.id, case.second.id}
+        refs = (await phone.get(f"episodes/{case.episode}/turns")).json()["items"][0]["work_refs"]
+        assert {item["entity_id"] for item in refs if item["kind"] == "personal_task"} == {case.first.id, case.second.id}
+        assert (await case.tasks.get(case.first.id)).task.version == 2
+
+
+async def test_desktop_decision_first_and_changed_task_never_authorized(mobile, tmp_path):
+    case = await start_batch(mobile, tmp_path)
+    card = (await mobile.phone.get(case.path + "/approval")).json()
+    url = case.path + "/approvals/" + card["approval_id"]
+    await case.tasks.update(case.first.id, title="电脑调整", description="", deadline=None, expected_version=1)
+    assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
+    assert (await case.approvals.load(card["approval_id"])).status == ApprovalStatus.PENDING
+    await mobile.host.session_interaction.resolve_approval(card["approval_id"], False)
+    assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
+    assert (await case.approvals.load(card["approval_id"])).decision is False
+    assert (await case.tasks.get(case.second.id)).task.title == "原名乙"
+
+
+async def test_other_tools_and_default_policy(mobile, tmp_path):
+    case = await start_batch(mobile, tmp_path, gate="builtin.assistant.batch.prepare")
+    activity = (await mobile.phone.get(case.path + "/activity")).json()
+    assert activity["approval_kind"] == "desktop"
+    assert (await mobile.phone.get(case.path + "/approval")).status_code == 403
+    body = {"approval_id": "mobile-check", "call_id": "prepare-call", "request_id": "unknown",
+            "expected_version": 1, "proposal_hash": "3" * 64, "approved": True}
+    assert (await mobile.phone.post(case.path + "/approvals/mobile-check", json=body)).status_code == 403
+    assert (await mobile.phone.post("messages", json={"content": "同意", "client_request_id": str(uuid4())})).status_code == 409
+    assert (await case.approvals.load("mobile-check")).status == ApprovalStatus.PENDING
+
+
+async def test_no_additional_approval_when_default_policy_allows(mobile, tmp_path):
+    case = await start_batch(mobile, tmp_path, gate=None)
+    assert (await case.tasks.get(case.first.id)).task.title == "新标题1"
+    assert (await mobile.phone.get(case.path + "/approval")).status_code == 409
+    assert (await case.approvals.load("mobile-check")) is None
+
+
+async def test_desktop_and_mobile_race_after_response_loss(mobile, tmp_path, monkeypatch):
+    case = await start_batch(mobile, tmp_path)
+    phone = mobile.phone
+    card = (await phone.get(case.path + "/approval")).json()
+    interaction = mobile.host.session_interaction
+    original = interaction.resolve_approval
+    arrival = asyncio.Barrier(2)
+
+    async def race(approval_id, approved):
+        await arrival.wait()
+        return await original(approval_id, approved)
+
+    monkeypatch.setattr(interaction, "resolve_approval", race)
+    url = case.path + "/approvals/" + card["approval_id"]
+    # 第一个响应丢失，手机在决定尚未落库时重试，电脑同时拒绝。
+    await phone.post(url, json=decision(card))
+    assert (await phone.post(url, json=decision(card))).status_code == 409
+    outcomes = await asyncio.wait_for(asyncio.gather(
+        race(card["approval_id"], False), *mobile.tasks, return_exceptions=True), 20)
+    errors = [result for result in outcomes if isinstance(result, BaseException)]
+    assert len(errors) == 1 and isinstance(errors[0], ValueError) and "相反决议" in str(errors[0])
+    decided = (await case.approvals.load(card["approval_id"])).decision
+    assert decided is isinstance(outcomes[0], ValueError)
+    assert (await phone.get(case.path + "/activity")).json()["terminal"]
+    assert (await phone.get(case.path + "/approval")).status_code == 409
+    for task in (case.first, case.second):
+        assert (await case.tasks.get(task.id)).task.version == (2 if decided else 1)

@@ -1901,6 +1901,8 @@ class AssistantService:
         request_id: str,
         version: int,
         proposal_hash: str,
+        *,
+        pending_run_id: str | None = None,
     ) -> AssistantProposalPreview:
         if assistant_id != ASSISTANT_ID:
             raise AssistantRequestSourceError("批量提案只允许从个人助理归属读取")
@@ -1908,6 +1910,12 @@ class AssistantService:
         if request is None:
             raise AssistantRequestNotFound(request_id)
         if request.version != version or request.proposal_hash != proposal_hash or request.proposal is None or request.proposal_run_id is None:
+            raise AssistantRequestConflict(request_id)
+        # 历史回查可读已结束的提案，审批预览只能指向本轮仍待确认的原内容。
+        if pending_run_id is not None and (
+                request.kind != "batch" or request.status != "awaiting_confirmation"
+                or request.proposal_run_id != pending_run_id
+                or sha256(request.proposal.canonical_json().encode("utf-8")).hexdigest() != proposal_hash):
             raise AssistantRequestConflict(request_id)
         run = await self._run_repo().find_run(request.proposal_run_id)
         if run is None:

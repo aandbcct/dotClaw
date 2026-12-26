@@ -15,12 +15,17 @@ from ...assistant.service import AssistantConfigurationError, AssistantRequestNo
 from ...assistant.sqlite_repository import AssistantRequestConflict
 from ...bootstrap.application_host import ApplicationHost
 from ...personal_tasks.notification_access import FollowupAccessDenied
-from ...personal_tasks.repository import NotificationNotFound, PersonalTaskStorageError
+from ...personal_tasks.repository import (
+    NotificationNotFound, PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict,
+)
+from ...personal_tasks.service import InvalidPersonalTaskTransition
 from ...runtime.application.ports import RunPersistenceError
 from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
 from .boundary import MobileGate, PREFIX, PairInput, credential, failure, mobile_error, unavailable
 from .chat import router as chat_router
 from .devices import Devices, MobileError
+from .inbox import router as inbox_router
+from .tasks import router as tasks_router
 
 
 async def not_found(request: Request, exc: Exception) -> JSONResponse:
@@ -36,17 +41,21 @@ def create_mobile_app(host: ApplicationHost, devices: Devices, tasks: set[asynci
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.host = host
     app.state.devices = devices
+    app.state.pending_approvals = set()
     app.state.submission_tasks = tasks
     app.add_middleware(MobileGate, devices=devices, generation=devices.generation)
     app.add_exception_handler(MobileError, mobile_error)
     app.include_router(chat_router, prefix=PREFIX)
+    app.include_router(inbox_router, prefix=PREFIX)
+    app.include_router(tasks_router, prefix=PREFIX)
     for error in (PersonalTaskStorageError, RunPersistenceError, AssistantPrepareError, AssistantConfigurationError,
                   sqlite3.Error, OSError, ValueError):
         app.add_exception_handler(error, unavailable)
     for error in (HistoryNotFound, AssistantRequestNotFound, AssistantRequestSourceError,
-                  FileNotFoundError, NotificationNotFound):
+                  FileNotFoundError, NotificationNotFound, PersonalTaskNotFound):
         app.add_exception_handler(error, not_found)
-    for error in (HistoryConflict, AssistantRequestConflict, RunNotRecoverableError, SessionBusyError):
+    for error in (HistoryConflict, AssistantRequestConflict, RunNotRecoverableError, SessionBusyError,
+                  PersonalTaskVersionConflict, InvalidPersonalTaskTransition):
         app.add_exception_handler(error, conflict)
 
     @app.exception_handler(FollowupAccessDenied)
