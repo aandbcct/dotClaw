@@ -1103,13 +1103,7 @@ class SqliteFollowupRepository:
             if changed.rowcount != 1:
                 raise PersonalTaskVersionConflict(task_id)
             c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (self._stamp(now), task_id))
-            c.execute("""UPDATE notifications SET superseded_at=? WHERE kind='followup' AND superseded_at IS NULL
-                AND followup_check_id IN (SELECT id FROM followup_checks WHERE
-                    ((strategy='task' AND task_id=?) OR EXISTS (SELECT 1 FROM json_each(contact_meta_json,'$.targets') t
-                        WHERE json_extract(t.value,'$.attention_id')=?))
-                    AND coalesce(json_extract(contact_meta_json,'$.purpose'),'question')='question')
-                AND NOT EXISTS (SELECT 1 FROM notification_deliveries d WHERE d.notification_id=notifications.id AND d.status='accepted')""",
-                (self._stamp(now), task_id, f["id"]))
+            _supersede_pending_questions(c, task_id, f["id"], now)
 
     def _append_progress(self, task_id, progress, expected_task_version, expected_followup_version):
         with self._scope(True) as c:
@@ -1193,6 +1187,19 @@ class SqliteFollowupRepository:
         await asyncio.to_thread(apply_task_change_sync, connection, before, after, source, now=now, timezone=timezone)
 
 
+def _supersede_pending_questions(connection: sqlite3.Connection, task_id: str, attention_id: str, now: datetime) -> None:
+    """已到达用户或已读的询问仍是可追溯的联系记录。"""
+    connection.execute("""UPDATE notifications SET superseded_at=?
+        WHERE kind='followup' AND superseded_at IS NULL AND read_at IS NULL
+        AND followup_check_id IN (SELECT id FROM followup_checks WHERE
+            ((strategy='task' AND task_id=?) OR EXISTS (SELECT 1 FROM json_each(contact_meta_json,'$.targets') t
+                WHERE json_extract(t.value,'$.attention_id')=?))
+            AND coalesce(json_extract(contact_meta_json,'$.purpose'),'question')='question')
+        AND NOT EXISTS (SELECT 1 FROM notification_deliveries d
+            WHERE d.notification_id=notifications.id AND d.status='accepted')""",
+        (SqliteFollowupRepository._stamp(now), task_id, attention_id))
+
+
 def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask, source: FollowupSource, *, now: datetime, timezone: ZoneInfo) -> None:
     """在事务原有写事务中同步结束状态或重建时间依据节点。"""
     row = connection.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (after.id,)).fetchone()
@@ -1203,8 +1210,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
     if after.status.value not in ("pending", "in_progress"):
         connection.execute("UPDATE attentions SET status='stopped',stop_reason='task_ended',stop_basis=task_id,waiting='none',checkpoints_json='[]',next_check_at=NULL,version=version+1,updated_at=? WHERE kind='task_progress' AND task_id=?", (SqliteFollowupRepository._stamp(now), after.id))
         connection.execute("UPDATE followup_checks SET state='stale',error_code='task_ended',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
-        from .attention_repository import _supersede
-        _supersede(connection, row["id"], now, stopped=False)
+        _supersede_pending_questions(connection, after.id, row["id"], now)
         return
     preferences = connection.execute("SELECT window_start,window_end,version FROM assistant_contact_preferences WHERE id=1").fetchone()
     prior = json.loads(row["checkpoints_json"])
@@ -1250,6 +1256,13 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
             checkpoints.extend(node for node in generated_json if node["kind"] in ("deadline_risk","deadline_result") and deadline_changed)
         else:
             checkpoints=[node for node in prior if node["kind"] not in replaced_kinds]
+            if event_changed and discovery_basis:
+                # 观察转为明确跟进后，原观察回顾仅在原事件时间仍有效时保留。
+                checkpoints = [node for node in checkpoints if not (
+                    node["kind"] == FollowupNodeKind.REVIEW.value and node["basis_ref"] == discovery_basis)]
+                if review_basis == discovery_basis:
+                    review_basis, review_count, next_action_reason = None, 0, None
+                discovery_basis = None
             checkpoints.extend(node for node in generated_json if node["kind"] in replaced_kinds)
     else:
         checkpoints=prior
@@ -1272,7 +1285,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
     connection.execute("UPDATE followup_checks SET state='stale',error_code='task_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
     # 用被替换的原时间依据定位已消费的旧节点，保留同一事务的其他联系和仍成立的汇报。
     stale_bases = set()
-    if observed_event_change and row["discovery_basis"]:
+    if event_changed and row["discovery_basis"]:
         stale_bases.add(row["discovery_basis"])
     if deadline_changed and before.deadline:
         stale_bases.add(f"task:{after.id}:deadline:{before.deadline.value.isoformat()}")

@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -21,6 +21,7 @@ from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.reminder_service import ReminderService
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from tests.personal_tasks.test_proactive_attention_discovery import _past_contact
 
 
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -726,3 +727,43 @@ async def test_g14_new_past_offset_is_paused_in_review_and_receipt(web, monkeypa
     assert any("暂停" in s for s in direct.json()["impacts"])
     with closing(repo._connect()) as db:
         assert db.execute("SELECT count(*) FROM task_reminders WHERE status='paused' AND next_fire_at IS NULL").fetchone()[0] == 2
+
+
+async def test_g17_finish_and_reopen_preserves_delivered_contacts_and_fired_reminder(web, monkeypatch):
+    client, repo, restart = web
+    item = (await client.post(TASKS, json=create("new", "备课", "10:00", "11:00",
+        reminders=[{"kind": "before_scheduled", "offset_minutes": 10}]))).json()
+    task_id = item["id"]
+    url = f"{TASKS}/{task_id}"
+    setup = await client.put(url + "/followup", json={"task_id": task_id, "request_id": "start",
+        "expected_task_version": 1, "expected_followup_version": None, "agreement": "请跟进", "source_quote": "请跟进"})
+    assert setup.status_code == 200, setup.text
+    monkeypatch.setitem(globals(), "NOW", datetime.fromisoformat(at("09:50")))
+    await repo.process_due(now=NOW - timedelta(seconds=10), timezone=ZONE, startup=False)
+    await repo.process_due(now=NOW, timezone=ZONE, startup=False)
+    assert (await repo.list_reminders(task_id))[0].status.value == "fired"
+    with closing(repo._connect()) as db, db:
+        basis = f"task:{task_id}:scheduled:{at('10:00')}"
+        waiting, delivered, read = [_past_contact(db, task_id, NOW, "planned_result", basis, "备课", body)
+                                    for body in ("待投递", "已投递", "已读")]
+        db.execute("""INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at)
+                      VALUES(?,'browser','done','accepted',?,?)""", (delivered, NOW.isoformat(), NOW.isoformat()))
+        db.execute("UPDATE notifications SET read_at=? WHERE id=?", (NOW.isoformat(), read))
+    stop = await client.post(url + "/status", json={"operation_id": "end", "status": "completed", "expected_version": 1})
+    assert stop.status_code == 200, stop.text
+    assert (await client.post(TASKS, json=create("busy", "组会", "10:00", "11:00"))).status_code == 201
+    reopen = await client.post(url + "/status", json={"operation_id": "reopen", "status": "pending", "expected_version": 2})
+    assert reopen.status_code == 409
+    assert (await repo.get(task_id)).status.value == "completed"
+    await restart()
+    review = reopen.json()["error"]["details"]
+    await present(client, review)
+    assert (await resolve(client, review)).status_code == 200
+    assert (await repo.get(task_id)).status.value == "pending"
+    await repo.process_due(now=NOW, timezone=ZONE, startup=True)
+    assert (await repo.list_reminders(task_id))[0].status.value == "fired"
+    with closing(repo._connect()) as db:
+        assert db.execute("SELECT count(*) FROM reminder_occurrences").fetchone()[0] == 1
+        assert db.execute("SELECT status FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()[0] == "stopped"
+        assert [tuple(row) for row in db.execute("""SELECT id,body,superseded_at IS NOT NULL FROM notifications
+                WHERE kind='followup' ORDER BY id""")] == [(waiting, "待投递", 1), (delivered, "已投递", 0), (read, "已读", 0)]

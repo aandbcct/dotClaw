@@ -1,5 +1,6 @@
 """G16、G17：延长安排、跨夜观察及引用保留。"""
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ import pytest
 from dotclaw.personal_tasks.followup_models import FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput
 from dotclaw.personal_tasks.models import PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
 from dotclaw.personal_tasks.service import InvalidPersonalTaskInput
-from tests.personal_tasks.test_proactive_attention_discovery import _setup, _source
+from tests.personal_tasks.test_proactive_attention_discovery import _past_contact, _setup, _source
 
 
 ZONE = ZoneInfo("UTC")
@@ -79,3 +80,27 @@ async def test_dangling_relation_can_be_renamed_but_not_rescheduled(tmp_path):
         await tasks.update(preparation.id, **update, expected_version=2,
                            planning=replace(preparation.planning, scheduled_time=instant(11)))
     await tasks.update(preparation.id, **update, expected_version=2, planning=TaskPlanning())
+
+
+async def test_g16_extended_event_replaces_observation_inherited_by_explicit_followup(tmp_path):
+    path, tasks, _, followups = await _setup(tmp_path, NOW, ZONE)
+    plan = TaskPlanning(PersonalTaskKind.EVENT, event_time=instant(14), end_time=instant(17))
+    task = (await tasks.create(title="跨夜值班", planning=plan)).task
+    assert await followups.discover_observations(instant(8, 2).value) == (task.id,)
+    observed = (await followups.get(task.id)).arrangement
+    first = FollowupCheckpointInput(kind=FollowupNodeKind.USER_TIME, at=instant(10, 3).value,
+                                    purpose="用户指定的回访", explicit_time=True)
+    upgraded = await followups.set(FollowupSetInput(task_id=task.id, expected_task_version=1,
+        expected_followup_version=observed.version, agreement="请继续跟进", source_quote="请继续跟进",
+        first_checkpoint=first), _source(NOW), "upgrade")
+    assert upgraded.arrangement.next_check_at == instant(9, 2).value
+    with sqlite3.connect(path) as db:
+        pending = _past_contact(db, task.id, NOW, "review", observed.discovery_basis, "值班", "值班结束了吗？")
+    await tasks.update(task.id, title=task.title, description="", deadline=None, expected_version=1,
+                       planning=replace(plan, end_time=instant(18, 2)))
+    current = (await followups.get(task.id)).arrangement
+    assert current.next_check_at == instant(18, 2).value
+    assert {node.kind: node.at for node in current.checkpoints} == {
+        FollowupNodeKind.PLANNED_RESULT: instant(18, 2).value, FollowupNodeKind.USER_TIME: first.at}
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT superseded_at FROM notifications WHERE id=?", (pending,)).fetchone()[0]
