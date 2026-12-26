@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable
 import logging
 import sqlite3
@@ -12,6 +13,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...bootstrap.application_host import ApplicationHost
+from ...llm.media import MediaError
+from ...media.extract import extract
 from ...assistant.entry_service import AssistantPrepareError
 from ...assistant.history.models import HistoryReadQuery, HistorySearchQuery
 from ...assistant.history.repository import HistoryConflict, HistoryNotFound, HistoryValidationError
@@ -96,6 +99,71 @@ async def _organizing(host: ApplicationHost) -> dict:
 async def get_state(request: Request) -> JSONResponse:
     """以SQLite原文和真实运行结算恢复工作区，不创建会话或启动整理。"""
     return await _respond(_state(request.app.state.host))
+
+
+_SCREENSHOT_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+
+
+@router.post("/screenshot")
+async def post_screenshot(request: Request) -> JSONResponse:
+    """只读选定模型，图片及结果均不进入助理运行、历史和诊断。"""
+    headers = {"Cache-Control": "no-store"}
+
+    def failure(status: int, code: str, message: str) -> JSONResponse:
+        return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=headers)
+
+    media_type = request.headers.get("content-type", "").lower()
+    if media_type not in _SCREENSHOT_SIGNATURES:
+        return failure(415, "invalid_image", "仅支持一张 PNG 或 JPEG 截图。")
+    image = bytearray()
+    async for chunk in request.stream():
+        if len(image) + len(chunk) > 5 * 1024 * 1024:
+            return failure(413, "image_too_large", "截图不能超过 5 MiB。")
+        image.extend(chunk)
+    if not image.startswith(_SCREENSHOT_SIGNATURES[media_type]):
+        return failure(400, "invalid_image", "截图为空或文件头与图片类型不符。")
+
+    host = request.app.state.host
+    history = host.assistant_history_service
+    expected = request.query_params.get("expected_model", "")
+
+    async def check_model() -> JSONResponse | None:
+        try:
+            state = await history.repository.get_state(history.assistant_id)
+        except (HistoryNotFound, sqlite3.Error, OSError, ValueError):
+            return failure(503, "model_unavailable", "无法读取助理模型设置，请稍后重试。")
+        if (state.model_id or host.preferred_chat_model) != expected:
+            return failure(409, "model_conflict", "助理模型与选图时不一致，截图未转发。请刷新并确认模型后重新选图。")
+        if expected not in host.chat_models:
+            return failure(409, "model_unavailable", "当前助理模型不可用，请重新选择。")
+        return None
+
+    if unavailable := await check_model():
+        return unavailable
+    try:
+        material = await asyncio.to_thread(extract, "screenshot." + media_type.removeprefix("image/"), bytes(image))
+    except ValueError as error:
+        return failure(400, "invalid_image", str(error))
+
+    # 解码期间助理可能切换模型，转发前再次核对用户确认的选择。
+    if unavailable := await check_model():
+        return unavailable
+    try:
+        text = await host.llm_proxy.ask_media(
+            expected, "只核对截图里的时间与对应事项，用中文纯文本简短列出。模糊或缺失的字段请向用户追问。",
+            [], "", material.image, material.media_type,
+        )
+    except MediaError as error:
+        if error.code in ("vision_unavailable", "unsupported_driver"):
+            return failure(409, "vision_unavailable", "当前模型未启用截图识别，请选择支持图片的模型。")
+        if error.code in ("model_unavailable", "rate_limited"):
+            return failure(409 if error.status == 409 else 503, "model_unavailable", "当前助理模型暂不可用，请稍后重试。")
+        if error.code == "media_rejected":
+            return failure(502, "image_rejected", "模型服务拒绝了截图，请检查图片或更换模型。")
+        if error.code == "empty_result":
+            return failure(502, "empty_result", "模型未返回有效核对内容，请换一张清晰截图或更换模型。")
+        return failure(502, "vision_failed", "模型服务暂时无法核对截图，请稍后重试。")
+    return JSONResponse({"text": text}, headers=headers)
 
 
 @router.post("/messages", response_model=None)

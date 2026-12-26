@@ -246,6 +246,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
         {workspace.pending && <div className="assistant-pending-request" role="status"><span>{workspace.streaming ? "正在发送" : "发送结果待确认"}：{workspace.pending.content}</span><button type="button" disabled={workspace.streaming} onClick={() => void retryPending()}>按原请求重试</button><button type="button" onClick={() => void workspace.refresh()}>查询当前状态</button></div>}
         {continueReference && <div className="assistant-reply-reference" role="status"><span>继续：{continueReference.title}</span><button type="button" onClick={() => setContinueReference(null)}>清除引用</button></div>}
       </>}
+      mediaModel={workspace.state?.model_id} mediaDisabled={modelBusy}
       extraHint={<>
         {workspace.before && <button type="button" onClick={() => void workspace.older()}>加载本段更早原文</button>}
         {workspace.state?.focus && <button type="button" onClick={() => { setHistoryTopic(workspace.state!.focus!.topic_id); setHistoryOpen(true); }}>当前话题：{workspace.state.focus.title}</button>}

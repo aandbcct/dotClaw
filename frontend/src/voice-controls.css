@@ -1,0 +1,7 @@
+.voice-dialog { font-size:14px; text-align:left; }
+.voice-dialog textarea { display:block; width:100%; margin:8px 0 16px; padding:12px; line-height:1.6; resize:vertical; border:1px solid var(--line); border-radius:10px; }
+.voice-dialog > button { min-height:44px; padding:8px 14px; font-size:14px; }
+.voice-dialog > .voice-primary { background:var(--accent); color:var(--accent-ink); }
+.voice-dialog > .voice-primary:hover:not(:disabled) { background:var(--accent); opacity:.9; }
+.voice-dialog > .voice-stop { background:var(--danger-surface); color:var(--danger); }
+.voice-dialog [role="alert"] { color:var(--danger); }

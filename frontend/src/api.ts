@@ -221,6 +221,7 @@ export function reconnectMcp(): Promise<RuntimeSettings> {
 export function createSession(options?: {
   agent_id?: string;
   model?: string;
+  title?: string;
 }): Promise<SessionSummary> {
   return requestJson<SessionSummary>(`${API_ROOT}/sessions`, {
     method: "POST",
@@ -426,6 +427,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 
 export function getAssistantState(): Promise<AssistantState> { return requestJson(`${API_ROOT}/assistant/state`); }
+export interface MediaItem {
+  id: string | null; name: string; revision: number; deleted: boolean;
+  turns: { question: string; answer: string }[]; notice: string;
+}
+export interface MediaOptions { model: string; vision_models: string[]; transcription_model: string | null; file_extensions: string[] }
+export interface MediaQuestion {
+  expected_model: string; question: string; temporary: boolean;
+  file?: { name: string; data: string }; history?: MediaItem["turns"];
+  id?: string; revision?: number; reread?: boolean; page?: number;
+}
+
+function mediaUrl(owner: string, path: string) {
+  return `${API_ROOT}/media/${path}?${new URLSearchParams({ owner })}`;
+}
+const mediaInit = { cache: "no-store", redirect: "error" } as const;
+export function mediaOptions(owner: string, signal: AbortSignal): Promise<MediaOptions> {
+  return requestJson(mediaUrl(owner, "options"), { ...mediaInit, signal });
+}
+export function transcribeMedia(recording: Blob, model: string, signal: AbortSignal): Promise<{ text: string }> {
+  const query = new URLSearchParams({ expected_model: model });
+  return requestJson(`${API_ROOT}/media/transcribe?${query}`, {
+    ...mediaInit, method: "POST", headers: { "Content-Type": recording.type }, body: recording, signal,
+  });
+}
+export function listMedia(owner: string, signal: AbortSignal): Promise<{ items: MediaItem[] }> {
+  return requestJson(mediaUrl(owner, "items"), { ...mediaInit, signal });
+}
+export function askMedia(owner: string, question: MediaQuestion, signal: AbortSignal): Promise<MediaItem> {
+  return requestJson(mediaUrl(owner, "ask"), {
+    ...mediaInit, signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(question),
+  });
+}
+function mediaFileUrl(owner: string, id: string) {
+  return mediaUrl(owner, `items/${encodeURIComponent(id)}/file`);
+}
+export async function downloadMedia(owner: string, id: string, signal: AbortSignal) {
+  const response = await fetch(mediaFileUrl(owner, id), { ...mediaInit, signal });
+  if (!response.ok) throw await responseError(response);
+  return response.blob();
+}
+export async function deleteMedia(owner: string, id: string, fileOnly: boolean, signal: AbortSignal) {
+  const url = fileOnly ? mediaFileUrl(owner, id) : mediaUrl(owner, `items/${encodeURIComponent(id)}`);
+  const response = await fetch(url, { ...mediaInit, signal, method: "DELETE" });
+  if (!response.ok) throw await responseError(response);
+}
 export function getAssistantEpisodes(before?: string): Promise<AssistantPage<AssistantEpisode>> { return requestJson(`${API_ROOT}/assistant/episodes?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`); }
 export function getAssistantTurns(id: string, beforeSeq?: number): Promise<AssistantTurnPage> { return requestJson(`${API_ROOT}/assistant/episodes/${encodeURIComponent(id)}/turns?${new URLSearchParams({ limit: "30", ...(beforeSeq ? { before_seq: String(beforeSeq) } : {}) })}`); }
 export function getAssistantTopics(query = "", cursor?: string): Promise<AssistantPage<AssistantTopic>> { return requestJson(`${API_ROOT}/assistant/topics?${new URLSearchParams({ query, limit: "20", ...(cursor ? { cursor } : {}) })}`); }
