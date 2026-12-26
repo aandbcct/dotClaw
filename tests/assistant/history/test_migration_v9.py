@@ -36,7 +36,7 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
         schema.validate_history_schema(connection)
         assert connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall() == original
         starts = dict(connection.execute("SELECT id,attempt_started_at FROM assistant_history_batches"))

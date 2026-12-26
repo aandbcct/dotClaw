@@ -287,7 +287,8 @@ def migrate_v11(db: sqlite3.Connection, path: Path) -> None:
         if version == 10:
             _replace_tables(db, path)
             db.execute("PRAGMA user_version=11")
-        elif version == 11:
+        elif version in (11, 12):
+            # 另一启动者可能在本次等锁期间已经完成日程升级。
             validate_v11(db)
         else:
             raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")

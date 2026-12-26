@@ -22,6 +22,7 @@ from .followup_models import FollowupContactPreferenceSnapshot
 from .followup_rules import earliest_contact_at
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
 from .reminder_rules import next_fire_at, reschedule_relative
+from .calendar_schema import migrate_v12
 from .models import is_overdue, PersonalTaskStatus
 
 
@@ -218,9 +219,11 @@ class SqlitePersonalTaskRepository:
         self._initialize_to_v10_sync()
         connection = self._connect()
         try:
-            migrate_v11(connection, self._db_path)
+            if connection.execute("PRAGMA user_version").fetchone()[0] == 10:
+                migrate_v11(connection, self._db_path)
+            migrate_v12(connection, self._timezone)
         except sqlite3.Error as error:
-            raise PersonalTaskStorageError(f"初始化 v11 事务数据库失败：{error}") from error
+            raise PersonalTaskStorageError(f"初始化个人事务数据库失败：{error}") from error
         finally:
             connection.close()
 
@@ -367,7 +370,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9, 10, 11):
+            elif version not in (8, 9, 10, 11, 12):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -396,7 +399,7 @@ class SqlitePersonalTaskRepository:
                 connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
                 connection.execute("PRAGMA user_version=10")
                 version = 10
-            if version in (10, 11):
+            if version in (10, 11, 12):
                 connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
                 connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
                 connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")
