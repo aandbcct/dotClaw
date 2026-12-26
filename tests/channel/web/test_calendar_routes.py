@@ -548,3 +548,16 @@ async def test_g01_calendar_reads_beyond_task_page_and_keeps_deadline_and_remind
     assert [item["task_id"] for item in result["deadlines"]] == [due["id"]]
     free = (await client.post(CAL + "/freebusy", json=scope)).json()["free"]
     assert free == [{"start": "2026-12-28T17:00:00Z", "end": "2026-12-28T18:00:00Z"}]
+
+
+async def test_g07_g25_check_labels_use_application_time_even_with_utc_input(web):
+    client, _, _ = web
+    locked = (await client.post(TASKS, json=create("class", "晚课", "19:00", "20:00"))).json()
+    checked = await client.post(CAL + "/check", json={"locked_task_ids": [locked["id"]], "changes": [
+        {"action": "create", "row": 1, "title": "阅读", "planning": {
+            "scheduled_time": {"kind": "datetime", "value": "2026-12-29T13:00:00Z"}}}]})
+    assert checked.status_code == 200, checked.text
+    preview = checked.json()
+    assert preview["timezone"] == ZONE.key
+    assert at("21:00") in preview["changes"][0]["reason"]
+    assert any("晚课" in line and at("19:00") in line and at("20:00") in line for line in preview["impacts"])

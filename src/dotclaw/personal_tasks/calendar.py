@@ -414,7 +414,7 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
         elif plan.estimated:
             reason = "时长为助理估计"
         elif plan.start and not plan.end_time:
-            reason = f"{plan.start.value.isoformat()}，时间待补"
+            reason = f"{_visible_time(plan.start, zone).value}，时间待补"
         elif not plan.busy:
             reason = "显示但不占用"
         result.changes.append(CalendarChange(task_id=task.id, title=task.title, before=original, after=period,

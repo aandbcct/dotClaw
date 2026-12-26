@@ -208,7 +208,11 @@ def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Con
     for key in locked:
         task = items[key]
         interval = span(task.planning, snapshot.timezone)
-        when = f"{interval.start.isoformat()} 至 {interval.end.isoformat()}" if interval else "时间待补"
+        when = "时间待补"
+        if interval:
+            start = interval.start.astimezone(snapshot.timezone)
+            end = interval.end.astimezone(snapshot.timezone)
+            when = f"{start.isoformat()} 至 {end.isoformat()}"
         check.impacts.append(f"锁定“{task.title}”，保持原位（{when}）")
     return tasks, check, locked, unplaced, selections
 
