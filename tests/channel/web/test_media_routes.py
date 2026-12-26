@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -57,7 +58,11 @@ async def test_vision_recommendations_require_chat_capability(media):
 
 async def test_owner_options_and_isolation(media):
     client, host = media
-    assert (await client.get("options?owner=assistant")).json() == {
+    options = (await client.get("options?owner=assistant")).json()
+    extensions = options.pop("file_extensions")
+    assert {".png", ".jpg", ".jpeg", ".pdf", ".txt", ".csv", ".docx", ".xlsx", ".py"} <= set(extensions)
+    assert ".wav" not in extensions
+    assert options == {
         "model": "vision", "vision_models": ["vision"], "transcription_model": "asr",
     }
     assert (await client.get("options?owner=new")).json()["model"] == "chat"
@@ -187,9 +192,35 @@ async def test_temporary_image_history_and_reread(media, monkeypatch):
     assert result["id"] is None and len(result["turns"]) == 2
     assert "模型无法重新查看原件" in result["notice"] and "指定页码" in result["notice"]
     assert host.llm_proxy.ask_media.await_args.args[4] is None
-    assert (await client.post("ask?owner=assistant", json=body | {"reread": True})).status_code == 200
+    host.llm_proxy.ask_media.reset_mock()
+    # 临时请求不保留上次的页码，不能将重新读图解释为解析整个 PDF。
+    rejected = await client.post("ask?owner=assistant", json=body | {"reread": True})
+    assert rejected.status_code == 400 and "页码" in rejected.json()["error"]["message"]
+    parser.assert_not_called()
+    host.llm_proxy.ask_media.assert_not_awaited()
+    reread = body | {"reread": True, "page": 2}
+    assert (await client.post("ask?owner=assistant", json=reread)).status_code == 200
+    parser.assert_called_once_with("页.pdf", b"private notes", 2)
     assert host.llm_proxy.ask_media.await_args.args[4] == b"clean"
     assert not list(host.project_root.rglob("media.sqlite3"))
+
+
+async def test_temporary_and_voice_failures_do_not_persist_or_log_content(media, caplog):
+    client, host = media
+    before = {path: path.read_bytes() for path in host.project_root.rglob("*") if path.is_file()}
+    host.llm_proxy.ask_media.side_effect = MediaError(502, "media_failed", "转发失败")
+    host.llm_proxy.transcribe_media.side_effect = MediaError(504, "media_timeout", "转写超时")
+    body = FIRST | {"temporary": True, "question": "模拟私密问题",
+                    "history": [{"question": "前问", "answer": "模拟私密回答"}]}
+    with caplog.at_level(logging.DEBUG):
+        answer = await client.post("ask?owner=one", json=body)
+        voice = await client.post("transcribe?expected_model=asr", headers={"Content-Type": "audio/ogg"},
+                                  content=b"private voice")
+    assert (answer.status_code, voice.status_code) == (502, 504)
+    assert answer.headers["cache-control"] == voice.headers["cache-control"] == "no-store"
+    for value in ("模拟私密问题", "模拟私密回答", FILE["data"], "private notes", "private voice"):
+        assert value not in caplog.text + answer.text + voice.text
+    assert {path: path.read_bytes() for path in host.project_root.rglob("*") if path.is_file()} == before
 
 
 async def test_bad_input_and_provider_failure_leave_no_record(media):

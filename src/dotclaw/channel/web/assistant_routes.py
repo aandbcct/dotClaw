@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable
 import logging
 import sqlite3
 
-import httpx
 from fastapi import APIRouter, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...bootstrap.application_host import ApplicationHost
-from ...config.settings import LLMDriver
-from ...llm.drivers import OpenAIChatCompletionsClient
-from ...llm.reasoning import ReasoningPolicy
+from ...llm.media import MediaError
+from ...media.extract import extract
 from ...assistant.entry_service import AssistantPrepareError
 from ...assistant.history.models import HistoryReadQuery, HistorySearchQuery
 from ...assistant.history.repository import HistoryConflict, HistoryNotFound, HistoryValidationError
@@ -126,36 +125,44 @@ async def post_screenshot(request: Request) -> JSONResponse:
 
     host = request.app.state.host
     history = host.assistant_history_service
+    expected = request.query_params.get("expected_model", "")
+
+    async def check_model() -> JSONResponse | None:
+        try:
+            state = await history.repository.get_state(history.assistant_id)
+        except (HistoryNotFound, sqlite3.Error, OSError, ValueError):
+            return failure(503, "model_unavailable", "无法读取助理模型设置，请稍后重试。")
+        if (state.model_id or host.preferred_chat_model) != expected:
+            return failure(409, "model_conflict", "助理模型与选图时不一致，截图未转发。请刷新并确认模型后重新选图。")
+        if expected not in host.chat_models:
+            return failure(409, "model_unavailable", "当前助理模型不可用，请重新选择。")
+        return None
+
+    if unavailable := await check_model():
+        return unavailable
     try:
-        state = await history.repository.get_state(history.assistant_id)
-    except (HistoryNotFound, sqlite3.Error, OSError, ValueError):
-        return failure(503, "model_unavailable", "无法读取助理模型设置，请稍后重试。")
-    selected = state.model_id or host.preferred_chat_model
-    if request.query_params.get("expected_model") != selected:
-        return failure(409, "model_conflict", "助理模型与选图时不一致，截图未转发。请刷新并确认模型后重新选图。")
-    if selected not in host.chat_models:
-        return failure(409, "model_unavailable", "当前助理模型不可用，请重新选择。")
-    config = host.router_config
-    model = config.models[selected]
-    provider = config.providers[model.provider]
-    if (model.driver or provider.driver) != LLMDriver.OPENAI_CHAT_COMPLETIONS or "vision" not in model.capabilities:
-        return failure(409, "vision_unavailable", "当前模型未启用截图识别，请选择支持图片的模型。")
-    client = OpenAIChatCompletionsClient(
-        api_key=provider.api_key, base_url=provider.base_url, model=model.model_id,
-        policy=ReasoningPolicy.from_config(model.reasoning), parameters=config.defaults.parameters,
-    )
+        material = await asyncio.to_thread(extract, "screenshot." + media_type.removeprefix("image/"), bytes(image))
+    except ValueError as error:
+        return failure(400, "invalid_image", str(error))
+
+    # 解码期间助理可能切换模型，转发前再次核对用户确认的选择。
+    if unavailable := await check_model():
+        return unavailable
     try:
-        text = await client.check_screenshot(bytes(image), media_type)
-    except httpx.HTTPStatusError as error:
-        if error.response.status_code in (400, 413, 415, 422):
+        text = await host.llm_proxy.ask_media(
+            expected, "只核对截图里的时间与对应事项，用中文纯文本简短列出。模糊或缺失的字段请向用户追问。",
+            [], "", material.image, material.media_type,
+        )
+    except MediaError as error:
+        if error.code in ("vision_unavailable", "unsupported_driver"):
+            return failure(409, "vision_unavailable", "当前模型未启用截图识别，请选择支持图片的模型。")
+        if error.code in ("model_unavailable", "rate_limited"):
+            return failure(409 if error.status == 409 else 503, "model_unavailable", "当前助理模型暂不可用，请稍后重试。")
+        if error.code == "media_rejected":
             return failure(502, "image_rejected", "模型服务拒绝了截图，请检查图片或更换模型。")
+        if error.code == "empty_result":
+            return failure(502, "empty_result", "模型未返回有效核对内容，请换一张清晰截图或更换模型。")
         return failure(502, "vision_failed", "模型服务暂时无法核对截图，请稍后重试。")
-    except (httpx.RequestError, httpx.InvalidURL, ValueError):
-        return failure(502, "vision_failed", "截图核对失败，请稍后重试。")
-    if text is None:
-        return failure(502, "image_rejected", "模型拒绝核对这张截图，请检查图片或更换模型。")
-    if not text:
-        return failure(502, "empty_result", "模型未返回有效核对内容，请换一张清晰截图或更换模型。")
     return JSONResponse({"text": text}, headers=headers)
 
 

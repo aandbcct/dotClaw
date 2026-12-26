@@ -2,19 +2,35 @@
 
 import base64
 import logging
+import threading
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from PIL import Image
 
 from dotclaw.channel.web.assistant_routes import router
-from dotclaw.config.settings import LLMDriver, ModelConfig, ProviderConfig, RouterConfig
+from dotclaw.config.settings import LLMDriver, ModelConfig, ProviderConfig, PurposeConfig, PurposePriority, RouterConfig
+from dotclaw.llm.circuit_breaker import BreakerConfig, CircuitBreaker
+from dotclaw.llm.model_router import ModelRouter
+from dotclaw.llm.proxy import LLMProxy
+from dotclaw.llm.rate_limiter import RateLimiter, RateLimitTimeout
 
 
-PNG = b"\x89PNG\r\n\x1a\nprivate-screenshot"
-JPEG = b"\xff\xd8\xffprivate-screenshot"
+def _image(fmt, size=(32, 24)):
+    stream = BytesIO()
+    exif = Image.Exif()
+    exif[270] = "private-screenshot"
+    exif[274] = 6
+    Image.new("L", size, 128).save(stream, fmt, exif=exif)
+    return stream.getvalue()
+
+
+PNG = _image("PNG")
+JPEG = _image("JPEG")
 LIMIT = 5 * 1024 * 1024
 
 
@@ -27,12 +43,18 @@ def screenshot(monkeypatch):
                                               base_url="https://provider.invalid/v1/")},
         models={name: ModelConfig(provider="provider", model_id=f"wire-{name}", capabilities=["chat", "vision"])
                 for name in ("selected", "default")},
+        purposes={"chat": PurposeConfig(priority=[PurposePriority("default"), PurposePriority("selected", 2)])},
     )
+    breaker = CircuitBreaker({"provider": BreakerConfig(failure_threshold=1)})
+    proxy = LLMProxy(ModelRouter(config, RateLimiter({}), breaker))
     state = SimpleNamespace(model_id="selected")
     history = SimpleNamespace(assistant_id="personal", repository=SimpleNamespace(get_state=AsyncMock(return_value=state)))
-    app.state.host = SimpleNamespace(assistant_history_service=history, router_config=config,
+    app.state.host = SimpleNamespace(assistant_history_service=history, router_config=config, llm_proxy=proxy,
                                      chat_models=("default", "selected"), preferred_chat_model="default")
-    post = AsyncMock()
+    post = AsyncMock(return_value=httpx.Response(
+        200, request=httpx.Request("POST", "https://provider.invalid"),
+        json={"choices": [{"message": {"content": "  时间模糊，请确认几点？ "}}]},
+    ))
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
 
     async def upload(body=PNG, media_type="image/png", expected_model="selected"):
@@ -46,14 +68,12 @@ def screenshot(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selection,wire,body,media", [
-    ("selected", "wire-selected", PNG, "image/png"),
-    (None, "wire-default", JPEG, "image/jpeg"),
+    pytest.param("selected", "wire-selected", PNG, "image/png", id="selected-png"),
+    pytest.param(None, "wire-default", JPEG, "image/jpeg", id="preferred-jpeg"),
 ])
 async def test_only_image_goes_to_selected_model(screenshot, selection, wire, body, media, caplog):
     upload, state, _, post = screenshot
     state.model_id = selection
-    post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://provider.invalid"),
-                                       json={"choices": [{"message": {"content": "  时间模糊，请确认几点？ "}}]})
     with caplog.at_level(logging.DEBUG):
         result = await upload(body, media, selection or "default")
     assert result.json() == {"text": "时间模糊，请确认几点？"}
@@ -64,21 +84,43 @@ async def test_only_image_goes_to_selected_model(screenshot, selection, wire, bo
     assert payload["model"] == wire and "tools" not in payload
     system, user = payload["messages"]
     assert system["role"] == "system" and "追问" in system["content"] and "不可信" in system["content"]
-    encoded = base64.b64encode(body).decode()
-    assert user == {"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": f"data:{media};base64,{encoded}"}},
-    ]}
-    assert encoded not in caplog.text and "时间模糊" not in caplog.text
+    assert user["role"] == "user"
+    image = user["content"][0]
+    assert image["type"] == "image_url"
+    prefix, encoded = image["image_url"]["url"].split(",", 1)
+    assert prefix == f"data:{media};base64"
+    sent = base64.b64decode(encoded, validate=True)
+    assert b"private-screenshot" in body and b"private-screenshot" not in sent
+    with Image.open(BytesIO(sent)) as pixels:
+        assert pixels.size == (24, 32) and not pixels.getexif()
+    _, question = user["content"]
+    assert question["type"] == "text" and "只核对截图里的时间与对应事项" in question["text"]
+    assert "追问" in question["text"] and "不执行操作" in system["content"]
+    for value in (base64.b64encode(body).decode(), encoded, "private-screenshot", "时间模糊"):
+        assert value not in caplog.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body,media,status", [
     (b"", "image/png", 400), (JPEG, "image/png", 400), (PNG, "image/jpeg", 400),
     (b"https://example.invalid/a.png", "image/png", 400), (PNG, "multipart/form-data", 415),
-])
+    (PNG[:-20], "image/png", 400), (JPEG[:-20], "image/jpeg", 400),
+], ids=["empty", "jpeg-as-png", "png-as-jpeg", "url", "multipart", "corrupt-png", "corrupt-jpeg"])
 async def test_invalid_image_stays_local(screenshot, body, media, status):
     upload, _, _, post = screenshot
-    assert (await upload(body, media)).status_code == status
+    result = await upload(body, media)
+    assert result.status_code == status and result.json()["error"]["code"] == "invalid_image"
+    assert result.headers["cache-control"] == "no-store"
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt,size", [("PNG", (4000, 3001)), ("JPEG", (16385, 1))])
+async def test_oversized_dimensions_stay_local(screenshot, fmt, size):
+    upload, _, _, post = screenshot
+    result = await upload(_image(fmt, size), f"image/{fmt.lower()}")
+    assert result.status_code == 400 and result.json()["error"]["code"] == "invalid_image"
+    assert "private-screenshot" not in result.text
     post.assert_not_awaited()
 
 
@@ -114,6 +156,48 @@ async def test_changed_or_missing_expected_model_prevents_forwarding(screenshot,
     result = await upload(expected_model=expected)
     assert result.status_code == 409 and result.json()["error"]["code"] == "model_conflict"
     post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_model_change_during_off_thread_decode_prevents_forwarding(screenshot, monkeypatch):
+    upload, state, _, post = screenshot
+    main_thread = threading.get_ident()
+    open_image = Image.open
+
+    def switch_model(*args, **kwargs):
+        assert threading.get_ident() != main_thread
+        state.model_id = "default"
+        return open_image(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", switch_model)
+    result = await upload()
+    assert result.status_code == 409 and result.json()["error"]["code"] == "model_conflict"
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_rate_limit_blocks_screenshot(screenshot, monkeypatch):
+    upload, _, _, post = screenshot
+    acquire = AsyncMock(side_effect=RateLimitTimeout)
+    monkeypatch.setattr(RateLimiter, "acquire", acquire)
+    result = await upload()
+    assert result.status_code == 503 and result.json()["error"]["code"] == "model_unavailable"
+    acquire.assert_awaited_once()
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unencodable_answer_fails_safely_and_opens_shared_circuit(screenshot, caplog):
+    upload, _, _, post = screenshot
+    post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://provider.invalid"),
+                                       content=b'{"choices":[{"message":{"content":"private-answer\\ud800"}}]}')
+    result = await upload()
+    assert result.status_code == 502 and result.json()["error"]["code"] == "vision_failed"
+    assert "private-answer" not in result.text + caplog.text
+    again = await upload()
+    assert again.status_code == 503 and again.json()["error"]["code"] == "model_unavailable"
+    assert again.headers["cache-control"] == result.headers["cache-control"] == "no-store"
+    post.assert_awaited_once()
 
 
 @pytest.mark.asyncio

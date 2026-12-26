@@ -54,6 +54,9 @@ async def call_media(
         await router.try_acquire(router.get_provider_name(model), timeout=0.1)
         async with asyncio.timeout(60):
             result = await send(client)
+        if result:
+            # JSON 允许解出孤立代理码位，必须在保存或返回结果前按模型错误处理。
+            result.encode("utf-8")
     except RateLimitTimeout:
         router.cancel_call(model, state)
         raise MediaError(429, "rate_limited", "请求过于频繁，请稍后重试。") from None

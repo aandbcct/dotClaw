@@ -1,5 +1,6 @@
 """用内存中的合成文件验证解析范围和拒绝路径。"""
 
+import logging
 import socket
 import sys
 from importlib.util import find_spec
@@ -46,7 +47,8 @@ def test_csv_quoted_fields_and_inert_formulas():
 
 
 @pytest.mark.parametrize("name,data,page", [
-    ("empty.txt", b"", None), ("big.txt", b"x" * (5 * 1024 * 1024 + 1), None),
+    ("empty.txt", b"", None),
+    pytest.param("big.txt", b"x" * (5 * 1024 * 1024 + 1), None, id="oversized-file"),
     ("bad.txt", b"secret\xff", None), ("bin.py", b"\0secret", None),
     ("image.png", b"\x89PNG\r\n\x1a\nsecret", None), ("bad.jpg", b"\xff\xd8\xffsecret", None),
     ("bad.pdf", b"%PDF-1.4\nsecret", None), ("bad.xlsx", b"PK\x03\x04secret", None),
@@ -62,7 +64,7 @@ def test_invalid_input_has_safe_error(name, data, page):
 
 
 @pytest.mark.parametrize("fmt", ["PNG", "JPEG"])
-def test_decode_reencode_and_strip_metadata(fmt):
+def test_decode_reencode_and_strip_metadata(fmt, caplog):
     from PIL import Image, PngImagePlugin
 
     stream = BytesIO()
@@ -75,15 +77,19 @@ def test_decode_reencode_and_strip_metadata(fmt):
     source.save(stream, fmt, pnginfo=metadata, exif=exif)
     raw = stream.getvalue()
     assert b"secret" in raw
-    result = extract(f"test.{fmt}", raw)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        result = extract(f"test.{fmt}", raw)
+        with pytest.raises(ValueError):
+            extract(f"test.{fmt}", raw[:-20])
+        logging.getLogger("PIL.TiffImagePlugin").debug("解析完成")
+    assert "secret" not in caplog.text and "解析完成" in caplog.text
     assert result.media_type == f"image/{fmt.lower()}"
     assert b"secret" not in result.image
     with Image.open(BytesIO(result.image)) as pixels:
         pixels.load()
         assert pixels.size == (24, 32)
         assert not pixels.getexif()
-    with pytest.raises(ValueError):
-        extract(f"test.{fmt}", raw[:-20])
     with pytest.raises(ValueError):
         extract("wrong.jpg" if fmt == "PNG" else "wrong.png", raw)
 
@@ -119,7 +125,7 @@ def test_docx_preserves_order_including_table_paragraphs():
 
 @pytest.mark.parametrize("path,content", [
     ("word/vbaProject.bin", b"macro"),
-    ("word/media/big.png", b"x" * (24 * 1024 * 1024)),
+    pytest.param("word/media/big.png", b"x" * (24 * 1024 * 1024), id="oversized-package"),
     ("_rels/.rels", '<!DOCTYPE a [<!ENTITY x "secret">]><a>&x;</a>'),
 ])
 def test_reject_unsafe_package(path, content):

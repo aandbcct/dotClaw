@@ -19,7 +19,7 @@ from ...assistant.service import ASSISTANT_AGENT_ID, ASSISTANT_SESSION_ID
 from ...bootstrap.application_host import ApplicationHost
 from ...config.settings import LLMDriver
 from ...llm.media import MediaError, transcription_model
-from ...media.extract import extract
+from ...media.extract import FILE_EXTENSIONS, extract
 from ...media.store import ItemConflict, ItemMissing, MediaStore
 
 _MIB = 1024 * 1024
@@ -151,7 +151,7 @@ async def options(request: Request) -> Response:
     owner = await _owner(request, allow_new=True, need_model=True)
     if owner.model not in host.chat_models:
         raise _Rejected(409, "model_unavailable", "当前模型不可用，请重新选择。")
-    return JSONResponse({"model": owner.model, "vision_models": _vision_models(host),
+    return JSONResponse({"model": owner.model, "vision_models": _vision_models(host), "file_extensions": FILE_EXTENSIONS,
                          "transcription_model": transcription_model(host.router_config)})
 
 
@@ -202,6 +202,8 @@ async def ask(request: Request) -> Response:
     image, media_type = None, ""
     # 临时 PDF 没有服务端页码缓存，追问不能擅自从指定页扩大到整份文档。
     temporary_pdf = query.temporary and followup and name.lower().endswith(".pdf")
+    if temporary_pdf and query.reread and query.page is None:
+        raise _Rejected(400, "invalid_request", "重新读取临时 PDF 时请指定页码。")
     if (query.file is not None and not temporary_pdf) or query.reread or query.page is not None:
         try:
             material = await asyncio.to_thread(extract, name, raw, query.page)

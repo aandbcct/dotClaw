@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import posixpath
 import re
@@ -11,6 +12,7 @@ import threading
 import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import find_spec
 from io import BytesIO, StringIO
@@ -27,11 +29,17 @@ _MAX_TEXT = 12_000
 _MAX_PAGES = 50
 _MAX_EXPANDED = 24 * 1024 * 1024
 _PDF_LOCK = threading.Lock()
+_READING_IMAGE = ContextVar("dotclaw_reading_image", default=False)
 _IMAGES = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG"}
 _TEXT = frozenset(
     "txt md markdown log json jsonl yaml yml toml ini xml html css sql py js jsx ts tsx "
     "java c h cpp hpp cs go rs rb php sh ps1 vue kotlin kt swift scss less lua r tsv".split()
 )
+FILE_EXTENSIONS = tuple(f".{suffix}" for suffix in sorted({*_IMAGES, *_TEXT, "csv", "pdf", "docx", "xlsx"}))
+
+# Pillow 可在调试日志中输出 EXIF 原值和 PNG 色彩配置名称，只过滤当前附件解析期间的记录。
+for _logger in ("PIL.TiffImagePlugin", "PIL.PngImagePlugin"):
+    logging.getLogger(_logger).addFilter(lambda record: record.levelno > logging.DEBUG or not _READING_IMAGE.get())
 
 
 @dataclass(frozen=True)
@@ -303,7 +311,11 @@ def extract(name: str, raw: bytes, page: int | None = None) -> Extracted:
         format_errors = (DefusedXmlException,)
     try:
         if suffix in _IMAGES:
-            return _image(raw, _IMAGES[suffix])
+            token = _READING_IMAGE.set(True)
+            try:
+                return _image(raw, _IMAGES[suffix])
+            finally:
+                _READING_IMAGE.reset(token)
         if suffix in _TEXT or suffix == "csv":
             return _text(raw, suffix)
         if suffix == "pdf" and raw.startswith(b"%PDF-"):

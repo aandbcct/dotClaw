@@ -133,6 +133,22 @@ async def test_no_partial_response_or_retry(media, choice, caplog):
     post.assert_awaited_once()
 
 
+@pytest.mark.parametrize("transcribe", [False, True])
+async def test_invalid_unicode_response_is_rejected_before_storage_or_display(media, transcribe, caplog):
+    proxy, _, _, post = media
+    # JSON 中孤立的代理码位能被解码，但不能写入 UTF-8 响应或会话数据库。
+    body = (b'{"text":"private\\ud800"}' if transcribe else
+            b'{"choices":[{"message":{"content":"private\\ud800"},"finish_reason":"stop"}]}')
+    post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://mock.invalid"), content=body)
+    with pytest.raises(MediaError) as caught:
+        if transcribe:
+            await proxy.transcribe_media("speech", b"audio", "audio/ogg")
+        else:
+            await proxy.ask_media("plain", "问题", [], "材料", None, "")
+    assert caught.value.status == 502 and "private" not in str(caught.value) + caplog.text
+    post.assert_awaited_once()
+
+
 @pytest.mark.parametrize("status", [307, 500, None])
 async def test_failure_opens_shared_circuit_without_fallback(media, status, caplog):
     proxy, _, breaker, post = media
