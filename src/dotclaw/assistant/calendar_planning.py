@@ -15,7 +15,7 @@ from ..personal_tasks.calendar_models import CalendarCheck, CalendarSnapshot, Co
 from ..personal_tasks.calendar_store import linked_effects
 from ..personal_tasks.models import (
     InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline,
-    TaskPlanning, deadline_sort_at,
+    TaskPlanning, deadline_sort_at, validate_planning_time,
 )
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 
@@ -54,10 +54,8 @@ def derive_planning(plan: TaskPlanningInput | None, old: TaskPlanning | None,
     if plan is None:
         return old or TaskPlanning()
     for item in (plan.event_time, plan.scheduled_time, plan.end_time):
-        if item and isinstance(item.value, datetime) and item.value.utcoffset() != timedelta():
-            local = item.value.astimezone(snapshot.timezone)
-            if local.replace(tzinfo=None) != item.value.replace(tzinfo=None):
-                raise InvalidPersonalTaskInput("当地时刻不存在或偏移与业务时区不符，请选择实际偏移")
+        if item:
+            validate_planning_time(item.value, snapshot.timezone)
     if rule.duration_minutes and "end_time" not in plan.model_fields_set:
         start = plan.event_time or plan.scheduled_time
         if start and isinstance(start.value, datetime):

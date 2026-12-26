@@ -423,6 +423,9 @@ async def test_g07_g22_g30_business_zone_gap_fold_old_payload_and_corrupt_storag
         rejected = await client.post(TASKS, json={"title": "无效当地时刻", "operation_id": f"reject-{index}",
             "planning": {"scheduled_time": {"kind": "datetime", "value": value}}})
         assert rejected.status_code == 422, rejected.text
+        legacy = await client.post(TASKS, json={"title": "旧编辑器输入",
+            "planning": {"scheduled_time": {"kind": "datetime", "value": value}}})
+        assert legacy.status_code == 422, legacy.text
     assert not await repo.list(None)
     records = []
     for hour in (4, 5):
@@ -436,6 +439,9 @@ async def test_g07_g22_g30_business_zone_gap_fold_old_payload_and_corrupt_storag
     assert (records[1].planning.start.value - records[0].planning.start.value).total_seconds() == 3600
     task = records[1]
     path = f"{TASKS}/{task.id}"
+    rejected = await client.put(path, json={"expected_version": 1, "title": "旧编辑器改期", "description": "",
+        "deadline": None, "planning": {"scheduled_time": {"kind": "datetime", "value": "2025-03-09T02:30:00-05:00"}}})
+    assert rejected.status_code == 422 and (await repo.get(task.id)).version == 1
     payload = {"expected_version": 1, "title": "只改名字", "description": "", "deadline": None,
                "planning": {"kind": "task", "scheduled_time": {"kind": "datetime", "value": start},
                             "event_time": None, "time_text": "", "related_task_id": None}}

@@ -11,6 +11,13 @@ class InvalidPersonalTaskInput(ValueError):
     pass
 
 
+def validate_planning_time(value: date | datetime, zone: ZoneInfo) -> None:
+    """保留绝对 UTC 输入。当地时刻须在转为 UTC 前核实原始偏移和墙上时间。"""
+    if isinstance(value, datetime) and value.utcoffset() != timedelta():
+        if value.astimezone(zone).replace(tzinfo=None) != value.replace(tzinfo=None):
+            raise InvalidPersonalTaskInput("当地时刻不存在或偏移与业务时区不符，请选择实际偏移")
+
+
 class PersonalTaskStatus(StrEnum):
     PENDING = "pending"
     IN_PROGRESS = "in_progress"

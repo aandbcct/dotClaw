@@ -45,8 +45,10 @@ async def create_personal_task(request: Request, body: CreatePersonalTaskRequest
     if body.operation_id:
         return await submit_task(request, None, body)
     reminders = tuple(rule.model_dump() for rule in body.reminders)
-    return to_task_response(await _service(request).create(title=body.title, description=body.description,
-        deadline=deadline_to_domain(body.deadline), reminders=reminders, planning=planning_to_domain(body.planning)))
+    service = _service(request)
+    return to_task_response(await service.create(title=body.title, description=body.description,
+        deadline=deadline_to_domain(body.deadline), reminders=reminders,
+        planning=planning_to_domain(body.planning, service.timezone)))
 
 
 @router.get("/{task_id}", response_model=PersonalTaskDetailResponse)
@@ -67,7 +69,7 @@ async def update_personal_task(request: Request, task_id: str, body: UpdatePerso
     service = _service(request)
     planning = None
     if body.planning is not None:
-        planning = planning_to_domain(body.planning, (await service.get(task_id)).task.planning)
+        planning = planning_to_domain(body.planning, service.timezone, (await service.get(task_id)).task.planning)
     return to_task_response(await service.update(task_id, title=body.title, description=body.description,
         deadline=deadline_to_domain(body.deadline), expected_version=body.expected_version, planning=planning))
 

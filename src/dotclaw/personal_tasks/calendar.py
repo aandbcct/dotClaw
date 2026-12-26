@@ -172,10 +172,31 @@ def query_calendar(snapshot: CalendarSnapshot, query: CalendarQuery) -> Calendar
                          uncertain=[entry[2] for entry in sorted(uncertain, key=lambda x: x[:2])])
 
 
-def _wall(day: date, value: str, zone: ZoneInfo) -> datetime:
-    if value == "24:00":
-        return _day_start(day + DAY, zone)
-    return datetime.combine(day, time.fromisoformat(value), zone).astimezone(UTC)
+def _wall_windows(day: date, start: str, end: str, zone: ZoneInfo) -> list[Interval]:
+    """把周规则投到实际时间轴。重复的钟点两次适用，跳过的钟点不产生窗口。"""
+    lower = datetime.combine(day, time.fromisoformat(start))
+    upper = (datetime.combine(day + DAY, time.min) if end == "24:00"
+             else datetime.combine(day, time.fromisoformat(end)))
+    cursor, stop = _day_start(day, zone), _day_start(day + DAY, zone)
+    windows = []
+    while cursor < stop:
+        # 按 UTC 偏移恒定的子区间求交，不能假设切换发生在整点或恰好相差一小时。
+        local = cursor.astimezone(zone)
+        left, right = cursor, stop
+        if (right - datetime.resolution).astimezone(zone).utcoffset() != local.utcoffset():
+            while right - left > datetime.resolution:
+                mid = left + (right - left) // 2
+                if mid.astimezone(zone).utcoffset() == local.utcoffset():
+                    left = mid
+                else:
+                    right = mid
+        wall = local.replace(tzinfo=None)
+        begin = max(cursor, cursor + (lower - wall))
+        finish = min(right, cursor + (upper - wall))
+        if begin < finish:
+            windows.append(Interval(start=begin, end=finish))
+        cursor = right
+    return _union(windows)
 
 
 def _preferences(snapshot: CalendarSnapshot, window: Interval, *, defaults: bool):
@@ -186,15 +207,12 @@ def _preferences(snapshot: CalendarSnapshot, window: Interval, *, defaults: bool
         for rule in prefs.windows:
             if rule.weekday != day.isoweekday():
                 continue
-            start, end = _wall(day, rule.start, zone), _wall(day, rule.end, zone)
-            if start < end:
-                windows[rule.mode].append(Interval(start=start, end=end))
+            windows[rule.mode].extend(_wall_windows(day, rule.start, rule.end, zone))
     if not any(rule.mode == "allow" for rule in prefs.windows):
         if defaults:
             for day in _days(window, snapshot.timezone):
                 for start, end in (("09:00", "12:00"), ("14:00", "18:00")):
-                    windows["allow"].append(Interval(start=_wall(day, start, snapshot.timezone),
-                                                     end=_wall(day, end, snapshot.timezone)))
+                    windows["allow"].extend(_wall_windows(day, start, end, snapshot.timezone))
         else:
             windows["allow"] = [window]
     allowed = _subtract(_intersect([window], windows["allow"]), windows["block"])

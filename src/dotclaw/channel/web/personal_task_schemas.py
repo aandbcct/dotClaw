@@ -3,10 +3,13 @@
 from datetime import date, datetime
 import re
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
-from ...personal_tasks.models import PersonalTaskStatus, PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind
+from ...personal_tasks.models import (
+    PersonalTaskStatus, PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind, validate_planning_time,
+)
 from ...personal_tasks.calendar_models import Constraints
 from ...personal_tasks.reminder_models import Reminder
 from .reminder_schemas import ReminderResponse, ReminderRulePayload
@@ -162,7 +165,10 @@ def deadline_to_domain(value: TaskDeadlinePayload | None) -> TaskDeadline | None
     return TaskDeadline(value.kind, value.value)
 
 
-def planning_to_domain(value: TaskPlanningPayload, previous: TaskPlanning | None = None) -> TaskPlanning:
+def planning_to_domain(value: TaskPlanningPayload, zone: ZoneInfo, previous: TaskPlanning | None = None) -> TaskPlanning:
+    for item in (value.event_time, value.scheduled_time, value.end_time):
+        if item:
+            validate_planning_time(item.value, zone)
     return (previous or TaskPlanning()).revised(
         value.model_fields_set, kind=value.kind, event_time=deadline_to_domain(value.event_time),
         scheduled_time=deadline_to_domain(value.scheduled_time), time_text=value.time_text,

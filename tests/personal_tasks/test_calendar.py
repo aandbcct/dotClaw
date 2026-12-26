@@ -200,3 +200,25 @@ def test_g04_precise_start_without_end_does_not_bypass_a_busy_period():
     unknown = task("面试", at(15, 30), event=True)
     assert not check_changes(snapshot(task("约谈", at(15))), [unknown]).risks
     assert len(check_changes(snapshot(task("约谈", at(15)), unknown), [task("健身", at(16), at(17))]).risks) == 2
+
+
+@pytest.mark.parametrize("instant,mode,lower,upper,allowed", [
+    ("2025-11-02T01:30:00-04:00", "block", "01:20", "01:50", False),
+    ("2025-11-02T01:30:00-05:00", "block", "01:20", "01:50", False),
+    ("2025-11-02T01:05:00-05:00", "allow", "01:20", "02:20", False),
+    ("2025-11-02T01:30:00-05:00", "allow", "01:20", "01:50", True),
+    ("2025-03-09T03:10:00-04:00", "allow", "01:30", "02:30", False),
+    ("2025-03-09T03:10:00-04:00", "allow", "02:30", "03:30", True),
+    ("2025-03-09T01:55:00-05:00", "allow", "01:30", "03:30", True),
+])
+def test_g05_g07_weekly_rules_follow_wall_clock_on_both_sides_of_transition(instant, mode, lower, upper, allowed):
+    zone = ZoneInfo("America/New_York")
+    start = datetime.fromisoformat(instant).astimezone(UTC)
+    end = start + timedelta(minutes=10)
+    prefs = CalendarPreferences(timezone=zone.key, version=1, windows=[
+        {"mode": mode, "weekday": 7, "start": lower, "end": upper}])
+    state = CalendarSnapshot(tasks=(), timezone=zone, as_of=start - timedelta(days=1), preferences=prefs)
+    choices = find_slots(state, Constraints(from_=start, until=end, duration_minutes=10))
+    checked = check_changes(state, [task("复习", start, end)])
+    assert bool(choices.candidates) is allowed
+    assert bool(checked.violations) is not allowed
