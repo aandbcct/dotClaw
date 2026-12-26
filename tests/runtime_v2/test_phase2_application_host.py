@@ -18,6 +18,7 @@ from dotclaw.agent.identity import AgentIdentity
 from dotclaw.bootstrap import application_host as app_host_mod
 from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
+from dotclaw.bootstrap.storage_lock import acquire_storage
 from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
@@ -389,6 +390,9 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     with pytest.raises(RuntimeError, match="注入 Runtime 装配故障"):
         await ApplicationHost.build()
     assert fake_mcp.shutdown_called, "initialize 失败后应回收已构建的 MCP Provider"
+    # 装配中途出错也必须释放同库锁，允许桌面重试或离线维护。
+    with acquire_storage(tmp_path / "data" / "personal-assistant.sqlite3"):
+        pass
 
 
 async def test_host_requests_run_shutdown_before_shared_resources(tmp_path: Path) -> None:

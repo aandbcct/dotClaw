@@ -19,7 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from dotclaw.bootstrap.storage_lock import StorageInUseError, acquire_storage
-from dotclaw.desktop.gateway import DESKTOP_ORIGIN, relay
+from dotclaw.desktop.gateway import DESKTOP_ORIGIN, protect, relay
 from dotclaw.desktop.profile import Connection, Profile, ProfileError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +35,23 @@ def test_exclusive_lock_is_released_on_close(tmp_path: Path) -> None:
             pass
     with acquire_storage(db):
         pass
+
+
+@pytest.mark.parametrize("local", [True, False])
+async def test_only_authenticated_local_requests_get_trusted_scope(local: bool) -> None:
+    from starlette.responses import JSONResponse
+
+    async def inspect(scope, receive, send):
+        await JSONResponse(scope.get("dotclaw.local_desktop"))(scope, receive, send)
+
+    gateway = protect(inspect, "session", 9012, local=local)
+    headers = {"Origin": DESKTOP_ORIGIN, "Authorization": "Bearer session",
+               "X-DotClaw-Local-Desktop": "true", "X-DotClaw-Operations": "1"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url="http://127.0.0.1:9012") as client:
+        path = "/api/v1/notifications"
+        assert (await client.get(path, headers=headers)).json() is (True if local else None)
+        for invalid in ({"Host": "localhost:9012"}, {"Authorization": "Bearer other"}, {"Origin": "null"}):
+            assert (await client.get(path, headers={**headers, **invalid})).status_code == 403
 
 
 @pytest.mark.parametrize("url", [
@@ -148,6 +165,7 @@ def test_real_service_cold_start_auth_lock_restart_upgrade(tmp_path: Path) -> No
     settings = {
         "mode": "local", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture",
         "secret": "synthetic-secret", "workspace": str(workspace),
+        "vision": True, "transcription": "test-audio",
     }
     with service(root, resources, None) as reply:
         assert reply["state"] == "setup"
@@ -164,6 +182,12 @@ def test_real_service_cold_start_auth_lock_restart_upgrade(tmp_path: Path) -> No
             })
             assert preflight.headers["access-control-allow-origin"] == DESKTOP_ORIGIN
             assert client.get("/api/v1/options", headers=headers).json()["models"] == ["desktop-chat"]
+            connectors = client.get("/api/v1/connectors", headers={**headers, "Sec-Fetch-Site": "cross-site"})
+            assert connectors.status_code == 200 and isinstance(connectors.json()["items"], list)
+            media = client.get("/api/v1/media/options?owner=new", headers=headers).json()
+            assert media["model"] == "desktop-chat" and media["vision_models"] == ["desktop-chat"]
+            assert media["transcription_model"] == "desktop-transcription"
+            assert reply["settings"]["transcription"] == "test-audio"
             assert "synthetic-secret" not in client.get("/api/v1/settings", headers=headers).text
             result = client.post("/api/v1/personal-tasks", json={"title": "提交材料"}, headers=headers)
             result.raise_for_status()
@@ -207,7 +231,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(b"event: run.accepted\n" + b"data: " + content + b"\n\n")
 
     def do_GET(self) -> None:
-        if self.headers.get("Authorization") != "Bearer upstream":
+        if (self.headers.get("Authorization") != "Bearer upstream"
+                or self.headers.get("X-DotClaw-Operations") or self.headers.get("X-DotClaw-Local-Desktop")):
             self.send_error(401)
             return
         if self.path == "/api/v1/options":
@@ -237,10 +262,15 @@ async def test_relay_keeps_cursor_query_auth_and_rejects_redirect() -> None:
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://desktop") as client:
                     reply = await client.get("/api/v1/events?limit=5&before=2", headers={
                         "Authorization": "Bearer temporary", "Last-Event-ID": "e2-c4",
+                        "X-DotClaw-Operations": "1", "X-DotClaw-Local-Desktop": "true",
                     })
                     assert reply.text == "data: /api/v1/events?limit=5&before=2 e2-c4\n\n"
                     assert reply.headers["content-type"].startswith("text/event-stream")
                     assert (await client.get("/api/v1/move")).status_code == 502
+                    for route in ("operations", "operations/health", "%6Fperations%2Fhealth",
+                                  "/operations/health", "connectors", "connectors/google/confirmation"):
+                        assert (await client.get(f"/api/v1/{route}")).status_code == 403
+                    assert (await client.post("/api/v1/operations/backup")).status_code == 403
                     created = await client.post(
                         "/api/v1/assistant/messages", content=b'{"key":"one"}',
                         headers={"Authorization": "Bearer temporary", "Cookie": "browser=not-forwarded"},

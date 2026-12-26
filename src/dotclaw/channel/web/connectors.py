@@ -21,6 +21,8 @@ class Change(BaseModel):
 
 
 def _local(request: Request) -> bool:
+    if request.scope.get("dotclaw.local_desktop") is True:
+        return True
     if not request.client or request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
         return False
     try:

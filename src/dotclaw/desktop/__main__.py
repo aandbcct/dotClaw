@@ -100,7 +100,8 @@ async def serve(launch: Launch, profile: Profile) -> None:
             port = listener.getsockname()[1]
             token = secrets.token_urlsafe(32)
             server = uvicorn.Server(uvicorn.Config(
-                protect(app, token, port), lifespan="off", access_log=False, log_config=None,
+                protect(app, token, port, local=profile.settings.mode == ConnectionMode.LOCAL),
+                lifespan="off", access_log=False, log_config=None,
                 ws="none", proxy_headers=False, timeout_graceful_shutdown=2,
             ))
             serving = asyncio.create_task(server.serve(sockets=[listener]))

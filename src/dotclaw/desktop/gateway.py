@@ -20,7 +20,7 @@ from .profile import Profile, ProfileError
 DESKTOP_ORIGIN = "http://tauri.localhost"
 
 
-def protect(app: ASGIApp, token: str, port: int) -> ASGIApp:
+def protect(app: ASGIApp, token: str, port: int, *, local: bool) -> ASGIApp:
     """仅向内置页面开放带令牌的业务路由，跨域预检由外层处理。"""
     async def authenticated(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -31,6 +31,9 @@ def protect(app: ASGIApp, token: str, port: int) -> ASGIApp:
                     or not secrets.compare_digest(headers.get("authorization", "").encode(), f"Bearer {token}".encode())):
                 await Response(status_code=403)(scope, receive, send)
                 return
+            if local:
+                # 仅受管服务可授予本机身份，客户端请求头不能声明此权限。
+                scope["dotclaw.local_desktop"] = True
         await app(scope, receive, send)
 
     return CORSMiddleware(
@@ -69,6 +72,9 @@ async def relay(profile: Profile) -> AsyncIterator[FastAPI]:
 
         @app.api_route("/api/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
         async def forward(request: Request, path: str) -> Response:
+            # 外部代理即使指向回环地址，也不能代表用户管理本机或更改连接器授权。
+            if path.lstrip("/").partition("/")[0] in {"operations", "connectors"}:
+                return Response(status_code=403)
             if "\\" in path or any(s in {".", ".."} for s in path.split("/")):
                 return Response(status_code=400)
             # 保留转义和游标，由固定的源构建 URL。绝不透传页面的回环密钥、Cookie 或 Host。
