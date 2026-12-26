@@ -4,7 +4,7 @@ from datetime import date, datetime, UTC
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from ...personal_tasks.models import PersonalTaskStatus, PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind
 from ...personal_tasks.reminder_models import Reminder
@@ -47,6 +47,9 @@ class TaskPlanningPayload(BaseModel):
     scheduled_time: TaskDeadlinePayload | None = None
     time_text: str = ""
     related_task_id: str | None = None
+    end_time: TaskDeadlinePayload | None = None
+    busy: bool = True
+    estimated: bool = False
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -78,13 +81,24 @@ class ChangePersonalTaskStatusRequest(BaseModel):
     expected_version: Annotated[int, Field(ge=1, strict=True)]
 
 
+class PlanningResponse(TaskPlanningPayload):
+    # 老五键响应保持原状，完整区间则连同忙闲、估时一起返回。
+    @model_serializer(mode="wrap")
+    def to_response(self, handler):
+        result = handler(self)
+        if self.end_time is None and self.busy and not self.estimated:
+            for name in ("end_time", "busy", "estimated"):
+                result.pop(name, None)
+        return result
+
+
 class PersonalTaskResponse(BaseModel):
     id: str
     title: str
     description: str
     status: PersonalTaskStatus
     deadline: TaskDeadlinePayload | None
-    planning: TaskPlanningPayload
+    planning: PlanningResponse
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
@@ -130,19 +144,23 @@ def deadline_to_domain(value: TaskDeadlinePayload | None) -> TaskDeadline | None
     return TaskDeadline(value.kind, value.value)
 
 
-def planning_to_domain(value: TaskPlanningPayload) -> TaskPlanning:
-    return TaskPlanning(value.kind, deadline_to_domain(value.event_time), deadline_to_domain(value.scheduled_time),
-                        value.time_text, value.related_task_id)
+def planning_to_domain(value: TaskPlanningPayload, previous: TaskPlanning | None = None) -> TaskPlanning:
+    return (previous or TaskPlanning()).revised(
+        value.model_fields_set, kind=value.kind, event_time=deadline_to_domain(value.event_time),
+        scheduled_time=deadline_to_domain(value.scheduled_time), time_text=value.time_text,
+        related_task_id=value.related_task_id, end_time=deadline_to_domain(value.end_time),
+        busy=value.busy, estimated=value.estimated)
 
 
-def planning_to_payload(value: TaskPlanning) -> TaskPlanningPayload:
+def planning_to_payload(value: TaskPlanning) -> PlanningResponse:
     def convert(item):
         if item is None:
             return None
         cls = DateDeadlinePayload if item.kind == "date" else DateTimeDeadlinePayload
         return cls.model_construct(kind=item.kind, value=item.value)
-    return TaskPlanningPayload.model_construct(kind=value.kind, event_time=convert(value.event_time),
-        scheduled_time=convert(value.scheduled_time), time_text=value.time_text, related_task_id=value.related_task_id)
+    return PlanningResponse.model_construct(kind=value.kind, event_time=convert(value.event_time),
+        scheduled_time=convert(value.scheduled_time), time_text=value.time_text, related_task_id=value.related_task_id,
+        end_time=convert(value.end_time), busy=value.busy, estimated=value.estimated)
 
 
 def to_task_response(view: PersonalTaskView) -> PersonalTaskResponse:

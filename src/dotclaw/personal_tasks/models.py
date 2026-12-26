@@ -7,6 +7,10 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 
+class InvalidPersonalTaskInput(ValueError):
+    pass
+
+
 class PersonalTaskStatus(StrEnum):
     PENDING = "pending"
     IN_PROGRESS = "in_progress"
@@ -57,6 +61,13 @@ class TaskPlanning:
     scheduled_time: TaskDeadline | None = None
     time_text: str = ""
     related_task_id: str | None = None
+    end_time: TaskDeadline | None = None
+    busy: bool = True
+    estimated: bool = False
+
+    @property
+    def start(self) -> TaskDeadline | None:
+        return self.event_time or self.scheduled_time
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, PersonalTaskKind) or not isinstance(self.time_text, str):
@@ -68,9 +79,46 @@ class TaskPlanning:
         if self.related_task_id is not None and not isinstance(self.related_task_id, str):
             raise ValueError("related_task_id 必须是字符串或 None")
         if self.kind == PersonalTaskKind.EVENT and self.scheduled_time is not None:
-            raise ValueError("事件不能填写任务执行时间")
+            raise InvalidPersonalTaskInput("事件不能填写任务执行时间")
         if self.kind == PersonalTaskKind.TASK and self.event_time is not None:
-            raise ValueError("任务不能填写事件时间")
+            raise InvalidPersonalTaskInput("任务不能填写事件时间")
+        if type(self.busy) is not bool or type(self.estimated) is not bool:
+            raise InvalidPersonalTaskInput("busy 和 estimated 必须是布尔值")
+        if self.end_time is not None:
+            if not isinstance(self.end_time, TaskDeadline) or self.start is None or self.start.kind != self.end_time.kind:
+                raise InvalidPersonalTaskInput("安排起止须同时为日期或同时为带偏移的时刻")
+            if self.end_time.value <= self.start.value:
+                raise InvalidPersonalTaskInput("结束须晚于开始")
+        if self.estimated and (self.kind != PersonalTaskKind.TASK or self.end_time is None or self.end_time.kind != "datetime"):
+            raise InvalidPersonalTaskInput("估时仅适用于起止明确的执行任务")
+
+    def revised(self, supplied: set[str], *, kind: PersonalTaskKind, event_time: TaskDeadline | None,
+                scheduled_time: TaskDeadline | None, time_text: str, related_task_id: str | None,
+                end_time: TaskDeadline | None, busy: bool, estimated: bool) -> "TaskPlanning":
+        """合并旧客户端或局部修改，只移动开始时保留实际时长或全天日数。"""
+        if "kind" not in supplied:
+            kind = self.kind
+        if kind == self.kind:
+            if "event_time" not in supplied:
+                event_time = self.event_time
+            if "scheduled_time" not in supplied:
+                scheduled_time = self.scheduled_time
+        start = event_time or scheduled_time
+        if "end_time" not in supplied and start is not None and self.end_time is not None:
+            if start.kind != self.start.kind:
+                raise InvalidPersonalTaskInput("改变时间精度时请给出新结束或明确清空结束")
+            end_time = TaskDeadline(start.kind, start.value + (self.end_time.value - self.start.value))
+        if "estimated" not in supplied:
+            estimated = self.estimated and kind == self.kind and end_time is not None and "end_time" not in supplied
+        return TaskPlanning(kind, event_time, scheduled_time,
+                            time_text if "time_text" in supplied else self.time_text,
+                            related_task_id if "related_task_id" in supplied else self.related_task_id,
+                            end_time, busy if "busy" in supplied else self.busy, estimated)
+
+    def move_scheduled(self, start: TaskDeadline | None) -> "TaskPlanning":
+        return self.revised({"scheduled_time"}, kind=self.kind, event_time=None, scheduled_time=start,
+                            time_text=self.time_text, related_task_id=self.related_task_id, end_time=None,
+                            busy=self.busy, estimated=False)
 
 
 @dataclass(frozen=True)

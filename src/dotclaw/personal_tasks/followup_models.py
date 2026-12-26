@@ -155,6 +155,8 @@ class FollowupTaskSnapshot:
     scheduled_time: str | None
     time_text: str
     version: int
+    end_time_kind: Literal["date", "datetime"] | None = None
+    end_time: str | None = None
 
 
 @dataclass(frozen=True)

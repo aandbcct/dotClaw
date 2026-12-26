@@ -35,7 +35,7 @@ class BeforeDeadlineReminderRule(StrictModel):
 
 
 class BeforeEventReminderRule(StrictModel):
-    kind: Literal["before_event"]
+    kind: Literal["before_event", "before_scheduled"]
     offset_minutes: int = Field(ge=0)
 
 
@@ -70,6 +70,9 @@ class TaskPlanningInput(StrictModel):
     scheduled_time: PlanningDeadline | None = Field(default=None, description="任务安排时间；精确时刻使用业务本地 RFC3339 偏移，不转换为 Z。")
     time_text: str = ""
     related_task_id: str | None = None
+    end_time: PlanningDeadline | None = Field(default=None, description="不含结束日期或时刻，须与开始精度一致。未改时长时省略。")
+    busy: bool = Field(default=True, description="仅用户明确不占用时设为 false。")
+    estimated: bool = Field(default=False, description="仅新委托的执行任务由助理估时才设为 true。")
 
     @model_validator(mode="after")
     def kind_specific_time(self):

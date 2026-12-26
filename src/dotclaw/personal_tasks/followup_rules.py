@@ -24,13 +24,30 @@ def make_checkpoint(kind: FollowupNodeKind, at: datetime, purpose: str, basis_re
     return FollowupCheckpoint(str(uuid4()), kind, at.astimezone(UTC), purpose, basis_ref, explicit_time)
 
 
+def last_event_day(task: PersonalTask, timezone: ZoneInfo) -> date:
+    """结束不包含在占用内，零点结束仍属于前一日。"""
+    end = task.planning.end_time
+    if end is not None:
+        if isinstance(end.value, datetime):
+            return (end.value - timedelta(microseconds=1)).astimezone(timezone).date()
+        return end.value - timedelta(days=1)
+    start = task.planning.event_time.value
+    return start.astimezone(timezone).date() if isinstance(start, datetime) else start
+
+
 def task_checkpoints(task: PersonalTask, *, now: datetime, timezone: ZoneInfo,
                      preferences: FollowupContactPreferenceSnapshot) -> tuple[FollowupCheckpoint, ...]:
     nodes: list[FollowupCheckpoint] = []
     plan = task.planning.scheduled_time or task.planning.event_time
     if plan is not None:
-        plan_at = datetime.combine(plan.value, time(17), timezone) if plan.kind == "date" else plan.value.astimezone(timezone)
-        at = plan_at + timedelta(hours=1) if plan.kind == "datetime" else datetime.combine(plan_at.date(), time(int(preferences.window_end[:2]), int(preferences.window_end[3:])), timezone) - timedelta(hours=1)
+        if isinstance(plan.value, datetime):
+            at = plan.value + timedelta(hours=1)
+        else:
+            at = datetime.combine(plan.value, time.fromisoformat(preferences.window_end), timezone) - timedelta(hours=1)
+        end = task.planning.end_time
+        if end is not None:
+            until = end.value if isinstance(end.value, datetime) else datetime.combine(end.value, time.min, timezone)
+            at = max(at.astimezone(UTC), until.astimezone(UTC))
         at = _windowed(at, timezone, preferences)
         basis_kind = "scheduled" if task.planning.scheduled_time else "event"
         nodes.append(make_checkpoint(FollowupNodeKind.PLANNED_RESULT, at, "确认计划处理结果", f"task:{task.id}:{basis_kind}:{plan.value.isoformat()}", False))

@@ -5,15 +5,11 @@ from typing import Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .models import (PersonalTask, PersonalTaskFilter, PersonalTaskList, PersonalTaskQuery, PersonalTaskStatus,
+from .models import (InvalidPersonalTaskInput, PersonalTask, PersonalTaskFilter, PersonalTaskList, PersonalTaskQuery, PersonalTaskStatus,
                      PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind, PlanFilter, deadline_sort_at, is_overdue)
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
-from .reminder_rules import next_fire_at, normalize_rule, validate_rule
+from .reminder_rules import START_REASONS, next_fire_at, normalize_rule, validate_rule
 from .repository import InvalidReminderInput, PersonalTaskNotFound, PersonalTaskRepository, PersonalTaskVersionConflict
-
-
-class InvalidPersonalTaskInput(ValueError):
-    pass
 
 
 class InvalidPersonalTaskTransition(Exception):
@@ -46,11 +42,13 @@ class PersonalTaskService:
             raise InvalidPersonalTaskInput("scheduled_time 必须是 TaskDeadline")
         if planning.related_task_id is not None:
             related = await self._repository.get(planning.related_task_id)
-            if related is None or related.planning.kind != PersonalTaskKind.EVENT or related.id == task_id:
+            if (related is None or related.planning.kind != PersonalTaskKind.EVENT or related.id == task_id
+                    or related.status in (PersonalTaskStatus.COMPLETED, PersonalTaskStatus.CANCELLED)):
                 raise InvalidPersonalTaskInput("关联事务必须是已有事件")
 
     async def create(self, *, title: str, description: str = "", deadline: TaskDeadline | None = None,
-                     reminders: tuple[ReminderRule, ...] = (), planning: TaskPlanning | None = None) -> PersonalTaskView:
+                     reminders: tuple[ReminderRule, ...] = (), planning: TaskPlanning | None = None,
+                     task_id: str | None = None) -> PersonalTaskView:
         if not isinstance(title, str) or not isinstance(description, str) or not isinstance(reminders, tuple):
             raise InvalidPersonalTaskInput("事务字段类型无效")
         if deadline is not None and not isinstance(deadline, TaskDeadline):
@@ -61,7 +59,7 @@ class PersonalTaskService:
         if not title:
             raise InvalidPersonalTaskInput("标题不能为空")
         now = self._clock().astimezone(UTC)
-        task = PersonalTask(str(uuid4()), title, description, PersonalTaskStatus.PENDING,
+        task = PersonalTask(task_id or str(uuid4()), title, description, PersonalTaskStatus.PENDING,
                             deadline, now, now, None, 1, planning)
         if not reminders:
             created = await self._repository.create(task)
@@ -73,12 +71,12 @@ class PersonalTaskService:
                     candidate = next_fire_at(rule, task, self._timezone, now)
                 except (ValueError, KeyError, TypeError) as error:
                     raise InvalidReminderInput(str(error)) from error
-                if candidate is None and rule["kind"] != "before_event":
+                if candidate is None and rule["kind"] not in START_REASONS:
                     raise InvalidReminderInput("提醒时间必须晚于当前时间")
                 rule = normalize_rule(rule)
                 initial.append(Reminder(str(uuid4()), task.id, rule, str(self._timezone),
                     ReminderStatus.ACTIVE if candidate else ReminderStatus.PAUSED,
-                    "event_moved_past" if candidate is None else None, candidate, 1, now, now))
+                    START_REASONS[rule["kind"]] if candidate is None else None, candidate, 1, now, now))
             created = await self._repository.create_with_reminders(task, tuple(initial))
         return self._view(created, now)
 
@@ -180,7 +178,10 @@ class PersonalTaskService:
             raise PersonalTaskVersionConflict(task_id)
         title = title.strip()
         planning = current.planning if planning is None else planning
-        await self._validate_planning(planning, task_id)
+        old = current.planning
+        if (planning.related_task_id, planning.kind, planning.start, planning.end_time) != (
+                old.related_task_id, old.kind, old.start, old.end_time):
+            await self._validate_planning(planning, task_id)
         now = self._clock().astimezone(UTC)
         updated = PersonalTask(current.id, title, description, current.status, deadline,
                                current.created_at, now, current.completed_at, current.version + 1, planning)

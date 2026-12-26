@@ -70,7 +70,8 @@ class FollowupService:
             event_time = self._deadline(task.event_time_kind, task.event_time)
             scheduled = self._deadline(task.scheduled_time_kind, task.scheduled_time)
             now = self._clock().astimezone(UTC)
-            personal_task = PersonalTask(task.id, task.title, task.description, PersonalTaskStatus(task.status), deadline, now, now, None, task.version, TaskPlanning(PersonalTaskKind.EVENT if event_time else PersonalTaskKind.TASK, event_time, scheduled, task.time_text))
+            personal_task = PersonalTask(task.id, task.title, task.description, PersonalTaskStatus(task.status), deadline, now, now, None, task.version, TaskPlanning(PersonalTaskKind.EVENT if event_time else PersonalTaskKind.TASK, event_time, scheduled, task.time_text,
+                end_time=self._deadline(task.end_time_kind, task.end_time)))
             preferences = await self._repository.get_preferences()
             generated = task_checkpoints(personal_task, now=now, timezone=self._timezone, preferences=preferences)
             nodes.extend(node for node in generated if node.kind not in (FollowupNodeKind.PROGRESS, FollowupNodeKind.USER_TIME))

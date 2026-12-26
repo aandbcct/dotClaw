@@ -21,7 +21,7 @@ from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKin
 from .followup_models import FollowupContactPreferenceSnapshot
 from .followup_rules import earliest_contact_at
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
-from .reminder_rules import next_fire_at, reschedule_relative
+from .reminder_rules import ONE_SHOT, START_REASONS, next_fire_at, reschedule_relative
 from .calendar_schema import migrate_v12
 from .models import is_overdue, PersonalTaskStatus
 
@@ -84,14 +84,14 @@ class SqlitePersonalTaskRepository:
     @classmethod
     def _row_to_reminder(cls, row: sqlite3.Row) -> Reminder:
         rule = json.loads(row["rule_json"])
-        fields = {"at": {"kind", "at"}, "before_deadline": {"kind", "offset_minutes"}, "before_event": {"kind", "offset_minutes"}, "before_date": {"kind", "days_before", "local_time"}, "daily": {"kind", "local_time"}, "weekly": {"kind", "weekdays", "local_time"}, "monthly": {"kind", "day", "local_time"}, "yearly": {"kind", "month", "day", "local_time"}}
+        fields = {"at": {"kind", "at"}, "before_deadline": {"kind", "offset_minutes"}, "before_event": {"kind", "offset_minutes"}, "before_scheduled": {"kind", "offset_minutes"}, "before_date": {"kind", "days_before", "local_time"}, "daily": {"kind", "local_time"}, "weekly": {"kind", "weekdays", "local_time"}, "monthly": {"kind", "day", "local_time"}, "yearly": {"kind", "month", "day", "local_time"}}
         if not isinstance(rule, dict) or rule.get("kind") not in fields or set(rule) != fields[rule["kind"]]:
             raise ValueError("数据库中的提醒规则结构无效")
         if "local_time" in rule and (not isinstance(rule["local_time"], str) or re.fullmatch(r"\d{2}:[0-5]\d", rule["local_time"]) is None or int(rule["local_time"][:2]) > 23):
             raise ValueError("数据库中的提醒当地时刻无效")
         if rule["kind"] == "at" and (not isinstance(rule["at"], str) or datetime.fromisoformat(rule["at"].replace("Z", "+00:00")).tzinfo is None):
             raise ValueError("数据库中的提醒时刻无效")
-        if rule["kind"] in ("before_deadline", "before_event", "before_date") and (type(rule["offset_minutes"] if rule["kind"] != "before_date" else rule["days_before"]) is not int or (rule["offset_minutes"] if rule["kind"] != "before_date" else rule["days_before"]) < 0):
+        if rule["kind"] in ("before_deadline", "before_date", *START_REASONS) and (type(rule["offset_minutes"] if rule["kind"] != "before_date" else rule["days_before"]) is not int or (rule["offset_minutes"] if rule["kind"] != "before_date" else rule["days_before"]) < 0):
             raise ValueError("数据库中的相对提醒偏移无效")
         if rule["kind"] in ("monthly", "yearly"):
             if type(rule["day"]) is not int or not 1 <= rule["day"] <= 31:
@@ -102,7 +102,7 @@ class SqlitePersonalTaskRepository:
             raise ValueError("数据库中的星期规则无效")
         status = ReminderStatus(row["status"])
         next_fire = cls._date(row["next_fire_at"])
-        if (status == ReminderStatus.ACTIVE) != (next_fire is not None) or row["version"] < 1 or (status in (ReminderStatus.FIRED, ReminderStatus.MISSED) and rule["kind"] not in ("at", "before_deadline", "before_event", "before_date")):
+        if (status == ReminderStatus.ACTIVE) != (next_fire is not None) or row["version"] < 1 or (status in (ReminderStatus.FIRED, ReminderStatus.MISSED) and rule["kind"] not in ONE_SHOT):
             raise ValueError("数据库中的提醒状态不一致")
         ZoneInfo(row["timezone"])
         return Reminder(row["id"], row["task_id"], rule, row["timezone"], status, row["reason"], next_fire, row["version"], cls._date(row["created_at"]), cls._date(row["updated_at"]))
@@ -179,6 +179,8 @@ class SqlitePersonalTaskRepository:
                 task.version, json.dumps({"kind": task.planning.kind.value,
                     "event_time": SqlitePersonalTaskRepository._encode_deadline(task.planning.event_time),
                     "scheduled_time": SqlitePersonalTaskRepository._encode_deadline(task.planning.scheduled_time),
+                    "end_time": SqlitePersonalTaskRepository._encode_deadline(task.planning.end_time),
+                    "busy": task.planning.busy, "estimated": task.planning.estimated,
                     "time_text": task.planning.time_text, "related_task_id": task.planning.related_task_id}, ensure_ascii=False))
 
     @staticmethod
@@ -188,17 +190,21 @@ class SqlitePersonalTaskRepository:
     @staticmethod
     def _decode_planning(value: str) -> TaskPlanning:
         data = json.loads(value)
-        if not isinstance(data, dict) or set(data) != {"kind", "event_time", "scheduled_time", "time_text", "related_task_id"}:
+        legacy = {"kind", "event_time", "scheduled_time", "time_text", "related_task_id"}
+        if not isinstance(data, dict) or set(data) not in (legacy, legacy | {"end_time", "busy", "estimated"}):
             raise ValueError("数据库中的事务安排结构无效")
         def decode_deadline(item):
             if item is None:
                 return None
-            if not isinstance(item, dict) or set(item) != {"kind", "value"}:
+            if (not isinstance(item, dict) or set(item) != {"kind", "value"}
+                    or not isinstance(item["value"], str)):
                 raise ValueError("数据库中的安排时间结构无效")
             return TaskDeadline(item["kind"], date.fromisoformat(item["value"]) if item["kind"] == "date" else datetime.fromisoformat(item["value"].replace("Z", "+00:00")))
         if not isinstance(data["time_text"], str) or (data["related_task_id"] is not None and not isinstance(data["related_task_id"], str)):
             raise ValueError("数据库中的事务安排字段无效")
-        return TaskPlanning(PersonalTaskKind(data["kind"]), decode_deadline(data["event_time"]), decode_deadline(data["scheduled_time"]), data["time_text"], data["related_task_id"])
+        return TaskPlanning(PersonalTaskKind(data["kind"]), decode_deadline(data["event_time"]), decode_deadline(data["scheduled_time"]),
+                            data["time_text"], data["related_task_id"], decode_deadline(data.get("end_time")),
+                            data.get("busy", True), data.get("estimated", False))
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> PersonalTask:
@@ -590,28 +596,28 @@ class SqlitePersonalTaskRepository:
                     rows = connection.execute("SELECT id,reason,next_fire_at,version FROM task_reminders WHERE task_id=? AND status IN ('active','paused')", (task.id,)).fetchall()
                     connection.execute("UPDATE task_reminders SET status='cancelled',reason='task_ended',next_fire_at=NULL,version=version+1,updated_at=? WHERE task_id=? AND status IN ('active','paused')", (self._stamp(now), task.id))
                     changes.extend(ReminderChange(row["id"], "cancelled", "task_ended", None, row["version"] + 1) for row in rows)
-                elif old_task and (old_task.deadline != task.deadline or old_task.planning.event_time != task.planning.event_time):
+                elif old_task and (old_task.deadline != task.deadline or old_task.planning.event_time != task.planning.event_time
+                                   or old_task.planning.scheduled_time != task.planning.scheduled_time):
                     reminders = connection.execute("SELECT * FROM task_reminders WHERE task_id=? AND status IN ('active','paused')", (task.id,)).fetchall()
                     for row in reminders:
                         reminder = self._row_to_reminder(row)
-                        if reminder.rule["kind"] not in ("before_deadline", "before_date", "before_event"):
-                            continue
-                        if reminder.rule["kind"] == "before_event" and old_task.planning.event_time == task.planning.event_time:
-                            continue
-                        if reminder.rule["kind"] != "before_event" and old_task.deadline == task.deadline:
-                            continue
-                        if reminder.rule["kind"] == "before_event":
-                            event_time = task.planning.event_time
-                            invalid_time = task.planning.kind != PersonalTaskKind.EVENT or event_time is None or event_time.kind != "datetime"
-                            cancel_reason = "event_time_removed_or_changed_kind"
-                        else:
-                            event_time = None
-                            invalid_time = task.deadline is None or task.deadline.kind != ("datetime" if reminder.rule["kind"] == "before_deadline" else "date")
+                        kind = reminder.rule["kind"]
+                        if kind in START_REASONS:
+                            field = "event_time" if kind == "before_event" else "scheduled_time"
+                            start = getattr(task.planning, field)
+                            if getattr(old_task.planning, field) == start:
+                                continue
+                            invalid_time = start is None or start.kind != "datetime"
+                            cancel_reason = f"{field}_removed_or_changed_kind"
+                        elif kind in ("before_deadline", "before_date") and old_task.deadline != task.deadline:
+                            invalid_time = task.deadline is None or task.deadline.kind != ("datetime" if kind == "before_deadline" else "date")
                             cancel_reason = "deadline_removed_or_changed_kind"
+                        else:
+                            continue
                         if invalid_time:
                             connection.execute("UPDATE task_reminders SET status='cancelled',reason=?,next_fire_at=NULL,version=version+1,updated_at=? WHERE id=?", (cancel_reason, self._stamp(now), reminder.id))
                             changes.append(ReminderChange(reminder.id, "cancelled", cancel_reason, None, reminder.version + 1))
-                        elif reminder.status == ReminderStatus.ACTIVE or (reminder.rule["kind"] == "before_event" and reminder.status == ReminderStatus.PAUSED and reminder.reason == "event_moved_past"):
+                        elif reminder.status == ReminderStatus.ACTIVE or (kind in START_REASONS and reminder.reason == START_REASONS[kind]):
                             adjusted = reschedule_relative(reminder, task, now)
                             connection.execute("UPDATE task_reminders SET status=?,reason=?,next_fire_at=?,version=?,updated_at=? WHERE id=?", (adjusted.status.value, adjusted.reason, self._stamp(adjusted.next_fire_at), adjusted.version, self._stamp(now), reminder.id))
                             action = "paused" if adjusted.status == ReminderStatus.PAUSED else "rescheduled"
@@ -742,7 +748,7 @@ class SqlitePersonalTaskRepository:
                 occurrence_id = str(uuid4())
                 connection.execute("INSERT INTO reminder_occurrences VALUES(?,?,?,?,?,?,?,?)", (occurrence_id, reminder.id, reminder.task_id, reminder.version, self._stamp(scheduled), self._stamp(now), outcome, self._stamp(now) if recovering else None))
                 task = self._row_to_task(connection.execute("SELECT * FROM personal_tasks WHERE id=?", (reminder.task_id,)).fetchone())
-                one_shot = reminder.rule["kind"] in ("at", "before_deadline", "before_date")
+                one_shot = reminder.rule["kind"] in ONE_SHOT
                 following = None if one_shot else next_fire_at(reminder.rule, task, ZoneInfo(reminder.timezone), now)
                 new_status = (ReminderStatus.MISSED if recovering else ReminderStatus.FIRED) if one_shot else ReminderStatus.ACTIVE
                 connection.execute("UPDATE task_reminders SET status=?,next_fire_at=?,version=version+1,updated_at=? WHERE id=?", (new_status.value, self._stamp(following), self._stamp(now), reminder.id))

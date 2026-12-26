@@ -17,7 +17,7 @@ class BeforeDeadlineRule(TypedDict):
 
 
 class BeforeEventRule(TypedDict):
-    kind: Literal["before_event"]
+    kind: Literal["before_event", "before_scheduled"]
     offset_minutes: int
 
 

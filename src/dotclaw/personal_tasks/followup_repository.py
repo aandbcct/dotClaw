@@ -20,7 +20,7 @@ from .notification_access import Visibility, followup_visible
 from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
-from .followup_rules import earliest_contact_at, event_basis_ref, make_checkpoint, normalize_event_contact_key, task_checkpoints
+from .followup_rules import earliest_contact_at, event_basis_ref, last_event_day, make_checkpoint, normalize_event_contact_key, task_checkpoints
 
 
 if TYPE_CHECKING:
@@ -170,16 +170,20 @@ class SqliteFollowupRepository:
             earliest = today - timedelta(days=7)
             for row in rows:
                 task = SqlitePersonalTaskRepository._row_to_task(row)
-                event_time = task.planning.event_time
-                event_day = event_time.value if event_time.kind == "date" else event_time.value.astimezone(timezone).date()
+                event_day = last_event_day(task, timezone)
                 if earliest <= event_day < today:
                     candidates.append((event_day, task.id, task))
             candidates.sort(key=lambda item: (item[0], item[1]))
             discovered = []
-            for _, task_id, task in candidates[:limit]:
+            window_start = c.execute("SELECT window_start FROM assistant_contact_preferences WHERE id=1").fetchone()[0]
+            for event_day, task_id, task in candidates[:limit]:
                 event_time = task.planning.event_time
                 event_ref = event_basis_ref(task_id, event_time.kind, event_time.value)
-                checkpoint = make_checkpoint(FollowupNodeKind.REVIEW, now, "核对事件结果", event_ref, False)
+                review_at = now
+                if task.planning.end_time:
+                    window = datetime.combine(event_day + timedelta(days=1), time.fromisoformat(window_start), timezone)
+                    review_at = max(now, window.astimezone(UTC))
+                checkpoint = make_checkpoint(FollowupNodeKind.REVIEW, review_at, "核对事件结果", event_ref, False)
                 checkpoint_json = json.dumps([{
                     "id": checkpoint.id,
                     "kind": checkpoint.kind.value,
@@ -565,7 +569,7 @@ class SqliteFollowupRepository:
                 due = [n for n in due if self._dt(n["at"]) <= now]
                 if not due:
                     return FollowupSkip("not_due")
-            contact_rows = c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.contact_keys_json IS NOT NULL", (task_id,)).fetchall()
+            contact_rows = c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.contact_keys_json IS NOT NULL AND (n.superseded_at IS NULL OR n.read_at IS NOT NULL OR EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.status='accepted'))", (task_id,)).fetchall()
             covered = {
                 normalize_event_contact_key(item["kind"], item["basis_ref"], task_id)
                 for row in contact_rows for item in json.loads(row[0])
@@ -629,6 +633,9 @@ class SqliteFollowupRepository:
             task_obj=SqlitePersonalTaskRepository._row_to_task(task_row)
             event=task_obj.planning.event_time; scheduled=task_obj.planning.scheduled_time
             task_snapshot={"id":task_id,"title":task_obj.title,"description":task_obj.description,"status":task_obj.status.value,"deadline_kind":task_obj.deadline.kind if task_obj.deadline else None,"deadline":task_obj.deadline.value.isoformat() if task_obj.deadline else None,"event_time_kind":event.kind if event else None,"event_time":event.value.isoformat() if event else None,"scheduled_time_kind":scheduled.kind if scheduled else None,"scheduled_time":scheduled.value.isoformat() if scheduled else None,"time_text":task_obj.planning.time_text,"version":task_obj.version}
+            if task_obj.planning.end_time:
+                task_snapshot["end_time_kind"] = task_obj.planning.end_time.kind
+                task_snapshot["end_time"] = task_obj.planning.end_time.value.isoformat()
             def progress_json(item):
                 return {"id":item["id"],"sequence":item["sequence"],"summary":item["summary"],"blocker":item["blocker"],"report":item["report"],"source":json.loads(item["source_json"]),"quote":item["quote"],"created_at":item["created_at"],"operation_key":item["operation_key"]}
             visible = self._review_store.visible if self._review_store else None
@@ -956,7 +963,9 @@ class SqliteFollowupRepository:
                 task.deadline.kind if task.deadline else None, task.deadline.value.isoformat() if task.deadline else None,
                 task.planning.event_time.kind if task.planning.event_time else None, task.planning.event_time.value.isoformat() if task.planning.event_time else None,
                 task.planning.scheduled_time.kind if task.planning.scheduled_time else None, task.planning.scheduled_time.value.isoformat() if task.planning.scheduled_time else None,
-                task.planning.time_text, task.version)
+                task.planning.time_text, task.version,
+                task.planning.end_time.kind if task.planning.end_time else None,
+                task.planning.end_time.value.isoformat() if task.planning.end_time else None)
             latest = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             progress = None
             if latest:
@@ -1018,7 +1027,7 @@ class SqliteFollowupRepository:
             before = SqlitePersonalTaskRepository._row_to_task(task_row)
             if scheduled_time_supplied and before.planning.kind.value == "event":
                 raise InvalidPersonalTaskInput("事件不能设置任务执行时间")
-            planning = replace(before.planning, scheduled_time=scheduled_time if scheduled_time_supplied else before.planning.scheduled_time)
+            planning = before.planning.move_scheduled(scheduled_time) if scheduled_time_supplied else before.planning
             new_deadline = deadline if deadline_supplied else before.deadline
             status = before.status
             completed_at = before.completed_at
@@ -1202,10 +1211,11 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
     deadline_changed=before.deadline != after.deadline
     before_plan=before.planning.scheduled_time or before.planning.event_time
     after_plan=after.planning.scheduled_time or after.planning.event_time
-    plan_changed=before_plan != after_plan
+    end_changed = before.planning.end_time != after.planning.end_time
+    plan_changed = before_plan != after_plan or end_changed or before.planning.kind != after.planning.kind
     before_event=before.planning.event_time if before.planning.kind.value == "event" else None
     after_event=after.planning.event_time if after.planning.kind.value == "event" else None
-    event_changed=before.planning.kind != after.planning.kind or before_event != after_event
+    event_changed = before.planning.kind != after.planning.kind or before_event != after_event or end_changed
     observed_event_change=row["mode"] == FollowupMode.OBSERVED.value and event_changed
     discovery_basis=row["discovery_basis"]
     review_basis=row["review_basis"]
@@ -1220,7 +1230,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
         if observed_event_change:
             if after_event is not None:
                 checkpoints=[node for node in prior if node["kind"] != FollowupNodeKind.REVIEW.value]
-                local_day = after_event.value if after_event.kind == "date" else after_event.value.astimezone(timezone).date()
+                local_day = last_event_day(after, timezone)
                 start_hour,start_minute=map(int,preferences[0].split(":"))
                 review_at=datetime.combine(local_day+timedelta(days=1),time(start_hour,start_minute),timezone).astimezone(UTC)
                 new_basis=event_basis_ref(after.id,after_event.kind,after_event.value)
@@ -1274,7 +1284,7 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
         for notification in connection.execute("""SELECT n.id,n.contact_keys_json FROM notifications n
                 JOIN followup_checks fc ON fc.id=n.followup_check_id
                 WHERE fc.strategy='task' AND fc.task_id=? AND n.kind='followup' AND n.superseded_at IS NULL
-                AND coalesce(json_extract(fc.contact_meta_json,'$.purpose'),'question')='question'
+                AND n.read_at IS NULL AND coalesce(json_extract(fc.contact_meta_json,'$.purpose'),'question')='question'
                 AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id
                     AND d.status='accepted')""", (after.id,)).fetchall():
             if any(normalize_event_contact_key(item["kind"], item["basis_ref"], after.id)[1] in stale_bases

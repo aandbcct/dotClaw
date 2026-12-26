@@ -495,18 +495,22 @@ class AssistantService:
             "kind": value.kind.value,
             "event_time": deadline(value.event_time),
             "scheduled_time": deadline(value.scheduled_time),
+            "end_time": deadline(value.end_time),
+            "busy": value.busy,
+            "estimated": value.estimated,
             "time_text": value.time_text,
             "related_task_id": value.related_task_id,
         }
 
     @staticmethod
-    def _planning_value(value: TaskPlanningInput | None) -> TaskPlanning | None:
+    def _planning_value(value: TaskPlanningInput | None, previous: TaskPlanning | None = None) -> TaskPlanning | None:
         if value is None:
             return None
         def deadline(item):
             return TaskDeadline(item.kind, item.value) if item is not None else None
-        return TaskPlanning(
-            kind=PersonalTaskKind(value.kind), event_time=deadline(value.event_time),
+        return (previous or TaskPlanning()).revised(
+            value.model_fields_set, kind=PersonalTaskKind(value.kind), event_time=deadline(value.event_time),
+            end_time=deadline(value.end_time), busy=value.busy, estimated=value.estimated,
             scheduled_time=deadline(value.scheduled_time), time_text=value.time_text,
             related_task_id=value.related_task_id,
         )
@@ -745,7 +749,7 @@ class AssistantService:
             if title is None or description is None:
                 raise InvalidPersonalTaskInput("事务标题和描述不能设为 null")
             deadline = current.task.deadline if "deadline" not in patch_fields else self._deadline(input.patch.deadline)
-            planning = current.task.planning if "planning" not in patch_fields else self._planning_value(input.patch.planning)
+            planning = current.task.planning if "planning" not in patch_fields else self._planning_value(input.patch.planning, current.task.planning)
             view = await task_service.update(
                 input.task_id,
                 title=title,
@@ -1503,7 +1507,7 @@ class AssistantService:
                     raise InvalidPersonalTaskInput("批量提案中的截止日期格式无效") from error
             planning = current.task.planning
             if "planning" in fields:
-                planning = self._planning_value(TaskPlanningInput.model_validate(command.patch.planning))
+                planning = self._planning_value(TaskPlanningInput.model_validate(command.patch.planning), current.task.planning)
             view = await task_service.update(command.task_id, title=title, description=description, deadline=deadline, expected_version=command.expected_version, planning=planning)
             _, reminders = await task_service.get_detail(command.task_id)
             return self._result("tasks.update", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view))

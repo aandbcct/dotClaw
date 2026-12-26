@@ -59,7 +59,12 @@ async def get_personal_task(request: Request, task_id: str):
 
 @router.put("/{task_id}", response_model=PersonalTaskResponse)
 async def update_personal_task(request: Request, task_id: str, body: UpdatePersonalTaskRequest):
-    return to_task_response(await _service(request).update(task_id, title=body.title, description=body.description, deadline=deadline_to_domain(body.deadline), expected_version=body.expected_version, planning=planning_to_domain(body.planning) if body.planning is not None else None))
+    service = _service(request)
+    planning = None
+    if body.planning is not None:
+        planning = planning_to_domain(body.planning, (await service.get(task_id)).task.planning)
+    return to_task_response(await service.update(task_id, title=body.title, description=body.description,
+        deadline=deadline_to_domain(body.deadline), expected_version=body.expected_version, planning=planning))
 
 
 @router.post("/{task_id}/status", response_model=PersonalTaskResponse)
