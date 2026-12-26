@@ -9,7 +9,10 @@ import sqlite3
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field
 
-from .api import MobileInput, NETWORKS
+from ...assistant.entry_service import AssistantPrepareError
+from ...assistant.history.repository import HistoryConflict, HistoryNotFound
+from ...personal_tasks.repository import PersonalTaskStorageError
+from .boundary import MobileInput, NETWORKS
 from .devices import MobileError
 from .listener import MobileAccess
 
@@ -44,6 +47,10 @@ class AccessInput(MobileInput):
 
 class ConfirmInput(MobileInput):
     device_id: str = Field(min_length=1, max_length=100)
+
+
+class RetryInput(MobileInput):
+    run_id: str = Field(min_length=1, max_length=200)
 
 
 def _access(request: Request) -> MobileAccess:
@@ -128,3 +135,19 @@ async def revoke(request: Request, device_id: str) -> dict:
     except sqlite3.Error as exc:
         raise MobileError(503, "storage_error", "撤销未保存，请停用移动访问并检查本机存储") from exc
     return {"revoked": True}
+
+
+@router.post("/turns/{turn_id}/retry-prepare")
+async def retry_prepare(request: Request, turn_id: str, body: RetryInput) -> dict:
+    """手机已失效也可从电脑恢复，不借用已撤销凭证或覆盖旧正文。"""
+    host = request.app.state.host
+    try:
+        turn = await host.assistant_history_service.repository.find_turn("personal", run_id=body.run_id)
+        if not turn or turn.id != turn_id or not turn.client_request_id.startswith("mobile/"):
+            raise MobileError(404, "not_found", "未找到对应的手机请求")
+        accepted = await host.assistant_entry_service.retry_preparation(turn_id, body.run_id)
+    except (HistoryConflict, HistoryNotFound) as exc:
+        raise MobileError(409, "conflict", "当前轮次已变化，请刷新") from exc
+    except (AssistantPrepareError, PersonalTaskStorageError, sqlite3.Error, OSError) as exc:
+        raise MobileError(503, "unavailable", "请修复主机依赖后继续原请求") from exc
+    return {"run_id": accepted.run_id, "turn_id": accepted.turn_id, "phase": accepted.phase}

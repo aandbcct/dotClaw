@@ -1,0 +1,238 @@
+"""手机复用原助理前台。接收回执与只读观察分离，网络断线不改变运行。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import asdict
+from datetime import UTC, datetime
+import logging
+import sqlite3
+from typing import Annotated
+
+from fastapi import APIRouter, Path, Query, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field, model_validator
+
+from ...assistant.history.models import HistoryTurn
+from ...assistant.history.repository import HistoryNotFound
+from ...assistant.history.views import AssistantHistoryViews
+from ...bootstrap.application_host import ApplicationHost
+from ...personal_tasks.repository import PersonalTaskStorageError
+from ...runtime.application.ports import RunPersistenceError
+from ...runtime.application.run_watch_service import RunObservation, RunWatchCursor
+from ...runtime.domain.cancellation import CancellationDisposition
+from ..web.activity import _observation_activity
+from ..web.assistant_routes import AssistantCancelInput
+from ..web.schemas import AssistantMessageRequest, SSEEvent, SSEEventType
+from ..web.sse import encode_sse_event
+from .boundary import check_device
+from .devices import Device, MobileError
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+_REQUEST_ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+
+
+class MessageInput(AssistantMessageRequest):
+    """不同设备的请求键由主机分别命名，手机只提供 UUID。"""
+
+    client_request_id: str = Field(pattern=_REQUEST_ID)
+
+    @model_validator(mode="after")
+    def one_reference(self) -> MessageInput:
+        if self.reply_to_notification_id is not None and self.continue_ref is not None:
+            raise ValueError("请只选择一种回复目标")
+        return self
+
+
+def _key(device: Device, request_id: str) -> str:
+    return f"mobile/{device.id}/{request_id}"
+
+
+@router.get("/state")
+async def state(request: Request) -> dict:
+    host: ApplicationHost = request.app.state.host
+    await host.assistant_entry_service.reconcile()
+    current = await AssistantHistoryViews(host.assistant_history_service).state(host.preferred_chat_model)
+    if current["active_turn"]:
+        current["active_turn"].pop("error_message")
+    return {"api_version": 1, "host_id": request.app.state.devices.host_id, "device_id": check_device(request).id,
+            "server_time": datetime.now(UTC).isoformat(), "current_episode": current["current_episode"],
+            "active_turn": current["active_turn"], "scheduler_enabled": host.scheduler_enabled, "push_enabled": False,
+            "capabilities": ["chat", "tasks", "notifications", "batch_approval"]}
+
+
+@router.get("/episodes")
+async def episodes(request: Request, before: str | None = Query(default=None, min_length=1, max_length=200),
+                   limit: int = Query(default=20, ge=1, le=50)) -> dict:
+    views = AssistantHistoryViews(request.app.state.host.assistant_history_service)
+    return await views.episodes(before, limit)
+
+
+@router.get("/episodes/{episode_id}/turns")
+async def turns(request: Request, episode_id: str, before_seq: int | None = Query(default=None, ge=1),
+                limit: int = Query(default=30, ge=1, le=100)) -> dict:
+    host: ApplicationHost = request.app.state.host
+    await host.assistant_entry_service.reconcile()
+    page = await AssistantHistoryViews(host.assistant_history_service).turns(episode_id, before_seq, limit)
+    for item in page["items"]:
+        item.pop("error_message")
+        item.pop("background_execution_id", None)
+        item["work_refs"] = [ref for ref in item["work_refs"] if ref["kind"] in {"personal_task", "reminder"}]
+    return page
+
+
+def submit(request: Request, task: asyncio.Task[None]) -> None:
+    """沿用宿主受管任务集合，返回 202 或接收事件后生产者继续运行。"""
+    tasks: set[asyncio.Task[None]] = request.app.state.submission_tasks
+    tasks.add(task)
+
+    def finished(done: asyncio.Task[None]) -> None:
+        tasks.discard(done)
+        if not done.cancelled() and (error := done.exception()):
+            logger.error("移动提交未正常收尾，需按原轮次核对（%s）", type(error).__name__)
+
+    task.add_done_callback(finished)
+
+
+@router.post("/messages")
+async def message(request: Request, body: MessageInput) -> Response:
+    host: ApplicationHost = request.app.state.host
+    device = check_device(request)
+    accepted = await host.assistant_entry_service.accept(
+        body.content, _key(device, body.client_request_id), body.reply_to_notification_id, body.continue_ref)
+    if not accepted.duplicate:
+        async def drive() -> None:
+            await host.assistant_entry_service.drive(accepted.run_id)
+
+        submit(request, asyncio.create_task(drive(), name="mobile-assistant-drive"))
+    # 收到原轮次定位后，客户端通过观察接口读同一运行，首包丢失也能按键回查。
+    event = SSEEvent(SSEEventType.RUN_ACCEPTED, asdict(accepted))
+    return Response(encode_sse_event(event), media_type="text/event-stream")
+
+
+@router.get("/receipts/{client_request_id}")
+async def receipt(request: Request, client_request_id: Annotated[str, Path(pattern=_REQUEST_ID)]) -> dict:
+    host: ApplicationHost = request.app.state.host
+    key = _key(check_device(request), client_request_id)
+    turn = await host.assistant_history_service.repository.find_turn("personal", client_request_id=key)
+    if not turn:
+        raise HistoryNotFound(key)
+    return {"episode_id": turn.episode_id, "turn_id": turn.id, "user_message_id": turn.user_message_id,
+            "run_id": turn.run_id, "phase": turn.phase, "outcome": turn.outcome, "error_code": turn.error_code}
+
+
+async def foreground(host: ApplicationHost, run_id: str) -> HistoryTurn:
+    """先以真实个人助理轮次限定查询，任意子运行 ID 不构成授权。"""
+    turn = await host.assistant_history_service.repository.find_turn("personal", run_id=run_id)
+    if not turn:
+        raise HistoryNotFound(run_id)
+    return turn
+
+
+async def observe(host: ApplicationHost, run_id: str) -> RunObservation:
+    turn = await foreground(host, run_id)
+    observation = await host.session_interaction.snapshot_run_by_id(run_id)
+    if (observation.run.scope != host.assistant_entry_service.foreground_scope
+            or observation.run.input_message_id != turn.user_message_id):
+        raise HistoryNotFound(run_id)
+    await host.assistant_entry_service.reconcile(run_id)
+    return observation
+
+
+def _activity(observation: RunObservation) -> dict:
+    value = _observation_activity(observation)
+    return {"run_id": value.run_id, "status": value.status, "event_sequence": observation.cursor.event_sequence,
+            "control_revision": observation.cursor.control_revision, "terminal": observation.terminal,
+            "committing": observation.committing, "approval_kind": "desktop" if value.approval_id else None}
+
+
+@router.get("/runs/{run_id}/activity")
+async def activity(run_id: str, request: Request) -> dict:
+    return _activity(await observe(request.app.state.host, run_id))
+
+
+async def _events(host: ApplicationHost, device: Device, run_id: str,
+                  cursor: RunWatchCursor | None) -> AsyncIterator[str]:
+    """等待上游变化时也监听撤销，断连只取消本次观察。"""
+    watch = host.session_interaction.watch_run_by_id(run_id, cursor)
+    closed = asyncio.create_task(device.closed.wait())
+    pending: asyncio.Task[RunObservation] | None = None
+    try:
+        while not device.closed.is_set():
+            pending = asyncio.create_task(anext(watch))
+            await asyncio.wait((pending, closed), return_when=asyncio.FIRST_COMPLETED)
+            if device.closed.is_set():
+                return
+            observation = pending.result()
+            await host.assistant_entry_service.reconcile(run_id)
+            if device.closed.is_set():
+                return
+            yield encode_sse_event(SSEEvent(SSEEventType.RUN_SNAPSHOT, _activity(observation), str(observation.cursor)))
+            if observation.terminal:
+                return
+    except StopAsyncIteration:
+        return
+    except (OSError, ValueError, RunPersistenceError, PersonalTaskStorageError, sqlite3.Error) as exc:
+        logger.error("移动运行观察中断（%s）", type(exc).__name__)
+        if not device.closed.is_set():
+            yield encode_sse_event(SSEEvent(SSEEventType.STREAM_ERROR, {"code": "unavailable"}))
+    finally:
+        closed.cancel()
+        if pending:
+            pending.cancel()
+            await asyncio.gather(closed, pending, return_exceptions=True)
+
+
+@router.get("/runs/{run_id}/events")
+async def events(run_id: str, request: Request) -> StreamingResponse:
+    host: ApplicationHost = request.app.state.host
+    raw = request.headers.get("last-event-id")
+    try:
+        cursor = RunWatchCursor.parse(raw) if raw is not None else None
+    except ValueError as exc:
+        raise MobileError(422, "invalid_cursor", "请重新获取运行快照") from exc
+    initial = await observe(host, run_id)
+    if cursor and (cursor.event_sequence > initial.cursor.event_sequence
+                   or cursor.control_revision > initial.cursor.control_revision):
+        raise MobileError(422, "invalid_cursor", "游标超前，请重新获取运行快照")
+    return StreamingResponse(_events(host, check_device(request), run_id, cursor),
+                             media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel(run_id: str, request: Request, body: AssistantCancelInput) -> JSONResponse:
+    host: ApplicationHost = request.app.state.host
+    await foreground(host, run_id)
+    check_device(request)
+    value = await host.assistant_entry_service.cancel(run_id, body.reason)
+    if value.disposition is CancellationDisposition.NOT_FOUND:
+        raise HistoryNotFound(run_id)
+    if value.disposition is CancellationDisposition.COMMITTING_SUCCESS:
+        raise MobileError(409, "committing", "运行正在提交结果")
+    ended = value.disposition is CancellationDisposition.ALREADY_ENDED
+    return JSONResponse({"disposition": value.disposition.value}, status_code=200 if ended else 202)
+
+
+@router.get("/runs/{run_id}/results")
+async def results(run_id: str, request: Request) -> dict:
+    host: ApplicationHost = request.app.state.host
+    await foreground(host, run_id)
+    await host.assistant_entry_service.reconcile(run_id)
+    receipts = await host.assistant_service.get_run_results("personal", run_id)
+    operations = []
+    for item in receipts.operations:
+        result = item.result
+        changes = [{"kind": "task", "id": ref.id, "title": ref.title, "status": ref.status}
+                   for ref in result.task_refs]
+        changes.extend({"kind": "reminder", "id": ref.id, "task_id": ref.task_id, "status": ref.status,
+                        "next_fire_at": ref.next_fire_at} for ref in result.reminder_refs)
+        changes.extend({"kind": "reminder", "id": change.id, "status": change.action,
+                        "next_fire_at": change.next_fire_at} for change in result.changes)
+        summary = {"succeeded": "操作成功", "partial": "部分完成", "failed": "操作失败"}[result.outcome]
+        if result.error:
+            summary += f"（{result.error.code}）"
+        operations.append({"operation": result.operation, "status": result.outcome,
+                           "summary": summary, "changes": changes})
+    return {"run_id": run_id, "operations": operations}

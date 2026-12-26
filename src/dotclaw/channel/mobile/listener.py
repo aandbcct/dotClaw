@@ -12,7 +12,7 @@ import sqlite3
 import uvicorn
 
 from ...bootstrap.application_host import ApplicationHost
-from .api import NETWORKS, create_mobile_app
+from .boundary import NETWORKS
 from .devices import Devices, MobileError
 from .identity import tls_identity
 
@@ -51,6 +51,9 @@ class MobileAccess:
 
     async def configure(self, address: str | None) -> None:
         """先收回旧监听，启动失败保持普通 Web 和 CLI 可用。"""
+        # 手机视图复用 web 包的活动投影，延后装配以避开 Web 包入口的循环导入。
+        from .api import create_mobile_app
+
         async with self._lock:
             if self._damaged:
                 raise MobileError(503, "unavailable", "请先修复本机移动绑定资料")

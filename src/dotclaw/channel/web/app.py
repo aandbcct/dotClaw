@@ -77,7 +77,7 @@ from .awareness_routes import router as awareness_router
 from .background_routes import router as background_router
 from ..mobile.admin import router as mobile_admin_router
 from ..mobile.devices import MobileError
-from ..mobile.api import mobile_error
+from ..mobile.boundary import mobile_error
 from ..mobile.listener import MobileAccess
 
 logger = logging.getLogger("dotclaw.channel.web")

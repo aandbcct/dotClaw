@@ -82,6 +82,11 @@ async def _respond(operation: Awaitable[dict | BaseModel]) -> JSONResponse:
 async def _state(host: ApplicationHost) -> dict:
     await host.assistant_entry_service.reconcile()
     state = await AssistantHistoryViews(host.assistant_history_service).state(host.preferred_chat_model)
+    active = state["active_turn"]
+    if active and active["phase"] == "preparing" and active["error_code"] == "prepare_failed":
+        turn = await host.assistant_history_service.repository.find_turn("personal", run_id=active["run_id"])
+        if turn and turn.client_request_id.startswith("mobile/"):
+            active["can_retry_mobile"] = True
     state["organizing"] = await _organizing(host)
     return state
 
@@ -102,6 +107,8 @@ async def get_state(request: Request) -> JSONResponse:
 async def post_message(payload: AssistantMessageRequest, request: Request) -> StreamingResponse | JSONResponse:
     """响应建立前接受并prepare，生产者先accepted，重复请求只观察旧运行。"""
     host = request.app.state.host
+    if payload.client_request_id.startswith("mobile/"):
+        return _error(HistoryValidationError("请使用本机客户端请求标识"))
     try:
         accepted = await host.assistant_entry_service.accept(payload.content, payload.client_request_id,
                                                             payload.reply_to_notification_id, payload.continue_ref)
