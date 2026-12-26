@@ -1,6 +1,6 @@
 # G · 时间与日程管理规格
 
-文档待用户审阅，开发未授权。与 [plan.md](plan.md) 配套。代码事实以 `feat/calendar@aed750e` 和 `origin/master@404557f` 的静态核对为限，核对时 GitHub `master` 同 SHA。下述新增接口、字段、默认值与用例均为设计。
+以下为与 [plan.md](plan.md) 配套的独审基线，原版保留在 `fc12009`。设计阶段依据 `feat/calendar@aed750e` 和 `origin/master@404557f` 静态核对，核对时 GitHub `master` 同 SHA。此后已获开发授权，实际实现与运行证据见 [verification.md](verification.md)。
 
 ## 1. 谁作决定
 
