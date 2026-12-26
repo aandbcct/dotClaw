@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from dotclaw.assistant.service import AssistantService
     from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
     from dotclaw.awareness.reports import ReportService
+    from dotclaw.connectors.manager import ConnectorManager
     from dotclaw.awareness.work_service import WorkService
     from dotclaw.config.settings import Config
     from dotclaw.context.ports import ContextPort
@@ -107,6 +108,7 @@ class ApplicationHost:
         self._agent_registry: AgentRegistry | None = None
         self._tool_executor: ToolExecutor | None = None
         self._mcp_provider: MCPToolProvider | None = None
+        self.connectors: ConnectorManager | None = None
         self._skill_registry: SkillRegistry | None = None
         self._knowledge_base: KnowledgeBase | None = None
         self._shared_memory: SharedMemoryPort | None = None
@@ -392,6 +394,10 @@ class ApplicationHost:
         sources = SourceService(task_path, reader)
         self._work_service = WorkService(sources, self._report_service, review_store, collector)
         register_awareness_tools(self._tool_executor.registry, sources, set(config.tools.disabled_tools))
+        from ..connectors.manager import ConnectorManager
+
+        self.connectors = ConnectorManager(config, self._tool_executor, sources, collector)
+        await self.connectors.start(root / "data" / "web-settings.json")
         registered = {*self._tool_executor.registry.all_names(), "delegate"}
         for role_name, role in config.rbac.roles.items():
             unknown = set(role.tools) - registered - set(config.tools.disabled_tools)
@@ -865,6 +871,9 @@ class ApplicationHost:
             finally:
                 self._native_delivery = None
         # 1) 关闭 MCP Provider（首次发现已在启动时完成；MCP 为可降级依赖）
+        if self.connectors is not None:
+            await self.connectors.shutdown()
+            self.connectors = None
         if self._mcp_provider is not None:
             try:
                 await self._mcp_provider.shutdown()

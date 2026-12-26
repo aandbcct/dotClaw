@@ -158,6 +158,12 @@ class McpClient:
     def __init__(self, server_config, global_config):
         """_config / _global 类型为 McpServerConfig / McpGlobalConfig（from settings）"""
         self._config = server_config
+        self.stdio_env: dict[str, str] | None = None
+        self.stdio_cwd: str | None = None
+        self.managed = False
+        self.request_hook = None
+        self.elicitation_callback = None
+        self.modern = server_config.name == "github_issues"
         self._global = global_config
         self._session = None          # mcp.ClientSession
         self._transport = None        # 仅在连接保活任务中拥有的传输流对。
@@ -231,16 +237,32 @@ class McpClient:
             async with AsyncExitStack() as stack:
                 if self._config.transport == "stdio":
                     from mcp.client.stdio import StdioServerParameters, stdio_client
-                    streams = await stack.enter_async_context(stdio_client(StdioServerParameters(
-                        command=self._config.command, args=self._config.args)))
+                    params = StdioServerParameters(command=self._config.command, args=self._config.args, env=self.stdio_env)
+                    if self.managed:
+                        # 外部进程可能在错误输出中打印认证材料，不能继承宿主日志。
+                        import os
+                        params.cwd = self.stdio_cwd
+                        error_log = stack.enter_context(open(os.devnull, "w"))
+                        streams = await stack.enter_async_context(stdio_client(params, errlog=error_log))
+                    else:
+                        streams = await stack.enter_async_context(stdio_client(params))
                 else:
                     from mcp.client.streamable_http import streamable_http_client
                     from mcp.shared._httpx_utils import create_mcp_http_client
                     http_client = await stack.enter_async_context(create_mcp_http_client(headers=self._config.headers))
+                    if self.managed:
+                        http_client.follow_redirects = False
+                        if self.request_hook is not None:
+                            http_client.event_hooks["request"].append(self.request_hook)
                     streams = await stack.enter_async_context(streamable_http_client(self._config.url, http_client=http_client))
                 self._transport = streams
-                self._session = await stack.enter_async_context(ClientSession(*streams))
-                await self._session.initialize()
+                options = {"elicitation_callback": self.elicitation_callback} if self.elicitation_callback else {}
+                self._session = await stack.enter_async_context(ClientSession(*streams, **options))
+                if self.modern:
+                    # 专用连接依赖新版结构化结果或多轮表单确认，禁止静默降级。
+                    await self._session.discover()
+                else:
+                    await self._session.initialize()
                 await self._discover()
                 self._state = McpClientState.CONNECTED
                 self._failure_count = 0
