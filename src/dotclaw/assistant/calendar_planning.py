@@ -10,7 +10,7 @@ from .models import (
     RequestStatusIntent, RequestUpdateIntent, TaskPatch, TaskPlanningInput, TaskStatusAction, TaskUpdateAction,
 )
 from .schemas import _parse_task_deadline
-from ..personal_tasks.calendar import ACTIVE, check_changes, find_slots
+from ..personal_tasks.calendar import ACTIVE, check_changes, find_slots, span
 from ..personal_tasks.calendar_models import CalendarCheck, CalendarSnapshot, Constraints
 from ..personal_tasks.calendar_store import linked_effects
 from ..personal_tasks.models import (
@@ -206,7 +206,10 @@ def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Con
     check = check_changes(snapshot, tasks, per_task=rules)
     check.impacts.extend(selections)
     for key in locked:
-        check.impacts.append(f"锁定“{items[key].title}”，保持原位")
+        task = items[key]
+        interval = span(task.planning, snapshot.timezone)
+        when = f"{interval.start.isoformat()} 至 {interval.end.isoformat()}" if interval else "时间待补"
+        check.impacts.append(f"锁定“{task.title}”，保持原位（{when}）")
     return tasks, check, locked, unplaced, selections
 
 

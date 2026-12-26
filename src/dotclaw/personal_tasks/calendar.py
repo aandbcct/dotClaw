@@ -433,6 +433,7 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                 result.violations.append(f"{task.title}：关联事件已失效，请解除关联或改绑")
                 continue
             result.versions[target.id] = target.version
+            result.impacts.append(f"“{task.title}”关联事件“{target.title}”")
         if plan.kind == PersonalTaskKind.EVENT and plan.start and changed:
             limit = boundary(plan.start, zone)
             for prep in final.values():

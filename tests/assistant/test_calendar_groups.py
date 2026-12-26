@@ -81,8 +81,9 @@ async def test_g12_g26_full_utterance_limits_direct_group(chat, text, direct):
         chat.turn("好的")
         await chat.show(draft["calendar_review"])
         await chat.call("plans.apply", apply_args(draft), error="forbidden")
-        chat.turn("为什么要执行？")
-        await chat.call("plans.apply", apply_args(draft), error="forbidden")
+        for answer in ("为什么要执行？", "确认收到邮件", "我同意撤销", "同意另一个计划"):
+            chat.turn(answer)
+            await chat.call("plans.apply", apply_args(draft), error="forbidden")
         assert not await chat.tasks.list(None)
 
 
@@ -159,7 +160,8 @@ async def test_g25_priority_lock_and_separate_acceptance_of_reduced_scope(chat):
     revised.pop("locked_task_ids")
     revised.pop("constraints")
     later = await chat.call("plans.save", revised)
-    assert any("锁定" in risk for risk in later["calendar_review"]["impacts"])
+    assert any("锁定" in risk and "晚课" in risk and "19:00" in risk and "20:00" in risk
+               for risk in later["calendar_review"]["impacts"])
     await chat.show(later["calendar_review"])
     quote = chat.turn("同意")
     await chat.call("plans.apply", apply_args(later), error="request_conflict")
@@ -584,6 +586,8 @@ async def test_g12_plan_overlap_and_earlier_exam_never_apply_old_draft(chat):
     args["items"][1]["planning"] = {**plan("11:00", "12:00"), "related_task_id": exam["id"]}
     args.update(**apply_args(overlap), source_quote=chat.turn("写作改为11点开始"))
     clean = await chat.call("plans.save", args)
+    for title in ("复习", "写作"):
+        assert any(title in line and "考试" in line for line in clean["calendar_review"]["impacts"])
     await chat.show(clean["calendar_review"])
     quote = chat.turn("考试提前到明天11:30")
     await chat.call("tasks.update", {"task_id": exam["id"], "expected_version": 1, "source_quote": quote,
@@ -592,3 +596,22 @@ async def test_g12_plan_overlap_and_earlier_exam_never_apply_old_draft(chat):
     changed = await chat.call("plans.apply", apply_args(clean), error="review_changed")
     assert any("准备" in risk for risk in changed["calendar_review"]["risks"])
     assert len(await chat.tasks.list(None)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,direct", [
+    ("请直接安排复习明天10点，写作明天11点", True),
+    ("请直接安排复习明天11点，写作明天10点", False),
+    ("请直接安排复习后天10点，写作明天11点", False),
+    ("请直接安排复习两小时，写作一小时", False),
+])
+async def test_g12_first_schedule_binds_each_explicit_time_to_its_item(chat, text, direct):
+    draft = await chat.call("plans.save", plan_args(chat.turn(text), mode="direct"))
+    if direct:
+        assert draft["calendar_review"] is None
+        result = await chat.call("plans.apply", apply_args(draft))
+        assert len(result["task_refs"]) == 2
+    else:
+        assert draft["calendar_review"] is not None
+        await chat.call("plans.apply", apply_args(draft), error="review_not_presented")
+        assert not await chat.tasks.list(None)

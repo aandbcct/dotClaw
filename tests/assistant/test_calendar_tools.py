@@ -50,8 +50,10 @@ async def test_g09_g20_g26_execution_needs_later_input_and_original_tool(chat):
     await chat.call("calendar.resolve", confirm, error="review_not_presented")
     await chat.show(card)
     await chat.call("calendar.resolve", confirm, error="forbidden")
-    chat.turn("为什么不保留重叠？")
-    await chat.call("calendar.resolve", confirm, error="forbidden")
+    for other in ("为什么不保留重叠？", "保留重叠是什么意思", "晚课保留重叠", "后天15点的模拟面试保留重叠",
+                  "明天16点的模拟面试保留重叠"):
+        chat.turn(other)
+        await chat.call("calendar.resolve", confirm, error="forbidden")
     chat.turn("保留重叠")
     chat.context.available_tool_names = ("builtin.assistant.calendar.resolve",)
     await chat.call("calendar.resolve", confirm, error="forbidden")
@@ -414,3 +416,13 @@ async def test_g20_feedback_cannot_end_an_item_without_instruction_and_status_pe
     chat.turn(quote)
     saved = await chat.call("followups.feedback", {**args, "source_quote": quote})
     assert saved["task_refs"][0]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{"title": "另一个任务"}, {"description": "新增说明"}, {"deadline": "2032-04-07"}])
+async def test_g20_specified_move_does_not_authorize_other_fields(chat, extra):
+    task_id = (await chat.create("复习", "10:00", "11:00"))["task_refs"][0]["id"]
+    quote = chat.turn("把复习改到明天14点")
+    await chat.call("tasks.update", {"task_id": task_id, "expected_version": 1, "source_quote": quote,
+                    "patch": {"planning": plan("14:00", "15:00"), **extra}}, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1

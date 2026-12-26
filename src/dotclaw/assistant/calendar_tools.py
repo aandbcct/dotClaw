@@ -163,11 +163,16 @@ class CalendarTools:
             verify_quote(text, intent.feedback.source_quote)
 
     def _decision(self, db, caller: CalendarCaller, request: AssistantRequest, decision: str) -> None:
+        state = request.payload.calendar_review
+        if (caller.current.created_at <= presented_at(db, display(request))
+                or caller.current.run_id == state.run_id or caller.current.message_id == state.input_id):
+            raise CalendarFailure("forbidden", "只能在展示本版后，用下一次输入接受")
         rows = db.execute("""SELECT * FROM assistant_requests WHERE assistant_id='personal'
             AND status IN ('awaiting_input','awaiting_confirmation')
             AND json_extract(payload_json,'$.calendar_review.origin')='tool'""").fetchall()
+        zone = self.calendar.zone
         decision_matches(caller.text, decision, request, [self.repo._request(row) for row in rows],
-                         self.calendar.zone)
+                         zone, caller.current.created_at.astimezone(zone).date())
 
     async def resolve(self, value: CalendarResolveInput, context: ToolExecutionContext):
         async def run(caller):

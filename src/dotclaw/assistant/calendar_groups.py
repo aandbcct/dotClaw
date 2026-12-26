@@ -215,9 +215,6 @@ async def apply_group(tools: "CalendarTools", value: PlanApplyInput | BatchApply
             same_turn = (state.direct and request.version == 1 and caller.current.run_id == state.run_id
                          and caller.current.message_id == state.input_id)
             if not same_turn:
-                if (caller.current.created_at <= presented_at(db, display(request))
-                        or caller.current.run_id == state.run_id or caller.current.message_id == state.input_id):
-                    raise CalendarFailure("forbidden", "只能在展示本版后，用下一次输入接受")
                 tools._decision(db, caller, request, "accept_change")
         await reconcile(tools.assistant, [request], context)
         await tools._validate_origin(request)
