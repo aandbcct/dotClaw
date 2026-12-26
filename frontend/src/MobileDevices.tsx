@@ -96,7 +96,8 @@ export function MobileDevices() {
           <input list="mobile-addresses" placeholder="例如 192.168.1.20" value={address} onChange={(event) => setAddress(event.target.value)} />
           <datalist id="mobile-addresses">{access.addresses.map((value) => <option value={value} key={value} />)}</datalist>
         </label>}
-        <button className={access.enabled ? "" : "primary"} type="button" disabled={!access.enabled && !address.trim()}
+        {!access.enabled && !devices && <span className="muted">读取绑定信息后才能开启访问。</span>}
+        <button className={access.enabled ? "" : "primary"} type="button" disabled={!access.enabled && (!devices || !address.trim())}
           onClick={() => void change("/access", "PUT", access.enabled ? { enabled: false } : { enabled: true, lan_address: address.trim() })}>
           {access.enabled ? "停用访问" : "开启访问"}
         </button>
