@@ -501,7 +501,10 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                     start=overlap.start, end=overlap.end))
         for report in snapshot.reports:
             if report.id != task.id and period.intersect(span(report.planning, zone, include_unknown=True)):
-                result.risks.append(f"“{report.title}”{REPORT_REASON}")
+                start = _visible_time(report.planning.start, zone)
+                end = _visible_time(report.planning.end_time, zone)
+                when = f"{start.value} 至 {end.value}" if end else f"{start.value} 起，结束待补"
+                result.risks.append(f"“{task.title}”与“{report.title}”报告的新时段（{when}）可能相交。{REPORT_REASON}")
                 result.versions[report.id] = report.version
         if plan.end_time and len(targets) == 1 and not result.violations and (result.conflicts or result.risks):
             result.alternatives = _alternatives(snapshot, task, period, rule)

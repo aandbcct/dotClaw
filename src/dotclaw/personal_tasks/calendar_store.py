@@ -148,7 +148,6 @@ def before_task_write(db: sqlite3.Connection, zone: ZoneInfo, before: PersonalTa
             release_report(db, after.id, after.updated_at, keep=writes.request_id if writes else None)
         else:
             # 标题等非时间编辑使旧选择失效，报告仍参与风险投影。重显时按最新事实刷新。
-            db.execute(f"""UPDATE assistant_requests SET version=version+1,updated_at=?,
-                    payload_json=json_set(payload_json,'$.calendar_review.refresh',json('true'))
+            db.execute(f"""UPDATE assistant_requests SET version=version+1,updated_at=?
                     WHERE {_REPORTS} AND json_extract(payload_json,'$.intent_args.task_id')=?""",
                        (after.updated_at.isoformat(), after.id))

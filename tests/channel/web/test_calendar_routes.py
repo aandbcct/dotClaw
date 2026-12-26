@@ -567,3 +567,78 @@ async def test_g07_g25_check_labels_use_application_time_even_with_utc_input(web
     assert preview["timezone"] == ZONE.key
     assert at("21:00") in preview["changes"][0]["reason"]
     assert any("晚课" in line and at("19:00") in line and at("20:00") in line for line in preview["impacts"])
+
+
+async def test_g10_replaced_report_invalidates_another_pending_risk_even_with_same_target(web):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("group", "组会", "13:00", "15:00"))
+    interview = (await client.post(TASKS, json=create("interview", "面试", "10:00", "11:00",
+        planning=plan("10:00", "11:00", event=True)))).json()
+    path = f"{TASKS}/{interview['id']}"
+    report = {"title": "面试", "expected_version": 1, "description": "", "deadline": None, "change_origin": "reported"}
+    first = await client.put(path, json={**report, "operation_id": "first", "planning": plan("14:00", "16:00", event=True)})
+    assert first.status_code == 409
+    pending = (await client.post(TASKS, json=create("trial", "复习", "15:30", "17:00"))).json()["error"]["details"]
+    await present(client, pending)
+    replacement = await client.put(path, json={**report, "operation_id": "next",
+                                               "planning": plan("14:30", "16:30", event=True)})
+    assert replacement.status_code == 409
+    await restart()
+    response = await resolve(client, pending, "accept_risk")
+    assert response.status_code == 409, response.text
+    updated = response.json()["error"]["details"]
+    assert updated["version"] > pending["version"] and updated["display_digest"] != pending["display_digest"]
+    assert any("面试" in s and "14:30" in s and "16:30" in s and "复习" in s for s in updated["risks"])
+    assert len(await repo.list(None)) == 2
+    await present(client, updated, "reveal")
+    assert (await resolve(client, updated, "accept_risk", "accept-latest")).status_code == 200
+
+
+async def test_g29_exact_report_limit_rename_and_oversize_refresh_isolated_from_other_reviews(web):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("group", "组会", "13:00", "15:00"))
+    item = (await client.post(TASKS, json=create("interview", "面试", "10:00", "11:00",
+        planning=plan("10:00", "11:00", event=True)))).json()
+    path = f"{TASKS}/{item['id']}"
+    report = await client.put(path, json={"title": "面试", "expected_version": 1, "description": "", "deadline": None,
+        "operation_id": "report", "planning": plan("14:00", "16:00", event=True), "change_origin": "reported"})
+    prior = report.json()["error"]["details"]
+    other = (await client.post(TASKS, json=create("other", "讨论", "13:00", "14:00"))).json()["error"]["details"]
+    # 用原摘录填到精确字节上限，模拟大量重叠和接近上限的合法凭据。
+    params = (prior["request_id"],)
+    sql = "SELECT payload_json FROM assistant_requests WHERE id=?"
+    with closing(repo._connect()) as db:
+        value = db.execute(sql, params).fetchone()[0]
+        value = value.replace('"source_quote":null', '"source_quote":"xx"')
+        value = value.replace('"source_quote":"xx"', '"source_quote":"' + 'x' * (2 + 16384 - len(value.encode())) + '"')
+        assert len(value.encode()) == 16384
+        db.execute("UPDATE assistant_requests SET payload_json=? WHERE id=?", (value, *params))
+        db.commit()
+    await present(client, prior)
+    renamed = await client.put(path, json={"title": "复试", "expected_version": 1, "description": "", "deadline": None,
+                                           "operation_id": "rename"})
+    assert renamed.status_code == 200, renamed.text
+    with closing(repo._connect()) as db:
+        assert db.execute(sql, params).fetchone()[0] == value
+    assert (await resolve(client, prior)).status_code == 409
+    # 等长改名不额外写刷新标记。再把标题改长，重算后的完整依据已放不下。
+    longer = await client.put(path, json={"title": "第二轮面试", "expected_version": 2, "description": "",
+                                          "deadline": None, "operation_id": "longer"})
+    assert longer.status_code == 200
+    await restart()
+    response = await client.get(CAL + "/reviews")
+    assert response.status_code == 200, response.text
+    reviews = {r["request_id"]: r for r in response.json()["items"]}
+    assert reviews[other["request_id"]] == other
+    limited = reviews[prior["request_id"]]
+    assert limited["decisions"] == ["abandon"] and not limited["alternatives"]
+    assert "16 KiB" in " ".join(limited["risks"])
+    await present(client, limited, "display-block")
+    query = {"from": at("15:00"), "until": at("16:00")}
+    assert (await client.get(CAL, params=query)).json()["uncertain"]
+    assert (await resolve(client, limited, "accept_overlap", "reject")).status_code != 200
+    with closing(repo._connect()) as db:
+        assert db.execute(sql, params).fetchone()[0] == value
+    assert (await resolve(client, limited, "abandon", "release")).status_code == 200
+    assert not (await client.get(CAL, params=query)).json()["uncertain"]
+    assert (await client.get(CAL + "/reviews")).json()["items"] == [other]

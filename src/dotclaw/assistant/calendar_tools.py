@@ -164,7 +164,9 @@ class CalendarTools:
 
     def _decision(self, db, caller: CalendarCaller, request: AssistantRequest, decision: str) -> None:
         state = request.payload.calendar_review
-        if (caller.current.created_at <= presented_at(db, display(request))
+        # 报告超限时只有锁内重算才知道可放弃的展示摘要，统一交给 resolve 复核。
+        if not (decision == "abandon" and state.change_origin == "reported") and (
+                caller.current.created_at <= presented_at(db, display(request))
                 or caller.current.run_id == state.run_id or caller.current.message_id == state.input_id):
             raise CalendarFailure("forbidden", "只能在展示本版后，用下一次输入接受")
         rows = db.execute("""SELECT * FROM assistant_requests WHERE assistant_id='personal'

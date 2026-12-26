@@ -317,7 +317,6 @@ class CalendarReviewState(StrictModel):
     preference_version: int = Field(ge=1)
     check: CalendarCheck
     change_origin: Literal["reported", "requested"] = "requested"
-    refresh: bool = False
     direct: bool = False
     locked: dict[str, int] = Field(default_factory=dict)
     unplaced: list[str] = Field(default_factory=list)

@@ -42,7 +42,7 @@ def merge_refs(refs: list[AssistantInputRef], current: AssistantInputRef | None)
     return refs
 
 
-def display(request: AssistantRequest) -> CalendarReview:
+def display(request: AssistantRequest, *, too_large: bool = False) -> CalendarReview:
     state = request.payload.calendar_review
     check = state.check
     decisions: list[Decision] = []
@@ -51,7 +51,9 @@ def display(request: AssistantRequest) -> CalendarReview:
         risks.append("已报告改期，仍按原安排和原提醒执行，待明确处理")
     if state.reason == "rejected":
         risks.append("本次审批已拒绝或取消，需重新准备")
-    if not check.violations and not state.unplaced and state.reason != "rejected":
+    if too_large:
+        risks.insert(0, "刷新后完整待决超过 16 KiB。这里只列原记录，请缩小范围重试或明确放弃")
+    elif not check.violations and not state.unplaced and state.reason != "rejected":
         if check.conflicts:
             decisions.append("accept_overlap")
         elif check.risks:
@@ -63,7 +65,7 @@ def display(request: AssistantRequest) -> CalendarReview:
                             timezone=check.timezone,
                             run_id=state.run_id, summary=request.summary, changes=check.changes,
                             conflicts=check.conflicts, risks=risks, impacts=check.impacts,
-                            alternatives=check.alternatives, decisions=decisions)
+                            alternatives=[] if too_large else check.alternatives, decisions=decisions)
     canonical = json.dumps(review.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return review.model_copy(update={"display_digest": sha256(canonical.encode()).hexdigest()})
 

@@ -144,11 +144,20 @@ class CalendarService:
             raise AssistantRequestConflict("已报告事件不再有效")
         intent = intent.model_copy(update={"expected_version": latest.version})
         prepared = prepare(snapshot, submission.model_copy(update={"intent": intent}), [], db)
-        if not state.refresh and same_basis(state.check, prepared.check) and state.preference_version == snapshot.preferences.version:
+        if same_basis(state.check, prepared.check) and state.preference_version == snapshot.preferences.version:
             return request
-        updated = state.model_copy(update={"check": prepared.check, "preference_version": snapshot.preferences.version,
-                                           "refresh": False, "direct": False})
+        updated = state.model_copy(update={"check": prepared.check, "preference_version": snapshot.preferences.version})
         return save_review(db, self.repo, prepared, updated, now, existing=request, current=None)
+
+    def _listed_report(self, db: sqlite3.Connection, request: AssistantRequest,
+                       snapshot: CalendarSnapshot) -> CalendarReview:
+        try:
+            return display(self._refresh_report(db, request, snapshot, snapshot.as_of))
+        except CalendarFailure as error:
+            if error.code != "review_too_large":
+                raise
+            # 旧凭据和报告风险均保留。只为展示和放弃生成受限摘要，不能拿它接受改期。
+            return display(request, too_large=True)
 
     async def reviews(self, origin: str | None, request_id: str | None = None) -> list[CalendarReview]:
         async def action(db, task_service, reminder_service, now):
@@ -166,8 +175,9 @@ class CalendarService:
                 if request.payload.calendar_review.change_origin == "reported":
                     if snapshot is None:
                         snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
-                    request = self._refresh_report(db, request, snapshot, now)
-                result.append(display(request))
+                    result.append(self._listed_report(db, request, snapshot))
+                else:
+                    result.append(display(request))
             return result
 
         return await self.assistant._in_transaction(action)
@@ -191,7 +201,11 @@ class CalendarService:
                     WHERE assistant_id='personal' AND run_id=? AND user_message_id=?""",
                     (state.run_id, state.input_id)).fetchone():
                 raise CalendarFailure("forbidden", "这不是当前用户的前台回复")
-            if state.refresh or display(request).display_digest != value.display_digest:
+            review = display(request)
+            if state.change_origin == "reported" and review.display_digest != value.display_digest:
+                snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+                review = self._listed_report(db, request, snapshot)
+            if review.version != value.version or review.display_digest != value.display_digest:
                 raise CalendarFailure("review_changed", "展示内容已变化，请刷新")
             return self.assistant._result("calendar.presented", data=CalendarPresented(**value.model_dump()))
 
@@ -279,7 +293,10 @@ class CalendarService:
             request = load_review(db, value.request_id, caller.origin, value.expected_version)
             review = display(request)
             state = request.payload.calendar_review
-            if ((caller.origin == "web" or value.display_digest is not None)
+            if state.change_origin == "reported" and value.decision == "abandon":
+                snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+                review = self._listed_report(db, request, snapshot)
+            if review.version != request.version or ((caller.origin == "web" or value.display_digest is not None)
                     and value.display_digest != review.display_digest):
                 raise CalendarFailure("review_changed", "原展示已失效，请重新查看")
             if value.decision == "accept_change" and state.operation in ("plans.apply", "batch.apply"):
