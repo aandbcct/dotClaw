@@ -72,7 +72,8 @@ def test_pinned_socket(monkeypatch):
     (200, {"Content-Length": "9"}, b"x"),
     (200, {}, b"x"),
     (200, {"Content-Length": "1", "Link": '<https://example.org/2>; rel="next"'}, b"x"),
-    (200, {"Transfer-Encoding": "chunked"}, b"x" * (feeds._LIMIT + 1)),
+    # Windows 的 PYTEST_CURRENT_TEST 不允许把整个超限样本写入环境变量。
+    pytest.param(200, {"Transfer-Encoding": "chunked"}, b"x" * (feeds._LIMIT + 1), id="oversized-chunked"),
     (200, {"Content-Length": "1", "Transfer-Encoding": "chunked"}, b"x"),
 ])
 def test_no_redirect_or_partial_success(monkeypatch, status, headers, data):
