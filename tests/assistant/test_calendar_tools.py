@@ -633,3 +633,48 @@ async def test_g19_undo_checks_if_the_previous_slot_has_been_taken(chat):
     assert result["calendar_review"]["conflicts"][0]["task_id"] == taken["id"]
     assert (await chat.tasks.get_detail(original["id"]))[0].version == 2
     assert (await chat.tasks.get_detail(taken["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,words", [("completed", "材料已完成"), ("cancelled", "取消材料")])
+async def test_g20_empty_feedback_mask_still_requires_the_exact_status_and_permission(chat, status, words):
+    quote = chat.turn("帮我安排明天10点到11点的材料，跟进完成进度")
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进完成进度", "source_quote": "跟进完成进度"}})
+    task_id = created["task_refs"][0]["id"]
+    feedback = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+                "report": status, "update_fields": []}
+    chat.turn(words)
+    chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith("tasks.status"))
+    await chat.call("followups.feedback", {**feedback, "source_quote": words}, error="forbidden")
+    quote = chat.turn("今天只看材料的状态")
+    await chat.call("followups.feedback", {**feedback, "source_quote": quote}, error="needs_confirmation")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    result = await chat.call("followups.feedback", {**feedback, "source_quote": chat.turn(words)})
+    assert result["task_refs"][0]["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_g20_bare_status_needs_user_authority_for_the_scheduled_item(chat):
+    quote = chat.turn("安排明天10点到11点的组会，提前半小时提醒，并跟进会议结果")
+    created = await chat.call("tasks.create", {"title": "组会", "source_quote": quote,
+        "planning": plan("10:00", "11:00", event=True), "reminders": [{"kind": "before_event", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进会议结果", "source_quote": "跟进会议结果"}})
+    task_id = created["task_refs"][0]["id"]
+    status = {"task_id": task_id, "expected_version": 1, "status": "cancelled"}
+    for text in ("把面试改到明天10点", "不要取消组会", "组会不取消", "取消面试", "请查一下组会取消了吗"):
+        chat.turn(text)
+        await chat.call("tasks.status", status, error="needs_confirmation")
+    chat.turn("取消组会")
+    chat.context.scope = None
+    await chat.call("tasks.status", status, error="forbidden")
+    task, reminders = await chat.tasks.get_detail(task_id)
+    assert task.version == 1 and reminders[0].status == "active"
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT status FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] != "stopped"
+    chat.turn("取消组会")
+    done = await chat.call("tasks.status", status)
+    assert done["task_refs"][0]["status"] == "cancelled"
+    assert (await chat.tasks.get_detail(task_id))[1][0].status == "cancelled"

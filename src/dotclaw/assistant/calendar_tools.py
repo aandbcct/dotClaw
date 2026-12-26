@@ -261,13 +261,17 @@ class CalendarTools:
         submission = self._command(value)
 
         async def run(caller):
-            verify_quote(caller.text, submission.source_quote)
+            # 老状态工具允许省略摘录，此时只用已核实的整轮本人输入判断取消或完成。
+            quote = submission.source_quote
+            if isinstance(value, TaskStatusInput) and quote is None and not value.undo_of:
+                quote = caller.text
+            verify_quote(caller.text, quote)
             if isinstance(value, (TaskCreateInput, TaskUpdateInput)) and value.decision:
                 return await self._confirm_original(value, submission, caller)
             limits = submission.constraints
             if not submission.undo_of and isinstance(value, (TaskCreateInput, TaskUpdateInput)):
                 limits = combine_constraints(limits, spoken_window(caller, submission, self.calendar.zone))
-            command = submission.model_copy(update={"constraints": limits})
+            command = submission.model_copy(update={"constraints": limits, "source_quote": quote})
             previous = None
             ids = allocated(caller.key, 1) if isinstance(value, TaskCreateInput) else []
             snapshot = await asyncio.to_thread(self.calendar.snapshot)

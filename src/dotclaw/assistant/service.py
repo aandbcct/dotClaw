@@ -776,12 +776,14 @@ class AssistantService:
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def change_task_status(self, input: TaskStatusInput, context: ToolExecutionContext) -> AssistantOperationResult:
-        if input.undo_of or input.source_quote:
+        if input.undo_of or input.source_quote or context.scope == FOREGROUND:
             return await self.calendar_tools.single(input, context)
         tool_name = "builtin.assistant.tasks.status"
 
         async def action(connection, task_service, reminder_service, now):
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
+            if (await task_service.get(input.task_id)).task.planning.start:
+                raise CalendarFailure("forbidden", "结束已排事项需要本人前台的明确指令")
             if input.status == "cancelled":
                 require_independent(connection, task_id=input.task_id)
             view = await task_service.change_status(
@@ -971,7 +973,7 @@ class AssistantService:
         return await self._save_followup("set", value, context)
 
     async def record_followup_feedback(self, value: FollowupFeedbackToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
-        if "scheduled_time" in value.update_fields:
+        if value.report.value in ("completed", "cancelled") or {"scheduled_time", "deadline"} & set(value.update_fields):
             return await self.calendar_tools.single(value, context)
         return await self._save_followup("feedback", value, context)
 
