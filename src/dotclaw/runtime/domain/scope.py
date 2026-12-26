@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Mapping
@@ -96,8 +97,13 @@ class ExecutionBinding:
     credential_refs: tuple[str, ...]
     file_guard_required: bool
     policy_ceiling: tuple[tuple[str, str], ...] = ()
+    sandbox_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.sandbox_id is not None and (
+            not isinstance(self.sandbox_id, str) or not re.fullmatch("[0-9a-f]{32}", self.sandbox_id)
+        ):
+            raise ValueError("沙箱任务标识必须是 32 位十六进制字符串")
         if ((self.workspace_root is not None and not isinstance(self.workspace_root, str))
                 or (self.artifact_root is not None and not isinstance(self.artifact_root, str))):
             raise ValueError("执行绑定根目录必须是字符串或 null")
@@ -122,11 +128,12 @@ class ExecutionBinding:
         return {"workspace_root": self.workspace_root, "artifact_root": self.artifact_root,
                 "allowed_tool_names": list(self.allowed_tool_names), "credential_refs": list(self.credential_refs),
                 "file_guard_required": self.file_guard_required,
-                "policy_ceiling": [list(item) for item in self.policy_ceiling]}
+                "policy_ceiling": [list(item) for item in self.policy_ceiling],
+                **({"sandbox_id": self.sandbox_id} if self.sandbox_id is not None else {})}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, object]) -> ExecutionBinding:
-        if set(value) not in ({"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required"},
+        if set(value) - {"sandbox_id"} not in ({"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required"},
                               {"workspace_root", "artifact_root", "allowed_tool_names", "credential_refs", "file_guard_required", "policy_ceiling"}):
             raise ValueError("ExecutionBinding 字段不匹配")
         workspace, artifacts = value["workspace_root"], value["artifact_root"]
@@ -141,4 +148,8 @@ class ExecutionBinding:
                 or any(not isinstance(item, list) or len(item) != 2
                        or not all(isinstance(part, str) for part in item) for item in ceiling)):
             raise ValueError("ExecutionBinding 字段类型无效")
-        return cls(workspace, artifacts, tuple(tools), tuple(credentials), guard, tuple(tuple(item) for item in ceiling))
+        sandbox_id = value.get("sandbox_id")
+        if "sandbox_id" in value and not isinstance(sandbox_id, str):
+            raise ValueError("沙箱任务标识类型无效")
+        return cls(workspace, artifacts, tuple(tools), tuple(credentials), guard, tuple(tuple(item) for item in ceiling),
+                   sandbox_id)

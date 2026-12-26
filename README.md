@@ -19,6 +19,8 @@
 
 本地开发和部署也可以由 Docker 统一管理：见 [Docker 开发与部署](docs/docker.md)。开发版在单容器中启动前后端并挂载源码自动重载；部署版由后端提供构建后的前端。
 
+需要隔离执行代码时，在工作台或 CLI 输入 `/sandbox 汇总 data/orders.csv，取回 summary.csv`。请先配置[本地离线沙箱](docs/sandbox.md)和受信镜像。授权只覆盖本次任务，普通消息不会自动进入沙箱。
+
 dotClaw 是一个使用 Python 构建的本地 Agent Harness。它将 Agent 的身份、模型、工具、上下文与知识能力，与一次请求的执行、审批、恢复和持久化过程分开管理。
 
 项目关注两类问题：

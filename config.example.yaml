@@ -33,6 +33,11 @@ agent:
   truncated_continue: true
 
 tools:
+  # 仅使用本地受信镜像，隔离任务在审批时绑定镜像 ID。不会自动下载。
+  sandbox:
+    environments:
+      python: python:3.13-slim
+    background_jobs: {}
   builtin_enabled: true
   mcp_enabled: true
   skill_enabled: true
@@ -146,6 +151,10 @@ rbac:
   roles:
     workbench:
       tools:
+        - builtin.sandbox.inspect
+        - builtin.sandbox.import
+        - builtin.sandbox.execute
+        - builtin.sandbox.export
         - builtin.process.execute
         - builtin.files.read_text
         - builtin.files.write_text
@@ -240,6 +249,10 @@ rbac:
       rules: {}
     worker:
       tools:
+        - builtin.sandbox.inspect
+        - builtin.sandbox.import
+        - builtin.sandbox.execute
+        - builtin.sandbox.export
         - builtin.memory.lookup
         - builtin.tools.discover
         - builtin.tools.load

@@ -34,6 +34,9 @@ from ._host_components import (
 from .runtime_factory import RuntimeServices, build_runtime_services, _storage_root
 from ..runtime.adapters import RunRepositoryAdapter
 from ..runtime.application.dto import ToolDefinition
+from ..runtime.application.sandbox import SANDBOX_TOOLS
+from ..tools.file_access_guard import FileAccessGuard
+from ..tools.sandbox.service import SandboxService
 from ..runtime.domain.scope import RunProfile
 from ..runtime.domain.context import ContextOwner
 from ..context.plan_resolver import build_context_plan_from_registry
@@ -107,6 +110,9 @@ class ApplicationHost:
         self._session_manager: SessionManager | None = None
         self._agent_registry: AgentRegistry | None = None
         self._tool_executor: ToolExecutor | None = None
+        self._sandbox = SandboxService(
+            _storage_root(project_root, config.runtime.directory) / "sandbox", config.tools.sandbox, FileAccessGuard(),
+        )
         self._mcp_provider: MCPToolProvider | None = None
         self.connectors: ConnectorManager | None = None
         self._skill_registry: SkillRegistry | None = None
@@ -184,6 +190,8 @@ class ApplicationHost:
         config = self._config
         root = self._project_root
         configure_logging(config.debug.level, config.debug.log_file, root)
+        # 即使本次关闭所有工具，旧容器和文件仍由宿主负责回收。
+        await self._sandbox.recover()
 
         # ── 关键组件 ──
         self._llm_proxy = _build_llm(config, root)
@@ -298,6 +306,7 @@ class ApplicationHost:
                 memory_use=memory_use,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
+                sandbox=self._sandbox,
             ),
             on_fail=CRITICAL,
         )
@@ -420,6 +429,7 @@ class ApplicationHost:
                 raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
             if handler.definition().side_effect.value != "none" and name not in {
                 "builtin.files.write_text", "builtin.background.save_artifact",
+                *SANDBOX_TOOLS,
             }:
                 raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
 
@@ -438,6 +448,7 @@ class ApplicationHost:
             memory_use=memory_use,
             agent_registry=self._agent_registry,
             preferred_model=preferred_model,
+            sandbox=self._sandbox,
         )
         if self._runtime_services.cancellation_service is None or self._runtime_services.tool_recovery is None:
             raise RuntimeError("Runtime 后台恢复依赖未装配")
@@ -860,8 +871,13 @@ class ApplicationHost:
             try:
                 await self._tool_executor.browser_sessions.shutdown()
             except ExceptionGroup as error:
-                shutdown_error = shutdown_error or error
+                shutdown_error = ExceptionGroup("宿主资源关闭失败", [shutdown_error, error]) if shutdown_error else error
                 logger.error("浏览器资源未完整关闭")
+        try:
+            await self._sandbox.shutdown()
+        except ExceptionGroup as error:
+            shutdown_error = ExceptionGroup("宿主资源关闭失败", [shutdown_error, error]) if shutdown_error else error
+            logger.error("沙箱资源未完整关闭，已保留清理记录")
         if self._assistant_history_organizer is not None:
             try:
                 await self._assistant_history_organizer.shutdown()

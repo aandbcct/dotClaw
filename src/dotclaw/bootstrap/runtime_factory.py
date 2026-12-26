@@ -43,6 +43,7 @@ from ..runtime.application.ports import ContextPort
 from ..session.session import SessionManager
 from ..llm.proxy import LLMProxy
 from ..tools.executor import ToolExecutor
+from ..tools.sandbox.service import SandboxService
 from ..skills.registry import SkillRegistry
 from ..orchestration.registry import AgentRegistry
 from ..orchestration.dispatcher import AgentDispatcher
@@ -85,6 +86,7 @@ def build_runtime_services(
     preferred_model: str,
     knowledge_base: KnowledgeSearchPort | None = None,
     memory_use: MemoryUse | None = None,
+    sandbox: SandboxService | None = None,
 ) -> RuntimeServices:
     """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
@@ -145,6 +147,8 @@ def build_runtime_services(
         history_compactor=LLMContextCompactor(llm_proxy),
         tool_recovery=tool_recovery,
         repeat_policy=ConsecutiveFailurePolicy(),
+        release_sandbox=sandbox.release if sandbox is not None else None,
+        recovered_sandboxes=frozenset(sandbox.recovered) if sandbox is not None else frozenset(),
     )
     coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)
     delegation_port.bind_coordinator(coordinator)

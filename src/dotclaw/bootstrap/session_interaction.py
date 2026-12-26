@@ -24,6 +24,7 @@ from ..runtime.adapters.run_repository import RunRepositoryAdapter
 from ..runtime.application.dto import RunRequest, RunResult
 from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ..runtime.application.request_factory import create_run_request
+from ..runtime.application.sandbox import SANDBOX_TOOLS, approval_preview, requests_sandbox, sandbox_binding
 from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
 from ..runtime.domain.context import ContextOwner
@@ -236,7 +237,9 @@ class SessionInteractionService:
                 identity.max_loop_steps,
                 True,
             )
-            request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
+            binding = sandbox_binding() if requests_sandbox(user_message) else None
+            request = create_run_request(latest_session, identity.agent_id, user_message, profile,
+                                         execution_binding=binding, scope=scope)
             if self._memory_config:
                 projected = latest_session.conversations[-1].agent_run_ids if latest_session.conversations else []
                 request = replace(request, memory_input=await direct_input(
@@ -264,6 +267,18 @@ class SessionInteractionService:
         if run is None or run.scope != approval.scope:
             raise RunPersistenceError("审批关联运行不存在或 scope 不匹配")
         return run
+
+    async def sandbox_approval_preview(self, approval_id: str) -> str | None:
+        """隔离任务必须找到同一个待批调用，不用泛化提示代替资源范围。"""
+        run = await self.get_approval_run(approval_id)
+        if not run.execution_binding or not run.execution_binding.sandbox_id:
+            return None
+        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+        if ledger:
+            for record in ledger.calls:
+                if record.approval_id == approval_id and record.call.name in SANDBOX_TOOLS:
+                    return approval_preview(record)
+        raise RunPersistenceError("沙箱待批操作与账本不一致")
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """提交 delegation 子运行结果回灌并恢复父运行，返回结构化结果；透传运行级输出端口。"""

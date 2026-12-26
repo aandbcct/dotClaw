@@ -13,6 +13,7 @@ from ...tools.base import ToolDefinition as LegacyToolDefinition
 from ...tools.executor import ToolExecutor
 from ..application.dto import RunRequest, ToolDefinition
 from ..application.ports import RunPolicyPort, RunRepository
+from ..application.sandbox import SANDBOX_INSTRUCTIONS, SANDBOX_TOOLS
 from ..application.tool_permissions import can_delegate_to
 from ..domain.facts import AgentPolicySnapshot
 
@@ -51,6 +52,10 @@ class AgentPolicyResolver(RunPolicyPort):
         if request.execution_binding is not None:
             allowed = set(request.execution_binding.allowed_tool_names)
             tools = tuple(tool for tool in tools if tool.name in allowed)
+        isolated = request.execution_binding is not None and request.execution_binding.sandbox_id is not None
+        tools = tuple(tool for tool in tools if (tool.name in SANDBOX_TOOLS) == isolated)
+        if isolated and not {"builtin.sandbox.import", "builtin.sandbox.execute"} <= {tool.name for tool in tools}:
+            raise ValueError("当前身份未启用隔离执行工具，请检查沙箱角色授权")
         if not request.memory_input:
             tools = tuple(t for t in tools if t.name not in {"builtin.memory.lookup", "builtin.memory.change"})
         elif not request.memory_input.get("session"):
@@ -72,7 +77,7 @@ class AgentPolicyResolver(RunPolicyPort):
                 lookup_parents = [*parent.policy.policy_data.get("lookup_parents", []), parent.agent_id]
 
         names = {tool.name for tool in tools}
-        if ("tools" in request.profile.context_slots and "available_agents" in request.profile.context_slots
+        if (not isolated and "tools" in request.profile.context_slots and "available_agents" in request.profile.context_slots
                 and "delegate" in self._executor.granted_tool_names(identity.agent_id)
                 and (request.execution_binding is None or "delegate" in request.execution_binding.allowed_tool_names)
                 and self._agent_registry is not None
@@ -93,6 +98,8 @@ class AgentPolicyResolver(RunPolicyPort):
             model_name, self._router_config
         )
         system_prompt = request.profile.system_instructions
+        if isolated:
+            system_prompt += SANDBOX_INSTRUCTIONS
         return AgentPolicySnapshot(
             agent_id=identity.agent_id,
             identity_version=identity_version,
@@ -102,7 +109,7 @@ class AgentPolicyResolver(RunPolicyPort):
                 "system_prompt": system_prompt,
                 "tool_correction": {"version": 1, "repeat_failure_limit": identity.tool_repeat_failure_limit},
                 "tools": [tool.to_dict() for tool in tools],
-                "default_tool_names": [tool.name for tool in tools if tool.name in identity.default_tools],
+                "default_tool_names": [tool.name for tool in tools if isolated or tool.name in identity.default_tools],
                 "resource_policy": resource_policy,
                 **({"lookup_parents": lookup_parents} if lookup_parents else {}),
                 "project_root": str(self._project_root),

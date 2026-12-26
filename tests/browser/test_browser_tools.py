@@ -345,7 +345,7 @@ async def test_cancel_during_submit_and_terminal_cleanup(executor):
         await task
     assert ("fixture", "favorite", "1") in sessions.pages["run"].used
     engine = SimpleNamespace(
-        _release_run_tools=sessions.release, _context_port=AsyncMock(),
+        _release_run_tools=sessions.release, _release_sandbox=None, _context_port=AsyncMock(),
         _run_repository=SimpleNamespace(find_run=AsyncMock(return_value=None)),
     )
     for ended in (False, True):
@@ -360,7 +360,7 @@ async def test_browser_close_failure_still_releases_context_and_delegation(execu
     session = sessions.pages["run"].session
     session.close = AsyncMock(side_effect=[BrowserError("关闭失败"), None])
     engine = SimpleNamespace(
-        _release_run_tools=sessions.release, _context_port=AsyncMock(), _delegation_port=AsyncMock(),
+        _release_run_tools=sessions.release, _release_sandbox=None, _context_port=AsyncMock(), _delegation_port=AsyncMock(),
         _run_repository=SimpleNamespace(find_run=AsyncMock(return_value=SimpleNamespace(parent_run_id="p", run_id="run"))),
     )
     result = SimpleNamespace(run_id="run", state=SimpleNamespace(is_ended=lambda: True))

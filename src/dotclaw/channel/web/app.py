@@ -29,6 +29,7 @@ from ...common.logging_setup import exception_diagnostic
 from ...runtime.application.run_coordinator import RunNotRecoverableError, SessionBusyError
 from ...runtime.application.dto import RunResult
 from ...runtime.domain.scope import RunScopeKind
+from .sandbox import sandbox_download
 from ...runtime.application.run_watch_service import RunWatchCursor
 from ...runtime.application.ports import RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ...runtime.domain.cancellation import CancellationDisposition
@@ -457,6 +458,20 @@ def create_app(
         except (OSError, ValueError, RunPersistenceError) as error:
             return _run_storage_error(error)
         return _observation_activity(observation)
+
+    @app.get("/api/v1/sessions/{session_id}/runs/{run_id}/sandbox/{token}")
+    async def download_sandbox_result(session_id: str, run_id: str, token: str, request: Request) -> Response:
+        """只通过当前会话已确认的导出回执下载结果，不接受宿主路径。"""
+        host = _host(request)
+        if await host.session_manager.load(session_id) is None:
+            return _session_not_found()
+        try:
+            result = await sandbox_download(host, session_id, run_id, token)
+        except (OSError, ValueError, RunPersistenceError) as error:
+            return _run_storage_error(error)
+        if result is None:
+            return _error_response(404, WebErrorCode.NOT_FOUND, "沙箱结果不存在、已变化或不属于此会话")
+        return result
 
     @app.get("/api/v1/sessions/{session_id}/runs/{run_id}/events")
     async def watch_run_activity(session_id: str, run_id: str, request: Request) -> Response:

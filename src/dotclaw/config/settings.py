@@ -210,6 +210,26 @@ class NetworkToolsConfig:
     open_meteo: NetworkServiceConfig = field(default_factory=NetworkServiceConfig)
 
 
+class SandboxJobGrant(BaseModel):
+    """管理员为指定后台任务版本预先批准的固定资源。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1)
+    environment: str
+    image_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    inputs: list[str]
+    outputs: list[str]
+    return_output: bool
+
+
+class SandboxSettings(BaseModel):
+    """只能引用本机已有的受信环境，不接受来自程序的镜像或 Docker 选项。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    environments: dict[str, str] = Field(default_factory=lambda: {"python": "python:3.13-slim"})
+    background_jobs: dict[str, SandboxJobGrant] = Field(default_factory=dict)
+
+
 @dataclass
 class BrowserConfig:
     enabled: bool = False
@@ -253,6 +273,7 @@ class ToolsConfig:
     # Tool v1 阶段三：策略配置（全局上限 + 资源约束），缺省回退设计默认值。
     policy: "ToolPolicyConfig" = field(default_factory=lambda: ToolPolicyConfig())
     browser: BrowserConfig = field(default_factory=BrowserConfig)
+    sandbox: SandboxSettings = field(default_factory=SandboxSettings)
 
 
 @dataclass
@@ -887,6 +908,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         mcp_servers=_parse_mcp_servers(tools_raw.get("mcp_servers", [])),
         # Tool v1 阶段三：策略配置（缺省回退设计默认值）。
         policy=_parse_tool_policy(tools_raw.get("policy", {})),
+        sandbox=SandboxSettings.model_validate(tools_raw.get("sandbox", {})),
     )
 
     # 旧 tools.web_search 配置已弃用：本次不再读取，出现时输出一次明确告警并忽略

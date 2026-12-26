@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CopyButton } from "./MessageContent";
 import { parseToolSearchSources, SearchSourceList } from "./SearchSources";
+import { SandboxApprovalSummary, SandboxResult } from "./SandboxPresentation";
 import type { ToolExecution } from "./types";
 
 const PREVIEW_LIMIT = 4000;
@@ -64,6 +65,7 @@ export function parseBrowserApproval(tool?: ToolExecution) {
 /** 只展示当前审批精确关联的参数，不猜测其他工具的操作。 */
 export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
   if (!tool) return <p>审批操作详情暂不可用，请刷新</p>;
+  if (tool.name.startsWith("builtin.sandbox.")) return <SandboxApprovalSummary tool={tool} />;
   const browser = parseBrowserApproval(tool);
   if (browser !== undefined) {
     const batch = tool.name === "builtin.browser.authorize";
@@ -87,6 +89,7 @@ export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
 /** 使用后端状态和已有结果分类展示，文本不会被当作 HTML 执行。 */
 export function ToolResultView({ tool }: { tool: ToolExecution }) {
   if (!tool.result) return null;
+  if (tool.name.startsWith("builtin.sandbox.")) return <SandboxResult tool={tool} preview={TextPreview} />;
   if (tool.status !== "completed") {
     return <TextPreview text={tool.result} label={tool.status === "uncertain" ? "结果待确认" : "工具错误"} />;
   }

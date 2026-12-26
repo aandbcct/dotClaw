@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 from ..common.logging_setup import exception_diagnostic
+from ..runtime.application.sandbox import SANDBOX_TOOLS
+from ..tools.sandbox.service import SandboxService
+from ..tools.sandbox.tools import SandboxHandler
 
 if TYPE_CHECKING:
     from dotclaw.channel.base import Channel
@@ -160,6 +164,7 @@ def _build_tools(
     background_artifact_service: "BackgroundArtifactService | None" = None,
     assistant_history_service: "AssistantHistoryService | None" = None,
     memory_use: MemoryUse | None = None,
+    sandbox: SandboxService | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -182,7 +187,7 @@ def _build_tools(
     from dotclaw.tools.file_access_guard import FileAccessGuard
 
     registry = ToolRegistry()
-    file_access_guard = FileAccessGuard()
+    file_access_guard = sandbox.guard if sandbox is not None else FileAccessGuard()
     browser_sessions = None
 
     # 阶段二：通过可信包 Discovery 自动发现并注册 builtin，不再手工 register_all。
@@ -229,6 +234,16 @@ def _build_tools(
         scope.global_rules[profile] = PolicyDecision(decision)
     if config.tools.policy.denied_paths:
         scope.denied_paths = config.tools.policy.denied_paths
+    # 控制目录可位于默认工作区内。所有普通文件操作和目录枚举都必须先排除它，
+    # 即使已经批准写入、关闭沙箱工具或恢复旧会话，也不能访问输入快照和控制记录。
+    if sandbox is not None:
+        workspace = Path(scope.workspace_root).expanduser().resolve()
+        private = sandbox.root.resolve()
+        if workspace.is_relative_to(private):
+            raise ValueError("工作区不能指向沙箱控制目录或其子目录")
+        if private.is_relative_to(workspace):
+            prefix = escape(private.relative_to(workspace).as_posix())
+            scope.denied_paths = [*scope.denied_paths, f"{prefix}/**"]
     scope.allowed_mcp_servers = list(config.tools.policy.allowed_mcp_servers)
 
     # 阶段一：固定网络服务约束——仅把“已启用”的服务投影为
@@ -282,6 +297,10 @@ def _build_tools(
         file_access_guard=file_access_guard,
         browser_sessions=browser_sessions,
     )
+    if sandbox is not None and config.tools.builtin_enabled:
+        for name in SANDBOX_TOOLS:
+            if name not in config.tools.disabled_tools:
+                registry.register(SandboxHandler(name, sandbox, executor))
     return executor
 
 
