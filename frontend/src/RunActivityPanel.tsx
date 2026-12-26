@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DisplayMessage, RunActivity, ToolExecution } from "./types";
 import { CopyButton } from "./MessageContent";
-import { ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
+import { approvalDetailsReady, ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import { AssistantBatchPreview } from "./AssistantBatchPreview";
 import type { AssistantPreviewState } from "./useAssistantResults";
 import { watchRunActivity } from "./api";
@@ -63,7 +63,7 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
             ? assistantPreviewFor?.(runId, approvalTool.call_id) || null
             : { status: "error" as const, preview: null, error: "批准参数不完整，无法核对保存的提案。" }
           : null;
-        const previewReady = !batchApply || assistantPreview?.status === "loaded";
+        const previewReady = batchApply ? assistantPreview?.status === "loaded" : approvalTool && approvalDetailsReady(approvalTool);
         return <section className="run-activity" aria-label={`运行过程 ${runId}`} key={runId}>
           {!activity ? <p className="muted">执行记录尚未读取。<button type="button" onClick={() => onLoadRun(runId)}>读取执行记录</button></p> : <>
             {activity.committing && !activity.cancellation && <p role="status">正在保存结果，请稍候。</p>}
@@ -75,7 +75,7 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
               </li>) : activity.tools.map((tool) => <li className={`execution-step execution-step--${tool.status}`} key={tool.call_id}><ToolStep tool={tool} /></li>)}
             </ol>
             {(activity.child_run_ids ?? (activity.child_run_id ? [activity.child_run_id] : [])).map((id) => <ChildRunObservation key={id} runId={id} />)}
-            {activity.status === "waiting_approval" && <div className="approval-card" role="group" aria-label="工具审批"><div><strong>需要你的批准</strong>{batchApply ? <AssistantBatchPreview state={assistantPreview} onRetry={() => previewArgumentsValid ? onRetryAssistantPreview?.(runId) : onCheckStatus(runId)} /> : <ToolApprovalSummary tool={approvalTool} />}</div><button type="button" disabled={!controllable} onClick={() => onApprove(runId, false)}>拒绝</button><button type="button" disabled={!controllable || !approvalTool || !previewReady} onClick={() => onApprove(runId, true)}>批准并继续</button>{!approvalTool && <button type="button" onClick={() => onCheckStatus(runId)}>重新查询审批</button>}</div>}
+            {activity.status === "waiting_approval" && <div className="approval-card" role="group" aria-label="工具审批"><div><strong>需要你的批准</strong>{batchApply ? <AssistantBatchPreview state={assistantPreview} onRetry={() => previewArgumentsValid ? onRetryAssistantPreview?.(runId) : onCheckStatus(runId)} /> : <ToolApprovalSummary tool={approvalTool} />}</div><button type="button" disabled={!controllable} onClick={() => onApprove(runId, false)}>拒绝</button><button type="button" disabled={!controllable || !approvalTool || !previewReady} onClick={() => onApprove(runId, true)}>批准并继续</button>{!batchApply && !previewReady && <button type="button" onClick={() => onCheckStatus(runId)}>重新查询审批</button>}</div>}
             {activity.status === "waiting_delegation" && <div className="approval-card"><span>父任务正在等待子任务</span><button type="button" disabled={!controllable} onClick={() => onResumeDelegation(runId)}>继续父任务</button></div>}
             {activity.status === "recoverable" && <div className="approval-card"><span>可从已保存的检查点恢复；不会重放已丢失的逐字增量。</span><button type="button" disabled={!controllable || confirmingRunId === runId} onClick={() => onResumeRun(runId)}>恢复运行</button>
               {confirmingRunId === runId ? <div className="abandon-confirm" role="group" aria-label="确认放弃运行"><p>放弃后不能恢复；已执行的操作不会撤销。</p><button type="button" onClick={() => setConfirmingRunId(null)}>取消放弃</button><button type="button" disabled={!controllable} onClick={() => { setConfirmingRunId(null); onAbandon(runId); }}>确认放弃</button></div> : <button type="button" disabled={!controllable} onClick={() => setConfirmingRunId(runId)}>{abandoningRunId === runId ? "放弃中…" : "放弃本次运行"}</button>}
@@ -133,5 +133,5 @@ function formatTime(value: string): string {
 }
 function ToolStep({ tool, status }: { tool?: ToolExecution; status?: string }) {
   const value = status || tool?.status || "";
-  return <><div className="execution-event"><div className="tool-step-heading" title={tool?.name}><strong>{tool?.name || "工具调用"}</strong><span>{value === "completed" ? "调用结束" : LABELS[value] || value}</span></div>{tool && <StepTime start={tool.started_at} end={tool.completed_at} />}{tool && <div className="execution-event-data"><details><summary>参数</summary><pre>{JSON.stringify(tool.arguments, null, 2)}</pre></details>{tool?.result && <details><summary>{tool.status === "completed" ? "结果" : tool.status === "uncertain" ? "结果待确认" : "工具错误"}</summary><ToolResultView tool={tool} /></details>}</div>}</div>{tool?.error && <p className="inline-error">{tool.error}</p>}</>;
+  return <><div className="execution-event"><div className="tool-step-heading" title={tool?.name}><strong>{tool?.name || "工具调用"}</strong><span>{value === "completed" ? "调用结束" : LABELS[value] || value}</span></div>{tool && <StepTime start={tool.started_at} end={tool.completed_at} />}{tool && <div className="execution-event-data"><details><summary>参数</summary><pre>{JSON.stringify(tool.arguments, null, 2)}</pre></details>{(tool.result || tool.result_ref || tool.result_truncated) && <details><summary>{tool.status === "completed" ? "结果" : tool.status === "uncertain" ? "结果待确认" : "工具错误"}</summary><ToolResultView tool={tool} /></details>}</div>}</div>{tool?.error && <p className="inline-error">{tool.error}</p>}</>;
 }

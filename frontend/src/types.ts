@@ -312,6 +312,9 @@ export interface WorkspaceOptions {
 }
 
 export interface ToolExecution {
+  approval_preview?: string;
+  result_ref?: string;
+  result_truncated?: boolean;
   call_id: string;
   name: string;
   status: string;

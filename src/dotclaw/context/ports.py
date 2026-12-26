@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Protocol
+from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
 
 if TYPE_CHECKING:
+    from ..runtime.application.execution import RunExecutionView
     from ..shared_memory.use import MemoryUse
 
 from ..runtime.application.ports import ContextPort
@@ -83,3 +84,4 @@ class ContextDependencies:
     granted_tool_names: Callable[[str], tuple[str, ...]] | None = None
     memory_use: MemoryUse | None = None
     memory_requires_approval: bool = False
+    hidden_tool_calls: Callable[[RunExecutionView], Awaitable[set[str]]] | None = None

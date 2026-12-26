@@ -7,8 +7,16 @@ from ..domain.scope import ExecutionBinding
 
 
 NON_BUSINESS_TOOLS = frozenset({
+    "builtin.tools.authorize", "builtin.results.read", "builtin.results.search",
     "delegate", "builtin.tools.discover", "builtin.tools.load", "builtin.memory.lookup", "builtin.memory.change",
 })
+
+
+def supports_result_reference(name: str) -> bool:
+    """涉及专属授权和临时取材的结果必须从原业务入口复查。"""
+    return name != "delegate" and not name.startswith((
+        "builtin.memory.", "builtin.tools.", "builtin.results.", "builtin.awareness.", "builtin.assistant.history_",
+    ))
 
 
 def effective_tool_names(

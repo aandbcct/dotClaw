@@ -90,6 +90,13 @@ def build_runtime_services(
     if tool_executor is None:
         raise RuntimeError("Runtime v2 普通入口需要 ToolExecutor")
     storage_root: Path = _storage_root(project_root, config.runtime.directory)
+    approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(storage_root)
+    run_repository: RunRepositoryAdapter = RunRepositoryAdapter(
+        storage_root,
+        SessionConversationProjector(session_manager),
+        approval_repository=approval_repository,
+    )
+    tool_port = ToolExecutorAdapter(tool_executor, agent_registry=agent_registry, run_repository=run_repository)
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
         knowledge_base=knowledge_base,
@@ -98,13 +105,8 @@ def build_runtime_services(
         agent_registry=agent_registry,
         plan_configuration=build_context_plan_from_registry(agent_registry),
         granted_tool_names=tool_executor.granted_tool_names,
+        hidden_tool_calls=tool_port.hidden_tool_calls,
     ))
-    approval_repository: ApprovalRepositoryAdapter = ApprovalRepositoryAdapter(storage_root)
-    run_repository: RunRepositoryAdapter = RunRepositoryAdapter(
-        storage_root,
-        SessionConversationProjector(session_manager),
-        approval_repository=approval_repository,
-    )
     dispatcher: AgentDispatcher = AgentDispatcher(TaskMessageBroker())
     delegation_port: RuntimeDelegationAdapter = RuntimeDelegationAdapter(
         agent_registry,
@@ -125,7 +127,7 @@ def build_runtime_services(
         checkpoint_repository=checkpoint_repository,
         context_port=context_port,
         llm_port=LLMProxyAdapter(llm_proxy),
-        tool_port=ToolExecutorAdapter(tool_executor, agent_registry=agent_registry),
+        tool_port=tool_port,
         policy_port=AgentPolicyResolver(
             identity,
             config,

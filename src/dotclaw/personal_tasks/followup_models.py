@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .models import TaskDeadline
 
 
@@ -262,10 +262,16 @@ class StrictFollowupModel(BaseModel):
 
 
 class FollowupCheckpointInput(StrictFollowupModel):
-    kind: FollowupNodeKind
+    kind: Literal[FollowupNodeKind.PROGRESS, FollowupNodeKind.USER_TIME]
     at: datetime
     purpose: str
-    explicit_time: bool
+    explicit_time: bool = Field(description="用户明确指定时间时为 true。kind=user_time 时必须为 true。")
+
+    @model_validator(mode="after")
+    def validate_user_time(self):
+        if self.kind == FollowupNodeKind.USER_TIME and not self.explicit_time:
+            raise ValueError("user_time 要求 explicit_time=true")
+        return self
 
 
 class FollowupSetInput(StrictFollowupModel):

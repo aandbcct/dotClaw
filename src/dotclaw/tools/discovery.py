@@ -21,7 +21,7 @@ from math import isfinite
 from types import UnionType
 from typing import Annotated, Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
 
-from pydantic import AfterValidator, BeforeValidator, BaseModel, ConfigDict, create_model
+from pydantic import AfterValidator, BeforeValidator, BaseModel, ConfigDict, Field, create_model
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
@@ -31,33 +31,41 @@ from .decorator import ToolMeta, get_tool_meta
 from .function_handler import FunctionToolHandler
 from .handler import ToolHandler
 from .registry import DuplicateToolError, ToolRegistry
+from .retrieval import rank_tools
 
 logger = logging.getLogger("dotclaw.tools.discovery")
 
 DISCOVERY_TOOL_NAMES = ("builtin.tools.discover", "builtin.tools.load")
 
 
-async def _discover(query: str, *, context: ToolExecutionContext) -> str:
-    """只在有效授权的非常驻项中检索，描述沿用本次运行冻结版本。"""
-    terms = query.casefold().split()
-    exact_matches = []
-    other_matches = []
-    for name, description in sorted(context.granted_tool_descriptions.items()):
-        if name in context.default_tool_names:
-            continue
-        folded_name, folded_description = name.casefold(), description.casefold()
-        if not terms or any(term in folded_name or term in folded_description for term in terms):
-            match = {"name": name, "description": description, "loaded": name in context.available_tool_names}
-            if any(term == folded_name for term in terms):
-                exact_matches.append(match)
-            else:
-                other_matches.append(match)
-    matches = (exact_matches + other_matches)[:10]
-    return json.dumps(matches, ensure_ascii=False, separators=(",", ":"))
+async def _discover(
+    query: str,
+    limit: Annotated[int, Field(strict=True, ge=1, le=10)] = 10,
+    offset: Annotated[int, Field(strict=True, ge=0)] = 0,
+    load: Annotated[bool, Field(strict=True)] = False,
+    *,
+    context: ToolExecutionContext,
+) -> str:
+    """只在有效授权的非常驻项中检索，加载回执仅覆盖本页。"""
+    descriptions = {
+        name: description for name, description in context.granted_tool_descriptions.items()
+        if name not in context.default_tool_names
+    }
+    ranked = rank_tools(query, descriptions, context.granted_tool_parameters)
+    page = ranked[offset:offset + limit]
+    tools = [
+        {"name": name, "description": descriptions[name], "loaded": name in context.available_tool_names}
+        for name in page
+    ]
+    can_load = load and DISCOVERY_TOOL_NAMES[1] in context.available_tool_names
+    result = {
+        "total": len(ranked), "has_more": offset + limit < len(ranked), "tools": tools,
+        **_load_receipt(page if can_load else [], context),
+    }
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
-async def _load(names: list[str], *, context: ToolExecutionContext) -> str:
-    """只产生加载回执，当前模型响应和其他运行的工具集合保持不变。"""
+def _load_receipt(names: list[str], context: ToolExecutionContext) -> dict[str, list[str]]:
     receipt: dict[str, list[str]] = {"loaded": [], "already_loaded": [], "unavailable": []}
     for name in dict.fromkeys(names):
         if name not in context.granted_tool_descriptions:
@@ -66,14 +74,26 @@ async def _load(names: list[str], *, context: ToolExecutionContext) -> str:
             receipt["already_loaded"].append(name)
         else:
             receipt["loaded"].append(name)
-    return json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+    return receipt
+
+
+def _decode_names(value: object) -> object:
+    """部分兼容驱动把数组多编码一层，只解开 JSON 数组，逐项校验仍由参数模型负责。"""
+    if isinstance(value, str) and value.lstrip().startswith("["):
+        return json.loads(value)
+    return value
+
+
+async def _load(names: Annotated[list[str], BeforeValidator(_decode_names)], *, context: ToolExecutionContext) -> str:
+    """只产生加载回执，当前模型响应和其他运行的工具集合保持不变。"""
+    return json.dumps(_load_receipt(names, context), ensure_ascii=False, separators=(",", ":"))
 
 
 def register_discovery_tools(registry: ToolRegistry) -> None:
     """宿主统一注册前后台共用的只读入口，不执行任何候选工具。"""
     discover, load = DISCOVERY_TOOL_NAMES
     for name, handler, description in (
-        (discover, _discover, "查找未展示的授权工具。缺少所需操作时先查再判断能否办理。用一个短词搜名称或描述，多词匹配任一，只返回前十项。"),
+        (discover, _discover, "查找未展示的授权工具。缺少所需操作时先查再判断能否办理。可用自然语言或完整名称，空查询按名称列出。按 offset 翻页，has_more 表示还有结果。可用 load 时传 load=true 加载本页，下一轮调用。"),
         (load, _load, "用完整名称列表加载工具。加载不执行操作，下一轮拿到定义后直接调用，继续完成任务。"),
     ):
         meta = ToolMeta(

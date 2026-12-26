@@ -95,7 +95,12 @@ async def test_narrowed_agent_requires_approval_then_executes() -> None:
     # 首次审批前不得执行工具（证伪"预检绕过导致直接执行"）。
     assert first.status is ToolResultStatus.APPROVAL_REQUIRED
     assert _executions == []
-    second = await port.execute(ToolInvocation("run-1", invocation.call, approved=True), execution)
+    missing = await port.execute(ToolInvocation("run-1", invocation.call, approved=True), execution)
+    assert missing.status is ToolResultStatus.FAILED
+    assert _executions == []
+    second = await port.execute(ToolInvocation(
+        "run-1", invocation.call, approved=True, approval_operation_keys=first.approval_operation_keys,
+    ), execution)
     # 二次（获批）才执行一次。
     assert second.status is ToolResultStatus.COMPLETED
     assert len(_executions) == 1

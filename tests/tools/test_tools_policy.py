@@ -36,13 +36,14 @@ def _req(kind, profile, **kw):
     return CapabilityRequest(kind=kind, profile=profile, **kw)
 
 
-def test_default_rules_have_eight_entries():
+def test_default_rules_keep_public_web_separate_from_fixed_services():
     rules = default_policy_scope().global_rules
     assert rules == {
         "workspace.read": PolicyDecision.ALLOW,
         "workspace.write": PolicyDecision.ASK,
         "process.exec": PolicyDecision.ASK,
         "network.http": PolicyDecision.DENY,
+        "web.read": PolicyDecision.ASK,
         "mcp.connect": PolicyDecision.ASK,
         "mcp.call": PolicyDecision.ASK,
         "assistant.read": PolicyDecision.ALLOW,

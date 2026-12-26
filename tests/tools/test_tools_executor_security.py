@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 import tempfile
 
 from pydantic import BaseModel
@@ -280,8 +281,12 @@ async def test_frozen_tool_intersection_applies_to_preflight_and_execution():
         available_tool_names=("e.read",),
     )
     preflight = await executor.preflight_for_runtime("e.read", {"path": "notes.txt"}, context)
-    result = await executor.execute_for_runtime("e.read", {"path": "notes.txt"}, context, approved=True)
+    assert not preflight.approval_required
+    result = await executor.execute_for_runtime("e.read", {"path": "notes.txt"}, context, approved=False)
     assert not preflight.is_error and not result.is_error
+    other = replace(context, approval_operation_keys=preflight.approval_operation_keys)
+    changed = await executor.execute_for_runtime("e.read", {"path": "other.txt"}, other, approved=True)
+    assert changed.is_error and changed.error_code == "POLICY_DENIED"
 
 
 async def test_journal_records_desensitized_summary_only():

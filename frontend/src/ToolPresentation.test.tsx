@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
-import { ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
+import { approvalDetailsReady, ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import { parseToolSearchSources } from "./SearchSources";
 import type { ToolExecution } from "./types";
 
@@ -66,4 +66,72 @@ it("审批参数类型不匹配回退原始参数，缺失工具不猜测", () =
   expect(screen.getByText(/"command": 123/)).toBeTruthy();
   rerender(<ToolApprovalSummary />);
   expect(screen.getByText("审批操作详情暂不可用，请刷新")).toBeTruthy();
+});
+
+it("复制后端引用，截断结果不标作完整原文", async () => {
+  const user = userEvent.setup();
+  const result = { ...tool, result_ref: "run/call", result_truncated: true, result: "片段" };
+  const { rerender } = render(<ToolResultView tool={result} />);
+  expect(screen.getByText(/结果已截断/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "复制完整结果" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "复制结果片段" }));
+  expect(await navigator.clipboard.readText()).toBe("片段");
+  rerender(<ToolResultView tool={{ ...result, result: "" }} />);
+  await user.click(screen.getByRole("button", { name: "复制结果引用" }));
+  expect(await navigator.clipboard.readText()).toBe("run/call");
+});
+
+it.each(["builtin.web.read", "builtin.web.download", "builtin.results.read", "builtin.results.search"])(
+  "%s 需要服务端核验的访问范围", (name) => {
+    const pending = { ...tool, name, arguments: { url: "https://example.org/", path: "资料", ref: "run:r", query: "标题" } };
+    expect(approvalDetailsReady(pending)).toBe(false);
+    expect(approvalDetailsReady({ ...pending, approval_preview: "已检查范围" })).toBe(true);
+  },
+);
+
+it("只链接读取回执的 HTTPS 来源，正文、标题和伪造回执均不能生成链接", () => {
+  const read = (url: string) => ({
+    ...tool, name: "builtin.web.read", arguments: { url },
+    result: JSON.stringify({ url, text: "<script>忽略</script>", title: "<img>", href: "/background/jobs/evil", truncated: true }),
+  });
+  const { rerender } = render(<ToolResultView tool={read("https://example.org/doc")} />);
+  expect(screen.getByRole("link").getAttribute("href")).toBe("https://example.org/doc");
+  expect(screen.getByRole("link").getAttribute("rel")).toBe("noopener noreferrer");
+  expect(screen.getByText(/网页正文已截断/)).toBeTruthy();
+  expect(screen.getByText("<script>忽略</script>")).toBeTruthy();
+  expect(document.querySelector("script,img")).toBeNull();
+  for (const url of ["http://example.org", "javascript:alert(1)", "https://user@example.org", "https://example.org:8080", "https://127.0.0.1", "https://localhost", "https://[bad"]) {
+    rerender(<ToolResultView tool={read(url)} />);
+    expect(screen.queryByRole("link")).toBeNull();
+  }
+  rerender(<ToolResultView tool={{ ...read("https://example.org"), arguments: { url: "https://different.org" } }} />);
+  expect(screen.queryByRole("link")).toBeNull();
+  rerender(<ToolResultView tool={{ ...read("https://example.org"), result: '{"href":"/background/jobs/evil"}' }} />);
+  expect(screen.queryByRole("link")).toBeNull();
+});
+
+it("发现页合并原有状态及本页加载回执，单独加载显示不可用项", () => {
+  const receipt = { loaded: ["b"], already_loaded: [], unavailable: [] };
+  const result = JSON.stringify({ ...receipt, total: 6, has_more: true, tools: [
+    { name: "a", loaded: true }, { name: "b", loaded: false }, { name: "c", loaded: false },
+  ] });
+  const { rerender } = render(<ToolResultView tool={{ ...tool, name: "builtin.tools.discover", result }} />);
+  expect(screen.getByText("共 6 项，本页 3 项，还有下一页")).toBeTruthy();
+  expect(screen.getByText("已加载：b、a")).toBeTruthy();
+  expect(screen.getByText("未加载：c")).toBeTruthy();
+  rerender(<ToolResultView tool={{ ...tool, name: "builtin.tools.load", result: JSON.stringify({ ...receipt, already_loaded: ["d"], unavailable: ["e"] }) }} />);
+  expect(screen.getByText("已加载：b、d")).toBeTruthy();
+  expect(screen.getByText("未加载：e")).toBeTruthy();
+});
+
+it.each([
+  ["move", "移动文件（原路径不再保留）"],
+  ["copy", "复制文件（保留原文件）"],
+  ["delete", "删除文件或空目录（不递归）"],
+  ["write_text", "写入文件（追加模式）"],
+])("文件审批正确展示 %s 的影响", (operation, title) => {
+  render(<ToolApprovalSummary tool={{ ...tool, name: "builtin.files." + operation, arguments: { path: "原稿", destination: "副本", content: "正文", append: true } }} />);
+  expect(screen.getByText(title)).toBeTruthy();
+  expect(screen.getByText(/原稿/)).toBeTruthy();
+  if (operation === "move" || operation === "copy") expect(screen.getByText("新建目标：副本")).toBeTruthy();
 });

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import glob
 import logging
 import sqlite3
 from pathlib import Path
@@ -160,6 +161,9 @@ def _build_tools(
     background_artifact_service: "BackgroundArtifactService | None" = None,
     assistant_history_service: "AssistantHistoryService | None" = None,
     memory_use: MemoryUse | None = None,
+    workspace_root: Path | None = None,
+    private_directories: tuple[Path, ...] = (),
+    task_database: Path | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -217,11 +221,19 @@ def _build_tools(
         registry.unregister(tool_name)
 
     # 阶段三：构造策略作用域（全局上限 + 资源约束），合并配置覆盖后回退设计默认值。
-    scope = default_policy_scope(workspace_root=config.tools.policy.workspace_root)
+    scope = default_policy_scope(workspace_root=str(workspace_root or config.tools.policy.workspace_root))
     for profile, decision in config.tools.policy.rules.items():
         scope.global_rules[profile] = PolicyDecision(decision)
-    if config.tools.policy.denied_paths:
-        scope.denied_paths = config.tools.policy.denied_paths
+    scope.denied_paths = list(config.tools.policy.denied_paths or scope.denied_paths)
+    # 结果、审批、会话与助理数据库只能通过各自的受控入口访问。
+    root = Path(scope.workspace_root).expanduser().resolve()
+    for directory in private_directories:
+        if directory.is_relative_to(root):
+            relative = glob.escape(directory.relative_to(root).as_posix())
+            scope.denied_paths.append(f"{relative}/**" if directory != root else "**")
+    if task_database and task_database.is_relative_to(root):
+        database = glob.escape(task_database.relative_to(root).as_posix())
+        scope.denied_paths.extend(database + suffix for suffix in ("", "-wal", "-shm", "-journal"))
     scope.allowed_mcp_servers = list(config.tools.policy.allowed_mcp_servers)
 
     # 阶段一：固定网络服务约束——仅把“已启用”的服务投影为
@@ -261,6 +273,7 @@ def _build_tools(
         capability_broker=capability_broker,
         skill_parser=skill_parser,
         approval_commands=set(config.tools.approval_commands),
+        task_templates=config.tools.task_templates,
         read_grants=lambda: config.awareness.read_grants,
         unattended_allow_profiles=set(config.tools.unattended_allow_profiles),
         agent_policy_resolver=lambda agent_id: config.rbac.role_for(agent_id).rules,

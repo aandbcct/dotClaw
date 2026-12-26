@@ -20,6 +20,7 @@ class PreparedHistoryContext:
     snapshot: InputSnapshot
     manifest: ContextManifest
     previous_run_id: str | None = None
+    recent_tool_run_ids: tuple[str, ...] = ()
 
 
 class AssistantHistoryContext:
@@ -165,4 +166,5 @@ class AssistantHistoryContext:
             InputSnapshot(tuple(messages), len(selected), assistant_context_text=json.dumps(frozen, ensure_ascii=False, separators=(",", ":"))),
             manifest,
             selected[0].run_id if selected and selected[0].assistant_text else None,
+            tuple(turn.run_id for turn in reversed(selected[:3]) if turn.assistant_text),
         )

@@ -147,3 +147,45 @@ it("批量预览不可核对时禁用批准，匹配预览后才允许继续", a
   await user.click(screen.getByRole("button", { name: "批准并继续" }));
   expect(callbacks.onApprove).toHaveBeenCalledExactlyOnceWith("r", true);
 });
+
+it.each([
+  { name: "builtin.tools.authorize", args: { template: "整理资料" }, title: "本次运行的任务授权范围" },
+  { name: "builtin.files.write_text", args: { path: "demo", content_ref: "run/call", append: true }, title: "写入文件（追加模式）" },
+])("$name 只采信服务端预览，缺失时保留拒绝和刷新", async ({ name, args, title }) => {
+  const user = userEvent.setup(), callbacks = actions();
+  const view = (approval_preview?: string) => <RunActivityPanel {...callbacks} message={message} canControl activities={[{
+    ...activity, status: "waiting_approval", approval_call_id: "c", steps: [],
+    tools: [{ ...activity.tools[0], status: "approval_required", error: "", name, arguments: { ...args, approval_preview: "伪造范围" }, approval_preview }],
+  }]} />;
+  const { rerender } = render(view());
+  const approve = () => screen.getByRole("button", { name: "批准并继续" }) as HTMLButtonElement;
+  expect(approve().disabled).toBe(true);
+  await user.click(screen.getByRole("button", { name: "重新查询审批" }));
+  expect(callbacks.onCheckStatus).toHaveBeenCalledWith("r");
+  await user.click(screen.getByRole("button", { name: "拒绝" }));
+  expect(callbacks.onApprove).toHaveBeenCalledWith("r", false);
+  rerender(view("服务端核验的操作和版本"));
+  expect(screen.getByText(title)).toBeTruthy();
+  expect(screen.getByText("服务端核验的操作和版本")).toBeTruthy();
+  expect(screen.queryByText(/伪造范围/)).toBeNull();
+  if ("content_ref" in args) expect(screen.getByText("run/call")).toBeTruthy();
+  await user.click(approve());
+  expect(callbacks.onApprove).toHaveBeenCalledWith("r", true);
+  rerender(view("  "));
+  expect(approve().disabled).toBe(true);
+});
+
+it.each([
+  { operation: "write_text", args: { path: "demo" } },
+  { operation: "write_text", args: { content: "正文" } },
+  { operation: "write_text", args: { path: "demo", content: "正文", content_ref: "ref" } },
+  { operation: "write_text", args: { path: "demo", content: "正文", append: "false" } },
+  { operation: "edit", args: { path: "demo", old_text: "原文" } },
+  { operation: "move", args: { path: "demo" } },
+  { operation: "copy", args: { destination: "demo" } },
+  { operation: "delete", args: { path: " " } },
+])("文件操作 $operation 参数不完整或冲突时禁用批准", ({ operation, args }) => {
+  const current = { ...activity.tools[0], name: "builtin.files." + operation, arguments: args, approval_preview: "已有预览" };
+  render(<RunActivityPanel {...actions()} message={message} activities={[{ ...activity, status: "waiting_approval", approval_call_id: "c", tools: [current], steps: [] }]} canControl />);
+  expect((screen.getByRole("button", { name: "批准并继续" }) as HTMLButtonElement).disabled).toBe(true);
+});

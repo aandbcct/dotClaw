@@ -522,7 +522,10 @@ class ToolRecoveryService:
         target_run = replace(base_run, state=run.state)
         return await self._commit_fact(base_ledger, base_run, target_run, base_checkpoint, target_checkpoint)
 
-    async def begin_attempt(self, run: AgentRun, call_id: str, checkpoint: RunCheckpoint, contract: ToolRecoveryContract | None = None) -> ToolCallRecord:
+    async def begin_attempt(
+        self, run: AgentRun, call_id: str, checkpoint: RunCheckpoint, contract: ToolRecoveryContract | None = None,
+        *, operation_keys: tuple[str, ...] = (),
+    ) -> ToolCallRecord:
         ledger = await self._required_ledger(run, checkpoint)
         record = self._call(ledger, call_id)
         if record.state not in {ToolCallState.PENDING, ToolCallState.STARTED, ToolCallState.WAITING_APPROVAL}:
@@ -571,6 +574,8 @@ class ToolRecoveryService:
             raise ValueError("未批准的调用不能开始执行")
         updated = replace(
             record, state=ToolCallState.STARTED, attempt=record.attempt + 1,
+            # 无需询问的读取也要保存真实目标，恢复和回查时不能重新解释原输入路径。
+            approval_operation_keys=record.approval_operation_keys or operation_keys,
             retry_count=record.retry_count + (1 if retry else 0),
             recovery_retry_not_before=None,
             attempt_started_at=utc_now_iso(), updated_at=utc_now_iso(),
@@ -835,7 +840,10 @@ class ToolRecoveryService:
         target_checkpoint = self._next_checkpoint(base_checkpoint, checkpoint, {}, AgentAction.INVOKE_LLM, False)
         return await self._commit_fact(ledger, base_run, target_run, base_checkpoint, target_checkpoint)
 
-    async def wait_approval(self, run: AgentRun, call_id: str, approval_id: str, checkpoint: RunCheckpoint, *, operation_keys: tuple[str, ...] = ()) -> ToolCallLedger:
+    async def wait_approval(
+        self, run: AgentRun, call_id: str, approval_id: str, checkpoint: RunCheckpoint, *,
+        operation_keys: tuple[str, ...] = (), preview: str = "",
+    ) -> ToolCallLedger:
         ledger = await self._required_ledger(run, checkpoint)
         record = self._call(ledger, call_id)
         if record.state is ToolCallState.WAITING_APPROVAL and record.approval_id == approval_id:
@@ -874,6 +882,7 @@ class ToolRecoveryService:
                 "source_response_message_id": record.source_message_id,
                 "attempt": record.attempt,
                 "status": "approval_required",
+                **({"approval_preview": preview} if preview else {}),
             },
             "工具调用等待审批",
             (record.source_message_id,),

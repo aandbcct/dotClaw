@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from ...runtime.application.run_watch_service import RunObservation
+from ...runtime.application.tool_permissions import supports_result_reference
 from ...runtime.domain.facts import AgentRun, RunMessage, RunMessageKind
 from ...runtime.domain.events import RunEvent, RunEventType
 from ...runtime.domain.scope import RunScopeKind
 from ...runtime.domain.state import RunOutcome, Suspended
 from ...runtime.domain.cancellation import CancellationPhase
+from ...trace.tool_redaction import clean_tool_output, clean_tool_value
 from .schemas import RunActivityResponse, ToolExecutionResponse, RunStepResponse, CancellationActivityResponse, WebRunStatus
 
 
@@ -52,7 +54,7 @@ def _run_activity(
                 name=str(event.data.get("tool_name") or (call.name if call is not None else "工具")),
                 status="running",
                 started_at=event.occurred_at if event.event_type is RunEventType.TOOL_STARTED else "",
-                arguments={} if background or call is None else call.arguments,
+                arguments={} if background or call is None else clean_tool_value(call.arguments),
             )
             steps[call_id] = current
         if event.event_type is RunEventType.TOOL_STARTED:
@@ -64,6 +66,8 @@ def _run_activity(
             current.error = ""
         elif event.event_type is RunEventType.WAITING_APPROVAL:
             current.status = "approval_required"
+            if not background:
+                current.approval_preview = str(event.data.get("approval_preview", ""))
             current.completed_at = ""
             current.result = ""
             current.error = ""
@@ -81,8 +85,13 @@ def _run_activity(
         else:
             current.completed_at = event.occurred_at
             current.status = str(event.data.get("status", "completed"))
-            current.result = "" if background else results.get(call_id, "")
-            current.error = str(event.data.get("error_summary", ""))
+            if not background and call_id in results:
+                text, _ = clean_tool_output(results[call_id])
+                current.result = text[:16_384]
+                current.result_truncated = len(text) > len(current.result)
+                if supports_result_reference(current.name):
+                    current.result_ref = f"{run.run_id}:{call_id}"
+            current.error = clean_tool_output(str(event.data.get("error_summary", "")))[0][:4000]
 
     approval_id: str | None = None
     approval_call_id: str | None = None

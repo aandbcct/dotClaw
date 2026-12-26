@@ -6,7 +6,9 @@ import asyncio
 import json
 import time
 import logging
+import re
 import uuid
+from .tool_permissions import supports_result_reference
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -15,6 +17,7 @@ from hashlib import sha256
 
 from ...common.logging_setup import exception_diagnostic
 from ...common.tool_replay import ToolExecutionEvidence
+from ...trace.tool_redaction import clean_tool_value
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,7 @@ from ..domain.context import (
 )
 from dotclaw.runtime.application.execution import PendingDelegation, RunBudget, RunExecution, RunExecutionView
 from ..domain.facts import (
+    AgentPolicySnapshot,
     AgentRun,
     ApprovalStatus,
     HistoryCompressionSnapshot,
@@ -250,6 +254,10 @@ class RuntimeEngine:
                     run = existing
                 else:
                     policy = await self._policy_port.resolve(request)
+                    if request.recent_tool_run_ids and not request.parent_run_id and "tools" in request.profile.context_slots:
+                        history = await self._recent_tool_history(request, policy)
+                        if history:
+                            policy = replace(policy, policy_data={**policy.policy_data, "recent_tools": history})
                     run = AgentRun(run_id, request.scope, request.agent_id, AgentRunState(Created()),
                         utc_now_iso(), policy, request.user_message.message_id, parent_run_id=request.parent_run_id,
                         root_run_id=request.root_run_id or request.parent_run_id, delegation_task_id=request.delegation_task_id,
@@ -475,13 +483,21 @@ class RuntimeEngine:
             return None, None, result.output or "原操作已不再允许"
         if result.approval_operation_keys != record.approval_operation_keys:
             return None, None, "审批资源已变化，请重新读取并提出新调用"
+        if result.approval_preview:
+            return record.call.arguments.get("path"), result.approval_preview, None
+        if (record.call.name in {"builtin.web.read", "builtin.web.download", "builtin.results.read", "builtin.results.search"}
+                or record.call.name == "builtin.files.write_text" and record.call.arguments.get("content_ref")):
+            # 没有受信预览时保留待审和拒绝入口，不根据旧参数猜测来源范围。
+            return None, None, None
         if record.call.name == "builtin.files.write_text":
             if not record.approval_operation_keys:
                 return None, None, "原审批缺少文件版本依据"
             _, path, original, proposed = json.loads(record.approval_operation_keys[0])
             version = "新建文件" if original == "missing" else f"原稿 SHA256：{original}"
-            return path, f"{version}\n拟写 SHA256：{proposed}\n拟写全文：\n{record.call.arguments['content']}", None
-        return None, None, None
+            action = "追加内容" if record.call.arguments.get("append") else "拟写全文"
+            return path, f"{version}\n拟写 SHA256：{proposed}\n{action}：\n{record.call.arguments['content']}", None
+        args = json.dumps(clean_tool_value(record.call.arguments), ensure_ascii=False)
+        return record.call.arguments.get("path"), args, None
 
     async def invalidate_approval(self, approval_id: str, reason: str) -> None:
         """扫描发现失效时，在取消短锁内重验，保留已写入的用户决定。"""
@@ -532,9 +548,11 @@ class RuntimeEngine:
                 call = next((item for item in ledger.calls if item.approval_id == approval_id), None)
                 if call is not None and (call.approval_decision is not None or not run.state.is_ended()):
                     if run.scope.kind is RunScopeKind.BACKGROUND and call.approval_decision is None:
-                        _, _, invalid = await self.inspect_approval(approval_id)
+                        _, preview, invalid = await self.inspect_approval(approval_id)
                         if invalid is not None:
                             raise ValueError(invalid)
+                        if approved and not preview:
+                            raise ValueError("缺少操作详情，不能批准本次申请")
                     await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             committing_result = await self._pending_success_result_locked(run)
             if committing_result is not None:
@@ -552,9 +570,11 @@ class RuntimeEngine:
                     raise RunPersistenceError(str(error)) from error
                 checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
                 if run.scope.kind is RunScopeKind.BACKGROUND:
-                    _, _, invalid = await self.inspect_approval(approval_id)
+                    _, preview, invalid = await self.inspect_approval(approval_id)
                     if invalid is not None:
                         raise ValueError(invalid)
+                    if approved and not preview:
+                        raise ValueError("缺少操作详情，不能批准本次申请")
                 await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             elif ledger is None and cancellation is None:
                 raise RunPersistenceError("审批关联运行缺少工具账本和活动检查点")
@@ -912,8 +932,7 @@ class RuntimeEngine:
                             open_llm = True
                         elif event.event_type is RunEventType.LLM_COMPLETED:
                             open_llm = False
-                    known_io = {"builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-                        "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time"}
+                    known_io = _LOCAL_IO_TOOLS
                     remote = lambda name: isinstance(name, str) and name.startswith(("mcp.", "builtin.web.", "builtin.weather."))
                     known_local = known_io | {"builtin.process.execute"}
                     if ledger is None:
@@ -1343,9 +1362,7 @@ class RuntimeEngine:
             if operations:
                 events = await self._run_repository.load_events(run.scope, run_id)
                 names = {event.data.get("call_id"): event.data.get("tool_name") for event in events if event.event_type is RunEventType.TOOL_STARTED}
-                local_tools = {"builtin.process.execute", "builtin.files.read_text", "builtin.files.write_text",
-                    "builtin.files.list_directory",
-                    "builtin.system.get_info", "builtin.system.get_time", "builtin.math.calculate"}
+                local_tools = _LOCAL_IO_TOOLS | {"builtin.process.execute"}
                 if any(operation.kind is not RunOperationKind.TOOL or names.get(operation.call_id) not in local_tools for operation in operations):
                     # 只声明已知的本地清理范围；不承诺撤销命令已发出的远端副作用。
                     effect = CancellationEffect.REMOTE_UNKNOWN
@@ -1873,7 +1890,7 @@ class RuntimeEngine:
         if needs_preflight:
             preflight_result = await self._tool_port.preflight(
                 ToolInvocation(run.run_id, record.call, approved=record.approval_decision is True, attempt=record.attempt + 1,
-                    approval_operation_keys=record.approval_operation_keys if record.approval_id else None,
+                    approval_operation_keys=record.approval_operation_keys or None,
                     idempotency_key=record.idempotency_key), execution.view(),
             )
             operation_keys = preflight_result.approval_operation_keys
@@ -1887,7 +1904,10 @@ class RuntimeEngine:
             if preflight_result.status is ToolResultStatus.APPROVAL_REQUIRED:
                 approval_id = preflight_result.approval_id or uuid.uuid5(uuid.NAMESPACE_URL, f"dotclaw:approval:{run.run_id}:{record.call.call_id}").hex
                 async with self._cancellation_service.gate(run.run_id):
-                    await self._tool_recovery.wait_approval(run, record.call.call_id, approval_id, checkpoint, operation_keys=operation_keys)
+                    await self._tool_recovery.wait_approval(
+                        run, record.call.call_id, approval_id, checkpoint,
+                        operation_keys=operation_keys, preview=preflight_result.approval_preview,
+                    )
                 latest, _, _, _ = await self._reload_tool_execution(execution, run.run_id)
                 return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, run.scope, latest.state, approval_id=approval_id))
             if preflight_result.status is ToolResultStatus.FAILED:
@@ -1948,7 +1968,9 @@ class RuntimeEngine:
                 latest_for_guard = None
             if latest_for_guard is None:
                 current_contract = await self._tool_port.describe_recovery(record.call, execution.view())
-                await self._tool_recovery.begin_attempt(latest, record.call.call_id, checkpoint, current_contract)
+                await self._tool_recovery.begin_attempt(
+                    latest, record.call.call_id, checkpoint, current_contract, operation_keys=operation_keys,
+                )
                 started = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
                 record = next(item for item in started.calls if item.call.call_id == record.call.call_id)
                 run, _, checkpoint, _ = await self._reload_tool_execution(execution, run.run_id)
@@ -1959,7 +1981,7 @@ class RuntimeEngine:
                 run.run_id, RunOperationKind.TOOL,
                 lambda: self._tool_port.execute(
                     ToolInvocation(run.run_id, record.call, approved=record.approval_decision is True,
-                        approval_operation_keys=record.approval_operation_keys if record.approval_id else None,
+                        approval_operation_keys=record.approval_operation_keys or None,
                         attempt=record.attempt, idempotency_key=record.idempotency_key), execution.view(),
                 ),
                 call_id=record.call.call_id,
@@ -1973,7 +1995,10 @@ class RuntimeEngine:
         if result.status is ToolResultStatus.APPROVAL_REQUIRED:
             approval_id = result.approval_id or uuid.uuid5(uuid.NAMESPACE_URL, f"dotclaw:approval:{run.run_id}:{record.call.call_id}").hex
             async with self._cancellation_service.gate(run.run_id):
-                await self._tool_recovery.wait_approval(run, record.call.call_id, approval_id, checkpoint, operation_keys=result.approval_operation_keys)
+                await self._tool_recovery.wait_approval(
+                    run, record.call.call_id, approval_id, checkpoint,
+                    operation_keys=result.approval_operation_keys, preview=result.approval_preview,
+                )
             latest, _, _, _ = await self._reload_tool_execution(execution, run.run_id)
             return ToolStepResult(ToolStepKind.SUSPENDED, run_result=RunResult(run.run_id, run.scope, latest.state, approval_id=approval_id))
         if result.execution_evidence in {None, ToolExecutionEvidence.UNKNOWN} or (
@@ -2305,6 +2330,37 @@ class RuntimeEngine:
             )
             return None
 
+    async def _recent_tool_history(self, request: RunRequest, policy: AgentPolicySnapshot) -> list[JSONMap]:
+        """近期执行记录只取同一归属下已完成投影的调用元数据，绝不复制正文和参数。"""
+        allowed = {tool["name"] for tool in policy.policy_data.get("tools", [])}
+        if "builtin.results.read" not in allowed or request.scope.kind is RunScopeKind.BACKGROUND:
+            return []
+        recent: list[JSONMap] = []
+        for run_id in reversed(request.recent_tool_run_ids):
+            try:
+                run = await self._run_repository.load_run_snapshot(request.scope, run_id)
+                if not run or run.parent_run_id or run.agent_id != request.agent_id or not run.state.is_ended():
+                    continue
+                ledger = await self._run_repository.load_tool_ledger(request.scope, run_id)
+            except (RunPersistenceError, PermissionError) as error:
+                # 历史摘要非执行依据。原账本保持损坏状态，显式回查仍报告错误，绝不重放。
+                logger.warning("跳过不可用的历史工具记录 run_id=%s，原因 %s", run_id, type(error).__name__)
+                continue
+            if not ledger or ledger.pending_projection:
+                continue
+            for item in reversed(ledger.calls):
+                name = item.call.name
+                if name not in allowed or not item.result or not supports_result_reference(name):
+                    continue
+                ref = f"{run_id}:{item.call.call_id}"
+                if not re.fullmatch(r"[\w.:-]{1,192}", ref) or not re.fullmatch(r"[\w.:-]{1,128}", name):
+                    continue
+                recent.append({"tool": name, "status": item.result.status.value,
+                               "chars": len(item.result.output), "ref": ref})
+                if len(recent) == 8:
+                    return recent
+        return recent
+
     async def _prepare_context(
         self,
         execution: RunExecution,
@@ -2314,7 +2370,9 @@ class RuntimeEngine:
         """在每次 LLM_STARTED 前构造、精确计数并必要时生成历史压缩候选。"""
         ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
         execution.loaded_tool_names = _loaded_tool_names(ledger)
-        context: ContextBundle = await self._context_port.build(execution.request, execution.view())
+        context: ContextBundle = await self._context_port.build(
+            execution.request, replace(execution.view(), context_tool_ledger=ledger),
+        )
         context, decision = await self._measure_context(
             context, execution.request, execution.policy.policy_data, messages,
         )
@@ -2341,6 +2399,10 @@ class RuntimeEngine:
             )
 
         decision = await measure(context)
+        if decision.status is ContextBudgetStatus.COMPACTION_REQUIRED and any(m.tool_calls for m in context.messages):
+            reduced = self._context_port.reduce_tools(context)
+            if reduced is not context:
+                context, decision = reduced, await measure(reduced)
         if decision.status is ContextBudgetStatus.COMPACTION_REQUIRED and request.memory_input:
             reduced = self._context_port.reduce_memory(context, tuple(messages))
             if reduced is not context:
@@ -2889,16 +2951,15 @@ def _token_request(
     input_run_messages: tuple[RunMessage, ...] = tuple(
         message for message in run_messages if message.message_id != request.user_message.message_id
     )
-    if request.memory_input:
-        # 快照事实保留原始结果，计数必须使用本次实际送模的工具正文。
-        displayed = {m.tool_call_id: m.content for m in context.messages
-                     if m.role is MessageRole.TOOL and m.name == "builtin.memory.lookup"}
-        if displayed:
-            input_run_messages = tuple(
-                replace(m, content=displayed[m.tool_call_id])
-                if m.role is MessageRole.TOOL and m.tool_call_id in displayed else m
-                for m in input_run_messages
-            )
+    # 事实保留原始数据，计数使用本次实际送模的参数、结果和省略标记。
+    displayed = {m.tool_call_id: m for m in context.messages if m.role is MessageRole.TOOL}
+    calls = {c.call_id: c for m in context.messages for c in m.tool_calls}
+    input_run_messages = tuple(
+        replace(m, content=displayed[m.tool_call_id].content) if m.role is MessageRole.TOOL
+        else replace(m, tool_calls=tuple(calls[c.call_id] for c in m.tool_calls if c.call_id in calls))
+        if m.tool_calls else m
+        for m in input_run_messages if m.role is not MessageRole.TOOL or m.tool_call_id in displayed
+    )
     return TokenCountRequest(
         tokenizer_encoding=tokenizer_encoding,
         system_contents=system_contents,
@@ -2997,21 +3058,37 @@ def _history_summary_message(summary: str) -> str:
     return f"以下是此前对话的压缩摘要：\n{summary}"
 
 
+_LOCAL_IO_TOOLS = {
+    "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
+    "builtin.files.info", "builtin.files.find", "builtin.files.search", "builtin.files.edit",
+    "builtin.files.copy", "builtin.files.move", "builtin.files.delete", "builtin.files.make_directory",
+    "builtin.results.read", "builtin.results.search", "builtin.tools.authorize",
+    "builtin.tools.discover", "builtin.tools.load",
+    "builtin.math.calculate", "builtin.system.get_info", "builtin.system.get_time",
+}
+
+
 def _loaded_tool_names(ledger: ToolCallLedger | None) -> tuple[str, ...]:
     """账本按运行和调用标识保证唯一，重复加载的同名定义只保留一次。"""
     if ledger is None:
         return ()
-    loaded: set[str] = set()
+    loaded: dict[str, None] = {}
     for record in ledger.calls:
-        if (record.call.name != "builtin.tools.load" or record.state is not ToolCallState.SUCCEEDED
+        if record.call.name in loaded:
+            loaded[record.call.name] = loaded.pop(record.call.name)
+        if (record.call.name not in {"builtin.tools.load", "builtin.tools.discover"} or record.state is not ToolCallState.SUCCEEDED
                 or record.result is None or record.result.status is not ToolOutcomeStatus.COMPLETED):
+            continue
+        if record.call.name == "builtin.tools.discover" and not record.call.arguments.get("load"):
             continue
         receipt = json.loads(record.result.output)
         names = receipt["loaded"]
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise ValueError("工具加载回执的 loaded 必须是名称列表")
-        loaded.update(names)
-    return tuple(sorted(loaded))
+        for name in names:
+            loaded.pop(name, None)
+            loaded[name] = None
+    return tuple(loaded)
 
 
 def _context_slots_from_bundle(

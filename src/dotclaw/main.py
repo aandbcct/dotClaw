@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -31,6 +32,7 @@ from dotclaw.runtime.application.dto import RunResult
 from dotclaw.runtime.application.ports import LLMOutputPort
 from dotclaw.runtime.domain.facts import RunErrorCode
 from dotclaw.trace.service import TraceService
+from dotclaw.trace.tool_redaction import clean_tool_value
 from dotclaw.tools.base import ToolDefinition, ToolSource
 from dotclaw.tools.executor import ToolExecutor
 
@@ -294,8 +296,31 @@ async def _resolve_pending_approvals(
     透传运行级输出端口；不保存任何 Agent 实例状态。
     """
     while result.state.is_waiting_approval() and result.approval_id:
-        decision = await channel.ask_user("⚠️ 工具需要审批，确认执行？(y/n): ")
-        approved = decision.strip().lower() in ("y", "yes")
+        details = await service.approval_details(result.approval_id)
+        if details is None:
+            channel.print_error("待批操作详情不可用，已保留待审状态。")
+            return result
+        call, preview = details
+        needs_preview = (call.name in {"builtin.web.read", "builtin.web.download", "builtin.results.read", "builtin.results.search"}
+                         or (call.name == "builtin.tools.authorize" and call.arguments.get("template") is not None)
+                         or (call.name == "builtin.files.write_text" and call.arguments.get("content_ref") is not None))
+        # 先展示资源与写入模式，长正文只截断预览。
+        attributes = sorted(call.arguments, key=lambda key: key in ("content", "old_text", "new_text"))
+        arguments = json.dumps(clean_tool_value({key: call.arguments[key] for key in attributes}), ensure_ascii=False)
+        if len(arguments) > 4000:
+            arguments = arguments[:4000] + f"…（共 {len(arguments)} 字）"
+        summary = f"申请调用 {call.name}\n参数 {arguments}\n"
+        if preview:
+            # 终端只显示普通文本，避免正文中的控制序列改写审批提示。
+            summary += "".join(c for c in preview if c.isprintable() or c == "\n") + "\n"
+        if needs_preview and not preview:
+            decision = await channel.ask_user(summary + "缺少审批预览，输入 n 拒绝，其他输入保留待审。")
+            if decision.strip().lower() not in ("n", "no"):
+                return result
+            approved = False
+        else:
+            decision = await channel.ask_user(summary + "确认执行？(y/n) ")
+            approved = decision.strip().lower() in ("y", "yes")
         result = await service.resolve_approval(result.approval_id, approved, output_port)
     return result
 

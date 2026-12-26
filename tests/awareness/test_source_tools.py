@@ -227,7 +227,7 @@ async def test_dynamic_tools_and_current_turn_binding(sources):
     list_tool = registry.get("builtin.awareness.sources.list")
     assert list_tool is not None and list_tool.definition().policy_profile == "assistant.read"
     ctx = replace(CTX, granted_tool_descriptions={name: handler.definition().description})
-    assert json.loads(await _discover("attention", context=ctx))[0]["name"] == name
+    assert json.loads(await _discover("attention", context=ctx))["tools"][0]["name"] == name
     assert json.loads(await _load([name, disabled], context=ctx))["unavailable"] == [disabled]
     args = {"goal": "等录用", "end_condition": "通知", "basis": {"quote": "等录用"}}
     assert (await handler.execute(args, ctx)).is_error
@@ -243,3 +243,36 @@ async def test_dynamic_tools_and_current_turn_binding(sources):
     two = await handler.execute({**args, "goal": "报销", "basis": {"quote": "报销"}},
                                 replace(ctx, tool_call_id="second", idempotency_key="second"))
     assert not two.is_error and json.loads(one.output)["id"] != json.loads(two.output)["id"]
+
+
+async def test_authorized_sources_outrank_weak_matches_even_with_empty_attention(sources):
+    service, reader, _ = sources
+    preview = await service.preview(SourcePreview(config=CONFIG), CTX)
+    source = await service.write(
+        SourceCreate(config=CONFIG, preview_ref=preview["preview_ref"]),
+        replace(CTX, idempotency_key="create", tool_call_id="create"),
+    )
+    registry = ToolRegistry()
+    register_awareness_tools(registry, service, set())
+    descriptions = {d.name: d.description for d in registry.get_definitions()}
+    descriptions.update({f"a.weak.{i}": "关注清单查询：合成标签" for i in range(12)})
+    ctx = replace(CTX, granted_tool_descriptions=descriptions,
+                  granted_tool_parameters={d.name: d.parameters for d in registry.get_definitions()})
+    attention = registry.get("builtin.awareness.attention.list")
+    target = "builtin.awareness.sources.list"
+    assert target in attention.definition().description
+    assert json.loads((await attention.execute({}, ctx)).output)["items"] == []
+    for query in (
+        "授权 来源 持续读取 关注 清单 source subscription", "我授权了哪些持续读取的来源？",
+        "subscription", "subscriptions", "sources",
+    ):
+        result = json.loads(await _discover(query, context=ctx))
+        if "关注" in query:
+            assert result["total"] > 10 and result["has_more"]
+        assert result["tools"] and result["tools"][0]["name"] == target, query
+    for query in ("关注事项", "watch", "focus"):
+        by_topic = json.loads(await _discover(query, context=ctx))
+        assert by_topic["tools"] and by_topic["tools"][0]["name"] == "builtin.awareness.attention.list", query
+    evidence = json.loads((await registry.get(target).execute({}, ctx)).output)
+    assert [item["id"] for item in evidence["items"]] == [source["id"]]
+    assert reader.calls == 1
