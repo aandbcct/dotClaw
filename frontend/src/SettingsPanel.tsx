@@ -2,14 +2,15 @@ import { useState } from "react";
 import type { RuntimeSettings } from "./types";
 import { Dialog } from "./Dialog";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { MobileDevices } from "./MobileDevices";
 
-type Section = "models" | "general" | "tools" | "skills" | "connectors" | "mcp" | "about";
+type Section = "models" | "general" | "tools" | "skills" | "connectors" | "mobile" | "mcp" | "about";
 interface SettingsPanelProps {
   settings: RuntimeSettings | null; loading: boolean; busyKey: string | null; error?: string; onRetry?: () => void;
   onClose: () => void; onToggleTool: (name: string, enabled: boolean) => void;
   onToggleSkill: (name: string, enabled: boolean) => void; onReconnectMcp: () => void;
 }
-const SECTIONS: Array<[Section, string]> = [["models", "模型"], ["general", "运行设置"], ["tools", "工具"], ["skills", "Skills"], ["connectors", "连接器"], ["mcp", "MCP"], ["about", "关于"]];
+const SECTIONS: Array<[Section, string]> = [["models", "模型"], ["general", "运行设置"], ["mobile", "手机访问"], ["tools", "工具"], ["skills", "Skills"], ["connectors", "连接器"], ["mcp", "MCP"], ["about", "关于"]];
 
 /** 配置只读项与实际可用开关明确区分，读取失败留在弹层内处理。 */
 export function SettingsPanel({ settings, loading, busyKey, error, onRetry, onClose, onToggleTool, onToggleSkill, onReconnectMcp }: SettingsPanelProps) {
@@ -22,6 +23,7 @@ export function SettingsPanel({ settings, loading, busyKey, error, onRetry, onCl
         {loading ? <p className="settings-loading">正在读取本地配置…</p> : section === "about" ? <section><Heading title="关于 dotClaw" note="本地聊天工作区" /><p>会话与运行记录存储在当前后端所在的本机。使用远程模型或网络工具时，请求内容仍会发送到相应服务。</p></section> : settings ? <>
           {section === "models" && <ModelSection settings={settings} />}
           {section === "general" && <GeneralSection settings={settings} />}
+          {section === "mobile" && <MobileDevices />}
           {section === "tools" && <ToggleList key="tools" title="工具" note="开关影响后续运行；审批和访问策略仍然生效。" items={settings.tools.map((item) => ({ ...item, meta: `${sourceLabel(item.source)}${item.needs_approval ? " · 需要审批" : ""}` }))} busy={busyKey !== null} onToggle={onToggleTool} />}
           {section === "skills" && <ToggleList key="skills" title="Skills" note="控制后续技能匹配与提示词注入。" items={settings.skills.map((item) => ({ ...item, meta: item.always_load ? "始终加载" : "按需匹配" }))} busy={busyKey !== null} onToggle={onToggleSkill} />}
           {section === "connectors" && <ConnectorsPanel />}
