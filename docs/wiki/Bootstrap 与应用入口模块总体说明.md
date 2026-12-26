@@ -1273,6 +1273,12 @@ console.print(chunk, end="", markup=False)
 
 ---
 
+#### 4.7.11 Android 与 Web 共享单一宿主
+
+Web 在 `channel/web/app.py` 的生命周期内将同一个 `ApplicationHost`（应用宿主）与提交任务集合交给 `MobileAccess`（手机访问监听器）。电脑管理路由只接受本机请求。默认不开移动监听，用户显式开启后在所选私有 IPv4 地址的 8766 端口运行单独的 HTTPS 应用。它只注册 `/mobile/v1`，没有 Web 设置、维护、连接器确认或通用会话接口。
+
+手机发消息时，宿主将设备 ID 与请求 UUID 组合为幂等键，走原助理前台接收和运行链。断线后，手机按键查询已提交的轮次，再按运行号观察双游标快照。设备撤销和关闭监听会中断观察，已接受的工作由原宿主收尾。退出时先关闭移动监听，再进入原 Web 关停流程。独立绑定文件不改变事务库版本，也不增加调度器。详见[手机入口规格](../Development/channels/spec.md)与[隔离回归](../../tests/channel/mobile/)。
+
 ### 4.8 配置与项目根入口
 
 #### 4.8.1 `_find_project_root`
