@@ -64,6 +64,8 @@ async def test_business_tools_discoverable_by_user_vocabulary(tmp_path):
     discover = registry.get("builtin.tools.discover")
     for query, target in (
         ("待办", "assistant.tasks.create"),
+        ("空闲", "assistant.calendar.freebusy"),
+        ("日程", "assistant.calendar.query"),
         ("修改提醒", "assistant.reminders.update"),
         ("跟进", "assistant.followups.feedback"),
         ("计划", "assistant.plans.save"),

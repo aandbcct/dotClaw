@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import json
 import sqlite3
@@ -70,20 +70,19 @@ def release_report(db: sqlite3.Connection, task_id: str, now: datetime, *, keep:
 
 @dataclass
 class CalendarWrites:
-    """记录同一连接保存点内的实际目标。组合操作结束后才核对最终集合。"""
+    """只允许已按最终集合核对过的目标通过当前事务。"""
     connection: sqlite3.Connection
-    snapshot: CalendarSnapshot
+    targets: dict[str, PersonalTask]
     request_id: str | None
-    targets: list[PersonalTask] = field(default_factory=list)
 
 
 _pending: ContextVar[CalendarWrites | None] = ContextVar("calendar_writes", default=None)
 
 
 @contextmanager
-def collect_writes(db: sqlite3.Connection, snapshot: CalendarSnapshot, request_id: str | None):
+def collect_writes(db: sqlite3.Connection, targets: list[PersonalTask], request_id: str | None):
     # asyncio.to_thread 会传递当前上下文，跟进写入也经过同一个事务仓储。
-    writes = CalendarWrites(db, snapshot, request_id)
+    writes = CalendarWrites(db, {task.id: task for task in targets}, request_id)
     token = _pending.set(writes)
     try:
         yield writes
@@ -99,7 +98,10 @@ def before_task_write(db: sqlite3.Connection, zone: ZoneInfo, before: PersonalTa
         raise PersonalTaskStorageError("日程组合写入必须共用同一连接")
     changed = time_changed(before, after)
     if writes is not None:
-        writes.targets.append(after)
+        expected = writes.targets.get(after.id)
+        if not expected or (after.version, after.status, after.planning, after.deadline) != (
+                expected.version, expected.status, expected.planning, expected.deadline):
+            raise PersonalTaskStorageError("事务实际写入与已核对的日程变更不一致")
     elif changed or (after.planning.related_task_id and
                      (before is None or before.planning.related_task_id != after.planning.related_task_id)):
         check = check_changes(read_snapshot(db, zone, after.updated_at), [after])

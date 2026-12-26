@@ -322,6 +322,8 @@ class RequestSaveInput(StrictInput):
 
 
 class PlanSaveItem(StrictInput):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     title: str
     description: str = ""
     deadline: str | None = None
@@ -330,6 +332,10 @@ class PlanSaveItem(StrictInput):
 
 
 class PlanSaveInput(StrictInput):
+    mode: Literal["preview", "direct"] = "preview"
+    source_quote: str | None = None
+    constraints: Constraints = Field(default_factory=Constraints)
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     request_id: str | None = Field(default=None, description="更新计划草案时填写 data.request.id，并同时提供 expected_version；只能使用规划请求 ID，不能用事务 ID。")
     expected_version: int | None = Field(default=None, ge=1, description="计划请求版本；更新前从 requests.get 的 data.request.version 读取最新值，不要用事务 version。")
     summary: str = Field(max_length=200)
@@ -366,6 +372,8 @@ class RequestAbandonInput(StrictInput):
 
 
 class BatchUpdateItem(StrictInput):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     action: Literal["update"]
     task_id: str
     expected_version: int = Field(ge=1)
@@ -401,6 +409,12 @@ BatchItem = Annotated[BatchUpdateItem | BatchStatusItem | BatchReminderUpdateIte
 
 
 class BatchPrepareInput(StrictInput):
+    mode: Literal["ordinary", "calendar"] = "ordinary"
+    direct: bool = Field(default=False, description="仅本轮明确委托的首次排期或逐项指定改期。重新优化必须预览。")
+    source_quote: str | None = None
+    constraints: Constraints = Field(default_factory=Constraints)
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
+    undo_of: str | None = None
     request_id: str | None = Field(default=None, description="关联已有请求时必须与 expected_request_version 同时提供。")
     expected_request_version: int | None = Field(default=None, ge=1, description="关联已有请求时必须与 request_id 同时提供；取自 requests.get 返回的 data.request.version。")
     summary: str = Field(max_length=200)
@@ -408,6 +422,16 @@ class BatchPrepareInput(StrictInput):
 
     @model_validator(mode="after")
     def request_reference_is_paired(self):
+        if self.mode == "calendar":
+            for item in self.items:
+                if isinstance(item, BatchUpdateItem) and item.patch.model_fields_set == {"planning"} and item.patch.planning:
+                    continue
+                if not isinstance(item, BatchStatusItem) or item.status != "cancelled":
+                    raise ValueError("日程批量仅支持安排修改和明确取消")
+        elif (self.direct or self.locked_task_ids or self.undo_of or self.constraints.model_fields_set
+              or any(isinstance(item, BatchUpdateItem) and (item.constraints or item.priority != "normal")
+                     for item in self.items)):
+            raise ValueError("日程约束或整组撤销须使用 mode=calendar")
         if (self.request_id is None) != (self.expected_request_version is None):
             raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
         return self

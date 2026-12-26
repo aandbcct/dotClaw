@@ -13,7 +13,7 @@ from ..personal_tasks.repository import PersonalTaskVersionConflict
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .models import (
-    AssistantInputRef, AssistantOperationResult, AssistantRequest, AssistantRequestPayload, CalendarReviewState,
+    AssistantInputRef, AssistantOperationResult, AssistantProposal, AssistantRequest, AssistantRequestPayload, CalendarReviewState,
     CalendarWriteGuard, RequestBatchIntent, RequestCreateIntent, RequestStatusIntent, RequestUpdateIntent,
     TaskPlanningInput, TaskStatusAction, TaskUpdateAction, TaskPatch,
 )
@@ -48,6 +48,8 @@ def display(request: AssistantRequest) -> CalendarReview:
     risks = [*check.risks, *check.violations, *check.impacts, *state.unplaced]
     if state.change_origin == "reported":
         risks.append("已报告改期，仍按原安排和原提醒执行，待明确处理")
+    if state.reason == "rejected":
+        risks.append("本次审批已拒绝或取消，需重新准备")
     if not check.violations and not state.unplaced and state.reason != "rejected":
         if check.conflicts:
             decisions.append("accept_overlap")
@@ -98,31 +100,56 @@ def same_basis(before: CalendarCheck, after: CalendarCheck) -> bool:
 def save_review(db: sqlite3.Connection, repository: SqliteAssistantRepository, prepared: PreparedCalendar,
                 state: CalendarReviewState, now: datetime, *, existing: AssistantRequest | None,
                 current: AssistantInputRef | None, summary: str | None = None,
-                replace_kind: bool = False) -> AssistantRequest:
+                replace_kind: bool = False, proposal: AssistantProposal | None = None,
+                event_ids: list[str] | None = None) -> AssistantRequest:
     intent = prepared.intent
     refs = merge_refs(existing.source_refs if existing else [], current)
     previous = existing if existing and not replace_kind else None
     if replace_kind:
         retire(db, repository, existing, now)
         state = state.model_copy(update={"previous_id": existing.id})
-    if previous:
-        payload = previous.payload.model_copy(update={"intent_args": intent, "calendar_review": state})
+    if proposal and previous and previous.status == "awaiting_confirmation":
+        # 旧提案先失效，再按原仓储允许的路径生成新提案。两步均在同一保存点内。
+        previous = clear_proposal(db, repository, previous, now)
+    if event_ids is not None or not previous:
+        payload = AssistantRequestPayload(intent_args=intent, missing_fields=[], candidate_task_ids=event_ids or [],
+            selected_task_ids=event_ids or [], temporal_values=[], calendar_review=state,
+            planning_stage="proposed" if event_ids is not None else None)
     else:
-        payload = AssistantRequestPayload(intent_args=intent, missing_fields=[], candidate_task_ids=[],
-            selected_task_ids=[], temporal_values=[], calendar_review=state)
+        payload = previous.payload.model_copy(update={"intent_args": intent, "calendar_review": state})
+    if isinstance(intent, RequestBatchIntent):
+        payload = payload.model_copy(update={"selected_task_ids": [command.task_id for command in intent.items]})
     check_size(payload, refs)
     if summary is None:
         summary = "、".join(t.title for t in prepared.targets)
         if len(summary) > 200:
             summary = f"{len(prepared.targets)} 项日程变更"
     request = AssistantRequest(id=previous.id if previous else allocated(state.operation_key + ":review", 1)[0],
-        assistant_id="personal", kind=intent.action, summary=summary, status="awaiting_input",
+        assistant_id="personal", kind=intent.action, summary=summary,
+        status="awaiting_confirmation" if proposal else "awaiting_input",
+        proposal=proposal, proposal_hash=state.group_digest if proposal else None,
+        proposal_run_id=state.run_id if proposal else None,
         payload=payload, source_refs=refs, result_refs=previous.result_refs if previous else [],
         version=previous.version + 1 if previous else 1, created_at=previous.created_at if previous else now,
         updated_at=now)
     if state.change_origin == "reported":
         release_report(db, intent.task_id, now, keep=request.id)
     return repository._save_request_sync(request, previous.version if previous else None, db)
+
+
+def clear_proposal(db: sqlite3.Connection, repo: SqliteAssistantRepository, request: AssistantRequest,
+                   now: datetime, *, rejected: bool = False) -> AssistantRequest:
+    state = request.payload.calendar_review
+    changes = {"direct": False, "group_digest": None}
+    if rejected:
+        changes["reason"] = "rejected"
+    payload = request.payload.model_copy(update={"calendar_review": state.model_copy(update=changes)})
+    revised = request.model_copy(update={
+        "status": "awaiting_input", "payload": payload, "version": request.version + 1, "updated_at": now,
+        "proposal": None, "proposal_hash": None, "proposal_run_id": None,
+    })
+    check_size(payload, request.source_refs)
+    return repo._save_request_sync(revised, request.version, db)
 
 
 def retire(db: sqlite3.Connection, repo: SqliteAssistantRepository, request: AssistantRequest, now: datetime,

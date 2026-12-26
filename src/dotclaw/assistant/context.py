@@ -49,6 +49,7 @@ class AssistantContextReader:
             offset=0,
             limit=10,
             statuses=("awaiting_input", "awaiting_confirmation"),
+            calendar_origin="tool",
         )
         result_sets = await self._repository.list_recent_result_sets(assistant_id, limit=3)
         input_notification = reply_notification
@@ -134,7 +135,12 @@ class AssistantContextReader:
                         "updated_at": _timestamp(request.updated_at),
                         "planning_stage": request.payload.planning_stage,
                         "missing_fields": request.payload.missing_fields,
-                        "event_ids": request.payload.selected_task_ids,
+                        "event_ids": request.payload.selected_task_ids if request.payload.planning_stage else [],
+                        **({"calendar": {"operation": request.payload.calendar_review.operation,
+                                         "reason": request.payload.calendar_review.reason,
+                                         "unplaced": len(request.payload.calendar_review.unplaced),
+                                         "conflicts": len(request.payload.calendar_review.check.conflicts)}}
+                           if request.payload.calendar_review else {}),
                     }
                     for request in requests
                 ],

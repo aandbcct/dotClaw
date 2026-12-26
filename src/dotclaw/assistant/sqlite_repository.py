@@ -249,14 +249,20 @@ class SqliteAssistantRepository:
         finally:
             if owned: connection.close()
 
-    async def list_requests(self, assistant_id: str, *, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None = None) -> tuple[list[AssistantRequest], int]:
-        return await asyncio.to_thread(self._list_requests_sync, assistant_id, keyword, offset, limit, statuses, connection)
+    async def list_requests(self, assistant_id: str, *, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None = None,
+                            calendar_origin: str | None = None) -> tuple[list[AssistantRequest], int]:
+        return await asyncio.to_thread(self._list_requests_sync, assistant_id, keyword, offset, limit, statuses, connection, calendar_origin)
 
-    def _list_requests_sync(self, assistant_id: str, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None) -> tuple[list[AssistantRequest], int]:
+    def _list_requests_sync(self, assistant_id: str, keyword: str, offset: int, limit: int, statuses: tuple[str, ...] | None, connection: sqlite3.Connection | None,
+                            calendar_origin: str | None) -> tuple[list[AssistantRequest], int]:
         owned = connection is None
         connection = connection or self._connect()
         try:
             clauses, values = ["assistant_id=?"], [assistant_id]
+            if calendar_origin is not None:
+                clauses.append("(json_extract(payload_json,'$.calendar_review') IS NULL OR "
+                               "json_extract(payload_json,'$.calendar_review.origin')=?)")
+                values.append(calendar_origin)
             if keyword:
                 clauses.append("summary LIKE ?"); values.append(f"%{keyword}%")
             if statuses is not None:

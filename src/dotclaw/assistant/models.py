@@ -7,6 +7,7 @@ import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from ..awareness.models import AttentionReceipt
 from ..personal_tasks.calendar_models import (
@@ -235,7 +236,7 @@ class RequestCreateIntent(StrictModel):
     reminders: list[ReminderRule] = Field(default_factory=list)
     planning: TaskPlanningInput | None = None
     plan_items: list[PlanItem] | None = Field(default=None, max_length=20)
-    initial_followup: TaskCreateFollowupInput | None = None
+    initial_followup: SkipJsonSchema[TaskCreateFollowupInput | None] = None
 
 
 class RequestUpdateIntent(StrictModel):
@@ -250,7 +251,7 @@ class RequestStatusIntent(StrictModel):
     task_id: str | None = None
     expected_version: int | None = Field(default=None, ge=1)
     status: Literal["completed", "cancelled", "pending", "in_progress"] | None = None
-    origin: Literal["web_reopen"] | None = None
+    origin: SkipJsonSchema[Literal["web_reopen"] | None] = None
 
     @model_validator(mode="after")
     def web_only(self):
@@ -277,7 +278,7 @@ class RequestBatchIntent(StrictModel):
 class RequestFollowupIntent(StrictModel):
     action: Literal["followup"]
     task_id: str | None = None
-    feedback: FollowupFeedbackInput | None = None
+    feedback: SkipJsonSchema[FollowupFeedbackInput | None] = None
 
 
 AssistantRequestIntent = Annotated[
@@ -321,6 +322,7 @@ class CalendarReviewState(StrictModel):
     unplaced: list[str] = Field(default_factory=list)
     previous_id: str | None = None
     undo_of: str | None = None
+    group_digest: str | None = None
 
 
 class AssistantRequestPayload(StrictModel):
@@ -331,7 +333,7 @@ class AssistantRequestPayload(StrictModel):
     temporal_values: list[TemporalValue]
     last_error: str | None = None
     planning_stage: Literal["needs_input", "drafting", "proposed"] | None = None
-    calendar_review: CalendarReviewState | None = None
+    calendar_review: SkipJsonSchema[CalendarReviewState | None] = None
 
     @field_validator("candidate_task_ids")
     @classmethod
@@ -591,6 +593,7 @@ class AssistantOperationResult(StrictModel):
     result_set_id: str | None = None
     request_id: str | None = None
     calendar_review: CalendarReview | None = None
+    calendar_suggestion: CalendarReview | None = None
     receipt_id: str | None = None
     calendar_receipt: CalendarReceipt | None = None
     calendar_guards: list[CalendarWriteGuard] = Field(default_factory=list)

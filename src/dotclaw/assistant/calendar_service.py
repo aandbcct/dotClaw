@@ -91,6 +91,11 @@ class CalendarService:
         self.repo = assistant._repository
         self.zone = assistant._timezone
 
+    def snapshot(self) -> CalendarSnapshot:
+        with closing(self.repo._connect()) as db:
+            db.execute("BEGIN")
+            return read_snapshot(db, self.zone, self.assistant._clock())
+
     def _read(self, query, origin: str):
         with closing(self.repo._connect()) as db:
             db.execute("BEGIN")
@@ -170,6 +175,17 @@ class CalendarService:
 
     async def presented(self, value: CalendarPresentedInput, caller: CalendarCaller) -> AssistantOperationResult:
         async def action(db, task_service, reminder_service, now):
+            if value.request_id.startswith("slots-"):
+                row = db.execute("""SELECT o.run_id FROM assistant_operations o JOIN assistant_turns t
+                    ON t.run_id=o.run_id AND t.assistant_id=o.assistant_id
+                    WHERE o.assistant_id='personal' AND o.origin='tool'
+                    AND json_extract(o.result_json,'$.calendar_suggestion.request_id')=?
+                    AND json_extract(o.result_json,'$.calendar_suggestion.version')=?
+                    AND json_extract(o.result_json,'$.calendar_suggestion.display_digest')=?""",
+                    (value.request_id, value.version, value.display_digest)).fetchone()
+                if not row:
+                    raise CalendarFailure("review_changed", "候选不属于这次前台查询")
+                return self.assistant._result("calendar.presented", data=CalendarPresented(**value.model_dump()))
             request = load_review(db, value.request_id, None, value.version)
             state = request.payload.calendar_review
             if state.origin == "tool" and not db.execute("""SELECT 1 FROM assistant_turns
@@ -251,6 +267,8 @@ class CalendarService:
             if ((caller.origin == "web" or value.display_digest is not None)
                     and value.display_digest != review.display_digest):
                 raise CalendarFailure("review_changed", "原展示已失效，请重新查看")
+            if value.decision == "accept_change" and state.operation in ("plans.apply", "batch.apply"):
+                raise CalendarFailure("invalid_decision", "无冲突整组请用原计划或批量应用入口")
             if value.decision not in review.decisions:
                 raise CalendarFailure("invalid_decision", "请选择当前版本允许的处理方式")
             published = presented_at(db, review)
@@ -316,7 +334,7 @@ class CalendarService:
             commands = intent.plan_items or [intent]
         else:
             commands = [intent]
-        with collect_writes(db, snapshot, request.id if request else None):
+        with collect_writes(db, prepared.targets, request.id if request else None):
             for target, command in zip(prepared.targets, commands, strict=True):
                 if isinstance(intent, RequestCreateIntent):
                     view = await tasks.create(task_id=target.id, title=target.title, description=target.description,

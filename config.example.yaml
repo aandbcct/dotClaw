@@ -220,6 +220,13 @@ rbac:
         - builtin.assistant.batch.apply
         - builtin.assistant.plans.save
         - builtin.assistant.plans.apply
+        - builtin.assistant.calendar.query
+        - builtin.assistant.calendar.freebusy
+        - builtin.assistant.calendar.check
+        - builtin.assistant.calendar.preferences.get
+        - builtin.assistant.calendar.preferences.set
+        - builtin.assistant.calendar.resolve
+        - builtin.assistant.calendar.receipt
         - builtin.assistant.followups.get
         - builtin.assistant.followups.set
         - builtin.assistant.followups.feedback

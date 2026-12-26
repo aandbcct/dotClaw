@@ -45,6 +45,10 @@ class ProposedStatus(StrictModel):
     status: Literal["pending", "completed", "cancelled"]
 
 
+class CalendarFreebusyInput(Constraints):
+    subject: str | None = Field(default=None, min_length=1, max_length=200, description="本轮实际要安排的事项原文。只问空闲时留空。")
+
+
 class CalendarCheckInput(StrictModel):
     changes: list[Annotated[ProposedCreate | ProposedUpdate | ProposedStatus, Field(discriminator="action")]] = Field(
         min_length=1, max_length=20)

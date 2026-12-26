@@ -36,6 +36,11 @@ from ..assistant.schemas import (
     FollowupSetToolInput,
     FollowupStopToolInput,
 )
+from ..assistant.calendar_inputs import (
+    CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
+    CalendarReceiptInput, CalendarResolveInput,
+)
+from ..personal_tasks.calendar_models import CalendarQuery
 from ..assistant.service import (
     ASSISTANT_ID,
     ASSISTANT_TOOL_OPERATIONS,
@@ -245,10 +250,18 @@ def register_assistant_tools(registry: ToolRegistry, service: AssistantService) 
 
     safe_retry = ToolReplayPolicy.SAFE_RETRY
     no_effect = ToolSideEffect.NONE
+    calendar = service.calendar_tools
+    register("builtin.assistant.calendar.query", "读取本地日程、日期待补、截止和覆盖范围，按半开区间查询，单窗最多 31 当地日。", CalendarQuery, read, calendar.read)
+    register("builtin.assistant.calendar.freebusy", "查空闲、完整空档和连续候选。可给时长、期限、绝对窗口与偏好。指定事项用 subject 引用用户原文。未核对的来源不能当空闲。", CalendarFreebusyInput, read, calendar.read)
+    register("builtin.assistant.calendar.check", "只读试排并检查 1–20 项变更、冲突和影响，不授予执行权。", CalendarCheckInput, read, calendar.read)
+    register("builtin.assistant.calendar.preferences.get", "读取当前可排窗口与版本，独立于联系时间。", CalendarPreferencesGet, read, calendar.read)
+    register("builtin.assistant.calendar.preferences.set", "用户明确要求长期调整时，按读取版本替换完整周窗口。跨夜按日拆分，空数组清空。", CalendarPreferencesUpdate, write, calendar.preferences)
+    register("builtin.assistant.calendar.resolve", "依据已展示的原待决编号和版本接受变更、保留重叠、接受风险或放弃。须本人后续明确选择，改选走原入口。", CalendarResolveInput, write, calendar.resolve)
+    register("builtin.assistant.calendar.receipt", "按成功回执 ID 查看前后时间和可撤销性，省略 ID 查近期日程回执。", CalendarReceiptInput, read, calendar.read)
     register("builtin.assistant.tasks.query", "查询事务、待办和日程的有序列表，含已结束项时设 filter=all。列表不含提醒，核实提醒须用 tasks.get 读取事务详情。", TaskQueryInput, read, service.query_tasks)
     register("builtin.assistant.tasks.get", "按事务 ID 读取事务详情，含当前版本、完整安排和全部提醒。", TaskGetInput, read, service.get_task)
-    register("builtin.assistant.tasks.create", "创建待办或事件，可附提醒和明确授权的跟进。未指定联系间隔时省略。事件用 planning.kind=event，日期写 event_time，模糊时段保留在 time_text。规划关联的事件独立登记，不传规划请求号。", TaskCreateInput, write, service.create_task)
-    register("builtin.assistant.tasks.update", "按最新版本修改事务。planning 整体替换，保留未改字段，event_time=null 可清除事件时间。具体时刻用业务当地带偏移的 RFC3339。勿关联规划请求。", TaskUpdateInput, write, service.update_task)
+    register("builtin.assistant.tasks.create", "创建待办任务或事件。排期须引用本轮 source_quote。事件用 event_time，任务用 scheduled_time，结束用 end_time。仅日期不虚构时长。可按 constraints.duration_minutes 在窗口内择时。提醒与跟进须用户明确要求。", TaskCreateInput, write, service.create_task)
+    register("builtin.assistant.tasks.update", "按当前版本改原事务。排期用 source_quote，未修改时长则省略结束。助理重新选时用 mode=preview，已发生的对方改期用 change_origin=reported。改选带 review_id 和 review_version。撤销带 undo_of 且仅恢复原安排。", TaskUpdateInput, write, service.update_task)
     register("builtin.assistant.tasks.status", "完成或取消事务，不清除时间。若还要移除安排，先更新安排，再用新版本改状态。", TaskStatusInput, write, service.change_task_status)
     register("builtin.assistant.reminders.create", "为个人事务创建提醒。", ReminderCreateInput, write, service.create_reminder)
     register("builtin.assistant.reminders.update", "修改提醒时间或重复规则。", ReminderUpdateInput, write, service.update_reminder)
