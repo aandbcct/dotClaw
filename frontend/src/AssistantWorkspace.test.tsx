@@ -66,6 +66,24 @@ it("丢失手机后从本机核对准备失败的原文，显式恢复不重建�
   expect(send).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["turn", "turn-a", "整理邀请函"],
+  ["episode", "episode-b", "核对下月行程"],
+])("没有本页缓存时也能区分相同指令引用的历史目标 %s", async (kind, id, label) => {
+  mocks.workspace.mockReturnValue({
+    state: { active_turn: { id: "original", can_retry_mobile: true, run_id: "run-4", user_message_id: "m",
+      mobile_continue: { kind, id, label, at: "2026-11-26T09:00:00Z" },
+      accepted_at: "2026-11-27T08:00:00Z", phase: "preparing", error_code: "prepare_failed" } },
+    messages: [{ role: "user", id: "m", content: "按上次的办" }], busy: true,
+  });
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([], null));
+  render(<AssistantWorkspace active={false} onOpenWork={vi.fn()} theme="light" notificationRevision={0}
+    onToggleTheme={vi.fn()} onOpenNavigation={vi.fn()} onFocusTask={vi.fn()} onOperationsCommitted={vi.fn()} />);
+  expect(screen.getByText(/按上次的办/)).toBeTruthy();
+  expect(screen.getByText(new RegExp(label))).toBeTruthy();
+  expect(screen.getByText(new RegExp(id))).toBeTruthy();
+});
+
 it("同步超过两页的新增跟进，失败重试仍从已消费游标继续且不漏项", async () => {
   let failFirstIncrement = true;
   mocks.listAssistantFollowupMessages.mockImplementation(async ({ after_id, limit }: { after_id?: number; limit: number }) => {

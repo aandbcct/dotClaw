@@ -256,8 +256,14 @@ async def results(run_id: str, request: Request) -> dict:
     await host.assistant_entry_service.reconcile(run_id)
     receipts = await host.assistant_service.get_run_results("personal", run_id)
     operations = []
+    batch_calls = set()
     for item in receipts.operations:
         result = item.result
+        # 同一批量调用同时留有内部结算和工具回执。只归并同调用的汇总，保留每一项的成败。
+        if result.operation == "batch.apply":
+            if item.call_id in batch_calls:
+                continue
+            batch_calls.add(item.call_id)
         changes = []
         # 批量操作的实际目标只在逐项回执中，不能把提案预览当作生效结果。
         for applied in (result, *result.items):

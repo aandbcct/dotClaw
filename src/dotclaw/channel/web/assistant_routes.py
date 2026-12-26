@@ -84,9 +84,26 @@ async def _state(host: ApplicationHost) -> dict:
     state = await AssistantHistoryViews(host.assistant_history_service).state(host.preferred_chat_model)
     active = state["active_turn"]
     if active and active["phase"] == "preparing" and active["error_code"] == "prepare_failed":
-        turn = await host.assistant_history_service.repository.find_turn("personal", run_id=active["run_id"])
+        repository = host.assistant_history_service.repository
+        turn = await repository.find_turn("personal", run_id=active["run_id"])
         if turn and turn.client_request_id.startswith("mobile/"):
             active["can_retry_mobile"] = True
+            # 原请求可只写“按上次的办”。按保存的目标取回本人可见的标题或原文，绝不回传冻结请求。
+            if target := turn.continue_ref:
+                preview = target.model_dump()
+                if target.kind == "turn":
+                    source = await repository.get_turn("personal", target.id)
+                    if source:
+                        preview.update(label=source.user_text[:80], at=source.accepted_at)
+                elif target.kind == "episode":
+                    episode = await repository.get_episode("personal", target.id)
+                    if episode:
+                        preview.update(label=episode.title, at=episode.started_at)
+                else:
+                    topic = await repository.get_topic("personal", target.id)
+                    if topic:
+                        preview.update(label=topic.title, at=topic.created_at)
+                active["mobile_continue"] = preview
     state["organizing"] = await _organizing(host)
     return state
 

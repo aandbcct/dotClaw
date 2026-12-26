@@ -2,9 +2,11 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 
 from dotclaw.background.models import ExecutionOutcome, SourceEntry, SourceRef
@@ -12,6 +14,7 @@ from dotclaw.awareness.reports import ReportService
 from dotclaw.background.schemas import CreateJobInput
 from dotclaw.background.service import BackgroundService
 from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
+from dotclaw.channel.web.app import create_app
 from dotclaw.personal_tasks.notification_service import NotificationService
 from dotclaw.personal_tasks.service import PersonalTaskService
 
@@ -132,7 +135,8 @@ async def test_periodic_executions_page_by_exact_id_without_notifications(mobile
         assert c.execute("SELECT deliver_after FROM notifications").fetchone()[0] is None
 
 
-async def test_notification_event_replaced_conditional_read_and_safe_summary(mobile, business):
+@pytest.mark.parametrize("web_read", [False, True], ids=["mobile-read", "web-read"])
+async def test_notification_event_replaced_conditional_read_and_safe_summary(mobile, business, web_read):
     task = (await business.tasks.create(title="交付")).task
     job = await business.create(task.id)
     await business.jobs.enqueue_due_job(job, business.later, False)
@@ -152,6 +156,20 @@ async def test_notification_event_replaced_conditional_read_and_safe_summary(mob
         assert result.status_code == 200 and marker not in result.text
     assert (await mobile.phone.post(path + "/read", json={"expected_revision": original["revision"]})).status_code == 409
     assert (await mobile.host.notification_service.get(original["id"])).read_at is None
+    if web_read:
+        # 原 Web 端仍按 ID 标读。手机只同步已读时间，不执行额外的认领或写入。
+        app = create_app(host_factory=AsyncMock(return_value=mobile.host))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765/api/v1/",
+        ) as desktop:
+            read = (await desktop.post(path + "/read")).raise_for_status().json()
+        current = (await mobile.phone.get(path)).json()
+        assert current["read_at"] and current["revision"] == latest["revision"]
+        assert datetime.fromisoformat(current["read_at"]) == datetime.fromisoformat(read["read_at"])
+        assert (await mobile.phone.get("notifications")).json()["unread_count"] == 0
+        with mobile.history.connection_scope() as c:
+            assert not c.execute("SELECT 1 FROM notification_deliveries").fetchone()
+        return
     first = await mobile.phone.post(path + "/read", json={"expected_revision": latest["revision"]})
     again = await mobile.phone.post(path + "/read", json={"expected_revision": latest["revision"]})
     assert marker not in first.text and first.json()["read_at"] == again.json()["read_at"]

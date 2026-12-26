@@ -314,6 +314,55 @@ class ClientTest {
         assertNull(client.states.value.page)
     }
 
+    @Test fun inFlightRevocationClearsEverythingWithoutClickingOrResuming() = runTest {
+        store.data = bound.copy(draft = Draft("草稿"), pending = Pending(Draft("待核对")),
+            tasks = listOf(CachedTask("不能保留的标题", "pending", null)))
+        remote.reply = { path ->
+            if (path.startsWith("/tasks?")) {
+                delay(500)
+                throw ResponseError(401, "device_revoked")
+            }
+            null
+        }
+        val client = client()
+        assertTrue(client.states.value.loading)
+        assertNotNull(store.data)
+        advanceTimeBy(501)
+        assertNull(store.data)
+        assertNull(client.states.value.local)
+        assertNull(client.states.value.page)
+        assertTrue(client.states.value.notice!!.contains("撤销"))
+        val count = remote.requests.size
+        advanceTimeBy(16000)
+        assertEquals(count, remote.requests.size)
+        assertTrue(remote.posts.isEmpty())
+    }
+
+    @Test fun disabledHostKeepsBindingAndRechecksWithoutWritingAfterRestart() = runTest {
+        val saved = bound.copy(draft = Draft("草稿"), pending = Pending(Draft("待核对")),
+            tasks = listOf(CachedTask("离线标题", "pending", null)))
+        store.data = saved
+        remote.reply = { path ->
+            if (path == "/state") {
+                delay(500)
+                throw ResponseError(503, "unavailable")
+            }
+            null
+        }
+        val client = client()
+        advanceTimeBy(501)
+        assertFalse(client.states.value.online)
+        assertEquals(saved, store.data)
+        remote.reply = { null }
+        advanceTimeBy(4500)
+        assertTrue(client.states.value.online)
+        assertEquals(saved.credential, store.data!!.credential)
+        assertEquals(saved.draft, store.data!!.draft)
+        assertEquals(saved.pending, store.data!!.pending)
+        assertTrue(remote.requests.any { it.startsWith("/receipts/") })
+        assertTrue(remote.posts.isEmpty())
+    }
+
     @Test fun conditionalMarkReadUsesSeenRevisionAndConflictDoesNotReplay() = runTest {
         var revision = "v1"
         remote.reply = { when (it) {

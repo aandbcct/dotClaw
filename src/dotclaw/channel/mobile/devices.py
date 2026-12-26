@@ -165,6 +165,13 @@ class Devices:
         device.closed.set()
         self.active = None
 
+    def require_open(self, device: Device) -> None:
+        """停用只使旧连接失效，只有已成功撤销的绑定才允许手机清除本地资料。"""
+        if device.closed.is_set():
+            if device.digest in self._revoked:
+                raise MobileError(401, "device_revoked", "本机已撤销设备")
+            raise MobileError(503, "unavailable", "本机已停用移动访问")
+
     def authenticate(self, credential: str) -> Device:
         digest = sha256(credential.encode()).digest()
         if self.active and secrets.compare_digest(self.active.digest, digest):

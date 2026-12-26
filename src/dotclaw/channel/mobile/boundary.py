@@ -52,8 +52,7 @@ def credential(request: Request) -> str:
 def check_device(request: Request) -> Device:
     """有查询等待的写操作在交给业务服务之前重验入场时的绑定。"""
     device: Device = request.state.device
-    if device.closed.is_set():
-        raise MobileError(401, "invalid_credential", "连接已关闭，请重新核对设备状态")
+    request.app.state.devices.require_open(device)
     return device
 
 
@@ -80,10 +79,13 @@ class MobileGate:
         async def guarded_send(message: Message) -> None:
             nonlocal denied
             if message["type"] == "http.response.start":
-                if hasattr(request.state, "device") and request.state.device.closed.is_set():
-                    denied = True
-                    await failure(401, "invalid_credential", "连接已关闭")(scope, receive, send)
-                    return
+                if hasattr(request.state, "device"):
+                    try:
+                        self.devices.require_open(request.state.device)
+                    except MobileError as exc:
+                        denied = True
+                        await failure(exc.status, exc.code, str(exc))(scope, receive, send)
+                        return
                 message["headers"].append((b"cache-control", b"no-store"))
             if not denied:
                 await send(message)

@@ -1,6 +1,7 @@
 """真实运行、工具账本与 SQLite 提案的手机审批。模型与审批策略在临时目录受控。"""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -26,16 +27,31 @@ from dotclaw.tools.registry import ToolRegistry
 from tests.assistant.test_runtime_integration import BatchApprovalModel, _runtime_engine
 
 
-async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply"):
+async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply", with_reminder=False):
     zone = ZoneInfo("UTC")
     tasks = PersonalTaskService(mobile.db, timezone=zone)
-    first = (await tasks.create(title="原名甲")).task
+    reminders = ({"kind": "at", "at": (datetime.now(UTC) + timedelta(days=1)).isoformat()},) if with_reminder else ()
+    first = (await tasks.create(title="原名甲", reminders=reminders)).task
     second = (await tasks.create(title="原名乙")).task
     repo = SqliteAssistantRepository(mobile.history.db_path)
     service = AssistantService(mobile.history.db_path, timezone=zone, repository=repo)
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     model = BatchApprovalModel(first.id, second.id)
+    if with_reminder:
+        _, (reminder,) = await tasks.get_detail(first.id)
+        complete = model.complete
+
+        async def mixed_batch(*args, **kwargs):
+            reply = await complete(*args, **kwargs)
+            if len(model.call_inputs) == 1:
+                reply.tool_calls[0].arguments["items"][0] = {
+                    "action": "change_reminder_status", "task_id": first.id, "reminder_id": reminder.id,
+                    "expected_task_version": first.version, "expected_version": reminder.version, "status": "cancel",
+                }
+            return reply
+
+        model.complete = mixed_batch
     engine = _runtime_engine(tmp_path, registry, model)
     runs = engine._run_repository
     service.bind_run_repository(runs)
@@ -111,25 +127,52 @@ async def test_real_pending_batch_bound_to_call_and_proposal(mobile, tmp_path, a
     assert len(case.model.call_inputs) == 3
     if approved:
         operations = (await phone.get(case.path + "/results")).json()["operations"]
-        applied = next(item for item in operations if item["operation"] == "batch.apply")
+        applied, = [item for item in operations if item["operation"] == "batch.apply"]
         assert applied["status"] == "succeeded"
+        assert [item["status"] for item in operations if item["operation"] == "tasks.update"] == [
+            "succeeded", "succeeded"]
         assert {change["id"] for change in applied["changes"]} == {case.first.id, case.second.id}
         refs = (await phone.get(f"episodes/{case.episode}/turns")).json()["items"][0]["work_refs"]
         assert {item["entity_id"] for item in refs if item["kind"] == "personal_task"} == {case.first.id, case.second.id}
         assert (await case.tasks.get(case.first.id)).task.version == 2
 
 
-async def test_desktop_decision_first_and_changed_task_never_authorized(mobile, tmp_path):
-    case = await start_batch(mobile, tmp_path)
+@pytest.mark.parametrize("with_reminder", [False, True], ids=["task", "reminder-parent"])
+async def test_desktop_decision_first_and_changed_task_never_authorized(mobile, tmp_path, with_reminder):
+    case = await start_batch(mobile, tmp_path, with_reminder=with_reminder)
     card = (await mobile.phone.get(case.path + "/approval")).json()
     url = case.path + "/approvals/" + card["approval_id"]
     await case.tasks.update(case.first.id, title="电脑调整", description="", deadline=None, expected_version=1)
+    if with_reminder:
+        view, (reminder,) = await case.tasks.get_detail(case.first.id)
+        assert view.task.version == 2 and reminder.version == card["items"][0]["target"]["version"] == 1
+    assert (await mobile.phone.get(case.path + "/approval")).status_code == 409
     assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
     assert (await case.approvals.load(card["approval_id"])).status == ApprovalStatus.PENDING
+    assert (await case.tasks.get(case.second.id)).task.version == 1
+    assert not mobile.tasks
+    if with_reminder:
+        _, (reminder,) = await case.tasks.get_detail(case.first.id)
+        assert reminder.version == 1 and reminder.status.value == "active"
     await mobile.host.session_interaction.resolve_approval(card["approval_id"], False)
     assert (await mobile.phone.post(url, json=decision(card))).status_code == 409
     assert (await case.approvals.load(card["approval_id"])).decision is False
     assert (await case.tasks.get(case.second.id)).task.title == "原名乙"
+
+
+async def test_desktop_partial_result_keeps_both_outcomes_and_one_mobile_summary(mobile, tmp_path):
+    case = await start_batch(mobile, tmp_path)
+    card = (await mobile.phone.get(case.path + "/approval")).json()
+    await case.tasks.update(case.first.id, title="电脑先修改", description="", deadline=None, expected_version=1)
+    # 电脑走原决策入口，执行时第一项版本冲突，第二项仍提交。手机只能如实展示实际回执。
+    await mobile.host.session_interaction.resolve_approval(card["approval_id"], True)
+    operations = (await mobile.phone.get(case.path + "/results")).json()["operations"]
+    summary, = [item for item in operations if item["operation"] == "batch.apply"]
+    assert summary["status"] == "partial" and "1/2" in summary["summary"]
+    assert sorted(item["status"] for item in operations if item["operation"] == "tasks.update") == [
+        "failed", "succeeded"]
+    assert (await case.tasks.get(case.first.id)).task.title == "电脑先修改"
+    assert (await case.tasks.get(case.second.id)).task.title == "新标题2"
 
 
 async def test_other_tools_and_default_policy(mobile, tmp_path):

@@ -1,7 +1,7 @@
 """隔离宿主使用真实助理接入和临时 SQLite，模型驱动以计数替身代替。"""
 
 import asyncio
-from hashlib import sha256
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,7 +11,7 @@ import pytest
 from dotclaw.assistant.history.repository import SqliteAssistantHistoryRepository
 from dotclaw.assistant.history.service import AssistantHistoryService
 from dotclaw.channel.mobile.api import create_mobile_app
-from dotclaw.channel.mobile.devices import Device, Devices
+from dotclaw.channel.mobile.devices import Devices
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.runtime.application.run_watch_service import RunObservation, RunWatchCursor
 from tests.assistant.history.entry_support import entry_case
@@ -42,7 +42,10 @@ async def mobile(tmp_path):
         shutdown=AsyncMock(), scheduler_enabled=False, preferred_chat_model="test", project_root=tmp_path)
     devices = Devices(tmp_path)
     credential = "dc" * 32
-    devices.active = Device("android", "手机", sha256(credential.encode()).digest())
+    devices.configure("a" * 64, "127.0.0.1")
+    invitation = devices.invite("https://127.0.0.1:8766")
+    applicant = devices.apply(json.loads(invitation["payload"])["invite"], "手机", credential)
+    devices.confirm(invitation["id"], applicant["device_id"])
     tasks = set()
     app = create_mobile_app(host, devices, tasks)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://127.0.0.1/mobile/v1/",

@@ -1,10 +1,12 @@
 """仅在回环监听的完整隔离宿主：扫码、消息接入、原有真实工具和电脑回查。"""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import shutil
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -12,7 +14,7 @@ import pytest
 
 from dotclaw.bootstrap import application_host
 from dotclaw.channel.web.app import create_app
-from dotclaw.config.settings import Config, ModelConfig, RouterConfig, load_config
+from dotclaw.config.settings import BrowserConfig, Config, ModelConfig, RouterConfig, load_config
 from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, ToolCall
 from tests.background.test_controls import _awaiting, _dispatched
 
@@ -57,7 +59,7 @@ class LocalAssistant:
                         finish_reason="tool_calls")
 
 
-def isolated_host(tmp_path, monkeypatch, model):
+def isolated_host(tmp_path, monkeypatch, model, *, browser_tools=()):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -70,6 +72,10 @@ def isolated_host(tmp_path, monkeypatch, model):
         encoding="utf-8")
     config = Config()
     config.rbac = load_config(root / "config.example.yaml").rbac
+    if browser_tools:
+        config.tools.browser = BrowserConfig(enabled=True)
+        role = config.rbac.roles["assistant"]
+        config.rbac.roles["assistant"] = replace(role, tools=role.tools + browser_tools)
     config.session.directory = str(tmp_path / "sessions")
     config.runtime.directory = str(tmp_path / "runtime")
     config.personal_tasks.database_path = str(tmp_path / "tasks.sqlite3")
@@ -142,6 +148,60 @@ async def test_encrypted_client_and_web_one_host_one_effect_after_lost_receipt(t
                 assert (await client.get("state")).status_code == 401
         finally:
             model.resume.set()
+
+
+async def test_lost_phone_preparation_recovery_after_new_host_and_new_binding(mobile, tmp_path, monkeypatch):
+    original = {"client_request_id": str(uuid4()), "content": "登记提交材料并提醒我"}
+    path = "receipts/" + original["client_request_id"]
+    app = isolated_host(tmp_path, monkeypatch, LocalAssistant())
+    async with app.router.lifespan_context(app):
+        mobile.app.state.host = host = app.state.host
+        with monkeypatch.context() as fault:
+            fault.setattr(host.assistant_entry_service._coordinator, "prepare_run",
+                          AsyncMock(side_effect=OSError("测试注入准备失败")))
+            assert (await mobile.phone.post("messages", json=original)).status_code == 503
+        saved = (await mobile.phone.get(path)).json()
+        assert saved["error_code"] == "prepare_failed"
+        mobile.devices.revoke(mobile.devices.active.id)
+        assert (await mobile.phone.get(path)).status_code == 401
+
+    model = LocalAssistant()
+    restored = isolated_host(tmp_path, monkeypatch, model)
+    async with restored.router.lifespan_context(restored), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=restored), base_url=LOCAL, headers={"Origin": LOCAL},
+    ) as desktop:
+        mobile.app.state.host = host = restored.state.host
+        invitation = mobile.devices.invite("https://127.0.0.1:8766")
+        pending = mobile.devices.apply(json.loads(invitation["payload"])["invite"], "新手机", CREDENTIAL)
+        mobile.devices.confirm(invitation["id"], pending["device_id"])
+        assert (await mobile.phone.get(path, headers=BEARER)).status_code == 404
+        assert (await mobile.phone.post("messages", headers=BEARER, json=original)).status_code == 409
+        assert not model.calls
+        current = (await desktop.get("/api/v1/assistant/state")).json()["active_turn"]
+        assert current["can_retry_mobile"] and current["run_id"] == saved["run_id"]
+        url = ADMIN + f"/turns/{saved['turn_id']}/retry-prepare"
+        try:
+            for _ in range(2):
+                response = await desktop.post(url, json={"run_id": saved["run_id"]})
+                assert response.status_code == 200 and response.json()["run_id"] == saved["run_id"]
+            await asyncio.wait_for(model.entered.wait(), 15)
+        finally:
+            model.resume.set()
+        await asyncio.wait_for(host.assistant_entry_service._coordinator.wait_terminal(saved["run_id"]), 30)
+        assert (await desktop.get("/api/v1/assistant/state")).json()["active_turn"] is None
+        # 仍是最新轮次，重复核对只返回已结束的原定位。下一轮接收后旧入口才冲突。
+        replay = await desktop.post(url, json={"run_id": saved["run_id"]})
+        assert replay.json() == {"turn_id": saved["turn_id"], "run_id": saved["run_id"], "phase": "ended"}
+        following = await mobile.phone.post("messages", headers=BEARER, json={
+            "client_request_id": str(uuid4()), "content": "下一轮"})
+        assert following.status_code == 200
+        assert (await desktop.post(url, json={"run_id": saved["run_id"]})).status_code == 409
+        await asyncio.wait_for(asyncio.gather(*mobile.tasks), 30)
+        assert model.calls.count(model.operation) == 1
+        with mobile.history.connection_scope() as c:
+            assert c.execute("SELECT count(*) FROM assistant_turns WHERE phase='ended'").fetchone()[0] == 2
+            assert c.execute("SELECT count(*) FROM personal_tasks").fetchone()[0] == 1
+            assert c.execute("SELECT count(*) FROM task_reminders").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("waiting", [True, False])

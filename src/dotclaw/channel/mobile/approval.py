@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import Field, ValidationError
 
-from ...assistant.models import AssistantReminderRef
+from ...assistant.models import AssistantReminderRef, ReminderStatusAction, ReminderUpdateAction
 from ...assistant.schemas import BatchApplyInput
 from ...bootstrap.application_host import ApplicationHost
 from ...runtime.application.run_watch_service import RunObservation
@@ -40,8 +40,12 @@ async def card(host: ApplicationHost, observation: RunObservation) -> dict:
     for item in proposal.items:
         target = item.target
         if isinstance(target, AssistantReminderRef):
-            _, reminders = await host.personal_task_service.get_detail(target.task_id)
-            matches = any(reminder.id == target.id and reminder.version == target.version for reminder in reminders)
+            view, reminders = await host.personal_task_service.get_detail(target.task_id)
+            # 提醒和它所属的事务可独立变更。读卡与提交都要满足原命令的双版本条件。
+            matches = (isinstance(item.command, (ReminderUpdateAction, ReminderStatusAction))
+                       and view.task.version == item.command.expected_task_version
+                       and any(reminder.id == target.id and reminder.version == target.version
+                               for reminder in reminders))
         else:
             view = await host.personal_task_service.get(target.id)
             matches = view.task.version == target.version

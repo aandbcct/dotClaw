@@ -68,8 +68,7 @@ async def test_recover_preparation_from_computer_after_lost_phone(mobile):
     receipt = (await mobile.phone.get(f"receipts/{key}")).json()
     assert receipt["phase"] == "preparing" and receipt["error_code"] == "prepare_failed"
     assert len(runtime.prepares) == 1 and not runtime.runs
-    mobile.devices.active.closed.set()
-    mobile.devices.active = None
+    mobile.devices.revoke(mobile.devices.active.id)
     assert (await mobile.phone.get(f"receipts/{key}")).status_code == 401
     await mobile.entry.recover()
     assert len(runtime.prepares) == 1
@@ -97,6 +96,28 @@ async def test_recover_preparation_from_computer_after_lost_phone(mobile):
             assert (await admin.post(url, json={"run_id": run})).status_code == 409
 
 
+@pytest.mark.parametrize("kind", ["turn", "episode"])
+async def test_recovery_shows_selected_original_not_latest_input(mobile, kind):
+    first = await mobile.entry.accept("整理出差的邀请函", "first")
+    await mobile.entry.drive(first.run_id)
+    original = await mobile.history.get_turn("personal", first.turn_id)
+    episode = await mobile.history.get_episode("personal", first.episode_id)
+    target = {"kind": kind, "id": original.id if kind == "turn" else episode.id}
+    mobile.case.runtime.prepare_error = True
+    body = {"client_request_id": str(uuid4()), "content": "按上次的办", "continue_ref": target}
+    assert (await mobile.phone.post("messages", json=body)).status_code == 503
+    assert "mobile_continue" not in (await mobile.phone.get("state")).json()["active_turn"]
+    mobile.devices.revoke(mobile.devices.active.id)
+    app = create_app(host_factory=AsyncMock(return_value=mobile.host))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=LOCAL) as web:
+            state = (await web.get("/api/v1/assistant/state")).json()
+            preview = state["active_turn"]["mobile_continue"]
+            assert preview == {**target, "label": original.user_text if kind == "turn" else episode.title,
+                               "at": original.accepted_at if kind == "turn" else episode.started_at}
+            assert "frozen_request_json" not in str(state)
+
+
 async def test_failure_status_distinguishes_missing_and_unavailable(mobile, monkeypatch):
     monkeypatch.setattr(mobile.history, "find_turn", AsyncMock(side_effect=sqlite3.OperationalError("私有错误")))
     response = await mobile.phone.get(f"receipts/{uuid4()}")
@@ -119,6 +140,39 @@ async def test_mobile_rejects_undeclared_scope_and_duplicate_or_invalid_cursor(m
         assert denied.status_code == 404 and denied.json()["error"]["code"] == "not_found"
 
 
+@pytest.mark.parametrize("revoke", [False, True], ids=["disabled", "revoked"])
+async def test_interrupted_read_distinguishes_disabling_access_from_revocation(mobile, revoke):
+    turn = await mobile.entry.accept("读取中切换绑定", "computer")
+    reading = asyncio.Event()
+    release = asyncio.Event()
+    interaction = mobile.host.session_interaction
+    original = interaction.snapshot_run_by_id
+
+    async def paused(run_id):
+        result = await original(run_id)
+        reading.set()
+        await release.wait()
+        return result
+
+    interaction.snapshot_run_by_id = paused
+    response = asyncio.create_task(mobile.phone.get(f"runs/{turn.run_id}/activity"))
+    await asyncio.wait_for(reading.wait(), 3)
+    device = mobile.devices.active
+    if revoke:
+        mobile.devices.revoke(device.id)
+    else:
+        mobile.devices.invalidate()
+    release.set()
+    result = await asyncio.wait_for(response, 3)
+    assert turn.run_id not in result.text
+    if revoke:
+        assert result.status_code == 401 and result.json()["error"]["code"] == "device_revoked"
+        assert (await mobile.phone.get("pair/status")).json()["error"]["code"] == "device_revoked"
+    else:
+        assert result.status_code == 503 and result.json()["error"]["code"] == "unavailable"
+        assert mobile.devices.active.id == device.id and not mobile.devices.active.closed.is_set()
+
+
 async def test_device_revocation_interrupts_quiet_observer_only(mobile):
     accepted = await mobile.entry.accept("电脑已接收", "computer")
     assert (await mobile.phone.post("messages", json={"content": "并发", "client_request_id": str(uuid4())})).status_code == 409
@@ -138,8 +192,7 @@ async def test_device_revocation_interrupts_quiet_observer_only(mobile):
     mobile.host.session_interaction.watch_run_by_id = watch
     request = asyncio.create_task(mobile.phone.get(f"runs/{run}/events"))
     await asyncio.wait_for(waiting.wait(), 3)
-    mobile.devices.active.closed.set()
-    mobile.devices.active = None
+    mobile.devices.revoke(mobile.devices.active.id)
     response = await asyncio.wait_for(request, 3)
     assert response.text.count("event: run.snapshot") == 1 and stopped.is_set()
     assert not mobile.case.runtime.runs[run].state.is_ended()

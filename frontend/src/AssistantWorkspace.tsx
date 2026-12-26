@@ -227,6 +227,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
   }
   const failedMobile = workspace.state?.active_turn?.can_retry_mobile ? workspace.state.active_turn : null;
   const savedInput = failedMobile && workspace.messages.find((message) => message.id === failedMobile.user_message_id);
+  const savedTarget = failedMobile?.mobile_continue;
   async function continueMobile() {
     if (!failedMobile || !savedInput) return;
     setRetrying(failedMobile.id);
@@ -261,6 +262,10 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
       inputReference={<>
         {failedMobile && savedInput && <div className="assistant-pending-request" role="status">
           <span>手机请求已保存，运行准备失败 · {new Date(failedMobile.accepted_at).toLocaleString()}<br />{savedInput.content}</span>
+          {savedTarget && <span>接续的{({ turn: "轮次", episode: "对话", topic: "话题" })[savedTarget.kind]} · {savedTarget.at && new Date(savedTarget.at).toLocaleString()}<br />
+            {savedTarget.label ?? "原引用已不可查看"} <small>（{savedTarget.id}）</small></span>}
+          {savedInput.reply_to_notification && <span>回复汇报 #{savedInput.reply_to_notification.notification_id} · {savedInput.reply_to_notification.title}<br />
+            {savedInput.reply_to_notification.body}</span>}
           <button type="button" disabled={retrying !== null} onClick={() => void continueMobile()}>继续这次请求</button>
         </div>}
         {workspace.pending && <div className="assistant-pending-request" role="status"><span>{workspace.streaming ? "正在发送" : "发送结果待确认"}：{workspace.pending.content}</span><button type="button" disabled={workspace.streaming} onClick={() => void retryPending()}>按原请求重试</button><button type="button" onClick={() => void workspace.refresh()}>查询当前状态</button></div>}
