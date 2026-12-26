@@ -134,15 +134,24 @@ def test_switch_registration_and_static_policy():
 
 
 async def test_discovery_load_and_frozen_deny(executor):
-    context = _context(available_tool_names=DISCOVERY_TOOL_NAMES,
-                       granted_tool_descriptions={name: name for name in NAMES})
-    found = await executor.execute_for_runtime("builtin.tools.discover", {"query": "browser"}, context, approved=False)
-    assert {row["name"] for row in json.loads(found.output)} == set(NAMES)
+    descriptions = {tool.name: tool.description for tool in executor.snapshot_definitions() if tool.name in NAMES}
+    context = _context(available_tool_names=DISCOVERY_TOOL_NAMES, granted_tool_descriptions=descriptions)
+    for query, expected in (
+        ("browser", set(NAMES)), ("浏览器", set(NAMES)),
+        ("收藏", {PREFIX + "authorize", PREFIX + "submit"}),
+        ("删除", {PREFIX + "confirm"}), ("筛选", {PREFIX + "act"}),
+        ("翻页", {PREFIX + "act", PREFIX + "extract"}),
+    ):
+        found = await executor.execute_for_runtime("builtin.tools.discover", {"query": query}, context, approved=False)
+        assert {row["name"] for row in json.loads(found.output)} == expected, query
     loaded = await executor.execute_for_runtime("builtin.tools.load", {"names": list(NAMES)}, context, approved=False)
     assert set(json.loads(loaded.output)["loaded"]) == set(NAMES)
     assert (await _call(executor, "observe", {}, context)).error_code == "POLICY_DENIED"
     frozen = executor.policy_snapshot("a")
     frozen["global_rules"]["browser.write"] = "deny"
+    restricted = replace(context, frozen_policy=frozen)
+    found = await executor.execute_for_runtime("builtin.tools.discover", {"query": "收藏"}, restricted, approved=False)
+    assert json.loads(found.output) == []
     result = await _call(executor, "authorize", BATCH, _context(frozen_policy=frozen), preflight=True)
     assert result.error_code == "POLICY_DENIED" and not result.approval_required
 
