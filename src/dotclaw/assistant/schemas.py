@@ -8,9 +8,11 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.followup_models import FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
 from ..personal_tasks.models import TaskDeadline
-from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
+from ..personal_tasks.calendar_models import Constraints
+from .models import (AssistantRequestPayload, ReminderRule, RequestCreateIntent, RequestFollowupIntent,
+                     RequestStatusIntent, TaskCreateFollowupInput, TaskPlanningInput)
 
 
 class StrictInput(BaseModel):
@@ -58,14 +60,20 @@ class TaskGetInput(StrictInput):
     task_id: str
 
 
-class TaskCreateFollowupInput(StrictInput):
-    agreement: str
-    first_checkpoint: FollowupCheckpointInput | None = None
-    min_contact_interval_minutes: int | None = Field(default=None, ge=1)
-    source_quote: str
+class CalendarWriteInput(StrictInput):
+    constraints: Constraints | None = None
+    source_quote: str | None = Field(default=None, description="安排或改期的当前用户原文，不能引用其他轮次。")
+    review_id: str | None = None
+    review_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def paired_review(self):
+        if (self.review_id is None) != (self.review_version is None):
+            raise ValueError("改选时须提供待决编号及版本")
+        return self
 
 
-class TaskCreateInput(StrictInput):
+class TaskCreateInput(CalendarWriteInput):
     title: str
     description: str = ""
     deadline: date | datetime | None = None
@@ -193,7 +201,11 @@ class TaskPatch(StrictInput):
         return self
 
 
-class TaskUpdateInput(StrictInput):
+class TaskUpdateInput(CalendarWriteInput):
+    change_origin: Literal["requested", "reported"] = "requested"
+    mode: Literal["direct", "preview"] = "direct"
+    undo_of: str | None = None
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     task_id: str
     expected_version: int = Field(ge=1)
     patch: TaskPatch
@@ -208,6 +220,8 @@ class TaskUpdateInput(StrictInput):
 
 
 class TaskStatusInput(StrictInput):
+    undo_of: str | None = None
+    source_quote: str | None = None
     task_id: str
     expected_version: int = Field(ge=1)
     status: Literal["completed", "cancelled"]
@@ -296,6 +310,12 @@ class RequestSaveInput(StrictInput):
 
     @model_validator(mode="after")
     def request_version_is_paired(self):
+        intent = self.payload.intent_args
+        if (self.payload.calendar_review is not None
+                or isinstance(intent, RequestStatusIntent) and intent.origin is not None
+                or isinstance(intent, RequestCreateIntent) and intent.initial_followup is not None
+                or isinstance(intent, RequestFollowupIntent) and intent.feedback is not None):
+            raise ValueError("日程待决只能由原业务动作生成")
         if (self.id is None) != (self.expected_version is None):
             raise PydanticCustomError("request_version_pair", "id 与 expected_version 必须同时提供")
         return self

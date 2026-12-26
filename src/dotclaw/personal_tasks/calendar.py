@@ -1,0 +1,445 @@
+"""个人日历的纯计算。统一使用半开区间和 UTC 瞬间，不从列表分页、提醒或草案补占用。"""
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Iterable
+from zoneinfo import ZoneInfo
+
+from .calendar_models import (
+    CalendarChange, CalendarCheck, CalendarItem, CalendarQuery, CalendarRange, CalendarSlots,
+    CalendarSnapshot, CalendarTime, Candidate, Conflict, Constraints, Coverage, Interval,
+)
+from .models import (
+    InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind, PersonalTaskStatus,
+    TaskDeadline, TaskPlanning, deadline_sort_at,
+)
+
+
+ACTIVE = (PersonalTaskStatus.PENDING, PersonalTaskStatus.IN_PROGRESS)
+DAY = timedelta(days=1)
+REPORT_REASON = "已报告改期，冲突待处理。正式安排与原提醒仍有效"
+
+
+def boundary(value: TaskDeadline, zone: ZoneInfo) -> datetime:
+    if isinstance(value.value, datetime):
+        return value.value
+    return datetime.combine(value.value, time.min, zone).astimezone(UTC)
+
+
+def _day_start(day: date, zone: ZoneInfo) -> datetime:
+    return datetime.combine(day, time.min, zone).astimezone(UTC)
+
+
+def span(planning: TaskPlanning, zone: ZoneInfo, *, include_unknown: bool = False) -> Interval | None:
+    """不完整项仅给出风险边界，不能将其结束时间写回原记录。"""
+    if planning.start is None:
+        return None
+    start = boundary(planning.start, zone)
+    if planning.end_time:
+        end = boundary(planning.end_time, zone)
+    elif include_unknown:
+        end = _day_start(start.astimezone(zone).date() + DAY, zone)
+    else:
+        return None
+    return Interval(start=start, end=end)
+
+
+def _union(intervals: Iterable[Interval]) -> list[Interval]:
+    merged: list[Interval] = []
+    for interval in sorted(intervals, key=lambda x: x.start):
+        if not merged or interval.start > merged[-1].end:
+            merged.append(interval)
+        elif interval.end > merged[-1].end:
+            merged[-1] = Interval(start=merged[-1].start, end=interval.end)
+    return merged
+
+
+def _subtract(intervals: Iterable[Interval], blocked: Iterable[Interval]) -> list[Interval]:
+    remaining = []
+    occupied = _union(blocked)
+    index = 0
+    for window in _union(intervals):
+        cursor = window.start
+        while index < len(occupied) and occupied[index].end <= cursor:
+            index += 1
+        while index < len(occupied) and occupied[index].start < window.end:
+            item = occupied[index]
+            if cursor < item.start:
+                remaining.append(Interval(start=cursor, end=item.start))
+            cursor = max(cursor, item.end)
+            if cursor >= window.end:
+                break
+            index += 1
+        if cursor < window.end:
+            remaining.append(Interval(start=cursor, end=window.end))
+    return remaining
+
+
+def _intersect(left: list[Interval], right: list[Interval]) -> list[Interval]:
+    return _union(overlap for a in left for b in right if (overlap := a.intersect(b)))
+
+
+def _days(window: Interval, zone: ZoneInfo) -> Iterable[date]:
+    day = window.start.astimezone(zone).date()
+    last = (window.end - timedelta(microseconds=1)).astimezone(zone).date()
+    while day <= last:
+        yield day
+        day += DAY
+
+
+def _range(start: datetime, end: datetime, zone: ZoneInfo) -> Interval:
+    if start >= end:
+        raise InvalidPersonalTaskInput("查询结束必须晚于开始")
+    window = Interval(start=start, end=end)
+    if len(list(_days(window, zone))) > 31:
+        raise InvalidPersonalTaskInput("一次最多查询 31 个当地日，请按日界分窗")
+    return window
+
+
+def _visible_time(value: TaskDeadline | None, zone: ZoneInfo) -> CalendarTime | None:
+    if value is None:
+        return None
+    local = value.value.astimezone(zone) if isinstance(value.value, datetime) else value.value
+    return CalendarTime(kind=value.kind, value=local.isoformat())
+
+
+def _item(task: PersonalTask, zone: ZoneInfo, reason: str | None = None) -> CalendarItem:
+    plan = task.planning
+    return CalendarItem(task_id=task.id, title=task.title, kind=plan.kind.value, status=task.status.value,
+                        version=task.version, start=_visible_time(plan.start, zone),
+                        end=_visible_time(plan.end_time, zone), deadline=_visible_time(task.deadline, zone),
+                        busy=plan.busy, estimated=plan.estimated, related_task_id=plan.related_task_id, reason=reason)
+
+
+def _source_data(snapshot: CalendarSnapshot, window: Interval, requested: list[str]):
+    coverage = [Coverage(source="local", from_=window.start, until=window.end,
+                         as_of=snapshot.as_of, status="complete")]
+    external = {source.coverage.source: source for source in snapshot.sources}
+    busy: list[tuple[str, Interval]] = []
+    versions: dict[str, str] = {}
+    for source_id in dict.fromkeys(requested):
+        if source_id == "local":
+            continue
+        source = external.get(source_id)
+        if source is None:
+            coverage.append(Coverage(source=source_id, from_=window.start, until=window.end,
+                                     as_of=snapshot.as_of, status="unavailable"))
+            continue
+        original = source.coverage
+        current = original.status
+        if current == "complete" and (original.from_ > window.start or original.until < window.end):
+            current = "partial"
+        coverage.append(original.model_copy(update={"status": current}))
+        if current in ("complete", "partial"):
+            versions[source_id] = source.version
+            busy.extend((source_id, overlap) for interval in source.busy if (overlap := interval.intersect(window)))
+    return coverage, busy, versions
+
+
+def query_calendar(snapshot: CalendarSnapshot, query: CalendarQuery) -> CalendarRange:
+    zone = snapshot.timezone
+    window = _range(query.from_, query.until, zone)
+    tasks = {task.id: task for task in snapshot.tasks}
+    reported = {task.id for task in snapshot.reports}
+    items, deadlines, uncertain = [], [], []
+    for task in tasks.values():
+        if not query.include_ended and task.status not in ACTIVE:
+            continue
+        plan = task.planning
+        reason = REPORT_REASON if task.id in reported else None
+        if plan.related_task_id:
+            parent = tasks.get(plan.related_task_id)
+            if not parent or parent.planning.kind != PersonalTaskKind.EVENT or parent.status not in ACTIVE:
+                reason = "关联事件已失效"
+        duration = span(plan, zone, include_unknown=True)
+        if duration and duration.intersect(window):
+            items.append((duration.start, task.id, _item(task, zone, reason)))
+            if task.status in ACTIVE and plan.busy and not plan.end_time:
+                risk = "当日时间待定" if plan.start.kind == "date" else "结束时间未知"
+                uncertain.append((duration.start, task.id, _item(task, zone, risk)))
+        if task.deadline:
+            at = boundary(task.deadline, zone)
+            if window.start <= at < window.end:
+                deadlines.append((at, task.id, _item(task, zone, reason)))
+    for task in snapshot.reports:
+        duration = span(task.planning, zone, include_unknown=True)
+        if duration and duration.intersect(window):
+            uncertain.append((duration.start, task.id, _item(task, zone, REPORT_REASON)))
+    coverage, _, _ = _source_data(snapshot, window, query.sources)
+    return CalendarRange(timezone=zone.key, as_of=snapshot.as_of, coverage=coverage,
+                         items=[entry[2] for entry in sorted(items)],
+                         deadlines=[entry[2] for entry in sorted(deadlines)],
+                         uncertain=[entry[2] for entry in sorted(uncertain, key=lambda x: x[:2])])
+
+
+def _wall(day: date, value: str, zone: ZoneInfo) -> datetime:
+    if value == "24:00":
+        return _day_start(day + DAY, zone)
+    return datetime.combine(day, time.fromisoformat(value), zone).astimezone(UTC)
+
+
+def _preferences(snapshot: CalendarSnapshot, window: Interval, *, defaults: bool):
+    prefs = snapshot.preferences
+    zone = ZoneInfo(prefs.timezone)
+    windows: dict[str, list[Interval]] = {"allow": [], "block": [], "prefer": [], "avoid": []}
+    for day in _days(window, zone):
+        for rule in prefs.windows:
+            if rule.weekday != day.isoweekday():
+                continue
+            start, end = _wall(day, rule.start, zone), _wall(day, rule.end, zone)
+            if start < end:
+                windows[rule.mode].append(Interval(start=start, end=end))
+    if not any(rule.mode == "allow" for rule in prefs.windows):
+        if defaults:
+            for day in _days(window, snapshot.timezone):
+                for start, end in (("09:00", "12:00"), ("14:00", "18:00")):
+                    windows["allow"].append(Interval(start=_wall(day, start, snapshot.timezone),
+                                                     end=_wall(day, end, snapshot.timezone)))
+        else:
+            windows["allow"] = [window]
+    allowed = _subtract(_intersect([window], windows["allow"]), windows["block"])
+    return allowed, windows["prefer"], windows["avoid"]
+
+
+def _related_limit(tasks: dict[str, PersonalTask], task_id: str, zone: ZoneInfo) -> datetime:
+    task = tasks.get(task_id)
+    if task is None or task.status not in ACTIVE or task.planning.kind != PersonalTaskKind.EVENT:
+        raise InvalidPersonalTaskInput("关联事件已失效，请解除关联或改绑")
+    if task.planning.event_time is None:
+        raise InvalidPersonalTaskInput("请先补充关联事件的开始时间")
+    return boundary(task.planning.event_time, zone)
+
+
+def _rank(available: list[Interval], duration: timedelta, preferred: list[Interval],
+          avoided: list[Interval]) -> list[Candidate]:
+    choices = []
+    for interval in available:
+        if interval.end - interval.start < duration:
+            continue
+        starts = {interval.start, *(item.start for item in preferred), *(item.end for item in avoided)}
+        ranked = []
+        for start in starts:
+            if start < interval.start or start + duration > interval.end:
+                continue
+            candidate = Interval(start=start, end=start + duration)
+            good = any(p.start <= start and p.end >= candidate.end for p in preferred)
+            bad = any(candidate.intersect(a) for a in avoided)
+            reasons = ["连续空档内", "符合时间偏好" if good else "满足时长与硬约束"]
+            if bad:
+                reasons.append("涉及希望避开的时段")
+            ranked.append((not good, bad, start, Candidate(start=start, end=candidate.end, reasons=reasons)))
+        choices.append(min(ranked, key=lambda x: x[:3]))
+    return [choice[-1] for choice in sorted(choices, key=lambda x: x[:3])[:3]]
+
+
+def find_slots(snapshot: CalendarSnapshot, constraints: Constraints) -> CalendarSlots:
+    zone = snapshot.timezone
+    start = constraints.from_ or snapshot.as_of
+    end = constraints.until or constraints.deadline or _day_start(start.astimezone(zone).date() + 7 * DAY, zone)
+    window = _range(start, end, zone)
+    coverage, external_busy, _ = _source_data(snapshot, window, constraints.sources)
+    busy = [period for _, period in external_busy]
+    uncertain = []
+    unsafe = []
+    for task in snapshot.tasks:
+        plan = task.planning
+        if task.status not in ACTIVE or not plan.busy or plan.start is None:
+            continue
+        period = span(plan, zone, include_unknown=True).intersect(window)
+        if not period:
+            continue
+        if plan.end_time:
+            busy.append(period)
+        else:
+            unsafe.append(period)
+            reason = "当日时间待定" if plan.start.kind == "date" else "结束时间未知"
+            uncertain.append((period.start, task.id, _item(task, zone, reason)))
+    for task in snapshot.reports:
+        period = span(task.planning, zone, include_unknown=True).intersect(window)
+        if period:
+            unsafe.append(period)
+            uncertain.append((period.start, task.id, _item(task, zone, REPORT_REASON)))
+    busy = _union(busy)
+    complete = all(item.status == "complete" for item in coverage)
+    free = _subtract([window], [*busy, *unsafe]) if complete else []
+    reasons = ["仅本地日程"] if len(coverage) == 1 else []
+    if not complete:
+        reasons.append("所需来源未完整核对，请重新连接或明确缩小查询范围")
+    if unsafe:
+        reasons.append("空档已排除待补时间与已报告的改期")
+    candidates = []
+    if constraints.duration_minutes and complete:
+        defaults = not constraints.windows and constraints.from_ is None
+        allowed, prefer, avoid = _preferences(snapshot, window, defaults=defaults)
+        if constraints.windows:
+            allowed = _intersect(allowed, constraints.windows)
+        limit = min(end, constraints.deadline or end)
+        if constraints.related_task_id:
+            limit = min(limit, _related_limit({t.id: t for t in snapshot.tasks}, constraints.related_task_id, zone))
+        start = max(start, snapshot.as_of)
+        available = _intersect(free, allowed)
+        available = _intersect(available, [Interval(start=start, end=limit)]) if start < limit else []
+        candidates = _rank(available, timedelta(minutes=constraints.duration_minutes),
+                           [*prefer, *constraints.prefer], [*avoid, *constraints.avoid])
+        if not candidates:
+            longest = max(((i.end - i.start) // timedelta(minutes=1) for i in available), default=0)
+            reasons.append(f"没有符合要求的连续空档，最长可用 {longest} 分钟。可调整时长或范围")
+    return CalendarSlots(timezone=zone.key, as_of=snapshot.as_of, coverage=coverage, busy=busy, free=free,
+                         uncertain=[entry[2] for entry in sorted(uncertain, key=lambda x: x[:2])],
+                         candidates=candidates, reasons=reasons)
+
+
+def time_changed(before: PersonalTask | None, after: PersonalTask) -> bool:
+    if before is None:
+        return after.planning.start is not None
+    previous, current = before.planning, after.planning
+    return ((previous.start, previous.end_time, previous.kind, previous.busy) !=
+            (current.start, current.end_time, current.kind, current.busy) or
+            (before.status in ACTIVE) != (after.status in ACTIVE))
+
+
+def _validate_period(snapshot: CalendarSnapshot, task: PersonalTask, tasks: dict[str, PersonalTask],
+                     period: Interval, constraints: Constraints, result: CalendarCheck) -> None:
+    zone = snapshot.timezone
+    violations = []
+    if constraints.duration_minutes and period.end - period.start != timedelta(minutes=constraints.duration_minutes):
+        violations.append("duration_minutes 与起止时长不一致")
+    if ((constraints.from_ and period.start < constraints.from_) or
+            (constraints.until and period.end > constraints.until)):
+        violations.append("安排超出委托范围")
+    if constraints.windows and _subtract([period], constraints.windows):
+        violations.append("安排未完整落入指定窗口")
+    if constraints.deadline and period.end > constraints.deadline:
+        violations.append("安排晚于委托截止时刻")
+    if task.deadline and period.end > deadline_sort_at(task.deadline, zone):
+        violations.append("安排晚于事务截止时间")
+    target = task.planning.related_task_id
+    if constraints.related_task_id and constraints.related_task_id != target:
+        violations.append("指定的关联事件与事务不符")
+    if target:
+        try:
+            limit = _related_limit(tasks, target, zone)
+        except InvalidPersonalTaskInput as error:
+            violations.append(str(error))
+        else:
+            result.versions[target] = tasks[target].version
+            if period.end > limit:
+                violations.append("准备事项应在关联事件开始前完成")
+    if snapshot.preferences.windows and task.planning.busy:
+        allowed, _, _ = _preferences(snapshot, period, defaults=False)
+        if _subtract([period], allowed):
+            violations.append("与长期可排窗口或禁排时段冲突")
+    result.violations.extend(f"{task.title}：{message}" for message in violations)
+
+
+def _alternatives(snapshot: CalendarSnapshot, task: PersonalTask, period: Interval,
+                  constraints: Constraints) -> list[Interval]:
+    duration = period.end - period.start
+    if duration % timedelta(minutes=1) or duration > 31 * DAY or task.planning.start.kind == "date":
+        return []
+    start = max(snapshot.as_of, constraints.from_ or period.start)
+    end = constraints.until or _day_start(start.astimezone(snapshot.timezone).date() + 7 * DAY, snapshot.timezone)
+    if task.deadline:
+        end = min(end, deadline_sort_at(task.deadline, snapshot.timezone))
+    if start >= end:
+        return []
+    search = constraints.model_copy(update={"duration_minutes": duration // timedelta(minutes=1),
+                                            "from_": start, "until": end,
+                                            "related_task_id": task.planning.related_task_id})
+    without_target = replace(snapshot, tasks=tuple(other for other in snapshot.tasks if other.id != task.id),
+                             reports=tuple(other for other in snapshot.reports if other.id != task.id))
+    found = find_slots(without_target, search)
+    return [Interval(start=c.start, end=c.end) for c in found.candidates]
+
+
+def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
+                  constraints: Constraints | None = None, *,
+                  per_task: dict[str, Constraints] | None = None) -> CalendarCheck:
+    """拟议更改统一放到最终集合比对，交换时段不与自己的旧占用相撞。"""
+    zone = snapshot.timezone
+    existing = {task.id: task for task in snapshot.tasks}
+    targets = list(changes)
+    if not 1 <= len(targets) <= 20 or len({t.id for t in targets}) != len(targets):
+        raise InvalidPersonalTaskInput("每次提交 1–20 个不同目标")
+    final = {**existing, **{t.id: t for t in targets}}
+    result = CalendarCheck(changes=[], conflicts=[], risks=[], violations=[], impacts=[], versions={}, source_versions={})
+    constraints = constraints or Constraints()
+    compared = set()
+    for task in targets:
+        before = existing.get(task.id)
+        plan = task.planning
+        original = span(before.planning, zone) if before and before.status in ACTIVE else None
+        period = span(plan, zone) if task.status in ACTIVE else None
+        reason = None
+        if task.status not in ACTIVE:
+            reason = "结束并释放占用"
+        elif plan.estimated:
+            reason = "时长为助理估计"
+        elif plan.start and not plan.end_time:
+            reason = f"{plan.start.value.isoformat()}，时间待补"
+        elif not plan.busy:
+            reason = "显示但不占用"
+        result.changes.append(CalendarChange(task_id=task.id, title=task.title, before=original, after=period,
+            before_version=before.version if before else None, after_version=task.version, reason=reason))
+        if before:
+            result.versions[task.id] = before.version
+        rule = (per_task or {}).get(task.id, constraints)
+        changed = time_changed(before, task)
+        new_relation = bool(plan.related_task_id and (not before or before.planning.related_task_id != plan.related_task_id))
+        if task.status not in ACTIVE or not (changed or new_relation):
+            continue
+        if plan.related_task_id and (new_relation or plan.start):
+            target = final.get(plan.related_task_id)
+            if (target is None or target.id == task.id or target.status not in ACTIVE
+                    or target.planning.kind != PersonalTaskKind.EVENT):
+                result.violations.append(f"{task.title}：关联事件已失效，请解除关联或改绑")
+                continue
+            result.versions[target.id] = target.version
+        if plan.kind == PersonalTaskKind.EVENT and plan.start and changed:
+            limit = boundary(plan.start, zone)
+            for prep in final.values():
+                if prep.status in ACTIVE and prep.planning.related_task_id == task.id:
+                    if not prep.planning.end_time or boundary(prep.planning.end_time, zone) > limit:
+                        result.impacts.append(f"准备事项“{prep.title}”尚未排好或晚于新事件，未自动改期")
+                        result.versions[prep.id] = prep.version
+        if period is None:
+            if rule.duration_minutes or rule.windows or rule.deadline or rule.sources:
+                result.violations.append(f"{task.title}：缺少完整区间，不能验证委托约束")
+            continue
+        _validate_period(snapshot, task, final, period, rule, result)
+        if not changed or not plan.busy:
+            continue
+        coverage, external_busy, versions = _source_data(snapshot, period, rule.sources)
+        result.source_versions.update(versions)
+        if any(c.status != "complete" for c in coverage):
+            result.violations.append(f"{task.title}：所需外部范围未完整核对")
+        for source_id, interval in external_busy:
+            result.conflicts.append(Conflict(task_id=source_id, title="外部忙碌", version=None,
+                target_id=task.id, target_version=before.version if before else None,
+                start=interval.start, end=interval.end))
+        for other in final.values():
+            if (other.id == task.id or other.status not in ACTIVE or not other.planning.busy
+                    or not other.planning.start):
+                continue
+            overlap = period.intersect(span(other.planning, zone, include_unknown=True))
+            if not overlap:
+                continue
+            pair = frozenset((task.id, other.id))
+            if pair in compared:
+                continue
+            compared.add(pair)
+            result.versions[other.id] = existing[other.id].version if other.id in existing else other.version
+            if not other.planning.end_time:
+                result.risks.append(f"{task.title} 与“{other.title}”的待补时间相交，原记录没有结束时间")
+            else:
+                result.conflicts.append(Conflict(task_id=other.id, title=other.title, version=other.version,
+                    target_id=task.id, target_version=before.version if before else None,
+                    start=overlap.start, end=overlap.end))
+        for report in snapshot.reports:
+            if report.id != task.id and period.intersect(span(report.planning, zone, include_unknown=True)):
+                result.risks.append(f"“{report.title}”{REPORT_REASON}")
+                result.versions[report.id] = report.version
+        if len(targets) == 1 and not result.violations and (result.conflicts or result.risks):
+            result.alternatives = _alternatives(snapshot, task, period, rule)
+    result.conflicts.sort(key=lambda c: (c.start, c.end, c.task_id, c.target_id))
+    return result

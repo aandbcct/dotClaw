@@ -1,0 +1,236 @@
+"""将原事务动作展开为拟议的最终记录。查询、预览和提交共用同一计算。"""
+
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+
+from .calendar_inputs import CalendarCheckInput, CalendarSubmission, ProposedCreate, ProposedStatus
+from .models import (
+    AssistantRequestIntent, PlanItem, RequestBatchIntent, RequestCreateIntent, RequestFollowupIntent,
+    RequestStatusIntent, RequestUpdateIntent, TaskPatch, TaskPlanningInput, TaskStatusAction, TaskUpdateAction,
+)
+from .schemas import _parse_task_deadline
+from ..personal_tasks.calendar import check_changes, find_slots
+from ..personal_tasks.calendar_models import CalendarCheck, CalendarSnapshot, Constraints
+from ..personal_tasks.models import (
+    InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline,
+    TaskPlanning, deadline_sort_at,
+)
+from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
+
+
+@dataclass
+class PreparedCalendar:
+    intent: AssistantRequestIntent
+    targets: list[PersonalTask]
+    check: CalendarCheck
+    locked: dict[str, int]
+    unplaced: list[str]
+
+
+def _deadline(value: str | None) -> TaskDeadline | None:
+    if value is None:
+        return None
+    try:
+        parsed = _parse_task_deadline(value)
+    except ValueError as exc:
+        raise InvalidPersonalTaskInput(str(exc)) from exc
+    return TaskDeadline("datetime" if isinstance(parsed, datetime) else "date", parsed)
+
+
+def _existing(tasks: dict[str, PersonalTask], task_id: str, expected: int) -> PersonalTask:
+    item = tasks.get(task_id)
+    if item is None:
+        raise PersonalTaskNotFound(task_id)
+    if item.version != expected:
+        raise PersonalTaskVersionConflict(task_id)
+    return item
+
+
+def _derive(plan: TaskPlanningInput | None, old: TaskPlanning | None,
+            rule: Constraints, snapshot: CalendarSnapshot) -> TaskPlanning:
+    if plan is None:
+        return old or TaskPlanning()
+    for item in (plan.event_time, plan.scheduled_time, plan.end_time):
+        if item and isinstance(item.value, datetime) and item.value.utcoffset() != timedelta():
+            local = item.value.astimezone(snapshot.timezone)
+            if local.replace(tzinfo=None) != item.value.replace(tzinfo=None):
+                raise InvalidPersonalTaskInput("当地时刻不存在或偏移与业务时区不符，请选择实际偏移")
+    if rule.duration_minutes and "end_time" not in plan.model_fields_set:
+        start = plan.event_time or plan.scheduled_time
+        if start and isinstance(start.value, datetime):
+            end = start.value.astimezone(UTC) + timedelta(minutes=rule.duration_minutes)
+            plan = plan.model_copy(update={"end_time": start.model_copy(update={"value": end})})
+    return plan.to_domain(old)
+
+
+def _target(snapshot: CalendarSnapshot, items: dict[str, PersonalTask], command, key: str,
+            rule: Constraints) -> PersonalTask:
+    now = snapshot.as_of
+    if isinstance(command, (PlanItem, RequestCreateIntent)):
+        plan = _derive(command.planning, None, rule, snapshot)
+        if not command.title or not command.title.strip():
+            raise InvalidPersonalTaskInput("请明确要安排的事项")
+        return PersonalTask(key, command.title.strip(), command.description or "", PersonalTaskStatus.PENDING,
+                            _deadline(command.deadline), now, now, None, 1, plan)
+    if isinstance(command, RequestFollowupIntent):
+        feedback = command.feedback
+        old = _existing(items, command.task_id, feedback.expected_task_version)
+        fields = feedback.model_fields_set
+        plan = old.planning
+        if "scheduled_time" in fields:
+            if plan.kind == PersonalTaskKind.EVENT:
+                raise InvalidPersonalTaskInput("事件改期请通过事务更新")
+            plan = plan.move_scheduled(feedback.scheduled_time)
+        deadline = feedback.deadline if "deadline" in fields else old.deadline
+        status = (PersonalTaskStatus(feedback.report.value)
+                  if feedback.report.value in ("completed", "cancelled") else old.status)
+        if (plan, deadline, status) == (old.planning, old.deadline, old.status):
+            return old
+        return replace(old, version=old.version + 1, planning=plan, deadline=deadline, status=status, updated_at=now)
+    old = _existing(items, command.task_id, command.expected_version)
+    if isinstance(command, (TaskStatusAction, RequestStatusIntent)):
+        return replace(old, status=PersonalTaskStatus(command.status), updated_at=now, version=old.version + 1)
+    if not isinstance(command, (TaskUpdateAction, RequestUpdateIntent)):
+        raise InvalidPersonalTaskInput("日程组仅支持已有事务的改期或明确取消")
+    patch = command.patch
+    fields = patch.model_fields_set
+    title = patch.title if "title" in fields else old.title
+    description = patch.description if "description" in fields else old.description
+    if not title or not title.strip() or description is None:
+        raise InvalidPersonalTaskInput("标题不能为空且描述不能为 null")
+    plan = _derive(patch.planning, old.planning, rule, snapshot)
+    return replace(old, version=old.version + 1, updated_at=now, title=title.strip(), description=description,
+                   deadline=_deadline(patch.deadline) if "deadline" in fields else old.deadline, planning=plan)
+
+
+def _freeze(command, target: PersonalTask):
+    planning = TaskPlanningInput.from_domain(target.planning)
+    if isinstance(command, (PlanItem, RequestCreateIntent)):
+        return command.model_copy(update={"planning": planning})
+    if isinstance(command, (RequestUpdateIntent, TaskUpdateAction)):
+        patch = command.patch.model_copy(update={"planning": planning})
+        return command.model_copy(update={"patch": patch})
+    return command
+
+
+def _ordered_placements(snapshot: CalendarSnapshot, tasks: list[PersonalTask], rules: dict[str, Constraints],
+                        priorities: dict[str, str], check: CalendarCheck) -> list[str]:
+    """固定项先占用。待选行按优先级、最早截止及原顺序择时，未排项单列。"""
+    moving = {task.id for task in tasks}
+    fixed = [t for t in snapshot.tasks if t.id not in moving]
+    unplaced = []
+    queue = []
+    for index, task in enumerate(tasks):
+        rule = rules[task.id]
+        if task.planning.start or not rule.duration_minutes:
+            fixed.append(task)
+            continue
+        if task.planning.kind == PersonalTaskKind.EVENT:
+            raise InvalidPersonalTaskInput("不能为缺少开始时间的事实事件猜测时刻")
+        deadline = deadline_sort_at(task.deadline, snapshot.timezone) if task.deadline else None
+        if rule.deadline:
+            deadline = min(deadline, rule.deadline) if deadline else rule.deadline
+        priority = {"high": 0, "normal": 1, "low": 2}[priorities[task.id]]
+        queue.append((priority, deadline or datetime.max.replace(tzinfo=UTC), index))
+    for _, limit, index in sorted(queue):
+        task = tasks[index]
+        rule = rules[task.id]
+        if limit.year != datetime.max.year:
+            rule = rule.model_copy(update={"deadline": limit})
+        if task.planning.related_task_id:
+            rule = rule.model_copy(update={"related_task_id": task.planning.related_task_id})
+        result = find_slots(replace(snapshot, tasks=tuple(fixed)), rule)
+        if not result.candidates:
+            unplaced.append(f"{task.title} 需要连续 {rule.duration_minutes} 分钟，{'，'.join(result.reasons)}")
+            continue
+        chosen = result.candidates[0]
+        plan = replace(task.planning, scheduled_time=TaskDeadline("datetime", chosen.start),
+                       end_time=TaskDeadline("datetime", chosen.end))
+        tasks[index] = replace(task, planning=plan)
+        fixed.append(tasks[index])
+        check.impacts.append(f"{task.title}：{'，'.join(chosen.reasons)}")
+    return unplaced
+
+
+def _rules(shared: Constraints, local: Constraints | None) -> Constraints:
+    if not local:
+        return shared
+    raw = shared.model_dump(exclude_unset=True)
+    raw.update(local.model_dump(exclude_unset=True))
+    return Constraints.model_validate(raw)
+
+
+def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Constraints,
+              locks: list[str]) -> tuple[list[PersonalTask], CalendarCheck, dict[str, int], list[str]]:
+    items = {task.id: task for task in snapshot.tasks}
+    if len(set(keys)) != len(keys):
+        raise InvalidPersonalTaskInput("不能重复使用行号或目标")
+    locked = {}
+    for key in locks:
+        if key not in items:
+            raise PersonalTaskNotFound(key)
+        if key in keys:
+            raise InvalidPersonalTaskInput("锁定事项不能同时列为待改目标")
+        locked[key] = items[key].version
+    rules = {key: _rules(shared, getattr(command, "constraints", None)) for key, command in zip(keys, commands, strict=True)}
+    priorities = {key: getattr(command, "priority", "normal") for key, command in zip(keys, commands, strict=True)}
+    tasks = [_target(snapshot, items, cmd, key, rules[key]) for key, cmd in zip(keys, commands, strict=True)]
+    ranking = CalendarCheck()
+    unplaced = _ordered_placements(snapshot, tasks, rules, priorities, ranking)
+    check = check_changes(snapshot, tasks, per_task=rules)
+    check.impacts.extend(ranking.impacts)
+    for key in locked:
+        check.impacts.append(f"锁定“{items[key].title}”，保持原位")
+    return tasks, check, locked, unplaced
+
+
+def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocated_ids: list[str]) -> PreparedCalendar:
+    intent = submission.intent
+    if isinstance(intent, RequestCreateIntent):
+        commands = intent.plan_items or [intent]
+        keys = allocated_ids
+    elif isinstance(intent, RequestBatchIntent):
+        commands = intent.items
+        keys = [cmd.task_id for cmd in commands]
+        if any(not isinstance(cmd, (TaskUpdateAction, TaskStatusAction))
+               or isinstance(cmd, TaskStatusAction) and cmd.status != "cancelled" for cmd in commands):
+            raise InvalidPersonalTaskInput("日程组仅允许安排更新或明确取消")
+    else:
+        commands = [intent]
+        keys = [intent.task_id]
+    tasks, check, locked, unplaced = _evaluate(snapshot, commands, keys, submission.constraints,
+                                             submission.locked_task_ids)
+    frozen = [_freeze(c, target) for c, target in zip(commands, tasks, strict=True)]
+    if isinstance(intent, RequestCreateIntent) and intent.plan_items:
+        intent = intent.model_copy(update={"plan_items": frozen})
+    elif isinstance(intent, RequestBatchIntent):
+        intent = intent.model_copy(update={"items": frozen})
+    else:
+        intent = frozen[0]
+    if submission.change_origin == "reported":
+        if (not isinstance(intent, RequestUpdateIntent) or tasks[0].planning.kind != PersonalTaskKind.EVENT
+                or not tasks[0].planning.event_time):
+            raise InvalidPersonalTaskInput("只有已有事件的时间变更可登记为已报告改期")
+        intent = intent.model_copy(update={"patch": TaskPatch(planning=intent.patch.planning)})
+    return PreparedCalendar(intent, tasks, check, locked, unplaced)
+
+
+def check_proposal(snapshot: CalendarSnapshot, value: CalendarCheckInput) -> CalendarCheck:
+    commands, keys = [], []
+    for row in value.changes:
+        if isinstance(row, ProposedCreate):
+            keys.append(f"row:{row.row}")
+            commands.append(PlanItem.model_validate(row.model_dump(exclude={"action", "row"}, exclude_unset=True)))
+        elif isinstance(row, ProposedStatus):
+            keys.append(row.task_id)
+            commands.append(RequestStatusIntent(action="change_status", task_id=row.task_id,
+                expected_version=row.expected_version, status=row.status,
+                origin="web_reopen" if row.status == "pending" else None))
+        else:
+            keys.append(row.task_id)
+            commands.append(TaskUpdateAction(action="update_task", task_id=row.task_id, expected_version=row.expected_version,
+                patch=TaskPatch.model_validate(row.patch.model_dump(mode="json", exclude_unset=True)),
+                constraints=row.constraints, priority=row.priority))
+    _, result, _, unplaced = _evaluate(snapshot, commands, keys, value.constraints, value.locked_task_ids)
+    result.violations.extend(unplaced)
+    return result

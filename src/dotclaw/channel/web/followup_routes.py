@@ -31,6 +31,7 @@ from .followup_schemas import (
     FollowupTaskRef,
 )
 from .schemas import WebErrorCode
+from .calendar_routes import calendar_error
 
 
 router = APIRouter(tags=["assistant-followups"])
@@ -73,6 +74,8 @@ async def _write(
         if result.outcome != "succeeded":
             if result.error is None:
                 raise RuntimeError("跟进写操作失败结果缺少错误详情")
+            if result.calendar_review or result.error.code in ("review_too_large", "review_changed", "forbidden"):
+                return calendar_error(result.error.code, result.error.message, result.calendar_review)
             status_code = {
                 "not_found": 404,
                 "key_conflict": 409,

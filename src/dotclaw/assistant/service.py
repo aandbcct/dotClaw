@@ -137,6 +137,9 @@ from .sqlite_repository import (
     SqliteAssistantTransaction,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from .calendar_reviews import CalendarFailure
+from .calendar_service import CalendarCaller, CalendarService
+from .calendar_inputs import CalendarSubmission
 
 
 ASSISTANT_AGENT_ID = "personal-assistant"
@@ -187,6 +190,7 @@ class AssistantRequestNotFound(RuntimeError):
 
 
 _DOMAIN_ERRORS = (
+    CalendarFailure,
     PersonalTaskNotFound,
     PersonalTaskVersionConflict,
     InvalidPersonalTaskInput,
@@ -216,6 +220,7 @@ class AssistantService:
         self._db_path = db_path
         self._timezone = timezone
         self._repository = repository
+        self.calendar = CalendarService(self)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._run_repository: RunRepository | None = None
         self._review_store: "ReviewStore | None" = None
@@ -322,7 +327,9 @@ class AssistantService:
         *,
         operation: AssistantOperationName | None = None,
     ) -> AssistantOperationResult:
-        if isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
+        if isinstance(error, CalendarFailure):
+            code = error.code
+        elif isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
             code = "not_found"
         elif isinstance(error, (PersonalTaskVersionConflict, ReminderVersionConflict)):
             code = "version_conflict"
@@ -504,16 +511,7 @@ class AssistantService:
 
     @staticmethod
     def _planning_value(value: TaskPlanningInput | None, previous: TaskPlanning | None = None) -> TaskPlanning | None:
-        if value is None:
-            return None
-        def deadline(item):
-            return TaskDeadline(item.kind, item.value) if item is not None else None
-        return (previous or TaskPlanning()).revised(
-            value.model_fields_set, kind=PersonalTaskKind(value.kind), event_time=deadline(value.event_time),
-            end_time=deadline(value.end_time), busy=value.busy, estimated=value.estimated,
-            scheduled_time=deadline(value.scheduled_time), time_text=value.time_text,
-            related_task_id=value.related_task_id,
-        )
+        return value.to_domain(previous) if value is not None else None
 
     @staticmethod
     def _reminder_ref(reminder: Reminder) -> AssistantReminderRef:
@@ -605,6 +603,8 @@ class AssistantService:
         request = await self._repository.get_request(assistant_id, request_id, connection=connection)
         if request is None:
             raise AssistantRequestConflict(request_id)
+        if request.payload.calendar_review is not None:
+            raise AssistantRequestConflict("日程待决必须按原入口和版本办理")
         if request.payload.planning_stage is not None:
             raise InvalidPersonalTaskInput(
                 "这是计划草案请求，不能关联单项事务操作；请单独更新事件，不要传规划 request_id，"
@@ -978,6 +978,13 @@ class AssistantService:
             FollowupWebOperation.RETRY: FollowupRetryInput,
             FollowupWebOperation.PREFERENCES_UPDATE: FollowupPreferencesUpdateInput,
         }
+        if operation is FollowupWebOperation.FEEDBACK and ("scheduled_time" in payload or "review_id" in payload):
+            from .models import RequestFollowupIntent
+            facts = {k: v for k, v in payload.items() if k not in ("review_id", "review_version")}
+            feedback = FollowupFeedbackInput.model_validate_json(json.dumps(facts, ensure_ascii=False))
+            command = CalendarSubmission(intent=RequestFollowupIntent(action="followup", task_id=feedback.task_id,
+                feedback=feedback), review_id=payload.get("review_id"), review_version=payload.get("review_version"))
+            return await self.calendar.submit(command, CalendarCaller.web(request_id, feedback=True))
         value = input_types[operation].model_validate_json(json.dumps(payload, ensure_ascii=False))
         tool_name = {
             FollowupWebOperation.SET: "builtin.assistant.followups.set",
@@ -1109,6 +1116,8 @@ class AssistantService:
                 existing = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
                 if existing is None:
                     raise AssistantRequestConflict(input.id)
+                if existing.payload.calendar_review is not None:
+                    raise AssistantRequestConflict("不能用普通草案覆盖日程待决")
                 if existing.payload.planning_stage is not None:
                     raise InvalidPersonalTaskInput(
                         "不能通过 requests.save 覆盖计划草案；请使用 plans.save，"
@@ -1271,6 +1280,8 @@ class AssistantService:
             request = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
             if request is None or request.version != input.expected_version or request.status not in ("awaiting_input", "awaiting_confirmation"):
                 raise AssistantRequestConflict(input.id)
+            if request.payload.calendar_review is not None:
+                raise AssistantRequestConflict("请通过 calendar.resolve 放弃当前日程版本")
             if request.status == "awaiting_confirmation" and await self._has_active_apply(request):
                 raise AssistantRequestConflict("先处理当前批量审批，再放弃请求")
             abandoned = AssistantRequest(

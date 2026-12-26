@@ -1,0 +1,355 @@
+"""日程入口。个人事务、跟进、待决和回执共用原助理写事务。"""
+
+import asyncio
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+import sqlite3
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel
+
+from ..personal_tasks.calendar import ACTIVE, find_slots, query_calendar
+from ..personal_tasks.calendar_models import (
+    CalendarCheck, CalendarPreferencesSet, CalendarQuery, CalendarReceipts, CalendarReview,
+    CalendarSnapshot, Constraints,
+)
+from ..personal_tasks.calendar_store import collect_writes, get_preferences, read_snapshot, set_preferences
+from ..personal_tasks.followup_models import FollowupSetInput, FollowupSource, FollowupSourceKind
+from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind, PersonalTaskStatus
+from ..personal_tasks.repository import PersonalTaskVersionConflict
+from ..personal_tasks.service import PersonalTaskService
+from ..tools.base import ToolExecutionContext
+from .calendar_inputs import (
+    CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarResolveInput,
+    CalendarSubmission,
+)
+from .calendar_planning import PreparedCalendar, check_proposal, prepare
+from .calendar_reviews import (
+    CalendarFailure, allocated, display, inverse, load_review, presented_at, receipts, record_receipt, retire,
+    same_basis, save_review,
+)
+from .models import (
+    AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
+    CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
+    RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
+)
+from .sqlite_repository import AssistantRequestConflict
+
+if TYPE_CHECKING:
+    from .service import AssistantService
+
+
+@dataclass(frozen=True)
+class CalendarCaller:
+    key: str
+    origin: Literal["web", "tool"]
+    web_id: str | None = None
+    context: ToolExecutionContext | None = None
+    current: AssistantInputRef | None = None
+    text: str | None = None
+
+    @classmethod
+    def web(cls, operation_id: str, *, feedback: bool = False) -> "CalendarCaller":
+        namespace = "web-followup" if feedback else "web-calendar"
+        return cls(f"{namespace}:{operation_id}", "web", web_id=operation_id)
+
+
+def _submission(request: AssistantRequest) -> CalendarSubmission:
+    state = request.payload.calendar_review
+    return CalendarSubmission(intent=request.payload.intent_args, constraints=state.constraints,
+                              source_quote=state.source_quote, change_origin=state.change_origin,
+                              locked_task_ids=list(state.locked), undo_of=state.undo_of)
+
+
+def _review_result(operation: AssistantOperationName, request: AssistantRequest,
+                   code: str | None = None) -> AssistantOperationResult:
+    review = display(request)
+    messages = {
+        "review_changed": "日程或依据已变化，请查看最新版本后再选择",
+        "calendar_conflict": "日程存在重叠，原安排尚未更改",
+        "calendar_uncertain": "该时段有待核实事项，原安排尚未更改",
+    }
+    return AssistantOperationResult(operation=operation, request_id=request.id, calendar_review=review,
+        outcome="failed" if code else "succeeded",
+        error=AssistantError(code=code, message=messages[code]) if code else None)
+
+
+def _has_conflict(check: CalendarCheck) -> str | None:
+    if check.conflicts:
+        return "calendar_conflict"
+    if check.risks:
+        return "calendar_uncertain"
+    return None
+
+
+class CalendarService:
+    """复用助理的幂等、事务和版本规则，不建立独立的日程存储。"""
+
+    def __init__(self, assistant: "AssistantService"):
+        self.assistant = assistant
+        self.repo = assistant._repository
+        self.zone = assistant._timezone
+
+    def _read(self, query, origin: str):
+        with closing(self.repo._connect()) as db:
+            db.execute("BEGIN")
+            if isinstance(query, CalendarPreferencesGet):
+                return get_preferences(db)
+            if isinstance(query, CalendarReceiptInput):
+                return CalendarReceipts(items=receipts(db, origin, query.receipt_id))
+            snapshot = read_snapshot(db, self.zone, self.assistant._clock())
+            if isinstance(query, CalendarQuery):
+                return query_calendar(snapshot, query)
+            if isinstance(query, Constraints):
+                return find_slots(snapshot, query)
+            return check_proposal(snapshot, query)
+
+    async def read(self, query: CalendarQuery | Constraints | CalendarCheckInput | CalendarPreferencesGet |
+                   CalendarReceiptInput, origin: str = "web"):
+        return await asyncio.to_thread(self._read, query, origin)
+
+    async def _execute(self, operation: AssistantOperationName, caller: CalendarCaller,
+                       arguments: BaseModel, action) -> AssistantOperationResult:
+        tool_name = "builtin.assistant." + operation if caller.context else "web." + operation
+        return await self.assistant._execute_once(caller.key, tool_name, arguments, caller.context, action,
+                                                 web_request_id=caller.web_id, error_operation=operation)
+
+    async def preferences(self, value: CalendarPreferencesSet, caller: CalendarCaller) -> AssistantOperationResult:
+        async def action(db, task_service, reminder_service, now):
+            settings = await asyncio.to_thread(set_preferences, db, value)
+            return self.assistant._result("calendar.preferences.set", data=settings)
+
+        return await self._execute("calendar.preferences.set", caller, value, action)
+
+    def _refresh_report(self, db: sqlite3.Connection, request: AssistantRequest, snapshot: CalendarSnapshot,
+                        now: datetime) -> AssistantRequest:
+        state = request.payload.calendar_review
+        if state.change_origin != "reported":
+            return request
+        submission = _submission(request)
+        intent = submission.intent
+        latest = next((t for t in snapshot.tasks if t.id == intent.task_id), None)
+        if not latest or latest.status not in ACTIVE or latest.planning.kind != PersonalTaskKind.EVENT:
+            raise AssistantRequestConflict("已报告事件不再有效")
+        # 重新拼合时只取报告中的时间，不用旧标题、说明、截止或其他字段覆盖用户编辑。
+        planning = intent.patch.planning
+        new_plan = planning.model_copy(update={"time_text": latest.planning.time_text,
+                                               "related_task_id": latest.planning.related_task_id,
+                                               "busy": latest.planning.busy})
+        patch = intent.patch.model_copy(update={"planning": new_plan})
+        intent = intent.model_copy(update={"expected_version": latest.version, "patch": patch})
+        prepared = prepare(snapshot, submission.model_copy(update={"intent": intent}), [])
+        if not state.refresh and same_basis(state.check, prepared.check) and state.preference_version == snapshot.preferences.version:
+            return request
+        updated = state.model_copy(update={"check": prepared.check, "preference_version": snapshot.preferences.version,
+                                           "refresh": False, "direct": False})
+        return save_review(db, self.repo, prepared, updated, now, existing=request, current=None)
+
+    async def reviews(self, origin: str | None, request_id: str | None = None) -> list[CalendarReview]:
+        async def action(db, task_service, reminder_service, now):
+            if request_id:
+                requests = [load_review(db, request_id, origin)]
+            else:
+                rows = db.execute("""SELECT * FROM assistant_requests WHERE assistant_id='personal'
+                    AND status IN ('awaiting_input','awaiting_confirmation')
+                    AND json_extract(payload_json,'$.calendar_review.origin')=?
+                    ORDER BY updated_at DESC,id""", (origin or "web",)).fetchall()
+                requests = [self.repo._request(row) for row in rows]
+            snapshot = None
+            result = []
+            for request in requests:
+                if request.payload.calendar_review.change_origin == "reported":
+                    if snapshot is None:
+                        snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+                    request = self._refresh_report(db, request, snapshot, now)
+                result.append(display(request))
+            return result
+
+        return await self.assistant._in_transaction(action)
+
+    async def presented(self, value: CalendarPresentedInput, caller: CalendarCaller) -> AssistantOperationResult:
+        async def action(db, task_service, reminder_service, now):
+            request = load_review(db, value.request_id, None, value.version)
+            state = request.payload.calendar_review
+            if state.origin == "tool" and not db.execute("""SELECT 1 FROM assistant_turns
+                    WHERE assistant_id='personal' AND run_id=? AND user_message_id=?""",
+                    (state.run_id, state.input_id)).fetchone():
+                raise CalendarFailure("forbidden", "这不是当前用户的前台回复")
+            if state.refresh or display(request).display_digest != value.display_digest:
+                raise CalendarFailure("review_changed", "展示内容已变化，请刷新")
+            return self.assistant._result("calendar.presented", data=CalendarPresented(**value.model_dump()))
+
+        return await self._execute("calendar.presented", caller, value, action)
+
+    def _state(self, submission: CalendarSubmission, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
+               caller: CalendarCaller, ids: list[str]) -> CalendarReviewState:
+        if submission.undo_of:
+            reason = "undo"
+        elif submission.mode == "preview":
+            reason = "replan"
+        else:
+            reason = "conflict" if prepared.check.conflicts else "uncertain"
+        return CalendarReviewState(origin=caller.origin, operation=submission.operation, reason=reason,
+            operation_key=caller.key, run_id=caller.current.run_id if caller.current else None,
+            input_id=caller.current.message_id if caller.current else None,
+            session_id=caller.context.session_id if caller.context else None,
+            web_id=caller.web_id, source_quote=submission.source_quote, allocated_ids=ids,
+            constraints=submission.constraints, preference_version=snapshot.preferences.version,
+            check=prepared.check, change_origin=submission.change_origin, locked=prepared.locked,
+            unplaced=prepared.unplaced, undo_of=submission.undo_of)
+
+    def _previous(self, db: sqlite3.Connection, submission: CalendarSubmission,
+                  caller: CalendarCaller) -> AssistantRequest | None:
+        if submission.review_id is None:
+            return None
+        previous = load_review(db, submission.review_id, caller.origin, submission.review_version)
+        state = previous.payload.calendar_review
+        old, new = previous.payload.intent_args, submission.intent
+        if state.operation != submission.operation or getattr(old, "task_id", None) != getattr(new, "task_id", None):
+            raise CalendarFailure("forbidden", "改选须保留原动作和同一目标")
+        if isinstance(new, RequestCreateIntent) and new.title != old.title:
+            raise CalendarFailure("forbidden", "改选不能替换为其他事项")
+        if state.undo_of or state.reason in ("plan", "batch", "rejected"):
+            raise AssistantRequestConflict("应在原日程或草案入口重新准备")
+        if state.reason == "replan" and submission.mode != "preview":
+            raise AssistantRequestConflict("重排修订后须重新展示")
+        return previous
+
+    async def submit(self, submission: CalendarSubmission, caller: CalendarCaller,
+                     *, arguments: BaseModel | None = None) -> AssistantOperationResult:
+        async def action(db, task_service, reminder_service, now):
+            previous = self._previous(db, submission, caller)
+            return await self._submit_locked(db, task_service, now, caller, submission, previous)
+
+        return await self._execute(submission.operation, caller, arguments or submission, action)
+
+    async def _submit_locked(self, db, task_service, now, caller: CalendarCaller, submission: CalendarSubmission,
+                             previous: AssistantRequest | None) -> AssistantOperationResult:
+        snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+        ids = []
+        if isinstance(submission.intent, RequestCreateIntent):
+            ids = (previous.payload.calendar_review.allocated_ids if previous else
+                   allocated(caller.key, len(submission.intent.plan_items or [submission.intent])))
+        prepared = prepare(snapshot, submission, ids)
+        if prepared.unplaced and submission.mode != "preview":
+            raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
+        if prepared.check.violations and not prepared.unplaced:
+            raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
+        state = self._state(submission, prepared, snapshot, caller, ids)
+        conflict = _has_conflict(prepared.check)
+        if conflict or submission.mode == "preview":
+            saved = save_review(db, self.repo, prepared, state, now, existing=previous, current=caller.current)
+            return _review_result(submission.operation, saved, conflict)
+        return await self._apply(db, task_service, snapshot, prepared, state, caller, previous)
+
+    async def resolve(self, value: CalendarResolveInput, caller: CalendarCaller) -> AssistantOperationResult:
+        async def action(db, task_service, reminder_service, now):
+            request = load_review(db, value.request_id, caller.origin, value.expected_version)
+            review = display(request)
+            state = request.payload.calendar_review
+            if ((caller.origin == "web" or value.display_digest is not None)
+                    and value.display_digest != review.display_digest):
+                raise CalendarFailure("review_changed", "原展示已失效，请重新查看")
+            if value.decision not in review.decisions:
+                raise CalendarFailure("invalid_decision", "请选择当前版本允许的处理方式")
+            published = presented_at(db, review)
+            if caller.current and (caller.current.created_at <= published or caller.current.run_id == state.run_id
+                                   or caller.current.message_id == state.input_id):
+                raise CalendarFailure("forbidden", "需要展示这版内容后的新用户输入")
+            if value.decision == "abandon":
+                retire(db, self.repo, request, now)
+                return self.assistant._result("calendar.resolve", request_id=request.id)
+            snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+            if state.change_origin == "reported":
+                latest = self._refresh_report(db, request, snapshot, now)
+                if latest.version != request.version:
+                    return _review_result("calendar.resolve", latest, "review_changed")
+            if state.undo_of:
+                inverse(db, caller.origin, state.undo_of)
+            return await self._accept(db, task_service, snapshot, caller, request)
+
+        return await self._execute("calendar.resolve", caller, value, action)
+
+    async def _accept(self, db, task_service, snapshot: CalendarSnapshot, caller: CalendarCaller,
+                      request: AssistantRequest) -> AssistantOperationResult:
+        state = request.payload.calendar_review
+        if state.unplaced or state.reason == "rejected":
+            raise AssistantRequestConflict("存在未安排事项或已拒绝的申请，请重新准备")
+        prepared = prepare(snapshot, _submission(request), state.allocated_ids)
+        if any(change.after is not None and change.after.start < snapshot.as_of for change in prepared.check.changes):
+            raise CalendarFailure("invalid_time", "原安排开始时间已过，请改选")
+        if (not same_basis(state.check, prepared.check) or state.preference_version != snapshot.preferences.version
+                or prepared.locked != state.locked):
+            updated = state.model_copy(update={"check": prepared.check, "direct": False,
+                "preference_version": snapshot.preferences.version, "locked": prepared.locked})
+            refreshed = save_review(db, self.repo, prepared, updated, snapshot.as_of, existing=request, current=None)
+            return _review_result("calendar.resolve", refreshed, "review_changed")
+        if prepared.check.violations:
+            raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
+        return await self._apply(db, task_service, snapshot, prepared, state, caller, request)
+
+    async def undo(self, value: CalendarReceiptInput, caller: CalendarCaller) -> AssistantOperationResult:
+        async def action(db, task_service, reminder_service, now):
+            submission = inverse(db, caller.origin, value.receipt_id)
+            return await self._submit_locked(db, task_service, now, caller, submission, None)
+
+        return await self._execute("calendar.undo", caller, value, action)
+
+    async def _apply(self, db: sqlite3.Connection, tasks: PersonalTaskService, snapshot: CalendarSnapshot,
+                     prepared: PreparedCalendar, state: CalendarReviewState, caller: CalendarCaller,
+                     request: AssistantRequest | None) -> AssistantOperationResult:
+        intent = prepared.intent
+        now = snapshot.as_of
+        key = state.operation_key
+        source = (FollowupSource(FollowupSourceKind.WEB_INPUT, request.created_at if request else now,
+                                 request_id=state.web_id) if state.origin == "web" else
+                  FollowupSource(FollowupSourceKind.ASSISTANT_INPUT, request.created_at if request else now,
+                                 session_id=state.session_id, run_id=state.run_id, input_message_id=state.input_id,
+                                 request_id=request.id if request else None))
+        detail = None
+        changes, refs, reminders = [], [], []
+        web_task = None
+        if isinstance(intent, RequestBatchIntent):
+            commands = intent.items
+        elif isinstance(intent, RequestCreateIntent):
+            commands = intent.plan_items or [intent]
+        else:
+            commands = [intent]
+        with collect_writes(db, snapshot, request.id if request else None):
+            for target, command in zip(prepared.targets, commands, strict=True):
+                if isinstance(intent, RequestCreateIntent):
+                    view = await tasks.create(task_id=target.id, title=target.title, description=target.description,
+                                              deadline=target.deadline, planning=target.planning,
+                                              reminders=tuple(self.assistant._rule_dict(r) for r in command.reminders))
+                    if intent.initial_followup is not None:
+                        initial = intent.initial_followup
+                        value = FollowupSetInput(task_id=target.id, expected_task_version=1, expected_followup_version=None,
+                            agreement=initial.agreement, source_quote=initial.source_quote,
+                            first_checkpoint=initial.first_checkpoint, min_contact_interval_minutes=initial.min_contact_interval_minutes)
+                        detail = await self.assistant._followup_service(db, now, "personal-assistant").set(value, source, key)
+                elif isinstance(command, (RequestStatusIntent, TaskStatusAction)):
+                    view = await tasks.change_status(target.id, expected_version=command.expected_version, status=target.status)
+                elif isinstance(command, RequestFollowupIntent):
+                    service = self.assistant._followup_service(db, now, "personal-assistant")
+                    detail = await service.record_feedback(command.feedback, source, key)
+                    if state.origin == "tool":
+                        db.execute("INSERT INTO attention_inputs(attention_id,input_message_id,operation_key) VALUES(?,?,?)",
+                                   (f"task:{target.id}", source.input_message_id, key))
+                    view = await tasks.get(target.id)
+                else:
+                    view = await tasks.update(target.id, expected_version=command.expected_version,
+                                              title=target.title, description=target.description,
+                                              deadline=target.deadline, planning=target.planning)
+                _, saved_reminders = await tasks.get_detail(target.id)
+                refs.append(self.assistant._task_ref(view))
+                reminders.extend(self.assistant._reminder_ref(r) for r in saved_reminders)
+                changes.extend(self.assistant._changes(view))
+                if caller.origin == "web" and len(prepared.targets) == 1:
+                    web_task = view
+        if request:
+            retire(db, self.repo, request, now, prepared.targets, caller.current)
+        result = AssistantOperationResult(operation=state.operation, outcome="succeeded",
+            task_refs=refs, reminder_refs=reminders, request_id=request.id if request else None,
+            changes=changes, web_task=web_task, data=FollowupDetailData(kind="followup_detail", detail=detail) if detail else None)
+        return record_receipt(db, result, snapshot, prepared, caller.key, bool(state.undo_of))

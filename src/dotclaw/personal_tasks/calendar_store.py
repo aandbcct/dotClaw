@@ -1,0 +1,118 @@
+"""个人事务写锁内的日历快照、窗口设置与最终集合检查。"""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+import json
+import sqlite3
+from zoneinfo import ZoneInfo
+
+from pydantic import TypeAdapter
+
+from .calendar import ACTIVE, check_changes, time_changed
+from .calendar_models import CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, WeeklyWindow
+from .models import InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind
+from .repository import PersonalTaskStorageError, PersonalTaskVersionConflict
+
+
+_WINDOWS = TypeAdapter(list[WeeklyWindow])
+
+
+def get_preferences(db: sqlite3.Connection) -> CalendarPreferences:
+    row = db.execute("SELECT version,timezone,windows_json FROM calendar_preferences WHERE id=1").fetchone()
+    if row is None:
+        raise PersonalTaskStorageError("日历时间窗口缺失")
+    try:
+        return CalendarPreferences(version=row[0], timezone=row[1], windows=_WINDOWS.validate_json(row[2]))
+    except ValueError as error:
+        raise PersonalTaskStorageError("日历时间窗口损坏") from error
+
+
+def set_preferences(db: sqlite3.Connection, value: CalendarPreferencesSet) -> CalendarPreferences:
+    get_preferences(db)
+    cursor = db.execute("""UPDATE calendar_preferences SET version=version+1,timezone=?,windows_json=?
+                           WHERE id=1 AND version=?""",
+                        (value.timezone, _WINDOWS.dump_json(value.windows).decode(), value.expected_version))
+    if cursor.rowcount != 1:
+        raise PersonalTaskVersionConflict("calendar_preferences")
+    return get_preferences(db)
+
+
+_REPORTS = """status='awaiting_input'
+              AND json_extract(payload_json,'$.calendar_review.change_origin')='reported'"""
+
+
+def read_snapshot(db: sqlite3.Connection, zone: ZoneInfo, now: datetime) -> CalendarSnapshot:
+    # 仓储也在写入入口调用本模块，按需引入其统一的旧版安排解码器。
+    from .sqlite_repository import SqlitePersonalTaskRepository
+
+    try:
+        tasks = {row["id"]: SqlitePersonalTaskRepository._row_to_task(row)
+                 for row in db.execute("SELECT * FROM personal_tasks ORDER BY id")}
+        reports = []
+        for row in db.execute(f"""SELECT json_extract(payload_json,'$.intent_args.task_id'),
+                json_extract(payload_json,'$.intent_args.patch.planning') FROM assistant_requests WHERE {_REPORTS}
+                ORDER BY id"""):
+            task = tasks.get(row[0])
+            if task and task.status in ACTIVE and task.planning.kind == PersonalTaskKind.EVENT:
+                reports.append(replace(task, planning=SqlitePersonalTaskRepository._decode_planning(row[1])))
+        return CalendarSnapshot(tuple(tasks.values()), zone, now.astimezone(UTC), get_preferences(db), tuple(reports))
+    except (ValueError, TypeError, sqlite3.Error) as error:
+        raise PersonalTaskStorageError("日历快照无法完整读取") from error
+
+
+def release_report(db: sqlite3.Connection, task_id: str, now: datetime, *, keep: str | None = None) -> None:
+    db.execute(f"""UPDATE assistant_requests SET status='abandoned',version=version+1,updated_at=?
+                   WHERE {_REPORTS} AND json_extract(payload_json,'$.intent_args.task_id')=?
+                   AND id IS NOT ?""", (now.isoformat(), task_id, keep))
+
+
+@dataclass
+class CalendarWrites:
+    """记录同一连接保存点内的实际目标。组合操作结束后才核对最终集合。"""
+    connection: sqlite3.Connection
+    snapshot: CalendarSnapshot
+    request_id: str | None
+    targets: list[PersonalTask] = field(default_factory=list)
+
+
+_pending: ContextVar[CalendarWrites | None] = ContextVar("calendar_writes", default=None)
+
+
+@contextmanager
+def collect_writes(db: sqlite3.Connection, snapshot: CalendarSnapshot, request_id: str | None):
+    # asyncio.to_thread 会传递当前上下文，跟进写入也经过同一个事务仓储。
+    writes = CalendarWrites(db, snapshot, request_id)
+    token = _pending.set(writes)
+    try:
+        yield writes
+    finally:
+        _pending.reset(token)
+
+
+def before_task_write(db: sqlite3.Connection, zone: ZoneInfo, before: PersonalTask | None,
+                      after: PersonalTask) -> None:
+    """非组合入口也必须持锁复查，不能通过原事务或跟进接口静默覆盖。"""
+    writes = _pending.get()
+    if writes is not None and writes.connection is not db:
+        raise PersonalTaskStorageError("日程组合写入必须共用同一连接")
+    changed = time_changed(before, after)
+    if writes is not None:
+        writes.targets.append(after)
+    elif changed or (after.planning.related_task_id and
+                     (before is None or before.planning.related_task_id != after.planning.related_task_id)):
+        check = check_changes(read_snapshot(db, zone, after.updated_at), [after])
+        if check.violations:
+            raise InvalidPersonalTaskInput("；".join(check.violations))
+        if check.conflicts or check.risks:
+            raise InvalidPersonalTaskInput("日程存在冲突或时间待补，请通过日历确认")
+    if before and before.planning.kind == PersonalTaskKind.EVENT:
+        if changed or after.status not in ACTIVE:
+            release_report(db, after.id, after.updated_at, keep=writes.request_id if writes else None)
+        else:
+            # 标题等非时间编辑使旧选择失效，报告仍参与风险投影。重显时按最新事实刷新。
+            db.execute(f"""UPDATE assistant_requests SET version=version+1,updated_at=?,
+                    payload_json=json_set(payload_json,'$.calendar_review.refresh',json('true'))
+                    WHERE {_REPORTS} AND json_extract(payload_json,'$.intent_args.task_id')=?""",
+                       (after.updated_at.isoformat(), after.id))

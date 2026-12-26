@@ -1,12 +1,13 @@
 """个人事务 HTTP 请求与响应模型。"""
 
-from datetime import date, datetime, UTC
+from datetime import date, datetime
 import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from ...personal_tasks.models import PersonalTaskStatus, PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind
+from ...personal_tasks.calendar_models import Constraints
 from ...personal_tasks.reminder_models import Reminder
 from .reminder_schemas import ReminderResponse, ReminderRulePayload
 
@@ -34,7 +35,7 @@ class DateTimeDeadlinePayload(BaseModel):
     def parse_datetime(cls, value):
         if not isinstance(value, str) or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value) is None:
             raise ValueError("截止时刻必须为 RFC3339 字符串")
-        return datetime.fromisoformat(value).astimezone(UTC)
+        return datetime.fromisoformat(value)
 
 
 TaskDeadlinePayload = Annotated[DateDeadlinePayload | DateTimeDeadlinePayload, Field(discriminator="kind")]
@@ -57,8 +58,15 @@ class TaskPlanningPayload(BaseModel):
         return PersonalTaskKind(value) if isinstance(value, str) else value
 
 
-class CreatePersonalTaskRequest(BaseModel):
+class TaskWriteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    review_id: str | None = None
+    review_version: int | None = Field(default=None, ge=1)
+    constraints: Constraints | None = None
+
+
+class CreatePersonalTaskRequest(TaskWriteRequest):
     title: str
     description: str = ""
     deadline: TaskDeadlinePayload | None = None
@@ -66,8 +74,8 @@ class CreatePersonalTaskRequest(BaseModel):
     planning: TaskPlanningPayload = Field(default_factory=TaskPlanningPayload)
 
 
-class UpdatePersonalTaskRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class UpdatePersonalTaskRequest(TaskWriteRequest):
+    change_origin: Literal["requested", "reported"] = "requested"
     title: str
     description: str
     deadline: TaskDeadlinePayload | None
@@ -75,8 +83,7 @@ class UpdatePersonalTaskRequest(BaseModel):
     planning: TaskPlanningPayload | None = None
 
 
-class ChangePersonalTaskStatusRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class ChangePersonalTaskStatusRequest(TaskWriteRequest):
     status: PersonalTaskStatus = Field(strict=False)
     expected_version: Annotated[int, Field(ge=1, strict=True)]
 
@@ -93,6 +100,8 @@ class PlanningResponse(TaskPlanningPayload):
 
 
 class PersonalTaskResponse(BaseModel):
+    receipt_id: str | None = None
+    impacts: list[str] = Field(default_factory=list)
     id: str
     title: str
     description: str

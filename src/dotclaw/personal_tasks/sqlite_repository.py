@@ -23,6 +23,7 @@ from .followup_rules import earliest_contact_at
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
 from .reminder_rules import ONE_SHOT, START_REASONS, next_fire_at, reschedule_relative
 from .calendar_schema import migrate_v12
+from .calendar_store import before_task_write, release_report
 from .models import is_overdue, PersonalTaskStatus
 
 
@@ -489,6 +490,7 @@ class SqlitePersonalTaskRepository:
     def _create_sync(self, task: PersonalTask) -> PersonalTask:
         with self._connection_scope(write=True) as connection:
             try:
+                before_task_write(connection, self._timezone, None, task)
                 connection.execute("INSERT INTO personal_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)", self._encode(task))
                 return task
             except sqlite3.Error as error:
@@ -500,6 +502,7 @@ class SqlitePersonalTaskRepository:
     def _create_with_reminders_sync(self, task: PersonalTask, reminders: tuple[Reminder, ...]) -> PersonalTask:
         with self._connection_scope(write=True) as connection:
             try:
+                before_task_write(connection, self._timezone, None, task)
                 connection.execute("INSERT INTO personal_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)", self._encode(task))
                 for reminder in reminders:
                     connection.execute(
@@ -583,6 +586,8 @@ class SqlitePersonalTaskRepository:
             try:
                 old_row = connection.execute("SELECT * FROM personal_tasks WHERE id=?", (task.id,)).fetchone()
                 old_task = self._row_to_task(old_row) if old_row else None
+                if old_task and old_task.version == expected_version:
+                    before_task_write(connection, timezone or self._timezone, old_task, task)
                 values = self._encode(task)
                 cursor = connection.execute("UPDATE personal_tasks SET title=?,description=?,status=?,deadline_kind=?,deadline_value=?,updated_at=?,completed_at=?,version=?,planning_json=? WHERE id=? AND version=?",
                 (values[1], values[2], values[3], values[4], values[5], values[7], values[8], values[9], values[10], task.id, expected_version))
@@ -637,6 +642,7 @@ class SqlitePersonalTaskRepository:
             connection.execute("BEGIN IMMEDIATE")
             from .attention_repository import detach_task
             detach_task(connection, task_id, datetime.now(UTC))
+            release_report(connection, task_id, datetime.now(UTC))
             cursor = connection.execute("DELETE FROM personal_tasks WHERE id=? AND version=?", (task_id, expected_version))
             if cursor.rowcount == 0:
                 exists = connection.execute("SELECT 1 FROM personal_tasks WHERE id=?", (task_id,)).fetchone()
