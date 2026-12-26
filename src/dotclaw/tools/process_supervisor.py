@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from ..common.resource_errors import ResourceCleanupError
@@ -23,7 +24,22 @@ class _OwnedProcess:
     job_handle: int | None = None
     process_handle: int | None = None
     stdout_handle: int | None = None
+    stderr_handle: int | None = None
     closed: bool = False
+
+
+_OUTPUT_LIMIT = 64 * 1024
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    """分别保留两个流的前缀，截断后仍继续排空管道。"""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    stdout_truncated: bool
+    stderr_truncated: bool
 
 
 class ProcessSupervisor:
@@ -35,13 +51,13 @@ class ProcessSupervisor:
             raise ValueError("终止宽限必须为非负有限数")
         self._terminate_grace_seconds = float(terminate_grace_seconds)
 
-    async def run(self, command: str, timeout_seconds: float) -> str:
+    async def run(self, command: str, timeout_seconds: float) -> ProcessResult:
         if timeout_seconds <= 0:
             raise ValueError("命令超时必须为正数")
         deadline = time.monotonic() + timeout_seconds
         creation = asyncio.create_task(self._spawn_owned(command))
         owned: _OwnedProcess | None = None
-        communication: asyncio.Task[bytes] | None = None
+        communication: asyncio.Task[ProcessResult] | None = None
         try:
             try:
                 owned = await asyncio.wait_for(asyncio.shield(creation), timeout_seconds)
@@ -50,8 +66,7 @@ class ProcessSupervisor:
                 owned = await _finish_owned_task(creation, propagate_cancel=False)
                 raise
             communication = asyncio.create_task(self._communicate(owned))
-            output = await asyncio.wait_for(asyncio.shield(communication), max(0, deadline - time.monotonic()))
-            return output.decode("utf-8", errors="replace") or "(命令无输出)"
+            return await asyncio.wait_for(asyncio.shield(communication), max(0, deadline - time.monotonic()))
         finally:
             if owned is not None:
                 cleanup = asyncio.create_task(self._cleanup(owned, communication))
@@ -62,24 +77,45 @@ class ProcessSupervisor:
         if os.name == "nt":
             return await asyncio.to_thread(_spawn_windows, command)
         process = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+            stderr=asyncio.subprocess.PIPE, start_new_session=True)
         return _OwnedProcess(process.pid, process=process)
 
-    async def _communicate(self, owned: _OwnedProcess) -> bytes:
+    async def _communicate(self, owned: _OwnedProcess) -> ProcessResult:
         if owned.process is not None:
-            output, _ = await owned.process.communicate()
-            return output
-        # Windows 匿名管道的同步读只占本次调用的工作线程；终止作业会关闭所有写端。
-        import msvcrt
-        descriptor = msvcrt.open_osfhandle(owned.stdout_handle, os.O_RDONLY | os.O_BINARY)
-        owned.stdout_handle = None
-        def read() -> bytes:
-            with os.fdopen(descriptor, "rb") as pipe:
-                output = pipe.read()
+            async def drain(stream: asyncio.StreamReader) -> bytes:
+                data = bytearray()
+                while chunk := await stream.read(16384):
+                    data.extend(chunk[:_OUTPUT_LIMIT + 1 - len(data)])
+                return bytes(data)
+
+            stdout, stderr = await asyncio.gather(drain(owned.process.stdout), drain(owned.process.stderr))
+            code = await owned.process.wait()
+        else:
+            import msvcrt
             import _winapi
-            _winapi.WaitForSingleObject(owned.process_handle, _winapi.INFINITE)
-            return output
-        return await asyncio.to_thread(read)
+
+            def read(name: str) -> bytes:
+                descriptor = msvcrt.open_osfhandle(getattr(owned, name), os.O_RDONLY | os.O_BINARY)
+                setattr(owned, name, None)
+                with os.fdopen(descriptor, "rb") as pipe:
+                    data = pipe.read(_OUTPUT_LIMIT + 1)
+                    while pipe.read(16384):
+                        pass
+                    return data
+
+            # 每个命令独占两个读取线程，避免堵住负责终止作业的默认线程池。
+            loop = asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                streams = [loop.run_in_executor(readers, read, name) for name in ("stdout_handle", "stderr_handle")]
+                await asyncio.wait(streams)
+                stdout, stderr = (stream.result() for stream in streams)
+                await loop.run_in_executor(readers, _winapi.WaitForSingleObject, owned.process_handle, _winapi.INFINITE)
+            code = _winapi.GetExitCodeProcess(owned.process_handle)
+        return ProcessResult(
+            code, stdout[:_OUTPUT_LIMIT].decode("utf-8", errors="replace"),
+            stderr[:_OUTPUT_LIMIT].decode("utf-8", errors="replace"),
+            len(stdout) > _OUTPUT_LIMIT, len(stderr) > _OUTPUT_LIMIT,
+        )
 
     async def _terminate_owned(self, owned: _OwnedProcess) -> None:
         """即使主 shell 已退出也终止其所有后代。"""
@@ -120,7 +156,7 @@ class ProcessSupervisor:
         try:
             if owned.process is None:
                 import _winapi
-                for name in ("stdout_handle", "process_handle", "job_handle"):
+                for name in ("stdout_handle", "stderr_handle", "process_handle", "job_handle"):
                     handle = getattr(owned, name)
                     if handle is not None:
                         _winapi.CloseHandle(handle)
@@ -129,7 +165,7 @@ class ProcessSupervisor:
         except Exception as error:
             raise ResourceCleanupError("process_tree", "process_handle_close_failed", "命令资源句柄关闭失败") from error
 
-    async def _cleanup(self, owned: _OwnedProcess, communication: asyncio.Task[bytes] | None) -> None:
+    async def _cleanup(self, owned: _OwnedProcess, communication: asyncio.Task[ProcessResult] | None) -> None:
         failure: ResourceCleanupError | None = None
         try:
             try:
@@ -249,7 +285,7 @@ if os.name == "nt":
         job = _kernel.CreateJobObjectW(None, None)
         _check_windows(job)
         owned = _OwnedProcess(0, job_handle=job)
-        thread = write_handle = input_handle = None
+        thread = write_handle = error_handle = input_handle = None
         try:
             limits = _ExtendedLimitInformation()
             limits.BasicLimitInformation.LimitFlags = 0x2000  # 关闭作业句柄时杀死所有成员，不允许脱离。
@@ -258,13 +294,15 @@ if os.name == "nt":
             owned.stdout_handle = read_handle
             os.set_handle_inheritable(read_handle, False)
             os.set_handle_inheritable(write_handle, True)
+            owned.stderr_handle, error_handle = _winapi.CreatePipe(None, 0)
+            os.set_handle_inheritable(error_handle, True)
             input_handle = _winapi.CreateFile("NUL", 0x80000000, 3, 0, 3, 0, 0)
             os.set_handle_inheritable(input_handle, True)
             startup = subprocess.STARTUPINFO()
             startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-            startup.hStdInput, startup.hStdOutput, startup.hStdError = input_handle, write_handle, write_handle
+            startup.hStdInput, startup.hStdOutput, startup.hStdError = input_handle, write_handle, error_handle
             # 显式继承名单防止并发命令继承另一调用的管道写端，造成相互阻塞。
-            startup.lpAttributeList = {"handle_list": [input_handle, write_handle]}
+            startup.lpAttributeList = {"handle_list": [input_handle, write_handle, error_handle]}
             shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
             process, thread, pid, _ = _winapi.CreateProcess(shell, f'"{shell}" /d /s /c "{command}"',
                 None, None, True, 0x4 | 0x08000000, None, None, startup)
@@ -281,12 +319,14 @@ if os.name == "nt":
                     _winapi.CloseHandle(owned.process_handle)
                 if owned.stdout_handle is not None:
                     _winapi.CloseHandle(owned.stdout_handle)
+                if owned.stderr_handle is not None:
+                    _winapi.CloseHandle(owned.stderr_handle)
                 _winapi.CloseHandle(job)
             except Exception as error:
                 raise ResourceCleanupError("process_tree", "spawn_cleanup_failed", "创建阶段的命令资源清理失败") from error
             raise
         finally:
-            for handle in (thread, write_handle, input_handle):
+            for handle in (thread, write_handle, error_handle, input_handle):
                 if handle is not None:
                     _winapi.CloseHandle(handle)
 

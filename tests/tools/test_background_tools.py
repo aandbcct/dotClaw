@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from dotclaw.background.models import BackgroundConflict, ControlReceipt
+from dotclaw.personal_tasks.repository import PersonalTaskStorageError
 from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 from dotclaw.tools.background_tools import register_background_tools
 from dotclaw.tools.base import ToolErrorCode, ToolExecutionContext
@@ -49,3 +50,25 @@ async def test_get_never_requests_preview():
     assert (await tool.execute({"execution_id": "e", "include_preview": True}, context)).is_error
     await tool.execute({"execution_id": "e"}, context)
     service.get_execution.assert_awaited_once_with("e")
+
+
+@pytest.mark.parametrize("status", ["failed", "stale"])
+async def test_resume_evidence_tracks_validation_service_and_failed_replay(status):
+    service = SimpleNamespace(request_resume=AsyncMock(return_value=ControlReceipt("run:call", "e", status)))
+    registry = ToolRegistry()
+    register_background_tools(registry, service)
+    tool = registry.get("builtin.background.executions.resume")
+    context = ToolExecutionContext(agentrun_id="run", tool_call_id="call",
+                                   scope=RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"))
+    args = {"execution_id": "e", "target_version": "v"}
+    assert (await tool.execute(args)).execution_evidence == "not_started"
+    assert (await tool.execute({}, context)).execution_evidence == "not_started"
+    service.request_resume.assert_not_awaited()
+    result = await tool.execute(args, context)
+    assert result.is_error and result.execution_evidence == "returned"
+    assert json.loads(result.output)["status"] == status
+    service.request_resume.side_effect = BackgroundConflict("版本已变")
+    assert (await tool.execute(args, context)).execution_evidence == "not_started"
+    service.request_resume.side_effect = PersonalTaskStorageError("服务调用后无法确认结果")
+    result = await tool.execute(args, context)
+    assert result.is_error and result.execution_evidence == "unknown"
