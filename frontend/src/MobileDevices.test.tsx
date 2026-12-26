@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { MobileDevices } from "./MobileDevices";
@@ -61,11 +61,74 @@ it("本机选择网卡后才展示邀请，核对设备再绑定，撤销需要�
   expect(await button("开启访问")).toBeTruthy();
 });
 
+it.each(["devices", "access"])("开启成功后 %s 回读失败不沿用旧开关，刷新只重读", async (failed) => {
+  const user = userEvent.setup();
+  let enabled = false;
+  let outage = true;
+  let writes = 0;
+  vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    if (init?.method === "PUT") {
+      writes++;
+      enabled = JSON.parse(String(init.body)).enabled;
+    } else if (enabled && outage && url === base + "/" + failed) {
+      return new Response(null, { status: 503 });
+    }
+    if (url === base + "/access") return json({ enabled, addresses: [address], url: enabled ? "https://" + address : null });
+    if (url === base + "/devices") return json({ active: { id: "phone-1", label: "我的手机" }, invitation: null });
+    throw new Error("未预期的接口");
+  }));
+  render(<MobileDevices />);
+  await user.click(await button("开启访问"));
+  expect((await screen.findByRole("alert")).textContent).toContain("503");
+  expect(enabled).toBe(true);
+  expect(screen.queryByText("已关闭")).toBeNull();
+  expect(screen.queryByText("开启访问")).toBeNull();
+  expect(screen.queryByText("撤销绑定")).toBeNull();
+  if (failed === "devices") {
+    expect(screen.getByText("已开启")).toBeTruthy();
+    expect(screen.getByText("停用访问")).toBeTruthy();
+  } else {
+    expect(screen.getByText("状态未知")).toBeTruthy();
+    expect(screen.queryByText("停用访问")).toBeNull();
+  }
+
+  outage = false;
+  await user.click(await button("刷新状态"));
+  expect(await screen.findByText("我的手机")).toBeTruthy();
+  expect(screen.getByText("已开启")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes).toBe(1);
+});
+
+it("设备列表读取中仍可停用，迟到的旧列表不会覆盖新状态", async () => {
+  const user = userEvent.setup();
+  let enabled = true;
+  let finish!: (response: Response) => void;
+  const oldList = new Promise<Response>((resolve) => { finish = resolve; });
+  vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    if (url === base + "/access") {
+      if (init?.method === "PUT") enabled = JSON.parse(String(init.body)).enabled;
+      return json({ enabled, addresses: [address], url: enabled ? "https://" + address : null });
+    }
+    if (url === base + "/devices") return enabled ? oldList
+      : json({ active: { id: "phone-2", label: "新手机" }, invitation: null });
+    throw new Error("未预期的接口");
+  }));
+  render(<MobileDevices />);
+  await user.click(await button("停用访问"));
+  expect(await screen.findByText("新手机")).toBeTruthy();
+  await act(async () => { finish(json({ active: { id: "phone-1", label: "旧手机" }, invitation: null })); });
+  expect(screen.getByText("已关闭")).toBeTruthy();
+  expect(screen.queryByText("旧手机")).toBeNull();
+  expect(screen.getByText("新手机")).toBeTruthy();
+});
+
 it("读取设备权限失败时不给出操作入口", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
     error: { code: "local_only", message: "请在电脑本机设置页操作" },
   }), { status: 403 })));
   render(<MobileDevices />);
   expect((await screen.findByRole("alert")).textContent).toContain("本机");
+  expect(screen.getByText("状态未知")).toBeTruthy();
   expect(screen.queryByText("开启访问")).toBeNull();
 });

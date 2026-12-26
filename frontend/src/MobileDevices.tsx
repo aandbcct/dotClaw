@@ -36,20 +36,24 @@ export function MobileDevices() {
     const controller = new AbortController();
     let timer: number | undefined;
     async function read() {
+      let accessRead = false;
       try {
         const options = { signal: controller.signal, cache: "no-store" as const };
-        const [value, entries] = await Promise.all([
-          requestJson<Access>(root + "/access", options), requestJson<Directory>(root + "/devices", options),
-        ]);
+        const value = await requestJson<Access>(root + "/access", options);
         if (current !== generation.current || controller.signal.aborted) return;
+        accessRead = true;
         setAccess(value);
         setAddress((old) => value.lan_address || old || value.addresses[0] || "");
+        const entries = await requestJson<Directory>(root + "/devices", options);
+        if (current !== generation.current || controller.signal.aborted) return;
         setDevices(entries);
         if (!entries.invitation || entries.invitation.pending) setInvitation(undefined);
         if (entries.invitation) timer = window.setTimeout(() => void read(), 1500);
       } catch (reason) {
         if (current === generation.current && !controller.signal.aborted) {
-          setError(reason instanceof Error ? reason.message : "设备状态读取失败");
+          const message = accessRead ? "设备列表读取失败" : "手机访问状态读取失败";
+          setError(reason instanceof Error ? message + "，" + reason.message : message);
+          if (!accessRead) setAccess(undefined);
           setDevices(undefined);
           setInvitation(undefined);
         }
@@ -59,6 +63,14 @@ export function MobileDevices() {
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [revision]);
 
+  function refresh() {
+    ++generation.current;
+    setAccess(undefined);
+    setDevices(undefined);
+    setRevoking(false);
+    setRevision((value) => value + 1);
+  }
+
   async function change(path: string, method: "POST" | "DELETE" | "PUT", data?: Record<string, string | boolean>) {
     ++generation.current;
     setBusy(true);
@@ -66,17 +78,16 @@ export function MobileDevices() {
     try {
       const result = await changeMobileAdmin<Invitation>(path, method, data);
       setInvitation(path === "/invites" ? result : undefined);
-      setRevoking(false);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "操作结果未确认，请刷新");
     } finally {
-      setRevision((value) => value + 1);
+      refresh();
       setBusy(false);
     }
   }
 
   return <section className="mobile-devices">
-    <header><h3>手机访问</h3><span className={access?.enabled ? "online" : ""}>{!access ? "读取中" : access.enabled ? "已开启" : "已关闭"}</span></header>
+    <header><h3>手机访问</h3><span className={access?.enabled ? "online" : ""}>{!access ? (error ? "状态未知" : "读取中") : access.enabled ? "已开启" : "已关闭"}</span></header>
     <p className="muted">让同一局域网内的 Android 手机接续这台电脑上的个人助理。电脑关机或休眠时，手机只能查看缓存和起草。</p>
     {(error || access?.error) && <div role="alert" className="inline-error">{error || access?.error}</div>}
     <fieldset disabled={busy}>
@@ -110,7 +121,7 @@ export function MobileDevices() {
         </> : <button type="button" className="primary" onClick={() => void change("/invites", "POST")}>{invite ? "重新生成二维码" : "生成配对二维码"}</button>}
         {invite && <button type="button" onClick={() => void change("/invites/" + invite.id, "DELETE")}>{pending ? "拒绝申请" : "取消邀请"}</button>}
       </div>}
-      <button type="button" onClick={() => { setError(""); setRevision((value) => value + 1); }}>刷新状态</button>
+      <button type="button" onClick={() => { setError(""); refresh(); }}>刷新状态</button>
     </fieldset>
   </section>;
 }
