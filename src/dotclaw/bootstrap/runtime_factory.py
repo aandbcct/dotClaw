@@ -121,13 +121,14 @@ def build_runtime_services(
     checkpoint_repository = CheckpointRepositoryAdapter(storage_root)
     approval_service = ApprovalService(approval_repository)
     tool_recovery = ToolRecoveryService(run_repository, checkpoint_repository, approval_service)
-    watch_service = RunWatchService(run_repository, cancellation_service, notifier, uuid4().hex)
     engine = RuntimeEngine(
         run_repository=run_repository,
         checkpoint_repository=checkpoint_repository,
         context_port=context_port,
         llm_port=LLMProxyAdapter(llm_proxy),
         tool_port=tool_port,
+        release_run_tools=tool_executor.browser_sessions.release if tool_executor.browser_sessions else None,
+        confirm_run_tools=tool_executor.browser_sessions.confirm_cleanup if tool_executor.browser_sessions else None,
         policy_port=AgentPolicyResolver(
             identity,
             config,
@@ -147,6 +148,8 @@ def build_runtime_services(
         repeat_policy=ConsecutiveFailurePolicy(),
     )
     coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)
+    watch_service = RunWatchService(run_repository, cancellation_service, notifier, uuid4().hex,
+                                    inspect_approval=coordinator.inspect_approval)
     delegation_port.bind_coordinator(coordinator)
     return RuntimeServices(
         engine=engine,

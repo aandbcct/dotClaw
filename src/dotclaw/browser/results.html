@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>本地资料筛选</title>
+<label>关键词 <input type="search"></label>
+<button id="filter">筛选</button>
+<ol id="results"></ol>
+<button id="next" disabled>下一页</button>
+<script>
+  const articles = [
+    ["索引概览", "index"],
+    ["检索入门", "intro"],
+    ["检索规则", "rules"],
+    ["检索示例", "example"],
+    ["检索示例（修订）", "example"],
+    ["检索评估", "evaluation"],
+    ["检索优化", "optimization"],
+    ["检索附录", "appendix"],
+  ];
+  const list = document.querySelector("#results");
+  const filter = document.querySelector("#filter");
+  const next = document.querySelector("#next");
+  let matches;
+  let page;
+
+  function render(number) {
+    filter.disabled = next.disabled = true;
+    setTimeout(() => {
+      const start = (number - 1) * 3;
+      list.replaceChildren(...matches.slice(start, start + 3).map(([title, slug]) => {
+        const item = document.createElement("li");
+        const link = document.createElement("a");
+        link.href = "https://docs.invalid/" + slug;
+        link.textContent = title;
+        item.append(link);
+        return item;
+      }));
+      page = number;
+      next.disabled = start + 3 >= matches.length;
+      filter.disabled = false;
+      list.dataset.page = number;
+    }, 50);
+  }
+
+  filter.onclick = () => {
+    const keyword = document.querySelector("input").value;
+    matches = articles.filter(([title]) => title.includes(keyword));
+    render(1);
+  };
+  next.onclick = () => render(page + 1);
+</script>
+</html>

@@ -10,7 +10,8 @@ from dotclaw.tools.assistant_tools import register_assistant_tools
 from dotclaw.tools.awareness_tools import register_awareness_tools
 from dotclaw.tools.discovery import register_discovery_tools
 from dotclaw.tools.registry import ToolRegistry
-from dotclaw.assistant.schemas import TaskCreateInput
+from dotclaw.assistant.schemas import FollowupSetToolInput, TaskCreateInput
+from dotclaw.tools.schema import to_json_schema
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.personal_tasks.followup_models import FollowupCheckpointInput
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
@@ -463,3 +464,13 @@ def test_first_checkpoint_schema_matches_followup_service():
             **checkpoint, "kind": kind, "explicit_time": explicit,
         }))
         assert value.kind.value == kind
+
+
+def test_followup_tool_schemas_separate_contact_obligation_from_explicit_time():
+    creating = to_json_schema(TaskCreateInput)["properties"]["followup"]["anyOf"][0]
+    for schema in (creating, to_json_schema(FollowupSetToolInput)):
+        fields = schema["properties"]["first_checkpoint"]["anyOf"][0]["properties"]
+        assert fields["kind"]["enum"] == ["progress", "user_time"]
+        assert "按条件" in fields["kind"]["description"] and "必须联系" in fields["kind"]["description"]
+        timing = fields["explicit_time"]["description"]
+        assert "progress" in timing and "true" in timing and "false" in timing

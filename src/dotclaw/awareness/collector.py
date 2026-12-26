@@ -163,6 +163,7 @@ class Collector:
             position = 1 if config.page.kind == "number" else None
             seen = set()
             items = []
+            issue_total = None
             while True:
                 if pages:
                     source = await asyncio.to_thread(self._source, key)
@@ -180,6 +181,13 @@ class Collector:
                     raise SourceReadError("collection_limit")
                 items.extend(page.items)
                 position = page.next_page
+                if binding.github_issues:
+                    if issue_total is None:
+                        issue_total = payload["totalCount"]
+                    if (payload["totalCount"] != issue_total or count > issue_total
+                            or (position is not None and count == issue_total)
+                            or (position is None and len({item.item_key for item in items}) != issue_total)):
+                        raise SourceReadError("invalid_boundary")
                 if position is None:
                     break
                 if position in seen:

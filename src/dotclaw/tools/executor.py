@@ -26,7 +26,8 @@ import os
 import logging
 from pathlib import Path
 from ..common.resource_errors import ResourceCleanupError
-from ..trace.tool_redaction import clean_tool_value
+from ..connectors.access import ConnectorAccess
+from ..trace.tool_redaction import clean_tool_value, preview_url
 
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -60,6 +61,7 @@ from dotclaw.journal import Journal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .browser_tools import BrowserSessions
     from ..config.settings import ReadGrant, TaskTemplate
     from ..mcp.tool_adapter import McpToolAdapter
     from .http_client import HttpClient, ProviderHttpResponse
@@ -87,8 +89,10 @@ class ToolExecutor:
         agent_tools_resolver: Callable[[str], tuple[str, ...]] | None = None,
         read_grants: Callable[[], list[ReadGrant]] | None = None,
         task_templates: dict[str, TaskTemplate] | None = None,
+        browser_sessions: BrowserSessions | None = None,
     ):
         self._registry = registry
+        self.browser_sessions = browser_sessions
         self._approval = approval_manager or ApprovalManager()
         self._policy_scope = (
             policy_engine.scope
@@ -105,7 +109,11 @@ class ToolExecutor:
         self._unattended_allow_profiles = set(unattended_allow_profiles or [])
         # 宿主按受信身份解析角色，隔离测试可直接提供策略作用域。
         self._agent_policy_resolver = agent_policy_resolver
-        self._agent_tools_resolver = agent_tools_resolver
+        self.connectors = ConnectorAccess()
+        self._agent_tools_resolver = (
+            (lambda actor: tuple(agent_tools_resolver(actor)) + self.connectors.names(actor))
+            if agent_tools_resolver is not None else None
+        )
         self._read_grants = read_grants
         self._task_templates = task_templates or {}
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
@@ -197,7 +205,8 @@ class ToolExecutor:
         if handler is None:
             return False
         definition = handler.definition()
-        if name in self._approval_commands or name in {AUTHORIZE, "builtin.files.delete"}:
+        if (name in self._approval_commands or name in {AUTHORIZE, "builtin.files.delete"}
+                or definition.metadata.get("connector_write")):
             return True
         if definition.needs_approval and not self._is_unattended_allow(definition.policy_profile, execution_context):
             return True
@@ -214,6 +223,8 @@ class ToolExecutor:
         self, profile: str | None, execution_context: ToolExecutionContext | None
     ) -> bool:
         """仅当全局与 Agent 最终策略均为 ALLOW 时跳过声明式人工审批。"""
+        if profile in (ToolPolicy.BROWSER_READ.value, ToolPolicy.BROWSER_WRITE.value):
+            return False
         if profile is None or profile not in self._unattended_allow_profiles:
             return False
         scope = self._effective_scope(execution_context)
@@ -307,7 +318,7 @@ class ToolExecutor:
         """检查当前原名、身份、资源和审批约束；不连接、不读取。"""
         from ..mcp.tool_adapter import McpToolAdapter, mcp_tool_name
 
-        if self._read_grants is None or not any(item is grant for item in self._read_grants()):
+        if self._read_grants is None or not any(item is grant for item in (*self._read_grants(), *self.connectors.reads())):
             return None
         name = mcp_tool_name(grant.server, grant.original_tool)
         handler = self._registry.get(name)
@@ -509,6 +520,7 @@ class ToolExecutor:
             ))
             or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
             or (binding and name not in binding.allowed_tool_names)
+            or (definition.metadata.get("managed_connector") and (background or parents))
             or (background and (not binding or name.startswith(("builtin.background.jobs.", "builtin.background.executions."))))
             or (definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact")
         ):
@@ -660,6 +672,28 @@ class ToolExecutor:
                 journal.tool_policy_resolved(name, "deny", outcome.matched_rule, summary)
             return self._finish(result, name, journal, handler)
 
+        if name.startswith("builtin.browser."):
+            from .browser_tools import approval_keys, foreground
+
+            context = execution_context
+            reason = None
+            if (not runtime_approval or not context or not context.agentrun_id or not context.scope
+                    or not context.tool_call_id or name not in context.available_tool_names):
+                reason = "浏览器仅允许本次运行中已绑定的工具调用"
+            elif definition.policy_profile == ToolPolicy.BROWSER_WRITE.value and not foreground(context):
+                reason = "浏览器业务操作仅允许前台会话直接发起"
+            else:
+                approval_operation_keys = approval_keys(name, validated, context)
+                if pre_approved and (not context.approved or context.approval_operation_keys != approval_operation_keys):
+                    reason = "浏览器审批与当前调用或参数不匹配"
+                elif preflight_only or not pre_approved:
+                    reason = handler.preflight(validated, context)
+            if reason:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message=reason,
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+
         if name.startswith("builtin.files.") and definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value:
             if self._file_access_guard is None and (background or (binding and binding.file_guard_required)):
                 return self._finish(ToolResult.from_error(
@@ -716,16 +750,21 @@ class ToolExecutor:
                     or (background and any(r.profile == ToolPolicy.WORKSPACE_WRITE.value for r in requests))
                     or (definition.needs_approval and not unattended))
         needs_approval = not pre_approved and (
-            explicit or name == "builtin.files.delete" or template_approval or source_approval or (ordinary and not granted)
+            explicit or name == "builtin.files.delete" or bool(definition.metadata.get("connector_write"))
+            or template_approval or source_approval or (ordinary and not granted)
         )
         if preflight_only or (needs_approval and runtime_approval):
+            preview = _approval_preview(
+                name, arguments, validated, approval_operation_keys,
+                execution_context.stored_result if execution_context else None,
+            )
+            # 操作键含真实路径。展示会隐藏其中任一部分时，不把残缺依据交给审批端。
+            if preview and clean_tool_value(preview) != preview:
+                preview = ""
             return ToolResult(
                 approval_required=needs_approval, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 approval_operation_keys=approval_operation_keys,
-                approval_preview=_approval_preview(
-                    name, arguments, validated, approval_operation_keys,
-                    execution_context.stored_result if execution_context else None,
-                ),
+                approval_preview=preview,
             )
         if needs_approval:
             approved = await self._approval.request(summary, channel)
@@ -811,7 +850,8 @@ class ToolExecutor:
             return self._policy_scope
         rules = self._agent_policy_resolver(agent_id) or {}
         return dataclasses.replace(
-            self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()}
+            self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()},
+            allowed_mcp_servers=[*self._policy_scope.allowed_mcp_servers, *self.connectors.aliases(agent_id)],
         )
 
     def _tool_granted(self, agent_id: str, name: str) -> bool:
@@ -846,7 +886,8 @@ class ToolExecutor:
             profiles.append(ToolPolicy.WORKSPACE_WRITE.value)
         if any(scope.decision(p) is PolicyDecision.DENY for scope in scopes for p in profiles):
             return False
-        if definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value:
+        if (definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value
+                or (name.startswith("builtin.browser.") and definition.network_service)):
             requests = self._broker.resolve(definition, {}, scopes[0].workspace_root)
             return all(self._policy_engine.evaluate(requests, scope).decision is not PolicyDecision.DENY for scope in scopes)
         return True
@@ -930,6 +971,11 @@ class ToolExecutor:
         if tool_name in DISCOVERY_TOOL_NAMES:
             # 在实际调用时重查可变的注册表和角色权限，不能依靠加载回执自行扩权。
             names = set(context.granted_tool_descriptions)
+            if self.browser_sessions is not None:
+                from .browser_tools import foreground
+
+                if not foreground(context):
+                    names.difference_update({"builtin.browser.authorize", "builtin.browser.confirm", "builtin.browser.submit"})
             binding = context.execution_binding
             if binding is not None:
                 names.intersection_update(binding.allowed_tool_names)
@@ -1093,30 +1139,25 @@ class _AuditHttpClient:
         await self._inner.close()
 
 
-def _preview_url(url: str) -> str:
-    """真实访问仍绑定完整网址，展示不复制查询中的票据。"""
-    parsed = urlparse(url)
-    target = clean_tool_value(parsed._replace(query="", fragment="").geturl())
-    return f"{target}（含查询参数，值已隐藏）" if parsed.query else str(target)
-
-
 def _approval_preview(
     name: str, arguments: dict, validated: Any, keys: tuple[str, ...], source: StoredResult | None,
 ) -> str:
     """只展示已校验的范围与引用内容，审批身份仍由不可变操作键决定。"""
-    if name == AUTHORIZE and keys:
+    if name == AUTHORIZE:
+        if validated.template is None:
+            return "仅列出本次运行可用的任务模板，不会启用任何模板。"
         _, run_id, template, scope, _ = json.loads(keys[0])
         return (f"仅本次运行 {run_id}，申请模板 {template}，范围内可重复操作。\n"
                 f"工具：{', '.join(scope['tools'])}\n目录：{scope['root'] or '无'}\n"
                 f"主机：{', '.join(scope['hosts']) or '无'}\n禁止项和逐次审批仍生效。")
     if name in ("builtin.web.read", "builtin.web.download"):
         action = f"下载并新建文件（不覆盖） {validated.path}" if name == "builtin.web.download" else "读取静态网页正文"
-        return f"GET {_preview_url(validated.url)}\n{action}，仅本次请求，不跟随重定向。"
+        return f"GET {preview_url(validated.url)}\n{action}，仅本次请求，不跟随重定向。"
     if source is not None:
         ref = arguments.get("content_ref") or arguments["ref"]
         details = f"来源 {ref} · {source.name}"
         if source.name in ("builtin.web.read", "builtin.web.download"):
-            details += f"\n网址 {_preview_url(source.arguments['url'])}"
+            details += f"\n网址 {preview_url(source.arguments['url'])}"
         if source.name.startswith("builtin.files.") or source.name == "builtin.web.download":
             for key in source.operation_keys:
                 item = json.loads(key)
@@ -1132,9 +1173,8 @@ def _approval_preview(
         content = validated.content
         mode = "追加" if validated.append else "写入"
         digest = json.loads(keys[0])[-1] if keys else ""
-        clipped = f"（仅展示前 4000 字，共 {len(content)} 字）" if len(content) > 4000 else ""
         return (f"{mode} {validated.path}\n{details}\n拟写 SHA256 {digest}\n"
-                f"引用正文{clipped}\n{content[:4000]}")
+                f"引用正文\n{content}")
     return ""
 
 

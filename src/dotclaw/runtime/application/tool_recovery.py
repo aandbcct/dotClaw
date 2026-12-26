@@ -6,6 +6,7 @@ import json
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Mapping
 
 from ..domain.control import AgentAction
@@ -53,6 +54,7 @@ from .approval_service import ApprovalService
 from .dto import ToolRecoveryContract, ToolRecoveryDecision, ToolRecoveryPlan
 from ..domain.tool_recovery import ToolRecoveryAction
 from .tool_correction import format_tool_feedback
+from .tool_permissions import writes_reference
 from .ports import CheckpointRepository, RunPersistenceError, RunRepository
 
 
@@ -872,6 +874,12 @@ class ToolRecoveryService:
         pending = dict(base_checkpoint.pending if base_checkpoint else {})
         pending.update({"approval_id": approval_id, "pending_call_ids": [item.call.call_id for item in calls if not item.is_settled]})
         target_checkpoint = self._next_checkpoint(base_checkpoint, checkpoint, pending, AgentAction.SUSPEND, None)
+        # 引用正文只保留在来源运行。待审批时重新核对来源权限、文件版本和预览摘要。
+        preview_fields = {}
+        if preview:
+            preview_fields["approval_preview_sha256"] = sha256(preview.encode()).hexdigest()
+            if not writes_reference(record.call):
+                preview_fields["approval_preview"] = preview
         event = await self._event(
             base_run,
             RunEventType.WAITING_APPROVAL,
@@ -882,7 +890,7 @@ class ToolRecoveryService:
                 "source_response_message_id": record.source_message_id,
                 "attempt": record.attempt,
                 "status": "approval_required",
-                **({"approval_preview": preview} if preview else {}),
+                **preview_fields,
             },
             "工具调用等待审批",
             (record.source_message_id,),

@@ -8,18 +8,22 @@ import time
 import logging
 import re
 import uuid
-from .tool_permissions import supports_result_reference
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from hashlib import sha256
 
 from ...common.logging_setup import exception_diagnostic
+from ...common.resource_errors import ResourceCleanupError
 from ...common.tool_replay import ToolExecutionEvidence
-from ...trace.tool_redaction import clean_tool_value
+from ...trace.tool_redaction import FULL_ARGUMENT_APPROVALS, clean_tool_value, display_tool_arguments
+from .tool_permissions import checked_approval_preview, needs_approval_preview, supports_result_reference, writes_reference
 
 logger = logging.getLogger(__name__)
+
+_UNVERIFIED_CLEANUP = {"orphaned_tool_cleanup_unverified", "browser_cleanup_unverified"}
 
 from ..domain.events import (
     AbandonRequested,
@@ -162,6 +166,8 @@ class RuntimeEngine:
         run_change_notifier: RunChangeNotifier | None = None,
         *,
         tool_recovery: ToolRecoveryService,
+        release_run_tools: Callable[[str], Awaitable[None]] | None = None,
+        confirm_run_tools: Callable[[str], None] | None = None,
         repeat_policy: ToolRepeatPolicy | None = None,
     ) -> None:
         """绑定执行所需 Ports；不保存任何单次运行的状态。"""
@@ -170,6 +176,8 @@ class RuntimeEngine:
         self._context_port: ContextPort = context_port
         self._llm_port: LLMPort = llm_port
         self._tool_port: ToolPort = tool_port
+        self._release_run_tools = release_run_tools
+        self._confirm_run_tools = confirm_run_tools
         self._policy_port: RunPolicyPort = policy_port
         self._approval_service: ApprovalService = approval_service
         self._tool_recovery: ToolRecoveryService = tool_recovery
@@ -453,8 +461,8 @@ class RuntimeEngine:
     async def inspect_approval(self, approval_id: str) -> tuple[str | None, str | None, str | None]:
         """核对实际待批调用和冻结操作，不消费审批、补提交或改写文件。"""
         approval = await self._approval_service.find(approval_id)
-        if approval is None or approval.scope.kind is not RunScopeKind.BACKGROUND or approval.status is not ApprovalStatus.PENDING:
-            return None, None, "后台审批不存在或已处理"
+        if approval is None or approval.status is not ApprovalStatus.PENDING:
+            return None, None, "审批不存在或已处理"
         run = await self._run_repository.load_run_snapshot(approval.scope, approval.run_id)
         if (run is None or not run.state.is_waiting_approval() or run.state.mode.control_id != approval_id
                 or await self._run_repository.load_cancellation(run.scope, run.run_id) is not None):
@@ -474,6 +482,10 @@ class RuntimeEngine:
         if version is None:
             return None, None, "待批调用缺少原响应的上下文版本"
         record = matches[0]
+        if run.scope.kind is not RunScopeKind.BACKGROUND and not writes_reference(record.call):
+            return None, None, "该审批不需要动态展开引用"
+        if record.call.name in FULL_ARGUMENT_APPROVALS and not display_tool_arguments(record.call.name, record.call.arguments):
+            return None, None, None
         result = await self._tool_port.preflight(
             ToolInvocation(run.run_id, record.call, attempt=record.attempt + 1,
                            idempotency_key=record.idempotency_key, approval_operation_keys=record.approval_operation_keys),
@@ -483,12 +495,11 @@ class RuntimeEngine:
             return None, None, result.output or "原操作已不再允许"
         if result.approval_operation_keys != record.approval_operation_keys:
             return None, None, "审批资源已变化，请重新读取并提出新调用"
+        if needs_approval_preview(record.call):
+            preview = await self._checked_preview(run, approval_id, record.call, result.approval_preview)
+            return record.call.arguments.get("path"), preview or None, None
         if result.approval_preview:
             return record.call.arguments.get("path"), result.approval_preview, None
-        if (record.call.name in {"builtin.web.read", "builtin.web.download", "builtin.results.read", "builtin.results.search"}
-                or record.call.name == "builtin.files.write_text" and record.call.arguments.get("content_ref")):
-            # 没有受信预览时保留待审和拒绝入口，不根据旧参数猜测来源范围。
-            return None, None, None
         if record.call.name == "builtin.files.write_text":
             if not record.approval_operation_keys:
                 return None, None, "原审批缺少文件版本依据"
@@ -522,6 +533,29 @@ class RuntimeEngine:
             await self._tool_recovery.invalidate_approval(run, approval, invalid, checkpoint)
             self._run_change_notifier.notify(run.run_id)
 
+    async def _checked_preview(self, run: AgentRun, approval_id: str, call: ToolCall, live: str | None = None) -> str:
+        events = await self._run_repository.load_events(run.scope, run.run_id)
+        event = next((item for item in reversed(events)
+                      if item.event_type is RunEventType.WAITING_APPROVAL
+                      and item.data.get("approval_id") == approval_id
+                      and item.data.get("call_id") == call.call_id and item.data.get("tool_name") == call.name), None)
+        return checked_approval_preview(event.data, live) if event else ""
+
+    async def _check_approval_details(self, run: AgentRun, approval_id: str, call: ToolCall, approved: bool) -> None:
+        """拒绝不依赖完整预览。审批入口与前端使用同一份待批依据。"""
+        if run.scope.kind is RunScopeKind.BACKGROUND or (approved and writes_reference(call)):
+            _, preview, invalid = await self.inspect_approval(approval_id)
+            if invalid is not None:
+                raise ValueError(invalid)
+        elif approved and needs_approval_preview(call):
+            preview = await self._checked_preview(run, approval_id, call)
+        elif approved and call.name in FULL_ARGUMENT_APPROVALS:
+            preview = display_tool_arguments(call.name, call.arguments)
+        else:
+            return
+        if approved and not preview:
+            raise ValueError("缺少操作详情，不能批准本次申请")
+
     async def resolve_approval(
         self,
         approval_id: str,
@@ -547,12 +581,8 @@ class RuntimeEngine:
             if ledger is not None and cancellation is None:
                 call = next((item for item in ledger.calls if item.approval_id == approval_id), None)
                 if call is not None and (call.approval_decision is not None or not run.state.is_ended()):
-                    if run.scope.kind is RunScopeKind.BACKGROUND and call.approval_decision is None:
-                        _, preview, invalid = await self.inspect_approval(approval_id)
-                        if invalid is not None:
-                            raise ValueError(invalid)
-                        if approved and not preview:
-                            raise ValueError("缺少操作详情，不能批准本次申请")
+                    if call.approval_decision is None:
+                        await self._check_approval_details(run, approval_id, call.call, approved)
                     await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             committing_result = await self._pending_success_result_locked(run)
             if committing_result is not None:
@@ -565,16 +595,13 @@ class RuntimeEngine:
                 messages = await self._run_repository.load_messages(run.scope, run.run_id)
                 events = await self._run_repository.load_events(run.scope, run.run_id)
                 try:
-                    await self._tool_recovery.import_legacy(run, checkpoint, messages, events)
+                    ledger = await self._tool_recovery.import_legacy(run, checkpoint, messages, events)
                 except ValueError as error:
                     raise RunPersistenceError(str(error)) from error
                 checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
-                if run.scope.kind is RunScopeKind.BACKGROUND:
-                    _, preview, invalid = await self.inspect_approval(approval_id)
-                    if invalid is not None:
-                        raise ValueError(invalid)
-                    if approved and not preview:
-                        raise ValueError("缺少操作详情，不能批准本次申请")
+                call = next((item for item in ledger.calls if item.approval_id == approval_id), None)
+                if call is not None:
+                    await self._check_approval_details(run, approval_id, call.call, approved)
                 await self._tool_recovery.decide_approval(run, approval_id, approved, checkpoint)
             elif ledger is None and cancellation is None:
                 raise RunPersistenceError("审批关联运行缺少工具账本和活动检查点")
@@ -946,8 +973,10 @@ class RuntimeEngine:
                         opened = {item.call.call_id: item.call.name for item in active_records}
                         unverified = any(name not in known_io and not remote(name) for name in opened.values())
                     effect = CancellationEffect.REMOTE_UNKNOWN if open_llm or any(name not in known_local for name in opened.values()) else record.effect
-                    phase = CancellationPhase.BLOCKED if unverified or record.diagnostic_code == "orphaned_tool_cleanup_unverified" else CancellationPhase.DRAINING
-                    diagnostic = "orphaned_tool_cleanup_unverified" if phase is CancellationPhase.BLOCKED else None
+                    diagnostic = record.diagnostic_code if record.diagnostic_code in _UNVERIFIED_CLEANUP else None
+                    if unverified and diagnostic is None:
+                        diagnostic = "orphaned_tool_cleanup_unverified"
+                    phase = CancellationPhase.BLOCKED if diagnostic else CancellationPhase.DRAINING
                     if (record.phase, record.effect, record.diagnostic_code) != (phase, effect, diagnostic):
                         updated = replace(record, revision=record.revision + 1, phase=phase, effect=effect,
                             diagnostic_code=diagnostic, updated_at=utc_now_iso())
@@ -975,6 +1004,8 @@ class RuntimeEngine:
                 self._cancellation_service.confirm_cleanup(run_id)
                 await self._run_repository.save_cancellation(run.scope, replace(record, revision=record.revision + 1,
                     phase=CancellationPhase.DRAINING, diagnostic_code=None, pending_operation_ids=(), updated_at=utc_now_iso()), expected_revision=record.revision)
+                if self._confirm_run_tools is not None:
+                    self._confirm_run_tools(run_id)
                 self._run_change_notifier.notify(run_id)
             await _await_control(confirm())
         return await self.complete_cancellation(run_id)
@@ -1228,7 +1259,7 @@ class RuntimeEngine:
             raise ValueError("完整恢复请求与 Runtime 已创建运行事实不匹配")
     async def abandon_run(self, run_id: str) -> RunResult:
         """终态决定与取消受理共享同一 gate。"""
-        async with self._cancellation_service.gate(run_id):
+        async with AsyncExitStack() as cleanup, self._cancellation_service.gate(run_id):
             target = await _await_control(self._run_repository.find_run(run_id))
             if target is not None:
                 committing_result = await self._pending_success_result_locked(target)
@@ -1245,10 +1276,10 @@ class RuntimeEngine:
             if cancellation is None and self._cancellation_service.pending_operations(run_id):
                 raise ValueError("运行仍有能力任务或清理失败证据，不能放弃")
             if cancellation is None:
-                return await _await_control(self._abandon_run_locked(run_id))
+                return await _await_control(self._abandon_run_locked(run_id, cleanup))
         return await self.complete_cancellation(run_id)
 
-    async def _abandon_run_locked(self, run_id: str) -> RunResult:
+    async def _abandon_run_locked(self, run_id: str, cleanup: AsyncExitStack) -> RunResult:
         """显式放弃未结束 Run：经状态机收口为 AgentRunState(mode=Ended(ABANDONED)) 并删除检查点。"""
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         if run is None or run.state.is_ended():
@@ -1294,8 +1325,9 @@ class RuntimeEngine:
         self._run_change_notifier.notify(abandoned.run_id)
         await self._checkpoint_repository.delete(run.scope, run.run_id)
         await self._event(abandoned, event_sequence, RunEventType.RUN_ABANDONED, ())
-        result: RunResult = RunResult(run.run_id, run.scope, abandon_transition.state, error=abandoned.error)
-        await self._release_run_context_if_terminal(result)
+        result = RunResult(run.run_id, run.scope, abandon_transition.state, error=abandoned.error)
+        # 终态写入与登记清理不可拆开，先退出运行锁，再等待浏览器与上下文释放。
+        cleanup.push_async_callback(_await_control, self._release_run_context_if_terminal(result))
         return result
 
     def _resources_blocked_result_locked(self, run: AgentRun) -> RunResult | None:
@@ -1388,7 +1420,7 @@ class RuntimeEngine:
             operations = self._cancellation_service.pending_operations(run_id)
             children = await self._run_repository.list_child_runs(run_id)
             diagnostic = next((handle.cleanup_error for handle in operations if handle.cleanup_error), None)
-            if diagnostic is None and record.diagnostic_code == "orphaned_tool_cleanup_unverified":
+            if diagnostic is None and record.diagnostic_code in _UNVERIFIED_CLEANUP:
                 diagnostic = record.diagnostic_code
             if diagnostic is None and any(time.monotonic() - handle.started_monotonic >= 5 for handle in operations):
                 diagnostic = "cleanup_pending"
@@ -1444,15 +1476,13 @@ class RuntimeEngine:
                     recovered_result = await self._result_from_run(run)
                 elif record is None:
                     raise ValueError("运行尚未请求取消")
-            elif record is None:
-                raise ValueError("运行尚未请求取消")
         if recovered_result is not None:
             self._run_change_notifier.notify(run_id)
             await self._release_run_context_if_terminal(recovered_result)
             return recovered_result
         await self.refresh_cancellation_progress(run_id)
         current_progress = await self._run_repository.load_cancellation(run.scope, run_id)
-        if self._cancellation_service.pending_operations(run_id) or current_progress.diagnostic_code == "orphaned_tool_cleanup_unverified":
+        if self._cancellation_service.pending_operations(run_id) or current_progress.diagnostic_code in _UNVERIFIED_CLEANUP:
             return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "资源清理尚未完成"), control_status="cancelling")
         children = await self._run_repository.list_child_runs(run_id)
         pending_children = tuple(child for child in children if not child.state.is_ended())
@@ -1461,6 +1491,26 @@ class RuntimeEngine:
         for child in pending_children:
             await self._delegation_port.cancel(child.run_id, record.request.reason, record.request.request_id)
             await self._delegation_port.wait_terminal(child.run_id)
+        release = self._release_run_tools
+        if release is not None:
+            # 关页在运行锁外等待。调用方取消时也要先保存清理失败证据，再传播取消。
+            async def release_and_record_failure() -> None:
+                try:
+                    await release(run_id)
+                except ResourceCleanupError as error:
+                    async with self._cancellation_service.gate(run_id):
+                        current = await self._run_repository.load_cancellation(run.scope, run_id)
+                        blocked = replace(current, revision=current.revision + 1, phase=CancellationPhase.BLOCKED,
+                                          diagnostic_code=error.diagnostic_code, updated_at=utc_now_iso())
+                        await self._run_repository.save_cancellation(run.scope, blocked, expected_revision=current.revision)
+                        self._run_change_notifier.notify(run_id)
+                    raise
+
+            try:
+                await _await_control(release_and_record_failure())
+            except ResourceCleanupError as error:
+                return RunResult(run_id, run.scope, run.state,
+                                 error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)), control_status="cancelling")
         async with self._cancellation_service.gate(run_id):
             run = await _await_control(self._run_repository.load_run(run.scope, run_id))
             record = await self._run_repository.load_cancellation(run.scope, run_id)
@@ -1525,16 +1575,20 @@ class RuntimeEngine:
                 self._run_change_notifier.notify(run_id)
             await _await_control(commit_control())
         result = RunResult(run_id, run.scope, cancelled_state, error=cancelled.error)
-        await self._release_run_context_if_terminal(result)
+        await self._release_run_context_if_terminal(result, tools_released=True)
         return result
 
-    async def _release_run_context_if_terminal(self, result: RunResult) -> None:
-        """仅在 Run 终态释放 Run Owner 的私有 Slot 实例。"""
+    async def _release_run_context_if_terminal(self, result: RunResult, *, tools_released: bool = False) -> None:
+        """仅在运行终态释放私有工具资源和上下文，审批挂起时保留。"""
         if result.state.is_ended():
-            await self._context_port.release_scope(ContextOwner.RUN, result.run_id)
-            run = await self._run_repository.find_run(result.run_id)
-            if run is not None and run.parent_run_id and self._delegation_port is not None:
-                await self._delegation_port.result(run.run_id)
+            try:
+                if not tools_released and self._release_run_tools is not None:
+                    await self._release_run_tools(result.run_id)
+            finally:
+                await self._context_port.release_scope(ContextOwner.RUN, result.run_id)
+                run = await self._run_repository.find_run(result.run_id)
+                if run is not None and run.parent_run_id and self._delegation_port is not None:
+                    await self._delegation_port.result(run.run_id)
 
     async def _drive(self, execution: RunExecution, run: AgentRun, initial_messages: tuple[RunMessage, ...], pending_calls: tuple[ToolCall, ...], event_sequence: int = 0, output_port: LLMOutputPort | None = None) -> RunResult:
         """驱动局部状态机，并在每个事实边界按顺序持久化。

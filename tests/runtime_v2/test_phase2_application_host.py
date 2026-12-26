@@ -22,6 +22,7 @@ from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.tools.registry import ToolRegistry
 from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, load_config
+from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.session.session import SessionManager
 
 
@@ -107,6 +108,8 @@ class _FakeMCP:
 
 
 class _FakeTools:
+    browser_sessions = None
+
     def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
         return tuple(_ASSISTANT_TOOL_NAMES) if agent_id == "personal-assistant" else ()
 
@@ -116,6 +119,7 @@ class _FakeTools:
 
     def __init__(self) -> None:
         self.registry = self._Registry()
+        self.connectors = ConnectorAccess()
         self.policy_engine = None
         self.capability_broker = None
 
@@ -325,6 +329,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     try:
         assert host.session_interaction is not None
         assert host.session_manager is not None
+        assert host.connectors.access is host.tool_executor.connectors
         assert host.agent_registry.get("default") is not None
         assert host._runtime_services.run_repository.recovered
         assert host._runtime_services.run_repository.cancel_recovered

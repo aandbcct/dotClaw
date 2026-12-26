@@ -14,6 +14,7 @@ from dotclaw.trace.tool_redaction import clean_tool_output, clean_tool_value
 _KEYS = (
     "status", "error_code", "constraint", "effect_certainty", "execution_evidence",
     "blocked_tool_name", "error_type", "ok", "success", "isError", "error",
+    "revision", "site", "observation", "pending_update", "current_count",
     "operation", "action", "path", "offset", "limit", "total", "has_more", "count",
     "start", "end", "version", "id", "content_ref", "loaded", "already_loaded", "unavailable",
     "message",
@@ -100,7 +101,7 @@ def project_tool_messages(messages: tuple[RunMessage, ...], *, compact: bool = F
             result = results.get(call.call_id)
             if result is None:
                 continue
-            ref = f"{run_id}:{call.call_id}" if supports_result_reference(call.name) else None
+            ref = f"{run_id}:{call.call_id}" if supports_result_reference(call.name, same_run=True) else None
             args = cast(JSONMap, clean_tool_value(call.arguments))
             if len(_dump(args)) > limit:
                 args = _short(args, ref, limit)
@@ -111,6 +112,12 @@ def project_tool_messages(messages: tuple[RunMessage, ...], *, compact: bool = F
                 continue
             status = result.metadata.get("tool_status")
             text, value = clean_tool_output(result.content)
+            if (call.name == "builtin.assistant.tasks.query" and isinstance(value, dict)
+                    and value.get("outcome") == "succeeded" and value.get("reminder_refs") == []):
+                # 列表回执的空引用不代表事务没有提醒。只改入模副本，保留原始业务回执。
+                del value["reminder_refs"]
+                value["message"] = "列表未查询提醒，不能据此判断有无。核对提醒请加载 builtin.assistant.tasks.get，用列表项 id 作为 task_id 查询详情。"
+                text = _dump(value)
             # 片段回查只能继续指向原件，不能生成指向片段本身的无效引用。
             if call.name.startswith("builtin.results.") and isinstance(value, dict) and isinstance(value.get("ref"), str):
                 ref = value["ref"]

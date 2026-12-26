@@ -23,6 +23,20 @@ it("命令审批完整展示并复制，覆盖写入直接展示路径及可折�
   expect(document.querySelector("script")).toBeNull();
 });
 
+it("写入审批可直接检查长正文末尾，旧版截短的引用预览不能批准", async () => {
+  const content = "正文".repeat(2100) + "待核对的最后一行";
+  const pending = { ...tool, name: "builtin.files.write_text", arguments: { path: "demo", content_ref: "run:call" } };
+  const clipped = "拟写 SHA256 abc\n引用正文（仅展示前 4000 字，共 4208 字）\n" + content.slice(0, 4000);
+  expect(approvalDetailsReady({ ...pending, approval_preview: clipped })).toBe(false);
+  const full = "拟写 SHA256 abc\n引用正文\n" + content;
+  expect(approvalDetailsReady({ ...pending, approval_preview: full })).toBe(true);
+  const { rerender } = render(<ToolApprovalSummary tool={{ ...pending, approval_preview: full }} />);
+  expect(document.querySelector("pre")?.textContent).toBe(full);
+  rerender(<ToolApprovalSummary tool={{ ...pending, arguments: { path: "demo", content } }} />);
+  await userEvent.setup().click(screen.getByText("待写入内容预览"));
+  expect(document.querySelector("pre")?.textContent).toBe(content);
+});
+
 it("长结果截断仅影响展示，展开和复制保留完整文本", async () => {
   const user = userEvent.setup(), result = "正文".repeat(2100) + "END";
   render(<ToolResultView tool={{ ...tool, result }} />);

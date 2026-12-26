@@ -1,0 +1,37 @@
+.connectors { overflow-wrap:anywhere; font-size:14px; }
+.connectors .settings-section-heading { margin-bottom:16px; }
+.connectors .settings-section-heading p { line-height:1.6; }
+.connector-line,.connector-actions,.connector-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.connector-line { justify-content:space-between; }
+.connector-line button,.connector-actions button { min-height:40px; padding:8px 12px; }
+.connector-filters input { flex:3 1 180px; min-width:0; }
+.connector-filters select { flex:1 1 120px; min-width:0; }
+.connectors h4 { margin:24px 0 4px; font-size:12px; color:var(--muted); }
+.connectors .settings-card { padding:4px 0; }
+.connector-summary {
+  display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto 16px;
+  gap:10px; width:100%; padding:12px 8px; text-align:left;
+}
+.connector-summary[aria-expanded="true"] { background:var(--surface); }
+.connector-summary small,.connector-field small { display:block; margin-top:4px; font-size:12px; color:var(--muted); line-height:1.5; }
+.connector-state { font-size:12px; border-radius:12px; padding:3px 8px; color:var(--muted); background:var(--surface); }
+.connector-state[data-state="connected"] { color:var(--accent); background:var(--accent-soft); }
+.connector-state[data-state="failed"] { color:var(--danger); background:var(--danger-surface); }
+.connector-body { padding:12px 8px; color:var(--muted); font-size:13px; line-height:1.6; }
+.connector-body p { margin:8px 0; }
+.connector-body details { margin-top:8px; }
+.connector-body summary { cursor:pointer; }
+.connector-body fieldset { min-width:0; padding:0; margin:12px 0 0; border:0; }
+.connector-actions,.connector-field,.connector-write,.connector-watch strong { color:var(--text); }
+.connector-actions { gap:4px; }
+.connector-field { display:block; margin-bottom:12px; }
+.connector-field input { display:block; margin-top:4px; width:100%; min-width:0; font-size:14px; }
+.connector-write { display:flex; align-items:center; gap:8px; min-height:44px; margin-bottom:8px; }
+.connector-write input { width:18px; height:18px; min-height:0; margin:0; accent-color:var(--accent); }
+.connector-watch { margin-top:16px; padding:12px; border-radius:8px; background:var(--surface); }
+.connectors .danger-button:hover:not(:disabled) { background:var(--danger); filter:brightness(.95); }
+@media (max-width:480px) {
+  .connector-summary { gap:6px; padding-inline:4px; }
+  .connector-body { padding-inline:4px; }
+  .connector-actions button { flex:1 1 auto; min-height:44px; }
+}

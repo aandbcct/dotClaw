@@ -10,8 +10,9 @@ import pytest
 
 from dotclaw.bootstrap._host_components import _build_tools
 from dotclaw.bootstrap.session_interaction import SessionInteractionService
+from dotclaw.browser.session import BrowserSession
 from dotclaw.awareness.sources import SourceService
-from dotclaw.channel.web.activity import _run_activity
+from dotclaw.channel.web.activity import _observation_activity
 from dotclaw.config.settings import Config, PermissionRole, RbacConfig, TaskTemplate
 from dotclaw.context import ContextDependencies, build_context_provider
 from dotclaw.main import _resolve_pending_approvals
@@ -20,12 +21,14 @@ from dotclaw.mcp.tool_adapter import McpToolAdapter
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from dotclaw.runtime.adapters import ApprovalRepositoryAdapter, ToolExecutorAdapter
 from dotclaw.runtime.application.dto import run_request_from_dict
+from dotclaw.runtime.application.run_watch_service import RunWatchService
 from dotclaw.runtime.domain.facts import MessageRole, RunOrigin, RunOriginKind, ToolCall
 from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunScopeKind
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.runtime.domain.tool_recovery import ToolCallState
 from dotclaw.tools.awareness_tools import register_awareness_tools
 from dotclaw.tools.base import ToolExecutionContext
+from dotclaw.tools.browser_tools import register_browser_tools
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES, ToolDiscovery, register_discovery_tools
 from dotclaw.tools.executor import ToolExecutor
 from dotclaw.tools.file_access_guard import FileAccessGuard
@@ -84,10 +87,16 @@ def _request(tmp_path, run_id, *, previous=(), session="same"):
 
 
 async def _activity(engine, result):
-    repo = engine._run_repository
-    args = result.scope, result.run_id
-    return _run_activity(await repo.load_run_snapshot(*args), await repo.load_events(*args),
-                         await repo.load_messages(*args), False)
+    watcher = RunWatchService(engine._run_repository, engine._cancellation_service,
+                              engine._run_change_notifier, "test", inspect_approval=engine.inspect_approval)
+    return _observation_activity(await watcher.snapshot_run(result.run_id))
+
+
+def _approval_service(engine, tmp_path):
+    return SessionInteractionService(
+        None, None, engine, run_repository=engine._run_repository,
+        approval_repository=ApprovalRepositoryAdapter(tmp_path / "store"),
+    )
 
 
 async def test_large_result_lookup_history_and_approved_reference_after_restart(tmp_path):
@@ -120,10 +129,65 @@ async def test_large_result_lookup_history_and_approved_reference_after_restart(
     assert not (tmp_path / "out.txt").exists()
     view = await _activity(engine, waiting)
     assert "first:source" in view.tools[-1].approval_preview and "SHA256" in view.tools[-1].approval_preview
+    assert view.tools[-1].approval_preview.endswith(text)
+    events = await engine._run_repository.load_events(waiting.scope, waiting.run_id)
+    assert "合成资料" not in str(events)
     restarted, _ = _stack(tmp_path, ScriptedLLM([None], prefix="restart"))
+    _, preview = await _approval_service(restarted, tmp_path).approval_details(waiting.approval_id)
+    assert preview == view.tools[-1].approval_preview
     done = await restarted.resolve_approval(waiting.approval_id, True)
     assert done.state.outcome() is RunOutcome.COMPLETED, done.error
     assert (tmp_path / "out.txt").read_text(encoding="utf-8") == text
+    assert not (await _activity(restarted, done)).tools[-1].approval_preview
+
+
+async def test_incomplete_reference_preview_cannot_be_approved_but_can_be_rejected(tmp_path, monkeypatch):
+    from dotclaw.tools import executor
+    (tmp_path / "input.txt").write_text("正文" * 3000 + "末尾", encoding="utf-8")
+    engine, _ = _stack(tmp_path, ScriptedLLM([
+        (ToolCall("source", READ, {"path": "input.txt"}),),
+        (ToolCall("save", WRITE, {"path": "out.txt", "content_ref": "one:source"}),), None,
+    ]))
+    waiting = await engine.execute(_request(tmp_path, "one"))
+    assert waiting.state.is_waiting_approval()
+    original = executor._approval_preview
+    monkeypatch.setattr(executor, "_approval_preview", lambda *args: original(*args)[:4000])
+    assert not (await _activity(engine, waiting)).tools[-1].approval_preview
+    service = _approval_service(engine, tmp_path)
+    _, preview = await service.approval_details(waiting.approval_id)
+    assert not preview
+    with pytest.raises(ValueError, match="缺少操作详情"):
+        await engine.resolve_approval(waiting.approval_id, True)
+    await engine.resolve_approval(waiting.approval_id, False)
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_cli_shows_last_line_of_long_write_before_asking(tmp_path):
+    text = "正文" * 3000 + "需要核对的末尾"
+    engine, _ = _stack(tmp_path, ScriptedLLM([
+        (ToolCall("save", WRITE, {"path": "out.txt", "content": text}),), None,
+    ]))
+    waiting = await engine.execute(_request(tmp_path, "one"))
+    channel = SimpleNamespace(ask_user=AsyncMock(return_value="n"))
+    await _resolve_pending_approvals(channel, _approval_service(engine, tmp_path), waiting)
+    assert text in channel.ask_user.await_args.args[0]
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_masked_write_cannot_be_approved_via_api_or_cli(tmp_path):
+    engine, _ = _stack(tmp_path, ScriptedLLM([
+        (ToolCall("save", WRITE, {"path": "out.txt", "content": "token=private-demo"}),), None,
+    ]))
+    waiting = await engine.execute(_request(tmp_path, "one"))
+    assert waiting.state.is_waiting_approval()
+    assert (await _activity(engine, waiting)).tools[-1].arguments == {}
+    channel = SimpleNamespace(ask_user=AsyncMock(return_value="y"))
+    assert await _resolve_pending_approvals(channel, _approval_service(engine, tmp_path), waiting) == waiting
+    assert "private-demo" not in channel.ask_user.await_args.args[0]
+    with pytest.raises(ValueError, match="缺少操作详情"):
+        await engine.resolve_approval(waiting.approval_id, True)
+    await engine.resolve_approval(waiting.approval_id, False)
+    assert not (tmp_path / "out.txt").exists()
 
 
 async def test_structured_mcp_result_keeps_tail_across_turns_and_respects_server_revocation(tmp_path):
@@ -172,6 +236,109 @@ async def test_structured_mcp_result_keeps_tail_across_turns_and_respects_server
     ledger = await engine._run_repository.load_tool_ledger(denied.scope, denied.run_id)
     assert ledger.calls[0].state is ToolCallState.FAILED and "合成标题" not in str(llm.contexts)
     client.call_tool.assert_awaited_once()
+
+
+@pytest.mark.parametrize("preapproved", [False, True])
+async def test_large_browser_snapshot_is_readable_only_in_its_own_run(tmp_path, monkeypatch, preapproved):
+    browser = "builtin.browser.open"
+    names = (*TOOLS, browser)
+    page = {"text": "示例正文" * 4000 + "页尾标记", "site": "fixture", "revision": "v1",
+            "observation": 1, "pending_update": False, "targets": []}
+    opened = AsyncMock(return_value=page)
+    monkeypatch.setattr(BrowserSession, "open", opened)
+
+    def build(llm, run_id):
+        engine, executor = _stack(tmp_path, llm, names=names, preapproved=preapproved)
+        sessions = register_browser_tools(executor.registry, {})
+        executor.policy_engine.scope.global_rules["browser.read"] = PolicyDecision.ALLOW
+        request = _request(tmp_path, run_id, previous=("origin",) if run_id != "origin" else ())
+        binding = replace(request.execution_binding, allowed_tool_names=names)
+        return engine, sessions, replace(request, execution_binding=binding)
+
+    llm = ScriptedLLM([
+        (ToolCall("page", browser, {"url": "fixture"}),),
+        (ToolCall("find", RESULT_TOOLS[1], {"ref": "origin:page", "query": "页尾标记"}),),
+        *([(ToolCall("grant", AUTHORIZE, {"template": "reports"}),)] if preapproved else []),
+        (ToolCall("copy", WRITE, {"path": "reports/page.json", "content_ref": "origin:page"}),), None,
+    ])
+    engine, sessions, request = build(llm, "origin")
+    first = await engine.execute(request)
+    await sessions.release(first.run_id)
+    assert first.state.outcome() is RunOutcome.COMPLETED, first.error
+    snapshot = json.loads(llm.contexts[1].messages[-1].content)
+    assert snapshot["truncated"] and snapshot["ref"] == "origin:page"
+    assert snapshot["revision"] == "v1" and snapshot["site"] == "fixture"
+    assert snapshot["observation"] == 1 and snapshot["pending_update"] is False
+    assert "页尾标记" in json.loads(llm.contexts[2].messages[-1].content)["matches"][0]["text"]
+    assert not (await _activity(engine, first)).tools[0].result_ref
+    ledger = await engine._run_repository.load_tool_ledger(first.scope, first.run_id)
+    if preapproved:
+        assert ledger.calls[-2].state is ToolCallState.SUCCEEDED
+    assert ledger.calls[-1].state is ToolCallState.FAILED and not ledger.calls[-1].approval_id
+    assert ledger.calls[-1].result.execution_evidence.value == "not_started"
+    assert not (tmp_path / "reports/page.json").exists()
+
+    llm = ScriptedLLM([
+        (ToolCall("again", RESULT_TOOLS[0], {"ref": "origin:page"}),),
+        (ToolCall("save", WRITE, {"path": "page.json", "content_ref": "origin:page"}),), None,
+    ])
+    engine, _, request = build(llm, "later")
+    later = await engine.execute(request)
+    ledger = await engine._run_repository.load_tool_ledger(later.scope, later.run_id)
+    assert "origin:page" not in str(llm.contexts[0].messages)
+    assert [item.state for item in ledger.calls] == [ToolCallState.FAILED, ToolCallState.FAILED]
+    assert "示例正文" not in str(llm.contexts) and not (tmp_path / "page.json").exists()
+    opened.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", [WRITE, RESULT_TOOLS[0], RESULT_TOOLS[1]])
+async def test_sensitive_source_path_is_not_restored_in_approval_preview(tmp_path, operation):
+    path = "token=private-demo.txt"
+    (tmp_path / path).write_text("普通合成正文", encoding="utf-8")
+    args = {"path": "out.txt", "content_ref": "run:r"} if operation == WRITE else {"ref": "run:r"}
+    if operation == RESULT_TOOLS[1]:
+        args["query"] = "合成"
+    engine, _ = _stack(tmp_path, ScriptedLLM([
+        (ToolCall("r", READ, {"path": path}),), (ToolCall("ask", operation, args),), None,
+    ]), explicit=(operation,))
+    waiting = await engine.execute(_request(tmp_path, "run"))
+    assert waiting.state.is_waiting_approval()
+    view = await _activity(engine, waiting)
+    assert "private-demo" not in str(view.tools[0].arguments)
+    assert not view.tools[-1].approval_preview
+    events = await engine._run_repository.load_events(waiting.scope, waiting.run_id)
+    assert all("private-demo" not in str(event.data.get("approval_preview")) for event in events)
+    service = _approval_service(engine, tmp_path)
+    channel = SimpleNamespace(ask_user=AsyncMock(return_value="y"))
+    assert await _resolve_pending_approvals(channel, service, waiting) == waiting
+    assert "private-demo" not in channel.ask_user.await_args.args[0]
+    with pytest.raises(ValueError, match="缺少操作详情"):
+        await engine.resolve_approval(waiting.approval_id, True)
+    await engine.resolve_approval(waiting.approval_id, False)
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_background_reference_preview_rechecks_source_permission_while_waiting(tmp_path):
+    (tmp_path / "source.txt").write_text("机密合成正文" * 2000, encoding="utf-8")
+    engine, executor = _stack(tmp_path, ScriptedLLM([
+        (ToolCall("r", READ, {"path": "source.txt"}),),
+        (ToolCall("save", WRITE, {"path": "out.txt", "content_ref": "run:r"}),), None,
+    ]), explicit=(WRITE,))
+    request = replace(
+        _request(tmp_path, "run"), scope=RunScope(RunScopeKind.BACKGROUND, "job", "execution"),
+        origin=RunOrigin(RunOriginKind.SCHEDULED, "execution"), projection_session_id=None,
+    )
+    waiting = await engine.execute(request)
+    assert waiting.state.is_waiting_approval()
+    _, preview, invalid = await engine.inspect_approval(waiting.approval_id)
+    assert not invalid and preview.endswith("机密合成正文" * 2000)
+    assert not (await _activity(engine, waiting)).tools[-1].approval_preview
+    executor.policy_engine.scope.denied_paths.append("source.txt")
+    _, preview, invalid = await engine.inspect_approval(waiting.approval_id)
+    assert not preview and invalid
+    with pytest.raises(ValueError):
+        await engine.resolve_approval(waiting.approval_id, True)
+    assert not (tmp_path / "out.txt").exists()
 
 
 async def test_damaged_previous_payload_does_not_block_new_turn_or_repeat_source(tmp_path, caplog):
@@ -481,6 +648,118 @@ async def test_background_approval_identifies_actual_web_or_result_source(tmp_pa
     assert not (tmp_path / "copy.txt").exists()
 
 
+@pytest.mark.parametrize("operation", ["confirm", "authorize", "long_batch"])
+async def test_browser_approval_never_approves_a_hidden_or_partial_scope(tmp_path, monkeypatch, operation):
+    batch = operation != "confirm"
+    action = "favorite" if batch else "delete"
+    tool = "builtin.browser.authorize" if batch else "builtin.browser.confirm"
+    names = (*TOOLS, "builtin.browser.open", tool)
+    targets = [{"target_id": f"row-{i}", "summary": f"第{i}项" + "文" * 410} for i in range(11)]
+    if operation != "long_batch":
+        targets[0]["summary"] = "文档 token=private-demo"
+    args = {"site": "fixture", "revision": "r1", "action": action}
+    args.update({"targets": targets, "limit": 9} if batch else targets[0])
+
+    async def open_page(self, url):
+        self.site = url
+        return {"site": url, "revision": "r1", "targets": [dict(t, actions=[action]) for t in targets]}
+
+    monkeypatch.setattr(BrowserSession, "open", open_page)
+    llm = ScriptedLLM([
+        (ToolCall("page", "builtin.browser.open", {"url": "fixture"}),),
+        (ToolCall("ask", tool, args),), None,
+    ])
+    engine, executor = _stack(tmp_path, llm, names=names)
+    sessions = register_browser_tools(executor.registry, {})
+    executor.policy_engine.scope.global_rules.update({
+        "browser.read": PolicyDecision.ALLOW, "browser.write": PolicyDecision.ALLOW,
+    })
+    request = _request(tmp_path, "batch")
+    binding = replace(request.execution_binding, allowed_tool_names=names)
+    waiting = await engine.execute(replace(request, execution_binding=binding))
+    assert waiting.state.is_waiting_approval(), waiting.error
+    view = (await _activity(engine, waiting)).tools[-1]
+    service = _approval_service(engine, tmp_path)
+    original, _ = await service.approval_details(waiting.approval_id)
+    assert original.arguments == args
+    channel = SimpleNamespace(ask_user=AsyncMock(return_value="y"))
+    if operation == "long_batch":
+        assert view.arguments == args
+        done = await _resolve_pending_approvals(channel, service, waiting)
+        prompt = channel.ask_user.await_args.args[0]
+        assert all(item["summary"] in prompt and item["target_id"] in prompt for item in targets)
+        assert '"limit": 9' in prompt and done.state.outcome() is RunOutcome.COMPLETED
+    else:
+        assert view.arguments == {}
+        assert await _resolve_pending_approvals(channel, service, waiting) == waiting
+        prompt = channel.ask_user.await_args.args[0]
+        assert "private-demo" not in prompt and "拒绝" in prompt and "确认执行" not in prompt
+        channel.ask_user.return_value = "n"
+        done = await _resolve_pending_approvals(channel, service, waiting)
+        ledger = await engine._run_repository.load_tool_ledger(done.scope, done.run_id)
+        assert ledger.calls[-1].result.tool_error_code == "APPROVAL_DENIED"
+    await sessions.release(waiting.run_id)
+
+
+@pytest.mark.parametrize("tool", ["builtin.web.read", "builtin.web.download"])
+async def test_web_approval_hides_query_values_on_all_display_copies(tmp_path, tool, monkeypatch):
+    url = "https://example.org/manual?q=private-query&sig=private-signature"
+    fetch = AsyncMock(return_value=(b"fixture", "text/plain", "utf-8"))
+    monkeypatch.setattr("dotclaw.tools.public_web.fetch", fetch)
+    args = {"url": url}
+    if tool == "builtin.web.download":
+        args["path"] = "copy.txt"
+    engine, _ = _stack(tmp_path, ScriptedLLM([(ToolCall("ask", tool, args),), None]), explicit=(tool,))
+    waiting = await engine.execute(_request(tmp_path, "website"))
+    service = _approval_service(engine, tmp_path)
+    original, _ = await service.approval_details(waiting.approval_id)
+    assert original.arguments == args
+    view = (await _activity(engine, waiting)).tools[-1]
+    read = tool == "builtin.web.read"
+    channel = SimpleNamespace(ask_user=AsyncMock(return_value="y" if read else "n"))
+    done = await _resolve_pending_approvals(channel, service, waiting)
+    for display in (str(view.arguments), view.approval_preview, channel.ask_user.await_args.args[0]):
+        assert "https://example.org/manual" in display
+        assert "private-query" not in display and "private-signature" not in display
+    assert "值已隐藏" in view.approval_preview
+    if read:
+        fetch.assert_awaited_once_with(url, download=False)
+        completed = (await _activity(engine, done)).tools[-1]
+        assert completed.arguments["url"] == json.loads(completed.result)["url"] == "https://example.org/manual"
+    else:
+        fetch.assert_not_awaited()
+    assert not (tmp_path / "copy.txt").exists()
+
+
+@pytest.mark.parametrize("url", ["https://[bad?q=private-demo", "https://user:private-demo@example.org/"])
+async def test_invalid_web_call_keeps_activity_readable_without_credentials(tmp_path, url):
+    call = ToolCall("invalid", "builtin.web.read", {"url": url})
+    engine, _ = _stack(tmp_path, ScriptedLLM([(call,), None]))
+    result = await engine.execute(_request(tmp_path, "bad-url"))
+    view = (await _activity(engine, result)).tools[-1]
+    assert view.status == "failed" and "private-demo" not in view.model_dump_json()
+
+
+@pytest.mark.parametrize("args", [{}, {"template": None}])
+async def test_explicit_approval_to_list_templates_grants_nothing(tmp_path, args):
+    llm = ScriptedLLM([
+        (ToolCall("list", AUTHORIZE, args),),
+        (ToolCall("save", WRITE, {"path": "reports/out.txt", "content": "未授权"}),), None,
+    ])
+    (tmp_path / "reports").mkdir()
+    engine, _ = _stack(tmp_path, llm, explicit=(AUTHORIZE,))
+    waiting = await engine.execute(_request(tmp_path, "templates"))
+    assert waiting.state.is_waiting_approval()
+    view = (await _activity(engine, waiting)).tools[-1]
+    assert view.arguments == {"template": None} and "不会启用" in view.approval_preview
+    writing = await engine.resolve_approval(waiting.approval_id, True)
+    assert writing.state.is_waiting_approval() and writing.approval_id != waiting.approval_id
+    ledger = await engine._run_repository.load_tool_ledger(writing.scope, writing.run_id)
+    assert "reports" in json.loads(ledger.calls[0].result.output)["templates"]
+    assert ledger.calls[-1].call.name == WRITE and not (tmp_path / "reports/out.txt").exists()
+    await engine.resolve_approval(writing.approval_id, False)
+
+
 async def test_changed_template_cannot_consume_old_approval(tmp_path):
     llm = ScriptedLLM([(ToolCall("grant", AUTHORIZE, {"template": "reports"}),)])
     engine, _ = _stack(tmp_path, llm)
@@ -494,10 +773,7 @@ async def test_changed_template_cannot_consume_old_approval(tmp_path):
 async def test_cli_binds_template_preview_and_blocks_approval_when_missing(tmp_path):
     engine, _ = _stack(tmp_path, ScriptedLLM([(ToolCall("grant", AUTHORIZE, {"template": "reports"}),)]))
     waiting = await engine.execute(_request(tmp_path, "one"))
-    service = SessionInteractionService(
-        None, None, engine, run_repository=engine._run_repository,
-        approval_repository=ApprovalRepositoryAdapter(tmp_path / "store"),
-    )
+    service = _approval_service(engine, tmp_path)
     call, preview = await service.approval_details(waiting.approval_id)
     assert call.call_id == "grant" and "本次运行 one" in preview
     channel = SimpleNamespace(ask_user=AsyncMock(return_value="y"))

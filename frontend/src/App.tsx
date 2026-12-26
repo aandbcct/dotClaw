@@ -9,6 +9,7 @@ import { PersonalTasks } from "./PersonalTasks";
 import { SearchDialog } from "./SearchDialog";
 import { SessionList, SessionMenu } from "./SessionList";
 import { SettingsPanel } from "./SettingsPanel";
+import { GoogleConfirmation } from "./GoogleConfirmation";
 import { BrowserNotificationDelivery } from "./notificationDelivery";
 import { useDraft } from "./useDraft";
 import { useNotifications } from "./useNotifications";
@@ -250,5 +251,6 @@ export function App() {
       <footer className="dialog-actions"><button data-initial-focus autoFocus type="button" className="secondary-button" disabled={actionBusy} onClick={() => setDeleting(null)}>取消</button>{actionError && <button type="button" onClick={() => { void open(deleting); setDeleting(null); }}>打开会话处理运行</button>}<button type="button" className="danger-button" disabled={actionBusy} onClick={() => void confirmDelete()}>确认删除</button></footer>
     </Dialog>}
     {settingsOpen && <SettingsPanel settings={settings} loading={settingsLoading} busyKey={settingsBusy} error={settingsError} onRetry={() => void loadSettings()} onClose={() => setSettingsOpen(false)} onToggleTool={(name, enabled) => void settingAction(name, () => toggleTool(name, enabled))} onToggleSkill={(name, enabled) => void settingAction(name, () => toggleSkill(name, enabled))} onReconnectMcp={() => void settingAction("mcp", reconnectMcp)} />}
+    {activeWorkspace === "assistant" && <GoogleConfirmation />}
   </div>;
 }

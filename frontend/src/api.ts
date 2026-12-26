@@ -122,7 +122,7 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(
+export async function requestJson<T>(
   input: string,
   init?: RequestInit,
 ): Promise<T> {

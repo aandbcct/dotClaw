@@ -6,9 +6,9 @@ import type { ToolExecution } from "./types";
 const PREVIEW_LIMIT = 4000;
 
 /** 本地折叠不影响复制，后端截断的结果只能复制收到的片段。 */
-function TextPreview({ text, label, partial }: { text: string; label: string; partial?: boolean }) {
+function TextPreview({ text, label, partial, fold = true }: { text: string; label: string; partial?: boolean; fold?: boolean }) {
   const [expanded, setExpanded] = useState(false);
-  const long = text.length > PREVIEW_LIMIT;
+  const long = fold && text.length > PREVIEW_LIMIT;
   return <div className="tool-output"><div className="tool-output-heading"><strong>{label}</strong><CopyButton label={partial ? "复制结果片段" : "复制完整结果"} getText={() => text} /></div>
     <pre>{long && !expanded ? text.slice(0, PREVIEW_LIMIT) : text}</pre>
     {long && <div className="tool-preview-actions"><span>{expanded ? `共 ${text.length} 字符` : `已截断展示前 ${PREVIEW_LIMIT} 字符，共 ${text.length} 字符`}</span><button type="button" onClick={() => setExpanded(!expanded)}>{expanded ? "收起" : "展开全部"}</button></div>}
@@ -40,12 +40,34 @@ function backgroundReceiptLinks(text: string): string[] {
   } catch { return []; }
 }
 
+/** 非浏览器审批返回 undefined，浏览器参数无法核对时返回 null。 */
+export function parseBrowserApproval(tool?: ToolExecution) {
+  if (tool?.name !== "builtin.browser.authorize" && tool?.name !== "builtin.browser.confirm") return undefined;
+  const batch = tool.name === "builtin.browser.authorize";
+  const args = tool.arguments;
+  const validText = (value: unknown, max = 512): value is string =>
+    typeof value === "string" && !!value.trim() && [...value].length <= max;
+  if (!validText(args?.site) || !validText(args.action) || !validText(args.revision, 128) || Object.keys(args).length !== 5) return null;
+  const targets = batch ? args.targets : [args];
+  if (!Array.isArray(targets) || !targets.length || targets.length > 100) return null;
+  const limit = batch ? args.limit : null;
+  if (batch && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > targets.length)) return null;
+  const ids = new Set<string>();
+  for (const target of targets) {
+    if (!validText(target?.target_id) || !validText(target.summary) || ids.has(target.target_id) ||
+        (batch && Object.keys(target).length !== 2)) return null;
+    ids.add(target.target_id);
+  }
+  return { site: args.site, action: args.action, revision: args.revision, targets, limit: typeof limit === "number" ? limit : null };
+}
+
 /** 只判断用户能否核对操作，授权范围和引用正文以服务端预览为准。 */
 export function approvalDetailsReady(tool: ToolExecution): boolean {
   const has = (key: string) => Boolean(argument(tool, key)?.trim());
   const preview = typeof tool.approval_preview === "string" && Boolean(tool.approval_preview.trim());
+  if (parseBrowserApproval(tool) === null) return false;
   switch (tool.name) {
-    case "builtin.tools.authorize": return has("template") && preview;
+    case "builtin.tools.authorize": return (has("template") || tool.arguments.template === null) && preview;
     case "builtin.process.execute": return has("command");
     case "builtin.web.download": return has("url") && has("path") && preview;
     case "builtin.web.read": return has("url") && preview;
@@ -55,7 +77,10 @@ export function approvalDetailsReady(tool: ToolExecution): boolean {
       if (!has("path")) return false;
       const { append, content, content_ref } = tool.arguments;
       if (append !== undefined && typeof append !== "boolean") return false;
-      return content_ref == null ? typeof content === "string" : content == null && has("content_ref") && preview;
+      if (content_ref == null) return typeof content === "string";
+      // 旧服务只传了引用正文的前缀。仅检查预览头，正文中的同名文字不影响审批。
+      const clipped = tool.approval_preview?.split("\n引用正文\n", 1)[0].includes("\n引用正文（仅展示前 ");
+      return content == null && has("content_ref") && preview && !clipped;
     }
     case "builtin.files.edit": return has("path") && Boolean(argument(tool, "old_text")) && argument(tool, "new_text") !== null;
     case "builtin.files.move":
@@ -73,6 +98,20 @@ export function approvalDetailsReady(tool: ToolExecution): boolean {
 /** 只展示当前审批精确关联的参数，不猜测其他工具的操作。 */
 export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
   if (!tool) return <p>审批操作详情暂不可用，请刷新</p>;
+  const browser = parseBrowserApproval(tool);
+  if (browser !== undefined) {
+    const batch = tool.name === "builtin.browser.authorize";
+    return <div className="approval-summary">
+      <strong>{batch ? "浏览器批量授权" : "浏览器单次高影响操作"}（尚未批准）</strong>
+      <p>仅限本次任务的当前浏览器会话，{batch ? "仅适用于下列对象。" : "仅限本次操作，每次均需审批。"}</p>
+      {browser
+        ? <><p>站点：{browser.site} · 动作：{browser.action} · 页面版本：{browser.revision}</p>
+          {batch && <><p>对象数量：{browser.targets.length}</p><p>申请额度：最多 {browser.limit} 次</p></>}
+          {browser.targets.map((target) => <p key={target.target_id}>对象编号：{target.target_id} · 摘要：{target.summary}</p>)}</>
+        : <p>参数缺失、被隐藏或格式有误，无法核对操作范围。</p>}
+      <details><summary>原始参数</summary><pre>{JSON.stringify(tool.arguments, null, 2)}</pre></details>
+    </div>;
+  }
   const command = argument(tool, "command"), path = argument(tool, "path"), content = argument(tool, "content");
   if (!approvalDetailsReady(tool)) return <div className="approval-summary"><strong>{tool.name}</strong><p role="alert">审批参数或服务端预览不完整，请重新查询审批。</p><pre>{JSON.stringify(tool.arguments, null, 2)}</pre></div>;
   if (tool.name === "builtin.process.execute" && command !== null) return <div className="approval-summary"><strong>执行命令</strong><pre>{command}</pre><CopyButton label="复制命令" getText={() => command} /></div>;
@@ -80,11 +119,12 @@ export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
   const destination = argument(tool, "destination");
   switch (tool.name) {
     case "builtin.tools.authorize":
+      if (tool.arguments.template === null) return <div className="approval-summary"><strong>查看可用的任务模板</strong>{preview}</div>;
       return <div className="approval-summary"><strong>本次运行的任务授权范围</strong><p>模板：{argument(tool, "template")}</p>{preview}</div>;
     case "builtin.files.write_text":
       return <div className="approval-summary"><strong>{tool.arguments.append ? "写入文件（追加模式）" : "写入文件（覆盖模式）"}</strong><p>{path}</p>
         {content === null ? <p>引用来源：<code>{argument(tool, "content_ref")}</code></p> :
-          <details><summary>待写入内容预览</summary><TextPreview text={content} label={content ? "待写入内容" : "待写入内容为空"} /></details>}
+          <details><summary>待写入内容预览</summary><TextPreview text={content} fold={false} label={content ? "待写入内容" : "待写入内容为空"} /></details>}
         {preview}</div>;
     case "builtin.files.move":
     case "builtin.files.copy":

@@ -175,6 +175,37 @@ it.each([
   expect(approve().disabled).toBe(true);
 });
 
+it("列举模板需有明确的只读参数和服务端预览，缺失的启用参数不能当作列举", async () => {
+  const user = userEvent.setup(), callbacks = actions();
+  const view = (args: Record<string, unknown>, approval_preview?: string) => <RunActivityPanel
+    {...callbacks} message={message} canControl activities={[{
+      ...activity, status: "waiting_approval", approval_call_id: "c", steps: [],
+      tools: [{ ...activity.tools[0], name: "builtin.tools.authorize", arguments: args, approval_preview }],
+    }]} />;
+  const { rerender } = render(view({}, "申请模板 reports"));
+  const approve = () => screen.getByRole("button", { name: "批准并继续" }) as HTMLButtonElement;
+  expect(approve().disabled).toBe(true);
+  rerender(view({ template: null }));
+  expect(approve().disabled).toBe(true);
+  rerender(view({ template: null }, "仅列出可用模板，不会启用任何模板。"));
+  expect(screen.getByText("查看可用的任务模板")).toBeTruthy();
+  expect(screen.queryByText("本次运行的任务授权范围")).toBeNull();
+  await user.click(approve());
+  expect(callbacks.onApprove).toHaveBeenCalledExactlyOnceWith("r", true);
+});
+
+it.each(["builtin.browser.authorize", "builtin.browser.confirm"])("%s 脱敏后缺少可核对参数时只能拒绝", async (name) => {
+  const callbacks = actions(), user = userEvent.setup();
+  render(<RunActivityPanel {...callbacks} message={message} canControl activities={[{
+    ...activity, status: "waiting_approval", approval_call_id: "c", steps: [],
+    tools: [{ ...activity.tools[0], name, arguments: {} }],
+  }]} />);
+  expect(screen.getByText(/无法核对操作范围/)).toBeTruthy();
+  expect((screen.getByRole("button", { name: "批准并继续" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(screen.getByRole("button", { name: "拒绝" }));
+  expect(callbacks.onApprove).toHaveBeenCalledExactlyOnceWith("r", false);
+});
+
 it.each([
   { operation: "write_text", args: { path: "demo" } },
   { operation: "write_text", args: { content: "正文" } },

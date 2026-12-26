@@ -1,0 +1,72 @@
+# 分段复制。第一段合并到宿主配置，保留原角色的其他工具及规则。
+# 替换地址、账号标识、owner 和 repo。仅连接可信的外置只读服务。
+# 服务端自行配置仅限目标仓库的身份，启用 --read-only --tools list_issues，
+# 需支持 2026-07-28 和 structuredContent。此处不包含凭据，也不启动服务。
+# mcp.connect 为全局规则，合并前检查允许列表，避免放开其他连接。
+tools:
+  mcp_enabled: true
+  mcp_servers:
+    - name: github_issues
+      transport: streamable_http
+      url: http://127.0.0.1:8080/mcp
+  policy:
+    allowed_mcp_servers: [github_issues]
+    rules:
+      mcp.connect: allow
+      mcp.call: ask
+rbac:
+  bindings:
+    personal-assistant: assistant
+  roles:
+    assistant:
+      tools:
+        - builtin.awareness.sources.list
+        - builtin.awareness.sources.preview
+        - builtin.awareness.sources.create
+        - builtin.awareness.sources.update
+        - builtin.awareness.sources.stop
+        - mcp.github_issues.list_issues
+      rules: {}
+scheduler:
+  enabled: true
+awareness:
+  read_grants:
+    - id: issues-read
+      agent_id: personal-assistant
+      server: github_issues
+      original_tool: list_issues
+      account_binding: dedicated-issues-reader
+      fixed_args:
+        owner: example-org
+        repo: demo
+        perPage: 100
+        fields: [number, title, state, updated_at]
+      page_arg: after
+      allowed_item_fields: [number, title, state, updated_at]
+      min_interval_seconds: 600
+---
+# 第二段为 builtin.awareness.sources.preview 参数，固定参数由授权补齐。
+# 试读仅检查第一页。确认范围和样本后再登记，等待完整基线成功。
+config:
+  grant_id: issues-read
+  tool: mcp.github_issues.list_issues
+  interval_seconds: 600
+  items: [issues]
+  id: [number]
+  revision: [updated_at]
+  fields: {title: [title], text: [state]}
+  page: {kind: token, arg: after, next: [pageInfo, endCursor]}
+  sync: {kind: snapshot}
+---
+# 第三段为 builtin.awareness.sources.create 参数，替换为本次试读的 preview_ref。
+preview_ref: REPLACE_WITH_PREVIEW_REF
+config:
+  grant_id: issues-read
+  tool: mcp.github_issues.list_issues
+  interval_seconds: 600
+  items: [issues]
+  id: [number]
+  revision: [updated_at]
+  fields: {title: [title], text: [state]}
+  page: {kind: token, arg: after, next: [pageInfo, endCursor]}
+  sync: {kind: snapshot}

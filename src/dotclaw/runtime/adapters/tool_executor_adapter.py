@@ -218,7 +218,7 @@ class ToolExecutorAdapter(ToolPort):
         if not record or not record.result:
             raise ValueError(unavailable)
         name = record.call.name
-        if (name not in granted or not supports_result_reference(name)
+        if (name not in granted or not supports_result_reference(name, same_run=run_id == execution.run_id)
                 or name not in effective_tool_names(run.policy, run.execution_binding, self._executor.granted_tool_names)):
             raise ValueError(unavailable)
         return _stored_result(record, run, include_output=current is None)

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from ...runtime.application.run_watch_service import RunObservation
-from ...runtime.application.tool_permissions import supports_result_reference
+from ...runtime.application.tool_permissions import checked_approval_preview, supports_result_reference, writes_reference
 from ...runtime.domain.facts import AgentRun, RunMessage, RunMessageKind
 from ...runtime.domain.events import RunEvent, RunEventType
 from ...runtime.domain.scope import RunScopeKind
 from ...runtime.domain.state import RunOutcome, Suspended
 from ...runtime.domain.cancellation import CancellationPhase
-from ...trace.tool_redaction import clean_tool_output, clean_tool_value
+from ...trace.tool_redaction import clean_tool_output, display_tool_arguments
 from .schemas import RunActivityResponse, ToolExecutionResponse, RunStepResponse, CancellationActivityResponse, WebRunStatus
 
 
@@ -54,7 +54,7 @@ def _run_activity(
                 name=str(event.data.get("tool_name") or (call.name if call is not None else "工具")),
                 status="running",
                 started_at=event.occurred_at if event.event_type is RunEventType.TOOL_STARTED else "",
-                arguments={} if background or call is None else clean_tool_value(call.arguments),
+                arguments={} if background or call is None else display_tool_arguments(call.name, call.arguments),
             )
             steps[call_id] = current
         if event.event_type is RunEventType.TOOL_STARTED:
@@ -66,8 +66,6 @@ def _run_activity(
             current.error = ""
         elif event.event_type is RunEventType.WAITING_APPROVAL:
             current.status = "approval_required"
-            if not background:
-                current.approval_preview = str(event.data.get("approval_preview", ""))
             current.completed_at = ""
             current.result = ""
             current.error = ""
@@ -112,6 +110,11 @@ def _run_activity(
             if event.event_type is RunEventType.WAITING_APPROVAL and event.data.get("approval_id") == approval_id:
                 value = event.data.get("call_id")
                 approval_call_id = value if isinstance(value, str) and value else None
+                if not background and approval_call_id in steps and (call := calls.get(approval_call_id)):
+                    if writes_reference(call):
+                        steps[approval_call_id].approval_preview = observation.approval_preview if observation else ""
+                    else:
+                        steps[approval_call_id].approval_preview = checked_approval_preview(event.data)
     elif run.state.is_waiting_delegation() and isinstance(run.state.mode, Suspended):
         status_value = WebRunStatus.WAITING_DELEGATION.value
         child_run_id = run.state.mode.control_id

@@ -29,6 +29,8 @@ class StoredResult:
     def text_for_write(self) -> str:
         if self.status != "completed":
             raise ValueError("只能引用已成功完成的结果写入文件")
+        if self.name.startswith("builtin.browser."):
+            raise ValueError("浏览器快照仅限原运行分段读取或搜索，不能引用写入文件")
         if self.redacted:
             raise ValueError("结果含已隐藏的敏感字段，不能作为完整内容直接写入")
         if self.name == "builtin.web.read":

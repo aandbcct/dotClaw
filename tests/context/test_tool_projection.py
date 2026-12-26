@@ -29,6 +29,27 @@ def _size(messages):
                for call in messages[0].tool_calls) + sum(len(m.content) for m in messages[1:])
 
 
+@pytest.mark.parametrize("width", [0, 8000])
+def test_task_page_does_not_claim_there_are_no_reminders(width):
+    page = {"operation": "tasks.query", "outcome": "succeeded", "reminder_refs": [],
+            "data": {"kind": "task_page", "items": [{"id": "t1", "title": "事项" + "甲" * width}]}}
+    detail = {"operation": "tasks.get", "outcome": "succeeded", "reminder_refs": [],
+              "data": {"kind": "task_detail", "reminders": []}}
+    messages = _messages(
+        (ToolCall("a", "builtin.assistant.tasks.query", {}), json.dumps(page, ensure_ascii=False)),
+        (ToolCall("b", "builtin.assistant.tasks.get", {"task_id": "t1"}), json.dumps(detail)),
+    )
+    projected = project_tool_messages(messages)
+    for result in (projected, project_tool_messages(projected, compact=True)):
+        current = json.loads(result[1].content)
+        assert "reminder_refs" not in current
+        assert "未查询提醒" in current["message"] and "builtin.assistant.tasks.get" in current["message"]
+        assert json.loads(result[2].content) == detail
+        if not width:
+            assert current["data"]["items"][0]["id"] == "t1"
+    assert json.loads(messages[1].content) == page
+
+
 def test_multi_call_recent_first_bounded_pair_and_compact():
     messages = _messages(*(
         (ToolCall(str(i), "mcp.fake.op", {"path": str(i), "body": "参" * 9000}), "正文" * 5000)

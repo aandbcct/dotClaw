@@ -26,6 +26,7 @@ from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SCOPE_MI
 from ..runtime.application.request_factory import create_run_request
 from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
+from ..runtime.application.tool_permissions import checked_approval_preview, writes_reference
 from ..runtime.domain.context import ContextOwner
 from ..runtime.domain.events import RunEventType
 from ..runtime.domain.facts import AgentRun, RunErrorCode, ToolCall
@@ -286,7 +287,10 @@ class SessionInteractionService:
         for message in messages:
             for call in message.tool_calls:
                 if call.call_id == event.data.get("call_id") and call.name == event.data.get("tool_name"):
-                    return call, event.data.get("approval_preview", "")
+                    if writes_reference(call):
+                        _, preview, _ = await self._coordinator.inspect_approval(approval_id)
+                        return call, preview or ""
+                    return call, checked_approval_preview(event.data)
         return None
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:

@@ -107,6 +107,13 @@ def validate_binding(config: SourceConfig, binding: GrantBinding) -> None:
             or (config.sync.kind == "cursor" and config.sync.arg != grant.sync_arg)
             or any(path[0] not in grant.allowed_item_fields for path in config.item_paths())):
         raise SourceReadError("grant_mismatch")
+    if binding.github_issues and (
+        config.items != ["issues"] or config.id != ["number"] or config.revision != ["updated_at"]
+        or config.fields != {"title": ["title"], "text": ["state"]} or config.exclude_if_present is not None
+        or config.page.kind != "token" or config.page.next != ["pageInfo", "endCursor"]
+        or config.sync.kind != "snapshot"
+    ):
+        raise SourceReadError("grant_mismatch")
 
 
 _MISSING = object()
@@ -166,7 +173,32 @@ def parse_page(config: SourceConfig, binding: GrantBinding, payload: dict, *,
 
     page = config.page
     next_page = None
-    if page.kind == "token":
+    if binding.github_issues:
+        total = _value(payload, ["totalCount"])
+        more = _value(payload, ["pageInfo", "hasNextPage"])
+        if type(total) is not int or total < 0 or type(more) is not bool:
+            raise SourceReadError("invalid_boundary")
+        if total > 5000:
+            raise SourceReadError("collection_limit")
+        if (not items and (more or page_position is not None)
+                or len(items) > config.fixed_args.get("perPage", 100)
+                or len(items) > total or (more and len(items) == total)
+                or (page_position is None and not more and len(items) != total)):
+            raise SourceReadError("invalid_boundary")
+        for item in items:
+            if type(item.item_key) is not int or item.item_key <= 0 or not isinstance(item.revision, str):
+                raise SourceReadError("invalid_identifier")
+            if not all(item.fields.get(key, "").strip() for key in ("title", "text")):
+                raise SourceReadError("missing_content")
+        if len({item.item_key for item in items}) != len(items):
+            raise SourceReadError("invalid_boundary")
+        # 末页也可能携带游标，只有明确存在下一页才使用它。
+        if more:
+            token = _value(payload, page.next)
+            if not isinstance(token, str) or not token.strip():
+                raise SourceReadError("invalid_boundary")
+            next_page = token
+    elif page.kind == "token":
         token = _value(payload, page.next)
         if token is not None and token != "":
             next_page = _position(token)
