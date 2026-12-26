@@ -308,6 +308,7 @@ class CalendarReviewState(StrictModel):
     operation_key: str
     run_id: str | None = None
     input_id: str | None = None
+    initial_source: AssistantSourceRef | None = None
     session_id: str | None = None
     source_quote: str | None = None
     web_id: str | None = None

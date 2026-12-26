@@ -95,7 +95,8 @@ export function CalendarHistory({ revision, timezone, onOpen, onResolved, receip
       {receipt ? <>
         <strong>{receipt.summary}</strong>
         <p>操作时的快照 · {receipt.receipt_id}</p>
-        <CalendarChanges changes={receipt.changes} timezone={timezone} onOpen={busy ? undefined : (id) => { close(); onOpen(id); }} />
+        <CalendarChanges changes={receipt.changes} timezone={receipt.timezone || timezone} onOpen={busy ? undefined : (id) => { close(); onOpen(id); }} />
+        {receipt.impacts?.map((impact, i) => <p key={i}>联动 · {impact}</p>)}
         {receipt.can_undo ? <>
           <p>撤销会取消本次新建项，或把改期项恢复到原时段。整组一起办理，若之后有其他变更会重新核对。已触发的提醒、已发送的消息与已停止的跟进无法恢复。</p>
           <button type="button" disabled={busy} className="danger-button" onClick={() => void undo(receipt)}>确认撤销这次安排</button>

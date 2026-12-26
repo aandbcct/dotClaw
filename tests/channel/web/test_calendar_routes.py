@@ -31,20 +31,21 @@ def clock():
 
 
 @pytest.fixture
-async def web(tmp_path):
+async def web(tmp_path, request):
+    zone = getattr(request, 'param', ZONE)
     path = tmp_path / "calendar.sqlite3"
-    repo = SqlitePersonalTaskRepository(path, ZONE)
+    repo = SqlitePersonalTaskRepository(path, zone)
     await repo.initialize()
     host = SimpleNamespace(
-        personal_task_service=PersonalTaskService(repo, timezone=ZONE, clock=clock),
-        followup_service=FollowupService(SqliteFollowupRepository(path), timezone=ZONE, clock=clock),
-        reminder_service=ReminderService(repo, timezone=ZONE, clock=clock),
+        personal_task_service=PersonalTaskService(repo, timezone=zone, clock=clock),
+        followup_service=FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=clock),
+        reminder_service=ReminderService(repo, timezone=zone, clock=clock),
         project_root=None, shutdown=AsyncMock(), scheduler_enabled=False,
     )
 
     async def restart():
         await repo.initialize()
-        host.assistant_service = AssistantService(path, timezone=ZONE, repository=SqliteAssistantRepository(path), clock=clock)
+        host.assistant_service = AssistantService(path, timezone=zone, repository=SqliteAssistantRepository(path), clock=clock)
         return host
 
     app = create_app(host_factory=restart)
@@ -299,3 +300,150 @@ async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web):
         rows = db.execute("SELECT summary,source_json FROM task_progress").fetchall()
         assert len(rows) == 1 and rows[0][0] == "材料交了一半" and "feedback-original" in rows[0][1]
     assert (await repo.list_reminders(task_id))[0].version == 2
+
+
+async def test_g23_busy_storage_has_no_effect_and_original_key_can_retry(web):
+    client, repo, _ = web
+    body = create("blocked", "锁定检查", "10:00", "11:00")
+    with closing(repo._connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        unavailable = await client.post(TASKS, json=body)
+        assert unavailable.status_code == 500
+        assert "事务暂时无法" in unavailable.json()["error"]["message"]
+        assert connection.execute("SELECT count(*) FROM personal_tasks").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM assistant_operations").fetchone()[0] == 0
+        connection.rollback()
+    saved = await client.post(TASKS, json=body)
+    assert saved.status_code == 201
+    assert (await client.post(TASKS, json=body)).json() == saved.json()
+    assert len(await repo.list(None)) == 1
+
+
+async def test_g14_preview_uses_local_time_and_detects_reminder_changes_before_confirmation(web):
+    client, repo, _ = web
+    item = (await client.post(TASKS, json=create("report", "汇报", "10:00", "11:00",
+        reminders=[{"kind": "before_scheduled", "offset_minutes": 30}]))).json()
+    task_id = item["id"]
+    await client.post(TASKS, json=create("busy", "组会", "15:00", "16:00"))
+    patch = {"title": "汇报", "description": "", "deadline": None, "planning": plan("15:00", "16:00")}
+    preview = await client.post(CAL + "/check", json={"changes": [
+        {"action": "update", "task_id": task_id, "expected_version": 1, "patch": patch}]})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["timezone"] == ZONE.key
+    assert any(at("14:30") in s for s in preview.json()["impacts"])
+    conflict = await client.put(f"{TASKS}/{task_id}", json={**patch, "expected_version": 1, "operation_id": "move"})
+    card = conflict.json()["error"]["details"]
+    assert card["timezone"] == ZONE.key and preview.json()["impacts"][0] in card["impacts"]
+    await present(client, card)
+    assert (await client.post(f"{TASKS}/{task_id}/reminders", json={"expected_task_version": 1,
+        "rule": {"kind": "before_scheduled", "offset_minutes": 10}})).status_code == 201
+    response = await resolve(client, card)
+    assert response.status_code == 409 and response.json()["error"]["code"] == "review_changed"
+    assert (await repo.get(task_id)).version == 1
+    updated = response.json()["error"]["details"]
+    assert any(at("14:50") in s for s in updated["impacts"])
+    await present(client, updated, key="shown-latest")
+    saved = await resolve(client, updated, key="accepted-latest")
+    assert saved.status_code == 200
+    receipt = (await client.get(CAL + "/receipts/" + saved.json()["receipt_id"])).json()
+    assert receipt["timezone"] == ZONE.key
+    assert all(any(at(when) in msg for msg in receipt["impacts"]) for when in ("14:30", "14:50"))
+    assert {r.next_fire_at for r in await repo.list_reminders(task_id)} == {
+        datetime.fromisoformat(at("14:30")), datetime.fromisoformat(at("14:50"))}
+
+
+async def test_g29_payload_measured_in_utf8_never_truncates_or_replaces_a_review(web):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("block", "组会", "10:00", "11:00"))
+    sample = create("draft", "面试", "10:30", "11:30", description="汉字")
+    original = (await client.post(TASKS, json=sample)).json()["error"]["details"]
+
+    def size(request_id):
+        with closing(repo._connect()) as db:
+            return db.execute("SELECT length(CAST(payload_json AS BLOB)) FROM assistant_requests WHERE id=?",
+                              (request_id,)).fetchone()[0]
+
+    limit = "汉字" + "x" * (16 * 1024 - size(original["request_id"]))
+    response = await client.post(TASKS, json={**sample, "operation_id": "exact", "description": limit})
+    assert response.status_code == 409, response.text
+    accepted = response.json()["error"]["details"]
+    assert size(accepted["request_id"]) == 16384
+    await restart()
+    await present(client, accepted)
+    oversized = await client.post(TASKS, json={**sample, "operation_id": "large", "description": limit + "y",
+        "review_id": accepted["request_id"], "review_version": accepted["version"]})
+    assert oversized.status_code == 422 and oversized.json()["error"]["code"] == "review_too_large"
+    saved = await client.get(f"{CAL}/reviews/{accepted['request_id']}")
+    assert saved.json() == accepted
+    assert len(await repo.list(None)) == 1
+
+
+async def test_g23_extended_fields_require_an_operation_key(web):
+    client, repo, _ = web
+    body = create("tmp", "占用", "10:00", "11:00")
+    del body["operation_id"]
+    for extra in ({"review_id": "old", "review_version": 1}, {"constraints": {"until": at("09:00")}}):
+        assert (await client.post(TASKS, json={**body, **extra})).status_code == 422
+    assert not await repo.list(None)
+    assert (await client.post(TASKS, json=body)).status_code == 201
+
+
+async def test_report_changes_only_an_existing_events_time_and_keeps_its_occupancy(web):
+    client, repo, _ = web
+    original = (await client.post(TASKS, json=create("event", "面试", "10:00", "11:00",
+        description="带纸质简历", planning=plan("10:00", "11:00", event=True)))).json()
+    task = (await client.post(TASKS, json=create("task", "整理", "12:00", "13:00"))).json()
+    body = {"title": "不应覆盖", "expected_version": 1, "description": "", "deadline": None,
+        "operation_id": "report-new", "change_origin": "reported",
+        "planning": {**plan("15:00", "16:00", event=True), "busy": False}}
+    response = await client.put(f"{TASKS}/{original['id']}", json=body)
+    assert response.status_code == 200, response.text
+    current = await repo.get(original["id"])
+    assert (current.title, current.description, current.planning.busy) == ("面试", "带纸质简历", True)
+    assert current.planning.event_time.value == datetime.fromisoformat(at("15:00"))
+    for other, version in [(task, 1), (original, 2)]:
+        invalid = await client.put(f"{TASKS}/{other['id']}", json={
+            **body, "operation_id": f"bad-report-{version}", "expected_version": version})
+        assert invalid.status_code == 422, invalid.text
+        assert (await repo.get(other["id"])).version == version
+
+
+@pytest.mark.parametrize("web", [ZoneInfo("America/New_York")], indirect=True)
+async def test_g07_g22_g30_business_zone_gap_fold_old_payload_and_corrupt_storage(web):
+    client, repo, restart = web
+    for index, value in enumerate(["2025-03-09T02:30:00-05:00", "2025-03-09T02:30:00-04:00",
+                                   "2025-11-02T01:30:00", "2025-11-02T01:30:00-06:00"]):
+        rejected = await client.post(TASKS, json={"title": "无效当地时刻", "operation_id": f"reject-{index}",
+            "planning": {"scheduled_time": {"kind": "datetime", "value": value}}})
+        assert rejected.status_code == 422, rejected.text
+    assert not await repo.list(None)
+    records = []
+    for hour in (4, 5):
+        start = f"2025-11-02T01:30:47.500-0{hour}:00"
+        end = f"2025-11-02T01:45:47.500-0{hour}:00"
+        row = await client.post(TASKS, json={"title": "回拨时间", "operation_id": f"fold-{hour}", "planning": {
+            "kind": "task", "scheduled_time": {"kind": "datetime", "value": start},
+            "end_time": {"kind": "datetime", "value": end}, "busy": False, "estimated": True}})
+        assert row.status_code == 201, row.text
+        records.append(await repo.get(row.json()["id"]))
+    assert (records[1].planning.start.value - records[0].planning.start.value).total_seconds() == 3600
+    task = records[1]
+    path = f"{TASKS}/{task.id}"
+    payload = {"expected_version": 1, "title": "只改名字", "description": "", "deadline": None,
+               "planning": {"kind": "task", "scheduled_time": {"kind": "datetime", "value": start},
+                            "event_time": None, "time_text": "", "related_task_id": None}}
+    edited = await client.put(path, json=payload)
+    assert edited.status_code == 200, edited.text
+    await restart()
+    assert (await repo.get(task.id)).planning == task.planning
+    payload["expected_version"] = 2
+    payload["planning"]["scheduled_time"]["value"] = "2025-11-02T01:33:47.500-05:00"
+    moved = await client.put(path, json={**payload, "operation_id": "legacy-move"})
+    assert moved.status_code == 200, moved.text
+    plan_after = (await repo.get(task.id)).planning
+    assert plan_after.estimated and not plan_after.busy
+    assert plan_after.end_time.value == datetime.fromisoformat("2025-11-02T06:48:47.500Z")
+    with closing(repo._connect()) as db:
+        db.execute("""UPDATE personal_tasks SET planning_json=json_remove(planning_json,'$.busy') WHERE id=?""", (task.id,))
+    broken = await client.get(path)
+    assert broken.status_code == 500 and "error" in broken.json()

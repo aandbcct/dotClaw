@@ -65,11 +65,17 @@ class CalendarWriteInput(StrictInput):
     source_quote: str | None = Field(default=None, description="安排或改期的当前用户原文，不能引用其他轮次。")
     review_id: str | None = None
     review_version: int | None = Field(default=None, ge=1)
+    decision: Literal["accept_change", "accept_overlap", "accept_risk"] | None = Field(
+        default=None, description="原工具单独审批时，带已展示的待决编号、版本、用户决定和原操作。改选不填。")
 
     @model_validator(mode="after")
     def paired_review(self):
         if (self.review_id is None) != (self.review_version is None):
             raise ValueError("改选时须提供待决编号及版本")
+        if self.decision is not None and (not self.review_id or getattr(self, "mode", "direct") != "direct"):
+            raise ValueError("原动作确认需要已展示的同一待决及版本")
+        if self.request_id and self.review_id or getattr(self, "undo_of", None) and (self.review_id or self.request_id):
+            raise ValueError("改选、原请求和撤销引用不能并用")
         return self
 
 

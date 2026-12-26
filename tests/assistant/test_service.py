@@ -27,6 +27,8 @@ from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind
 from tests.runtime_v2.pa5_test_support import assistant_chat_scope
 from dotclaw.tools.base import ToolExecutionContext
 
+from .calendar_support import Conversation, chat
+
 
 NOW = datetime(2032, 4, 5, 12, tzinfo=UTC)
 
@@ -178,17 +180,20 @@ async def test_planning_receipts_render_local_offset_without_turning_date_into_m
     service = AssistantService(
         path, timezone=timezone, repository=SqliteAssistantRepository(path), clock=lambda: NOW,
     )
+    runs = RunRepository()
+    service.bind_run_repository(runs)
+    chat = Conversation(service, task_repository, runs)
     date_event = await service.create_task(
-        TaskCreateInput(title="日期事件", planning={
+        TaskCreateInput(title="日期事件", source_quote=chat.turn("登记4月10日日期事件"), planning={
             "kind": "event", "event_time": {"kind": "date", "value": "2032-04-10"},
         }),
-        make_context(call_id="date-event", key="date-event"),
+        chat.context,
     )
     timed_event = await service.create_task(
-        TaskCreateInput(title="精确事件", planning={
+        TaskCreateInput(title="精确事件", source_quote=chat.turn("安排4月11日20点精确事件"), planning={
             "kind": "event", "event_time": {"kind": "datetime", "value": "2032-04-11T20:00:00+08:00"},
         }),
-        make_context(call_id="timed-event", key="timed-event"),
+        chat.context,
     )
 
     assert date_event.task_refs[0].planning.event_time.value == date(2032, 4, 10)
@@ -211,9 +216,10 @@ async def test_planning_receipts_render_local_offset_without_turning_date_into_m
     cleared = await service.update_task(
         TaskUpdateInput(
             task_id=timed_event.task_refs[0].id, expected_version=timed_event.task_refs[0].version,
+            source_quote=chat.turn("清除精确事件的具体时间，保留晚上"),
             patch={"planning": {"kind": "event", "event_time": None, "time_text": "晚上"}},
         ),
-        make_context(call_id="clear-event-time", key="clear-event-time"),
+        chat.context,
     )
     assert cleared.task_refs[0].planning.event_time is None
     assert cleared.task_refs[0].planning.time_text == "晚上"
@@ -228,14 +234,14 @@ async def test_planning_receipts_render_local_offset_without_turning_date_into_m
 
 
 @pytest.mark.asyncio
-async def test_reminder_status_mutates_persisted_rule_and_task_link(tmp_path):
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+async def test_reminder_status_mutates_persisted_rule_and_task_link(chat):
+    service, task_repository = chat.service, chat.tasks
     create = await service.create_task(
         TaskCreateInput(
-            title="提交申请",
+            title="提交申请", source_quote=chat.turn("记下提交申请，每天13点提醒"),
             reminders=[{"kind": "daily", "local_time": "13:00"}],
         ),
-        make_context(),
+        chat.context,
     )
     task = create.task_refs[0]
     reminder = create.reminder_refs[0]
@@ -303,11 +309,12 @@ async def test_idempotent_replay_conflict_and_failed_draft_has_no_task_side_effe
 
 
 @pytest.mark.asyncio
-async def test_completing_task_cancels_its_persisted_reminders(tmp_path):
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+async def test_completing_task_cancels_its_persisted_reminders(chat):
+    service, task_repository = chat.service, chat.tasks
     created = await service.create_task(
-        TaskCreateInput(title="完成后停止提醒", reminders=[{"kind": "daily", "local_time": "13:00"}]),
-        make_context(),
+        TaskCreateInput(title="完成后停止提醒", source_quote=chat.turn("记下完成后停止提醒，每天13点提醒"),
+                        reminders=[{"kind": "daily", "local_time": "13:00"}]),
+        chat.context,
     )
     task = created.task_refs[0]
     reminder = created.reminder_refs[0]

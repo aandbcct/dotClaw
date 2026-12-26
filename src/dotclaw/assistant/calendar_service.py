@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import closing
 from dataclasses import dataclass
+from hashlib import sha256
 from datetime import datetime
 import sqlite3
 from typing import TYPE_CHECKING, Literal
@@ -26,12 +27,12 @@ from .calendar_inputs import (
 )
 from .calendar_planning import PreparedCalendar, check_proposal, prepare
 from .calendar_reviews import (
-    CalendarFailure, allocated, display, inverse, load_review, presented_at, receipts, record_receipt, retire,
-    same_basis, save_review,
+    CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at, receipts, record_receipt, retire,
+    require_independent, same_basis, save_review,
 )
 from .models import (
     AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
-    CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
+    AssistantSourceRef, CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
     RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
 )
 from .sqlite_repository import AssistantRequestConflict
@@ -108,7 +109,7 @@ class CalendarService:
                 return query_calendar(snapshot, query)
             if isinstance(query, Constraints):
                 return find_slots(snapshot, query)
-            return check_proposal(snapshot, query)
+            return check_proposal(snapshot, query, db)
 
     async def read(self, query: CalendarQuery | Constraints | CalendarCheckInput | CalendarPreferencesGet |
                    CalendarReceiptInput, origin: str = "web"):
@@ -117,8 +118,13 @@ class CalendarService:
     async def _execute(self, operation: AssistantOperationName, caller: CalendarCaller,
                        arguments: BaseModel, action) -> AssistantOperationResult:
         tool_name = "builtin.assistant." + operation if caller.context else "web." + operation
-        return await self.assistant._execute_once(caller.key, tool_name, arguments, caller.context, action,
-                                                 web_request_id=caller.web_id, error_operation=operation)
+        async def execute(db, tasks, reminders, now):
+            # 外层结果必须标识实际调用，否则执行器会把冲突详情包成通用错误。业务动作保留在回执内。
+            result = await action(db, tasks, reminders, now)
+            return result.model_copy(update={"operation": operation})
+
+        return await self.assistant._execute_once(caller.key, tool_name, arguments, caller.context, execute,
+                                                 web_request_id=caller.web_id, error_operation=operation, bind_caller=True)
 
     async def preferences(self, value: CalendarPreferencesSet, caller: CalendarCaller) -> AssistantOperationResult:
         async def action(db, task_service, reminder_service, now):
@@ -137,14 +143,8 @@ class CalendarService:
         latest = next((t for t in snapshot.tasks if t.id == intent.task_id), None)
         if not latest or latest.status not in ACTIVE or latest.planning.kind != PersonalTaskKind.EVENT:
             raise AssistantRequestConflict("已报告事件不再有效")
-        # 重新拼合时只取报告中的时间，不用旧标题、说明、截止或其他字段覆盖用户编辑。
-        planning = intent.patch.planning
-        new_plan = planning.model_copy(update={"time_text": latest.planning.time_text,
-                                               "related_task_id": latest.planning.related_task_id,
-                                               "busy": latest.planning.busy})
-        patch = intent.patch.model_copy(update={"planning": new_plan})
-        intent = intent.model_copy(update={"expected_version": latest.version, "patch": patch})
-        prepared = prepare(snapshot, submission.model_copy(update={"intent": intent}), [])
+        intent = intent.model_copy(update={"expected_version": latest.version})
+        prepared = prepare(snapshot, submission.model_copy(update={"intent": intent}), [], db)
         if not state.refresh and same_basis(state.check, prepared.check) and state.preference_version == snapshot.preferences.version:
             return request
         updated = state.model_copy(update={"check": prepared.check, "preference_version": snapshot.preferences.version,
@@ -219,9 +219,14 @@ class CalendarService:
                   caller: CalendarCaller) -> AssistantRequest | None:
         if submission.review_id is None:
             return None
-        previous = load_review(db, submission.review_id, caller.origin, submission.review_version)
+        previous = load_review(db, submission.review_id, caller.origin, submission.review_version,
+                               associated=caller.origin == "tool" and submission.associated)
         state = previous.payload.calendar_review
         old, new = previous.payload.intent_args, submission.intent
+        if state is None:
+            if old.action != new.action or getattr(old, "task_id", None) not in (None, getattr(new, "task_id", None)):
+                raise AssistantRequestConflict("请接续同一事务的原始请求")
+            return previous
         if state.operation != submission.operation or getattr(old, "task_id", None) != getattr(new, "task_id", None):
             raise CalendarFailure("forbidden", "改选须保留原动作和同一目标")
         if isinstance(new, RequestCreateIntent) and new.title != old.title:
@@ -243,23 +248,32 @@ class CalendarService:
     async def _submit_locked(self, db, task_service, now, caller: CalendarCaller, submission: CalendarSubmission,
                              previous: AssistantRequest | None) -> AssistantOperationResult:
         snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
+        prior = previous.payload.calendar_review if previous else None
+        if caller.origin == "tool" and not submission.undo_of:
+            require_independent(db, title=submission.intent.title if isinstance(submission.intent, RequestCreateIntent) else None,
+                                task_id=getattr(submission.intent, "task_id", None), current=previous.id if previous else None)
         ids = []
         if isinstance(submission.intent, RequestCreateIntent):
-            ids = (previous.payload.calendar_review.allocated_ids if previous else
+            ids = (prior.allocated_ids if prior else
                    allocated(caller.key, len(submission.intent.plan_items or [submission.intent])))
-        prepared = prepare(snapshot, submission, ids)
+        prepared = prepare(snapshot, submission, ids, db)
         if prepared.unplaced and submission.mode != "preview":
             raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
         if prepared.check.violations and not prepared.unplaced:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
         state = self._state(submission, prepared, snapshot, caller, ids)
+        if prior and caller.current and isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.initial_followup:
+            state.initial_source = prior.initial_source or AssistantSourceRef(run_id=prior.run_id, message_id=prior.input_id)
+            state.session_id = prior.session_id
         conflict = _has_conflict(prepared.check)
         if conflict or submission.mode == "preview":
             saved = save_review(db, self.repo, prepared, state, now, existing=previous, current=caller.current)
             return _review_result(submission.operation, saved, conflict)
         return await self._apply(db, task_service, snapshot, prepared, state, caller, previous)
 
-    async def resolve(self, value: CalendarResolveInput, caller: CalendarCaller) -> AssistantOperationResult:
+    async def resolve(self, value: CalendarResolveInput, caller: CalendarCaller, *,
+                      operation: AssistantOperationName = "calendar.resolve",
+                      arguments: BaseModel | None = None) -> AssistantOperationResult:
         async def action(db, task_service, reminder_service, now):
             request = load_review(db, value.request_id, caller.origin, value.expected_version)
             review = display(request)
@@ -287,24 +301,38 @@ class CalendarService:
                 inverse(db, caller.origin, state.undo_of)
             return await self._accept(db, task_service, snapshot, caller, request)
 
-        return await self._execute("calendar.resolve", caller, value, action)
+        return await self._execute(operation, caller, arguments or value, action)
 
     async def _accept(self, db, task_service, snapshot: CalendarSnapshot, caller: CalendarCaller,
                       request: AssistantRequest) -> AssistantOperationResult:
         state = request.payload.calendar_review
         if state.unplaced or state.reason == "rejected":
             raise AssistantRequestConflict("存在未安排事项或已拒绝的申请，请重新准备")
-        prepared = prepare(snapshot, _submission(request), state.allocated_ids)
+        prepared = prepare(snapshot, _submission(request), state.allocated_ids, db)
         if any(change.after is not None and change.after.start < snapshot.as_of for change in prepared.check.changes):
             raise CalendarFailure("invalid_time", "原安排开始时间已过，请改选")
         if (not same_basis(state.check, prepared.check) or state.preference_version != snapshot.preferences.version
                 or prepared.locked != state.locked):
             updated = state.model_copy(update={"check": prepared.check, "direct": False,
                 "preference_version": snapshot.preferences.version, "locked": prepared.locked})
-            refreshed = save_review(db, self.repo, prepared, updated, snapshot.as_of, existing=request, current=None)
-            return _review_result("calendar.resolve", refreshed, "review_changed")
+            proposal = None
+            if not state.undo_of:
+                if prepared.check.conflicts or prepared.check.risks:
+                    updated.reason = "conflict" if prepared.check.conflicts else "uncertain"
+                elif state.operation in ("plans.apply", "batch.apply"):
+                    updated.reason = "plan" if state.operation == "plans.apply" else "batch"
+            if state.operation == "batch.apply":
+                proposal = await batch_proposal(self.assistant, task_service, prepared, _submission(request))
+                updated.group_digest = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
+                if _has_conflict(prepared.check) or prepared.check.violations:
+                    proposal = None
+            refreshed = save_review(db, self.repo, prepared, updated, snapshot.as_of, existing=request, current=None,
+                                    summary=request.summary, proposal=proposal)
+            return _review_result(state.operation, refreshed, "review_changed")
         if prepared.check.violations:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
+        # 已展示版本中的选时理由与未办理项属于本次决定。锁内只复核实际变更与联动。
+        prepared.check.impacts = list(dict.fromkeys([*state.check.impacts, *prepared.check.impacts]))
         return await self._apply(db, task_service, snapshot, prepared, state, caller, request)
 
     async def undo(self, value: CalendarReceiptInput, caller: CalendarCaller) -> AssistantOperationResult:
@@ -323,7 +351,9 @@ class CalendarService:
         source = (FollowupSource(FollowupSourceKind.WEB_INPUT, request.created_at if request else now,
                                  request_id=state.web_id) if state.origin == "web" else
                   FollowupSource(FollowupSourceKind.ASSISTANT_INPUT, request.created_at if request else now,
-                                 session_id=state.session_id, run_id=state.run_id, input_message_id=state.input_id,
+                                 session_id=state.session_id,
+                                 run_id=state.initial_source.run_id if state.initial_source else state.run_id,
+                                 input_message_id=state.initial_source.message_id if state.initial_source else state.input_id,
                                  request_id=request.id if request else None))
         detail = None
         changes, refs, reminders = [], [], []

@@ -210,7 +210,8 @@ class AssistantToolHandler(ToolHandler, Generic[InputT]):
 
 
 def _result_json(result: AssistantOperationResult) -> str:
-    return json.dumps(result.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    public = result.model_dump(mode="json", exclude={"calendar_guards", "web_task"})
+    return json.dumps(public, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _tool_error(code: str) -> tuple[ToolErrorCode, ToolErrorType]:

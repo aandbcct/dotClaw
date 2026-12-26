@@ -136,7 +136,12 @@ async def update_preferences(request: Request, body: PreferencesWrite):
 
 @router.get("/reviews")
 async def reviews(request: Request, origin: Origin = "web"):
-    return {"items": await _calendar(request).reviews(origin)}
+    try:
+        return {"items": await _calendar(request).reviews(origin)}
+    except CalendarFailure as error:
+        return calendar_error(error.code, str(error))
+    except AssistantRequestConflict as error:
+        return calendar_error("request_conflict", str(error))
 
 
 @router.get("/reviews/{request_id}")

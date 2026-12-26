@@ -91,7 +91,7 @@ def _range(start: datetime, end: datetime, zone: ZoneInfo) -> Interval:
     if start >= end:
         raise InvalidPersonalTaskInput("查询结束必须晚于开始")
     window = Interval(start=start, end=end)
-    if len(list(_days(window, zone))) > 31:
+    if ((end - timedelta(microseconds=1)).astimezone(zone).date() - start.astimezone(zone).date()).days >= 31:
         raise InvalidPersonalTaskInput("一次最多查询 31 个当地日，请按日界分窗")
     return window
 
@@ -232,11 +232,15 @@ def _rank(available: list[Interval], duration: timedelta, preferred: list[Interv
     return [choice[-1] for choice in sorted(choices, key=lambda x: x[:3])[:3]]
 
 
-def find_slots(snapshot: CalendarSnapshot, constraints: Constraints) -> CalendarSlots:
+def find_slots(snapshot: CalendarSnapshot, constraints: Constraints, *, split_days: bool = False) -> CalendarSlots:
     zone = snapshot.timezone
     start = constraints.from_ or snapshot.as_of
     end = constraints.until or constraints.deadline or _day_start(start.astimezone(zone).date() + 7 * DAY, zone)
-    window = _range(start, end, zone)
+    if split_days and end > start:
+        # 一次读取的本地快照可跨窗复用。先按当地日界求差，合并边缘空档后才按时长排序。
+        window = Interval(start=start, end=end)
+    else:
+        window = _range(start, end, zone)
     coverage, external_busy, _ = _source_data(snapshot, window, constraints.sources)
     busy = [period for _, period in external_busy]
     uncertain = []
@@ -261,7 +265,16 @@ def find_slots(snapshot: CalendarSnapshot, constraints: Constraints) -> Calendar
             uncertain.append((period.start, task.id, _item(task, zone, REPORT_REASON)))
     busy = _union(busy)
     complete = all(item.status == "complete" for item in coverage)
-    free = _subtract([window], [*busy, *unsafe]) if complete else []
+    free = []
+    if complete:
+        cursor = window.start
+        while cursor < window.end:
+            first = cursor.astimezone(zone).date()
+            last = (window.end - timedelta(microseconds=1)).astimezone(zone).date()
+            boundary = _day_start(first + 31 * DAY, zone) if (last - first).days >= 31 else window.end
+            free.extend(_subtract([Interval(start=cursor, end=boundary)], [*busy, *unsafe]))
+            cursor = boundary
+        free = _union(free)
     reasons = ["仅本地日程"] if len(coverage) == 1 else []
     if not complete:
         reasons.append("所需来源未完整核对，请重新连接或明确缩小查询范围")
@@ -348,7 +361,7 @@ def _alternatives(snapshot: CalendarSnapshot, task: PersonalTask, period: Interv
                                             "related_task_id": task.planning.related_task_id})
     without_target = replace(snapshot, tasks=tuple(other for other in snapshot.tasks if other.id != task.id),
                              reports=tuple(other for other in snapshot.reports if other.id != task.id))
-    found = find_slots(without_target, search)
+    found = find_slots(without_target, search, split_days=True)
     return [Interval(start=c.start, end=c.end) for c in found.candidates]
 
 
@@ -362,7 +375,8 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
     if not 1 <= len(targets) <= 20 or len({t.id for t in targets}) != len(targets):
         raise InvalidPersonalTaskInput("每次提交 1–20 个不同目标")
     final = {**existing, **{t.id: t for t in targets}}
-    result = CalendarCheck(changes=[], conflicts=[], risks=[], violations=[], impacts=[], versions={}, source_versions={})
+    result = CalendarCheck(timezone=zone.key, changes=[], conflicts=[], risks=[], violations=[], impacts=[],
+                           versions={}, linked_versions={}, source_versions={})
     constraints = constraints or Constraints()
     compared = set()
     for task in targets:

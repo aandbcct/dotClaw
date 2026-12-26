@@ -21,6 +21,7 @@ from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.tools.registry import ToolRegistry
+from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, load_config
 from dotclaw.session.session import SessionManager
 
@@ -118,6 +119,7 @@ class _FakeTools:
 
     def __init__(self) -> None:
         self.registry = self._Registry()
+        self.connectors = ConnectorAccess()
         self.policy_engine = None
         self.capability_broker = None
 
@@ -324,6 +326,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
         assert host.assistant_history_service is not None
         assert host.assistant_entry_service is not None
         assert host.tool_executor is not None
+        assert host.assistant_service.calendar_tools.executor is host.tool_executor
         assert host.tool_executor.registry.get("builtin.awareness.attention.create") is not None
         assert not (tmp_path / "sessions" / "personal-assistant").exists()
     finally:

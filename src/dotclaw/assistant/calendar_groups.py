@@ -13,16 +13,16 @@ from ..tools.base import ToolExecutionContext
 from .calendar_access import preflight, require_direct, verify_quote
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
-from .calendar_planning import PreparedCalendar, prepare
-from .calendar_reviews import CalendarFailure, allocated, display, inverse, load_review, presented_at, retire, save_review
+from .calendar_planning import prepare
+from .calendar_reviews import CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at, retire, save_review
 from .calendar_service import CalendarCaller, _has_conflict, _review_result
 from .models import (
-    AssistantOperationResult, AssistantProposal, AssistantProposalItem, AssistantProposalValues, AssistantRequest,
-    PlanItem, RequestBatchIntent, RequestCreateIntent, RequestDetailData, RequestUpdateIntent, TaskStatusAction,
+    AssistantOperationResult, AssistantRequest,
+    PlanItem, RequestBatchIntent, RequestCreateIntent, RequestDetailData,
     TaskUpdateAction,
 )
 from .schemas import BatchApplyInput, BatchPrepareInput, PlanApplyInput, PlanSaveInput, TaskUpdateInput
-from .sqlite_repository import AssistantRequestConflict
+from .sqlite_repository import AssistantRequestConflict, SqliteAssistantRepository
 
 if TYPE_CHECKING:
     from .calendar_tools import CalendarTools
@@ -43,30 +43,12 @@ def _intent(tools: "CalendarTools", value: PlanSaveInput | BatchPrepareInput | T
     return RequestBatchIntent(action="batch", summary=value.summary, items=items)
 
 
-async def _proposal(tools: "CalendarTools", tasks, prepared: PreparedCalendar,
-                    submission: CalendarSubmission) -> AssistantProposal:
-    intent = prepared.intent
-    items = []
-    for command, target in zip(intent.items, prepared.targets, strict=True):
-        original = tools.assistant._task_ref(await tasks.get(target.id))
-        before = AssistantProposalValues(status=original.status, version=original.version)
-        after = AssistantProposalValues(status=target.status.value, version=target.version)
-        if isinstance(command, TaskUpdateAction):
-            before.planning = original.planning
-            after.planning = command.patch.planning
-        items.append(AssistantProposalItem(target=original, before=before, after=after, command=command))
-    return AssistantProposal(mode="calendar", summary=intent.summary, items=items,
-        constraints=submission.constraints, locked=prepared.locked, undo_of=submission.undo_of)
-
-
 def _old_request(db, request_id: str | None, version: int | None, *, plan: bool) -> AssistantRequest | None:
     if not request_id:
         return None
     row = db.execute("SELECT * FROM assistant_requests WHERE id=? AND assistant_id='personal'", (request_id,)).fetchone()
     if not row:
         raise AssistantRequestConflict("没有该草案")
-    from .sqlite_repository import SqliteAssistantRepository
-
     request = SqliteAssistantRepository._request(row)
     if request.version != version or request.status not in ("awaiting_input", "awaiting_confirmation"):
         raise AssistantRequestConflict("旧版本已失效，请读取当前草案")
@@ -142,7 +124,7 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             excluded = _revise(db, existing, caller, submission) if existing else []
             snapshot = await asyncio.to_thread(read_snapshot, db, tools.calendar.zone, now)
             ids = allocated(caller.key, len(intent.plan_items)) if plan else []
-            prepared = prepare(snapshot, submission, ids)
+            prepared = prepare(snapshot, submission, ids, db)
             if plan:
                 events = {t.id for t in snapshot.tasks if t.planning.kind == PersonalTaskKind.EVENT and t.status in ACTIVE}
                 if not set(value.event_ids) <= events or any(t.planning.kind != PersonalTaskKind.TASK for t in prepared.targets):
@@ -162,15 +144,16 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                                 else "plan" if plan else "replan" if single else "batch")
             if ready and direct and not existing and not undo_of and value.source_quote:
                 try:
-                    require_direct(caller, prepared, snapshot)
+                    candidate = not plan and tools.candidate(db, caller, prepared)
+                    require_direct(caller, prepared, snapshot, candidate=candidate)
                 except CalendarFailure as error:
-                    if error.code not in ("needs_confirmation", "needs_preview"):
+                    if error.code not in ("needs_confirmation", "needs_preview", "review_not_presented"):
                         raise
                 else:
                     state.direct = True
             proposal = None
             if isinstance(prepared.intent, RequestBatchIntent):
-                proposal = await _proposal(tools, tasks, prepared, submission)
+                proposal = await batch_proposal(tools.assistant, tasks, prepared, submission)
                 state.group_digest = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
             saved = save_review(db, tools.repo, prepared, state, now, existing=existing, current=caller.current,
                 replace_kind=bool(existing and existing.kind != intent.action), summary=None if single else value.summary,
@@ -190,6 +173,26 @@ async def apply_group(tools: "CalendarTools", value: PlanApplyInput | BatchApply
     operation = "batch.apply" if batch else "plans.apply"
 
     async def run(caller: CalendarCaller):
+        if not batch:
+            prior = await tools.repo.get_request("personal", value.request_id)
+            if prior and not prior.payload.calendar_review:
+                # 旧版计划没有展示凭据。第一次应用只重建可核对的预览，不能顺带确认。
+                async def preview(db, tasks, reminders, now):
+                    old = _old_request(db, value.request_id, value.expected_version, plan=True)
+                    intent = old.payload.intent_args
+                    if (old.payload.planning_stage != "proposed" or old.payload.missing_fields
+                            or not isinstance(intent, RequestCreateIntent) or not intent.plan_items):
+                        raise AssistantRequestConflict("旧计划尚未形成可执行版本，请先补齐草案")
+                    command = CalendarSubmission(intent=intent, mode="preview", source_quote=caller.text)
+                    ids = allocated(caller.key, len(intent.plan_items))
+                    snapshot = await asyncio.to_thread(read_snapshot, db, tools.calendar.zone, now)
+                    prepared = prepare(snapshot, command, ids, db)
+                    state = tools.calendar._state(command, prepared, snapshot, caller, ids)
+                    state.reason = "plan"
+                    saved = save_review(db, tools.repo, prepared, state, now, existing=old, current=caller.current,
+                                        summary=old.summary, event_ids=old.payload.selected_task_ids)
+                    return _review_result(operation, saved, "review_changed")
+                return await tools.calendar._execute(operation, caller, value, preview)
         with closing(tools.repo._connect()) as db:
             request = load_review(db, value.request_id, "tool", value.expected_version)
             state = request.payload.calendar_review

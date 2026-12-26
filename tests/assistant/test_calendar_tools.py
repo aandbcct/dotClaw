@@ -1,110 +1,20 @@
-"""前台对话的可追溯来源、注册工具、展示记录与真实 SQLite 写入。"""
+"""G 线单项工具、回执、反馈与网页联调。"""
 
-from dataclasses import replace
 from datetime import timedelta
-import json
 import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 import pytest_asyncio
 
-from dotclaw.assistant.calendar_access import FOREGROUND
-from dotclaw.assistant.calendar_inputs import CalendarPresentedInput
-from dotclaw.assistant.calendar_service import CalendarCaller
-from dotclaw.tools.assistant_tools import register_assistant_tools
-from dotclaw.tools.executor import ToolExecutor
-from dotclaw.tools.registry import ToolRegistry
+from dotclaw.channel.web.app import create_app
+from dotclaw.personal_tasks.service import PersonalTaskService
 
-from .test_service import NOW, add_user_run, make_context, make_service
-
-
-def at(clock: str, day=6) -> str:
-    return f"2032-04-{day:02}T{clock}:00Z"
-
-
-def plan(start: str, end: str | None = None, *, event=False, day=6):
-    result = {"kind": "event" if event else "task",
-              "event_time" if event else "scheduled_time": {"kind": "datetime", "value": at(start, day)}}
-    if end is not None:
-        result["end_time"] = {"kind": "datetime", "value": at(end, day)}
-    return result
-
-
-def decision(review, choice="accept_overlap"):
-    return {"request_id": review["request_id"], "expected_version": review["version"], "decision": choice}
-
-
-class Conversation:
-    """用真实工具和事务库，只替换时钟、消息和运行账本。"""
-
-    def __init__(self, service, tasks, runs):
-        self.service = service
-        self.tasks = tasks
-        self.runs = runs
-        self.registry = ToolRegistry()
-        register_assistant_tools(self.registry, service)
-        self.executor = ToolExecutor(self.registry)
-        service.calendar_tools.executor = self.executor
-        self.now = NOW
-        self.number = 0
-        self.calls = 0
-        service._clock = lambda: self.now
-
-    def turn(self, text):
-        self.number += 1
-        self.now += timedelta(minutes=1)
-        run_id, message_id = f"chat-{self.number}", f"input-{self.number}"
-        add_user_run(self.runs, run_id=run_id, message_id=message_id)
-        self.runs.runs[run_id].scope = FOREGROUND
-        self.runs.runs[run_id].parent_run_id = None
-        message = self.runs.messages[run_id][0]
-        self.runs.messages[run_id] = (replace(message, content=text, metadata={"created_at": self.now.isoformat()}),)
-        with sqlite3.connect(self.service._db_path) as db:
-            db.execute("""INSERT OR IGNORE INTO assistant_episodes
-                (id,assistant_id,title,title_kind,started_at,revision) VALUES('e','personal','日程','fallback',?,1)""",
-                (NOW.isoformat(),))
-            db.execute("""UPDATE assistant_turns SET phase='ended',outcome='completed',finished_at=?
-                WHERE phase='active'""", (self.now.isoformat(),))
-            db.execute("""INSERT INTO assistant_turns
-                (id,assistant_id,episode_id,client_request_id,request_hash,user_message_id,run_id,user_text,
-                accepted_at,phase,raw_revision,tokenizer_encoding,fragment_state,context_manifest_json)
-                VALUES(?,'personal','e',?,'hash',?,?,?,?,'active',1,'test','pending','{}')""",
-                (run_id, run_id, message_id, run_id, text, self.now.isoformat()))
-        self.text = text
-        self.context = make_context(run_id=run_id, message_id=message_id)
-        self.context.scope = FOREGROUND
-        self.context.input_created_at = self.now.isoformat()
-        self.context.available_tool_names = tuple(self.registry.all_names())
-        return text
-
-    async def call(self, operation, arguments, *, error=None, replay=False):
-        if not replay:
-            self.calls += 1
-            self.context.tool_call_id = f"call-{self.calls}"
-            self.context.idempotency_key = f"key-chat-{self.calls}"
-        output = await self.registry.get("builtin.assistant." + operation).execute(arguments, self.context)
-        result = json.loads(output.output)
-        assert output.is_error == (error is not None), output.output
-        if error is not None:
-            assert result["error"]["code"] == error, output.output
-        return result
-
-    async def show(self, review):
-        self.now += timedelta(seconds=1)
-        result = await self.service.calendar.presented(
-            CalendarPresentedInput(**{k: review[k] for k in ("request_id", "version", "display_digest")}),
-            CalendarCaller.web("show-" + str(self.now)))
-        assert result.outcome == "succeeded", result
-
-    async def create(self, title, start, end, *, event=False, **extra):
-        quote = self.turn(f"帮我安排明天{start}到{end}的{title}")
-        return await self.call("tasks.create", {"title": title, "planning": plan(start, end, event=event),
-            "source_quote": quote, **extra})
-
-
-@pytest_asyncio.fixture
-async def chat(tmp_path):
-    return Conversation(*await make_service(tmp_path / "chat.sqlite3"))
+from .calendar_support import Conversation, at, chat, decision, plan
+from .test_service import make_service
 
 
 @pytest.mark.asyncio
@@ -148,6 +58,7 @@ async def test_g09_g20_g26_execution_needs_later_input_and_original_tool(chat):
     assert len(await chat.tasks.list(None)) == 1
     chat.turn("保留重叠")
     result = await chat.call("calendar.resolve", confirm)
+    assert result["operation"] == "calendar.resolve" and result["calendar_receipt"]["operation"] == "tasks.create"
     assert result["calendar_receipt"]["changes"][0]["title"] == "模拟面试"
     assert await chat.call("calendar.resolve", confirm, replay=True) == result
     await chat.call("calendar.resolve", confirm, error="request_conflict")
@@ -172,6 +83,7 @@ async def test_g06_g20_refuse_spoofed_source_query_and_wrong_owner(chat):
     result = await chat.call("tasks.create", {"title": "论文修改", "source_quote": quote, "constraints": limits})
     change = result["calendar_receipt"]["changes"][0]
     assert change["after"] == {"start": at("10:00"), "end": at("12:00")}
+    assert "连续空档内" in result["calendar_receipt"]["impacts"][0]
 
 
 @pytest.mark.asyncio
@@ -251,3 +163,164 @@ async def test_g28_original_feedback_mask_and_source_survive_new_decision(chat):
     assert any(node["purpose"] == "再问进度" for node in detail["arrangement"]["checkpoints"])
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["那就四点半去", "那就五点去", "那就上午四点去", "那就去看看再说"])
+async def test_g02_a_sole_candidate_does_not_override_a_different_time_or_intent(chat, answer):
+    chat.turn("明天下午健身有90分钟吗")
+    query = {"from": at("16:00"), "until": at("18:00"), "duration_minutes": 90, "subject": "健身"}
+    result = await chat.call("calendar.freebusy", query)
+    await chat.show(result["calendar_suggestion"])
+    quote = chat.turn(answer)
+    await chat.call("tasks.create", {"title": "健身", "planning": plan("16:00", "17:30"),
+                    "source_quote": quote}, error="needs_confirmation")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g06_weekday_fact_hard_time_and_estimated_duration(chat):
+    quote = chat.turn("周五面试")
+    day = {"kind": "event", "event_time": {"kind": "date", "value": "2032-04-09"}}
+    fact = await chat.call("tasks.create", {"title": "面试", "source_quote": quote, "planning": day})
+    assert fact["task_refs"][0]["planning"]["end_time"] is None
+    quote = chat.turn("明天16点安排健身一小时")
+    await chat.call("tasks.create", {"title": "健身", "source_quote": quote,
+                    "planning": plan("13:00", "14:00")}, error="invalid_time")
+    await chat.call("tasks.create", {"title": "健身", "source_quote": quote,
+                    "planning": plan("16:00", "18:00")}, error="invalid_time")
+    quote = chat.turn("明天帮我安排写报告，时长你估计")
+    result = await chat.call("tasks.create", {"title": "写报告", "source_quote": quote,
+        "constraints": {"from": at("14:00"), "until": at("18:00"), "duration_minutes": 45},
+        "planning": {"kind": "task", "estimated": True}})
+    assert result["task_refs"][0]["planning"]["estimated"]
+    assert "估计" in result["calendar_receipt"]["changes"][0]["reason"]
+
+
+@pytest_asyncio.fixture
+async def web_chat(chat):
+    host = SimpleNamespace(assistant_service=chat.service, project_root=None, scheduler_enabled=False,
+        personal_task_service=PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now),
+        assistant_entry_service=SimpleNamespace(reconcile=AsyncMock()), shutdown=AsyncMock())
+    app = create_app(host_factory=AsyncMock(return_value=host))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client, host
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("append_reminder", [True, False])
+async def test_g24_reschedule_alternative_reminder_restart_and_guarded_undo(chat, web_chat, append_reminder):
+    client, host = web_chat
+    calendar = "/api/v1/calendar"
+    await chat.create("组会", "14:30", "15:30")
+    query = {"from": at("10:00"), "until": at("17:00"), "duration_minutes": 60}
+    chat.turn("明天模拟面试有一小时空闲吗？")
+    available = await chat.call("calendar.freebusy", {**query, "subject": "模拟面试"})
+    slots = (await client.post(calendar + "/freebusy", json=query)).json()
+    assert slots["candidates"] == available["data"]["candidates"]
+    assert len(await chat.tasks.list(None)) == 1
+    initial = await chat.create("模拟面试", "10:00", "11:00", event=True)
+    task = initial["task_refs"][0]
+    quote = chat.turn("模拟面试改到明天15点")
+    edit = {"task_id": task["id"], "expected_version": 1, "source_quote": quote,
+            "patch": {"planning": plan("15:00", event=True)}}
+    response = await chat.call("tasks.update", edit, error="calendar_conflict")
+    review = response["calendar_review"]
+    assert (await client.get(calendar + "/reviews")).json()["items"] == []
+    assert (await client.get(calendar + "/reviews?origin=tool")).json()["items"] == [review]
+    web_record = await client.get("/api/v1/assistant/results", params={"run_id": chat.context.agentrun_id})
+    assert web_record.json()["operations"][0]["result"]["calendar_review"] == review
+    shown = await client.post(f"{calendar}/reviews/{review['request_id']}/presented", json={
+        "version": review["version"], "display_digest": review["display_digest"], "operation_id": "web-shown"})
+    assert shown.status_code == 200, shown.text
+    cross = await client.post(calendar + "/resolve", json={**decision(review),
+        "operation_id": "other", "display_digest": review["display_digest"]})
+    assert cross.status_code == 403 and not cross.json()["error"].get("details")
+    quote = chat.turn("那就改到三点半")
+    args = {**edit, "source_quote": quote, "review_id": review["request_id"], "review_version": review["version"],
+            "patch": {"planning": plan("15:30", event=True)}}
+    saved = await chat.call("tasks.update", args)
+    assert saved["task_refs"][0]["planning"]["end_time"]["value"] == at("16:30")
+    receipt_id = saved["receipt_id"]
+    if append_reminder:
+        chat.turn("提前半小时提醒我")
+        await chat.call("reminders.create", {"task_id": task["id"], "expected_task_version": 2,
+                        "rule": {"kind": "before_event", "offset_minutes": 30}})
+    restarted, tasks, runs = await make_service(chat.service._db_path)
+    runs.runs.update(chat.runs.runs)
+    runs.messages.update(chat.runs.messages)
+    runs.ledgers.update(chat.runs.ledgers)
+    reopened = Conversation(restarted, tasks, runs)
+    reopened.number = chat.number
+    reopened.calls = chat.calls
+    reopened.now = chat.now
+    reopened.turn("刚才几点改成的")
+    readback = await reopened.call("calendar.receipt", {"receipt_id": receipt_id})
+    host.assistant_service = restarted
+    receipt = f"{calendar}/receipts/{receipt_id}"
+    assert (await client.get(receipt)).status_code == 404
+    assert (await client.post(receipt + "/undo", json={"operation_id": "web-undo"})).status_code == 404
+    details = (await client.get(receipt + "?origin=tool")).json()
+    assert details == readback["data"]["items"][0] and details["can_undo"] is not append_reminder
+    item_path = "/api/v1/personal-tasks/" + task["id"]
+    web_task = (await client.get(item_path)).json()
+    assert web_task["version"] == 2 and len(web_task["reminders"]) == int(append_reminder)
+    assert web_task["planning"]["event_time"]["value"] == at("15:30")
+    quote = reopened.turn("把刚才改期撤销")
+    await reopened.call("tasks.update", {"task_id": task["id"], "expected_version": 2,
+            "source_quote": quote, "undo_of": receipt_id, "patch": {"planning": task["planning"]}},
+            error="version_conflict" if append_reminder else None)
+    assert (await tasks.get_detail(task["id"]))[0].version == (2 if append_reminder else 3)
+    after = (await client.get(item_path)).json()
+    assert after["planning"]["event_time"]["value"] == at("15:30" if append_reminder else "10:00")
+
+
+@pytest.mark.asyncio
+async def test_g32_reselect_keeps_original_agreement_reminder_and_allocated_target(chat):
+    await chat.create("组会", "14:30", "15:30")
+    quote = chat.turn("明天15点安排面试一小时，提前30分钟提醒，还要跟进结果")
+    original = chat.context.agentrun_id
+    created = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("15:00", "16:00", event=True),
+        "followup": {"agreement": "跟进结果", "source_quote": "跟进结果"},
+        "reminders": [{"kind": "before_event", "offset_minutes": 30}]}, error="calendar_conflict")
+    first = created["calendar_review"]
+    await chat.show(first)
+    quote = chat.turn("面试改到明天14:00")
+    move = {"title": "面试", "source_quote": quote, "planning": plan("14:00", "15:00", event=True),
+            "review_id": first["request_id"], "review_version": first["version"]}
+    await chat.call("tasks.create", {**move, "reminders": []}, error="forbidden")
+    again = await chat.call("tasks.create", move, error="calendar_conflict")
+    card = again["calendar_review"]
+    assert card["version"] > first["version"]
+    await chat.show(card)
+    chat.turn("保留重叠")
+    result = await chat.call("calendar.resolve", decision(card))
+    assert result["data"]["detail"]["arrangement"]["source"]["run_id"] == original
+    assert result["task_refs"][0]["id"] == first["changes"][0]["task_id"]
+    assert len(result["reminder_refs"]) == 1
+    assert "calendar_guards" not in result and "web_task" not in result
+
+
+@pytest.mark.asyncio
+async def test_g26_read_only_input_never_authorizes_feedback_or_unasked_followup(chat):
+    quote = chat.turn("帮我安排明天10点到11点的材料")
+    payload = {"title": "材料", "planning": plan("10:00", "11:00"), "source_quote": quote}
+    await chat.call("tasks.create", {**payload, "followup": {"agreement": "每天跟进", "source_quote": "材料"}},
+                    error="forbidden")
+    await chat.call("tasks.create", {**payload, "reminders": [{"kind": "daily", "local_time": "09:00"}]},
+                    error="forbidden")
+    assert not await chat.tasks.list(None)
+    payload["source_quote"] = chat.turn(quote + "，跟进完成进度")
+    task = await chat.call("tasks.create", {**payload,
+        "followup": {"agreement": "跟进完成进度", "source_quote": "跟进完成进度"}})
+    task_id = task["task_refs"][0]["id"]
+    args = {"task_id": task_id, "expected_task_version": 1,
+            "expected_followup_version": task["data"]["detail"]["arrangement"]["version"], "report": "updated",
+            "scheduled_time": {"kind": "datetime", "value": at("15:00")}, "update_fields": ["scheduled_time"]}
+    quote = chat.turn("只查材料如果改到三点是否有冲突？")
+    await chat.call("followups.feedback", {**args, "source_quote": "材料如果改到三点"}, error="needs_confirmation")
+    quote = chat.turn("材料改到四点")
+    await chat.call("followups.feedback", {**args, "source_quote": quote}, error="invalid_time")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1

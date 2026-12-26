@@ -193,6 +193,8 @@ class Conflict(Interval):
 
 
 class CalendarCheck(CalendarModel):
+    timezone: str | None = None
+    linked_versions: dict[str, int] = Field(default_factory=dict)
     kind: Literal["calendar_check"] = "calendar_check"
     changes: list[CalendarChange] = Field(default_factory=list)
     conflicts: list[Conflict] = Field(default_factory=list)
@@ -208,6 +210,7 @@ Decision = Literal["accept_change", "accept_overlap", "accept_risk", "abandon"]
 
 
 class CalendarReview(CalendarModel):
+    timezone: str | None = None
     request_id: str
     version: int
     display_digest: str
@@ -217,11 +220,15 @@ class CalendarReview(CalendarModel):
     changes: list[CalendarChange]
     conflicts: list[Conflict]
     risks: list[str]
+    impacts: list[str] = Field(default_factory=list)
     alternatives: list[Interval]
     decisions: list[Decision]
 
 
 class CalendarReceipt(CalendarModel):
+    operation: Literal["tasks.create", "tasks.update", "tasks.status", "followups.feedback", "plans.apply", "batch.apply"] | None = None
+    timezone: str | None = None
+    impacts: list[str] = Field(default_factory=list)
     receipt_id: str
     summary: str
     changes: list[CalendarChange]

@@ -12,7 +12,7 @@ const review: CalendarReview = {
   request_id: "review-1", version: 3, display_digest: "digest-3", origin: "web", summary: "模拟面试与组会冲突",
   changes: [{ title: "模拟面试", before: null, after: period, reason: "提前半小时提醒" }],
   conflicts: [{ task_id: "existing", title: "组会", start: period.start, end: alternative.start }],
-  risks: ["准备时间不足"], alternatives: [alternative], decisions: ["accept_overlap", "abandon"],
+  risks: ["准备时间不足"], impacts: ["跟进节点将在结束后检查"], alternatives: [alternative], decisions: ["accept_overlap", "abandon"],
 };
 const ok = { outcome: "succeeded", changes: [], task_refs: [] };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -41,6 +41,7 @@ it("G08/G09/G14 原创建返回 409 后完整展示，改选沿用草稿和初�
   expect(await screen.findByText(/与「组会」重叠 · .*15:00.*15:30/)).toBeTruthy();
   expect(screen.getByText(/准备时间不足/)).toBeTruthy();
   expect(screen.getByText(/提前半小时提醒/)).toBeTruthy();
+  expect(screen.getByText("联动 · 跟进节点将在结束后检查")).toBeTruthy();
   fireEvent.click(await screen.findByText("改选此时段"));
   expect((screen.getByLabelText("事件时刻") as HTMLInputElement).value).toBe("15:30");
   fireEvent.click(screen.getByText("保存事务"));
@@ -181,6 +182,17 @@ it("G02/G19/G24 网页写成功后显示实际影响，使用写回执 ID 刷新
   expect(await screen.findByText("此操作不可撤销。")).toBeTruthy();
   expect(calls.at(-1)).toBe("/api/v1/calendar/receipts/web%2Frcpt");
   expect(screen.queryByText("确认撤销这次安排")).toBeNull();
+});
+
+
+it("G07 对话中的 UTC 快照按业务时区展示，与事务页一致", async () => {
+  const post = vi.fn(async () => json({ presented: true }));
+  vi.stubGlobal("fetch", post);
+  const shifted: CalendarReview = { ...review, run_id: "chat", origin: "tool", timezone,
+    changes: [{ title: "复试", before: null, after: { start: "2026-12-29T07:00:00Z", end: "2026-12-29T08:00:00Z" } }] };
+  render(<CalendarReviewCard origin="tool" runId="chat" review={shifted} />);
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+  expect(screen.getByText(/新安排 · 2026-12-29 15:00 \+08:00 至 16:00 \+08:00/)).toBeTruthy();
 });
 it("G23/G29 422 超限保留未截断的输入，不伪造待决卡片或显示成功", async () => {
   const writes: Record<string, unknown>[] = [];

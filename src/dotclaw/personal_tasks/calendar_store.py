@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 from pydantic import TypeAdapter
 
 from .calendar import ACTIVE, check_changes, time_changed
-from .calendar_models import CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, WeeklyWindow
+from .calendar_models import CalendarCheck, CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, WeeklyWindow
+from .reminder_rules import reminder_change
 from .models import InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind
 from .repository import PersonalTaskStorageError, PersonalTaskVersionConflict
 
@@ -60,6 +61,39 @@ def read_snapshot(db: sqlite3.Connection, zone: ZoneInfo, now: datetime) -> Cale
         return CalendarSnapshot(tuple(tasks.values()), zone, now.astimezone(UTC), get_preferences(db), tuple(reports))
     except (ValueError, TypeError, sqlite3.Error) as error:
         raise PersonalTaskStorageError("日历快照无法完整读取") from error
+
+
+def linked_effects(db: sqlite3.Connection, snapshot: CalendarSnapshot, targets: list[PersonalTask],
+                   check: CalendarCheck) -> None:
+    """仅查本次受影响目标；变更动作及版本也参与确认依据比对。"""
+    from .sqlite_repository import SqlitePersonalTaskRepository
+
+    old = {t.id: t for t in snapshot.tasks}
+    for task in targets:
+        before = old.get(task.id)
+        if not before or not (time_changed(before, task) or before.deadline != task.deadline):
+            continue
+        for row in db.execute("""SELECT * FROM task_reminders WHERE task_id=? AND status IN ('active','paused')
+                                 ORDER BY id""", (task.id,)):
+            reminder = SqlitePersonalTaskRepository._row_to_reminder(row)
+            change = reminder_change(before, task, reminder, snapshot.as_of)
+            if change is None:
+                continue
+            check.linked_versions[f"reminder:{reminder.id}:{change.action}"] = reminder.version
+            if change.action == "rescheduled":
+                when = change.next_fire_at.astimezone(snapshot.timezone).isoformat()
+                message = f"提醒将改到 {when}"
+            elif change.action == "cancelled":
+                message = "提醒将取消"
+            else:
+                message = "新的提醒时刻已过或不可用，提醒将暂停"
+            check.impacts.append(f"“{task.title}”{message}")
+        attention = db.execute("""SELECT version FROM attentions WHERE kind='task_progress'
+                                  AND task_id=? AND status!='stopped'""", (task.id,)).fetchone()
+        if attention:
+            check.linked_versions[f"followup:{task.id}"] = attention[0]
+            effect = "跟进将停止" if task.status not in ACTIVE else "将根据新安排重算跟进节点，保留明确约定"
+            check.impacts.append(f"“{task.title}”{effect}")
 
 
 def release_report(db: sqlite3.Connection, task_id: str, now: datetime, *, keep: str | None = None) -> None:

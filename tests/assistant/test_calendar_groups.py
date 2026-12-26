@@ -9,7 +9,7 @@ from dotclaw.tools.decorator import ToolPolicy
 from dotclaw.tools.executor import ToolExecutor
 from dotclaw.tools.policy import PolicyDecision, PolicyEngine, default_policy_scope
 
-from .test_calendar_tools import at, chat, decision, plan
+from .calendar_support import at, chat, decision, plan
 
 
 def plan_args(quote, *, mode="preview"):
@@ -122,7 +122,7 @@ async def test_g31_lock_one_retires_batch_and_needs_new_single_presentation(chat
         "locked_task_ids": [second["id"]], "review_id": old["request_id"], "review_version": old["version"]})
     card = preview["calendar_review"]
     assert card["request_id"] != old["request_id"] and card["version"] == 1
-    assert any("锁定" in message and "锻炼" in message for message in card["risks"])
+    assert any("锁定" in message and "锻炼" in message for message in card["impacts"])
     assert (await chat.service._repository.get_request("personal", old["request_id"])).status == "abandoned"
     await chat.call("batch.apply", apply_args(saved), error="request_conflict")
     await chat.show(card)
@@ -153,7 +153,7 @@ async def test_g25_priority_lock_and_separate_acceptance_of_reduced_scope(chat):
     revised.pop("locked_task_ids")
     revised.pop("constraints")
     later = await chat.call("plans.save", revised)
-    assert any("锁定" in risk for risk in later["calendar_review"]["risks"])
+    assert any("锁定" in risk for risk in later["calendar_review"]["impacts"])
     await chat.show(later["calendar_review"])
     quote = chat.turn("同意")
     await chat.call("plans.apply", apply_args(later), error="request_conflict")
@@ -161,7 +161,7 @@ async def test_g25_priority_lock_and_separate_acceptance_of_reduced_scope(chat):
     await chat.call("plans.save", reduced, error="forbidden")
     reduced["source_quote"] = chat.turn("只办可排的复习")
     final = await chat.call("plans.save", reduced)
-    assert any("本版不办理" in r and "写作" in r and "练琴" in r for r in final["calendar_review"]["risks"])
+    assert any("本版不办理" in r and "写作" in r and "练琴" in r for r in final["calendar_review"]["impacts"])
     await chat.show(final["calendar_review"])
     await chat.call("plans.apply", apply_args(final), error="forbidden")
     assert len(await chat.tasks.list(None)) == 1
@@ -235,3 +235,187 @@ async def test_g33_undo_entire_creation_rechecks_every_write_guard(chat, modifie
     await chat.call("batch.apply", apply_args(undo), error="version_conflict" if modified else None)
     for item in items:
         assert (await chat.tasks.get_detail(item["task_id"]))[0].status == ("pending" if modified else "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_g10_g27_batch_new_conflict_reverts_and_rebuilds_only_after_recheck(chat):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    quote = chat.turn("请重新安排阅读和锻炼")
+    items = [move(first, "14:00", "15:00"), move(second, "15:00", "16:00")]
+    result = await chat.call("batch.prepare", batch_args(quote, items))
+    await chat.show(result["calendar_review"])
+    meeting = (await chat.create("组会", "14:00", "15:00"))["task_refs"][0]
+    chat.turn("确认执行")
+    args = apply_args(result)
+    run = chat.context.agentrun_id
+    record = ToolCallRecord(run_id=run, call=ToolCall(call_id=f"call-{chat.calls + 1}",
+        name="builtin.assistant.batch.apply", arguments=args), source_message_id="reply", ordinal=0,
+        kind=ToolCallKind.ORDINARY, state=ToolCallState.PENDING)
+    chat.runs.ledgers[run] = ToolCallLedger(scope=FOREGROUND, run_id=run, revision=1, calls=(record,))
+    conflict = await chat.call("batch.apply", args, error="review_changed")
+    card = conflict["calendar_review"]
+    assert card["version"] == 2 and "accept_overlap" in card["decisions"]
+    request = await chat.service._repository.get_request("personal", args["request_id"])
+    assert request.status == "awaiting_input" and request.proposal is None
+    await chat.show(card)
+    chat.turn("取消组会")
+    await chat.call("tasks.status", {"task_id": meeting["id"], "expected_version": 1, "status": "cancelled"})
+    chat.turn("保留重叠")
+    changed = await chat.call("calendar.resolve", decision(card), error="review_changed")
+    assert changed["operation"] == "calendar.resolve"
+    next_review = changed["calendar_review"]
+    assert next_review["version"] == 3 and "accept_change" in next_review["decisions"]
+    await chat.show(next_review)
+    request = await chat.service._repository.get_request("personal", args["request_id"])
+    assert request.status == "awaiting_confirmation" and request.proposal_hash
+    chat.turn("接受新版")
+    await chat.call("batch.apply", args, error="request_conflict")
+    saved = await chat.call("batch.apply", {"request_id": request.id, "expected_version": 3, "proposal_hash": request.proposal_hash})
+    assert len(saved["task_refs"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_g29_twenty_sources_including_acceptance_no_partial_on_twenty_first(chat):
+    saved = await chat.call("plans.save", plan_args(chat.turn("准备复习和写作计划")))
+    for number in range(2, 21):
+        await chat.show(saved["calendar_review"])
+        quote = chat.turn(f"请修订这两项的说明，第{number}版")
+        saved = await chat.call("plans.save", {**plan_args(quote), **apply_args(saved)})
+    assert len(saved["data"]["request"]["source_refs"]) == 20
+    card = saved["calendar_review"]
+    await chat.show(card)
+    chat.turn("确认执行")
+    await chat.call("plans.apply", apply_args(saved), error="review_too_large")
+    assert not await chat.tasks.list(None)
+    request = await chat.service._repository.get_request("personal", card["request_id"])
+    assert request.version == 20 and request.status == "awaiting_input"
+    chat.turn("放弃")
+    await chat.call("calendar.resolve", decision(card, "abandon"))
+    assert (await chat.service._repository.get_request("personal", card["request_id"])).status == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_g31_swapped_target_times_do_not_authorize_direct_moves(chat):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    quote = chat.turn("把阅读改到明天15点，锻炼改到明天14点")
+    proposal = await chat.call("batch.prepare", batch_args(quote, [
+        move(first, "14:00", "15:00"), move(second, "15:00", "16:00")], direct=True))
+    assert proposal["calendar_review"] is not None
+    await chat.call("batch.apply", apply_args(proposal), error="review_not_presented")
+    assert (await chat.tasks.get_detail(first["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g12_no_single_item_bypass_of_a_pending_plan_and_no_unrelated_review(chat):
+    draft = await chat.call("plans.save", plan_args(chat.turn("给我一份复习和写作的计划")))
+    quote = chat.turn("把复习和写作直接排好")
+    create = {"title": "复习", "source_quote": quote, "planning": plan("10:00", "11:00")}
+    await chat.call("tasks.create", create, error="request_conflict")
+    await chat.show(draft["calendar_review"])
+    request = draft["data"]["request"]
+    await chat.call("tasks.create", {**create, "review_id": request["id"], "review_version": request["version"]},
+                    error="forbidden")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [True, False])
+async def test_g20_g27_original_tool_handles_separate_approval_for_exact_review(chat, rejected):
+    await chat.create("组会", "14:30", "15:30")
+    task = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    quote = chat.turn("面试改到明天15点")
+    edit = {"task_id": task["id"], "expected_version": 1, "source_quote": quote,
+            "patch": {"planning": plan("15:00", event=True)}}
+    review = (await chat.call("tasks.update", edit, error="calendar_conflict"))["calendar_review"]
+    await chat.show(review)
+    quote = chat.turn("保留重叠")
+    policy = default_policy_scope()
+    policy.global_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ASK
+    policy.agent_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ALLOW
+    executor = ToolExecutor(chat.registry, policy_engine=PolicyEngine(policy))
+    chat.service.calendar_tools.executor = executor
+    chat.context.approved = True
+    await chat.call("calendar.resolve", decision(review), error="approval_required")
+    command = {**edit, "source_quote": quote, "review_id": review["request_id"],
+               "review_version": review["version"], "decision": "accept_overlap"}
+    await chat.call("tasks.update", {**command, "patch": {"planning": plan("16:00", event=True)}}, error="forbidden")
+    name = "builtin.assistant.tasks.update"
+    chat.context.tool_call_id, chat.context.idempotency_key = "separate", "approve-orig"
+    chat.context.approved = False
+    prompt = await executor.execute_for_runtime(name, command, chat.context, approved=False)
+    assert prompt.approval_required and (await chat.tasks.get_detail(task["id"]))[0].version == 1
+    if rejected:
+        run = chat.context.agentrun_id
+        call = ToolCall(call_id="separate", name=name, arguments=command)
+        record = ToolCallRecord(run_id=run, call=call, source_message_id="reply", ordinal=0,
+            kind=ToolCallKind.ORDINARY, state=ToolCallState.PENDING, approval_id="a", approval_decision=False)
+        chat.runs.ledgers[run] = ToolCallLedger(scope=FOREGROUND, run_id=run, revision=1, calls=(record,))
+        await chat.service.reconcile_controls("personal")
+        chat.turn("确认保留重叠")
+        await chat.call("tasks.update", command, error="request_conflict")
+        assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
+    else:
+        chat.context.approved = True
+        done = await executor.execute_for_runtime(name, command, chat.context, approved=True)
+        assert not done.is_error and not done.approval_required, done.output
+        again = await executor.execute_for_runtime(name, command, chat.context, approved=True)
+        assert done.output == again.output
+        assert (await chat.tasks.get_detail(task["id"]))[0].version == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["accepted", "hidden", "more", "different", "multiple"])
+async def test_g12_g26_only_the_single_displayed_set_can_be_scheduled_by_reference(chat, scenario):
+    tasks = []
+    for title in ["复习", "写作", "阅读"]:
+        chat.turn("记下" + title)
+        tasks.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+    first, second, other = tasks
+    items = [move(first, "10:00", "11:00"), move(second, "11:00", "12:00")]
+    chat.turn("看看复习和写作这两项怎么排")
+    preview = await chat.call("calendar.check", {"changes": items})
+    suggestion = preview["calendar_suggestion"]
+    assert len(suggestion["changes"]) == 2 and not suggestion["decisions"]
+    if scenario != "hidden":
+        await chat.show(suggestion)
+    if scenario == "multiple":
+        other_items = [items[0], move(other, "11:00", "12:00")]
+        second_card = (await chat.call("calendar.check", {"changes": other_items}))["calendar_suggestion"]
+        await chat.show(second_card)
+    assert not await chat.service.calendar.reviews("tool")
+    if scenario == "more":
+        items.append(move(other, "12:00", "13:00"))
+    if scenario == "different":
+        items[1] = move(other, "11:00", "12:00")
+    quote = chat.turn("直接排好这两项")
+    result = await chat.call("batch.prepare", batch_args(quote, items, direct=True))
+    if scenario == "accepted":
+        assert result["calendar_review"] is None
+        applied = await chat.call("batch.apply", apply_args(result))
+        assert [task["id"] for task in applied["task_refs"]] == [first["id"], second["id"]]
+    else:
+        assert result["calendar_review"]
+        await chat.call("batch.apply", apply_args(result), error="review_not_presented")
+        assert all(t.version == 1 for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+async def test_g20_g22_legacy_plan_requires_new_display_before_application(chat):
+    import sqlite3
+
+    draft = await chat.call("plans.save", plan_args(chat.turn("给我一份复习和写作的计划")))
+    request = draft["data"]["request"]
+    with sqlite3.connect(chat.service._db_path) as db:
+        db.execute("""UPDATE assistant_requests SET payload_json=json_remove(payload_json, '$.calendar_review')
+                      WHERE id=?""", (request["id"],))
+    chat.turn("同意之前的安排")
+    changed = await chat.call("plans.apply", apply_args(draft), error="review_changed")
+    card = changed["calendar_review"]
+    assert card["version"] == 2 and not await chat.tasks.list(None)
+    args = {"request_id": request["id"], "expected_version": card["version"]}
+    await chat.call("plans.apply", args, error="review_not_presented")
+    await chat.show(card)
+    chat.turn("同意这份计划")
+    assert len((await chat.call("plans.apply", args))["task_refs"]) == 2

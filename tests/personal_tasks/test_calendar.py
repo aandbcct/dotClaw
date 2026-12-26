@@ -151,3 +151,36 @@ def test_cross_month_scope_and_day_limit():
     assert find_slots(snapshot(), within).free == [period(start, within.until)]
     with pytest.raises(InvalidPersonalTaskInput, match="31"):
         find_slots(snapshot(), within.model_copy(update={"until": within.until + timedelta(seconds=1)}))
+
+
+def test_g03_g05_minute_oracle_and_subminute_gaps():
+    # 对小范围用逐分钟集合独立核对，不依赖日历的区间合并或裁剪算法。
+    origin = at(10)
+    minute = timedelta(minutes=1)
+    for conflicts in [[], [(-4, 1), (3, 8), (4, 5), (8, 11), (15, 26)], [(12, 18), (3, 9), (8, 13)],
+                      [(0, 20)], [(0, 1), (19, 20)], [(3, 10), (3, 10), (16, 20)]]:
+        events = [task(str(i), origin + left * minute, origin + right * minute)
+                  for i, (left, right) in enumerate(conflicts)]
+        for length in (1, 3, 7):
+            result = find_slots(snapshot(*events), Constraints(from_=origin, until=origin + 20 * minute,
+                                                               duration_minutes=length))
+            expected = {i for i in range(20) if not any(a <= i < b for a, b in conflicts)}
+            assert {i for i in range(20) if any(g.start <= origin + i * minute < g.end for g in result.free)} == expected
+            possible = [i for i in sorted(expected) if i - 1 not in expected
+                        and all(j in expected for j in range(i, i + length))]
+            assert [c.start for c in result.candidates] == [origin + i * minute for i in possible[:3]]
+    precise = at(10, 1) + timedelta(seconds=47, microseconds=500000)
+    busy = task("短会", origin, precise)
+    assert not find_slots(snapshot(busy), Constraints(from_=origin, until=at(10, 2), duration_minutes=1)).candidates
+    assert find_slots(snapshot(busy), Constraints(from_=origin, until=at(10, 3), duration_minutes=1)).candidates[0].start == precise
+
+
+def test_g07_long_assignment_combines_the_only_gap_across_a_window_boundary():
+    start = at(0, day=31)
+    edge = start + timedelta(days=31)
+    end = edge + timedelta(days=2)
+    left, right = edge - timedelta(minutes=40), edge + timedelta(minutes=50)
+    occupied = [task("封闭一", start, left), task("封闭二", right, end)]
+    slots = find_slots(snapshot(*occupied), Constraints(from_=start, until=end, duration_minutes=90), split_days=True)
+    assert slots.free == [period(left, right)]
+    assert [(c.start, c.end) for c in slots.candidates] == [(left, right)]

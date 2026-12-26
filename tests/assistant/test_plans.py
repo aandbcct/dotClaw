@@ -7,17 +7,18 @@ from dotclaw.assistant.context import AssistantContextReader
 from dotclaw.tools.assistant_tools import register_assistant_tools
 from dotclaw.tools.registry import ToolRegistry
 
-from .test_service import add_user_run, make_context, make_service
+from .calendar_support import chat
+from .test_service import add_user_run, make_context
 
 
 @pytest.mark.asyncio
-async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
-    service, task_repository, run_repository = await make_service(tmp_path / "assistant.sqlite3")
+async def test_plan_save_is_draft_and_apply_requires_current_version(chat):
+    service, task_repository = chat.service, chat.tasks
     event = await service.create_task(
-        TaskCreateInput(title="考试", planning={"kind": "event", "event_time": {"kind": "date", "value": "2032-05-01"}, "time_text": "5月1日"}),
-        make_context(),
+        TaskCreateInput(title="考试", source_quote=chat.turn("安排5月1日考试"), planning={"kind": "event", "event_time": {"kind": "date", "value": "2032-05-01"}, "time_text": "5月1日"}),
+        chat.context,
     )
-    add_user_run(run_repository, run_id="plan-run", message_id="plan-message")
+
     saved = await service.save_plan(
         PlanSaveInput(
             summary="考试准备计划", stage="proposed", event_ids=[event.task_refs[0].id], missing_fields=[],
@@ -26,9 +27,10 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
                 {"title": "复习第二章", "deadline": "2032-04-30", "planning": {"kind": "task", "scheduled_time": None, "related_task_id": event.task_refs[0].id}},
             ],
         ),
-        make_context(run_id="plan-run", call_id="save", key="save", message_id="plan-message"),
+        chat.begin("帮我规划考试复习"),
     )
     request = saved.data.request
+    await chat.show(saved.calendar_review.model_dump())
     assert request.payload.planning_stage == "proposed"
     assert len(await task_repository.list(None)) == 1
 
@@ -41,12 +43,13 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
                 {"title": "复习第二章", "planning": {"kind": "task", "scheduled_time": None, "related_task_id": event.task_refs[0].id}},
             ],
         ),
-        make_context(run_id="plan-run", call_id="revise", key="revise", message_id="plan-message"),
+        chat.begin("去掉描述和截止日期"),
     )
     request = revised.data.request
+    await chat.show(revised.calendar_review.model_dump())
 
     context_summary = json.loads(await AssistantContextReader(service._repository, service._timezone, False).read(
-        "personal", "plan-run", "plan-message", service._clock(),
+        "personal", "chat-3", "input-3", service._clock(),
     ))
     progress = next(item for item in context_summary["requests"]["items"] if item["id"] == request.id)
     assert progress["planning_stage"] == "proposed"
@@ -55,14 +58,13 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
 
     stale = await service.apply_plan(
         PlanApplyInput(request_id=request.id, expected_version=request.version - 1),
-        make_context(run_id="plan-run", call_id="stale", key="stale", message_id="plan-message"),
+        chat.begin("接受原版"),
     )
     assert stale.outcome == "failed"
     assert len(await task_repository.list(None)) == 1
 
-    add_user_run(run_repository, run_id="accept-run", message_id="accept-message")
     applied_input = PlanApplyInput(request_id=request.id, expected_version=request.version)
-    context = make_context(run_id="accept-run", call_id="apply", key="apply", message_id="accept-message")
+    context = chat.begin("接受这版计划")
     applied = await service.apply_plan(applied_input, context)
     assert applied.outcome == "succeeded"
     assert len(applied.task_refs) == 2
@@ -73,7 +75,7 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
     assert applied.task_refs[1].planning.related_task_id == event.task_refs[0].id
     resolved = await service._repository.get_request("personal", request.id)
     assert {(ref.run_id, ref.message_id) for ref in resolved.source_refs} >= {
-        ("plan-run", "plan-message"), ("accept-run", "accept-message")
+        ("chat-2", "input-2"), ("chat-3", "input-3"), ("chat-5", "input-5")
     }
     replay = await service.apply_plan(applied_input, context)
     assert replay.model_dump(mode="json") == applied.model_dump(mode="json")
@@ -81,9 +83,8 @@ async def test_plan_save_is_draft_and_apply_requires_current_version(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_plan_apply_rolls_back_all_items_and_keeps_failure_receipt(tmp_path):
-    service, task_repository, run_repository = await make_service(tmp_path / "assistant.sqlite3")
-    add_user_run(run_repository, run_id="plan-run", message_id="plan-message")
+async def test_plan_apply_rolls_back_all_items_and_keeps_failure_receipt(chat):
+    service, task_repository = chat.service, chat.tasks
     saved = await service.save_plan(
         PlanSaveInput(
             summary="含无效关联的计划", stage="proposed", items=[
@@ -92,11 +93,12 @@ async def test_plan_apply_rolls_back_all_items_and_keeps_failure_receipt(tmp_pat
                  "reminders": [{"kind": "at", "at": "2032-04-05T11:00:00Z"}]},
             ],
         ),
-        make_context(run_id="plan-run", call_id="save", key="save", message_id="plan-message"),
+        chat.begin("规划两项工作，第二项今天十一点提醒"),
     )
     request = saved.data.request
+    await chat.show(saved.calendar_review.model_dump())
     apply_input = PlanApplyInput(request_id=request.id, expected_version=request.version)
-    context = make_context(run_id="plan-run", call_id="apply", key="apply", message_id="plan-message")
+    context = chat.begin("同意按计划办")
     failed = await service.apply_plan(apply_input, context)
     replay = await service.apply_plan(apply_input, context)
     assert failed.outcome == "failed"
@@ -114,11 +116,11 @@ async def test_proposed_event_plan_rejects_items_without_event_link_at_schema_bo
 
 
 @pytest.mark.asyncio
-async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
-    service, task_repository, run_repository = await make_service(tmp_path / "assistant.sqlite3")
+async def test_single_event_update_cannot_resolve_planning_request(chat):
+    service, task_repository, run_repository = chat.service, chat.tasks, chat.runs
     event = await service.create_task(
-        TaskCreateInput(title="面试", planning={"kind": "event", "event_time": {"kind": "date", "value": "2032-05-01"}}),
-        make_context(),
+        TaskCreateInput(title="面试", source_quote=chat.turn("安排5月1日面试"), planning={"kind": "event", "event_time": {"kind": "date", "value": "2032-05-01"}}),
+        chat.context,
     )
     add_user_run(run_repository, run_id="plan-run", message_id="plan-message")
     saved = await service.save_plan(
@@ -135,9 +137,10 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
             expected_version=event.task_refs[0].version,
             request_id=request.id,
             expected_request_version=request.version,
-            patch={"planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T19:00:00+08:00"}}},
+            source_quote=chat.turn("面试改到5月1日11点"),
+            patch={"planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T11:00:00Z"}}},
         ),
-        make_context(run_id="plan-run", call_id="update-event", key="update-event", message_id="plan-message"),
+        chat.context,
     )
     assert changed.outcome == "failed"
     assert changed.error.code == "invalid_arguments"
@@ -164,9 +167,10 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
     independent_update = await service.update_task(
         TaskUpdateInput(
             task_id=event.task_refs[0].id, expected_version=event.task_refs[0].version,
-            patch={"planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T19:00:00+08:00"}}},
+            source_quote=chat.turn("面试改到5月1日11点"),
+            patch={"planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T11:00:00Z"}}},
         ),
-        make_context(run_id="plan-run", call_id="independent-update", key="independent-update", message_id="plan-message"),
+        chat.context,
     )
     assert independent_update.outcome == "succeeded"
     proposed = await service.save_plan(
@@ -175,12 +179,12 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
             event_ids=[event.task_refs[0].id], missing_fields=[],
             items=[{
                 "title": "准备面试", "planning": {
-                    "kind": "task", "scheduled_time": {"kind": "datetime", "value": "2032-04-30T18:00:00+08:00"},
+                    "kind": "task", "scheduled_time": {"kind": "datetime", "value": "2032-04-30T10:00:00Z"},
                     "related_task_id": event.task_refs[0].id,
                 },
             }],
         ),
-        make_context(run_id="plan-run", call_id="save-proposed", key="save-proposed", message_id="plan-message"),
+        chat.begin("准备面试排在4月30日十点"),
     )
     assert proposed.outcome == "succeeded"
     assert proposed.data.request.version == request.version + 1
@@ -217,8 +221,8 @@ async def test_single_event_update_cannot_resolve_planning_request(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_registered_plan_tools_have_strict_identity_and_nested_schemas(tmp_path):
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+async def test_registered_plan_tools_have_strict_identity_and_nested_schemas(chat):
+    service, task_repository = chat.service, chat.tasks
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     handler = registry.get("builtin.assistant.tasks.create")
@@ -227,8 +231,8 @@ async def test_registered_plan_tools_have_strict_identity_and_nested_schemas(tmp
     assert "planning" in plan_item_schema["required"]
     assert "scheduled_time" in plan_item_schema["properties"]["planning"]["properties"]
     created = await handler.execute(
-        {"title": "考试", "planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T12:00:00Z"}, "time_text": "中午"}},
-        make_context(),
+        {"title": "考试", "source_quote": chat.turn("安排5月1日12点考试"), "planning": {"kind": "event", "event_time": {"kind": "datetime", "value": "2032-05-01T12:00:00Z"}, "time_text": "中午"}},
+        chat.context,
     )
     ref = json.loads(created.output)["task_refs"][0]
     assert ref["description"] == ""
@@ -238,8 +242,8 @@ async def test_registered_plan_tools_have_strict_identity_and_nested_schemas(tmp
 
 
 @pytest.mark.asyncio
-async def test_plan_tools_register_and_apply_through_real_handlers(tmp_path):
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+async def test_plan_tools_register_and_apply_through_real_handlers(chat):
+    service, task_repository = chat.service, chat.tasks
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     save_handler = registry.get("builtin.assistant.plans.save")
@@ -252,12 +256,13 @@ async def test_plan_tools_register_and_apply_through_real_handlers(tmp_path):
             {"title": "准备", "planning": {"kind": "task", "scheduled_time": None}},
             {"title": "实现", "planning": {"kind": "task", "scheduled_time": None}},
         ]},
-        make_context(call_id="plan-save", key="plan-save"),
+        chat.begin("给我一份准备和实现的计划"),
     )
     request = json.loads(saved.output)["data"]["request"]
+    await chat.show(json.loads(saved.output)["calendar_review"])
     applied = await apply_handler.execute(
         {"request_id": request["id"], "expected_version": request["version"]},
-        make_context(call_id="plan-apply", key="plan-apply"),
+        chat.begin("同意执行"),
     )
     assert not applied.is_error
     applied_refs = json.loads(applied.output)["task_refs"]
@@ -267,20 +272,21 @@ async def test_plan_tools_register_and_apply_through_real_handlers(tmp_path):
     assert len(await task_repository.list(None)) == 2
     rejected = await apply_handler.execute(
         {"request_id": request["id"], "expected_version": request["version"]},
-        make_context(session_id="ordinary-session", call_id="ordinary-replay", key="plan-apply"),
+        make_context(session_id="ordinary-session", call_id="ordinary-replay", key=chat.context.idempotency_key),
     )
-    assert not rejected.is_error
-    assert json.loads(rejected.output)["task_refs"] == applied_refs
+    assert rejected.is_error
+    assert json.loads(rejected.output)["error"]["code"] == "forbidden"
+    assert len(await task_repository.list(None)) == 2
 
 
 @pytest.mark.asyncio
-async def test_before_event_reminder_rule_reaches_reminder_service(tmp_path):
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+async def test_before_event_reminder_rule_reaches_reminder_service(chat):
+    service, task_repository = chat.service, chat.tasks
     event = await service.create_task(
-        TaskCreateInput(title="答辩", planning={
+        TaskCreateInput(title="答辩", source_quote=chat.turn("安排今天14点答辩"), planning={
             "kind": "event", "event_time": {"kind": "datetime", "value": "2032-04-05T14:00:00Z"}
         }),
-        make_context(),
+        chat.context,
     )
     result = await service.create_reminder(
         ReminderCreateInput(

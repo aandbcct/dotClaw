@@ -81,6 +81,8 @@ class CalendarSubmission(StrictModel):
     change_origin: Literal["reported", "requested"] = "requested"
     review_id: str | None = None
     review_version: int | None = Field(default=None, ge=1)
+    associated: bool = False
+    selections: list[str] = Field(default_factory=list)
     mode: Literal["direct", "preview"] = "direct"
     locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     undo_of: str | None = None

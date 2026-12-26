@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from dotclaw.personal_tasks.models import PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
+from dotclaw.personal_tasks.notification_service import NotificationService
 from dotclaw.personal_tasks.repository import InvalidReminderInput
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
@@ -88,3 +89,34 @@ async def test_preparation_requires_exact_start(calendar):
     with pytest.raises(InvalidReminderInput):
         await service.create(title="备课", planning=planning("task", TaskDeadline("date", NOW.date())),
                              reminders=({"kind": "before_scheduled", "offset_minutes": 1},))
+
+
+@pytest.mark.parametrize("kind,rule", [("event", "before_event"), ("task", "before_scheduled")])
+async def test_g15_g21_move_before_scan_and_failed_delivery_leave_one_real_occurrence(calendar, kind, rule):
+    repo, service = calendar
+    before = await service.create(title="电话", planning=planning(kind, instant(14)),
+                                  reminders=({"kind": rule, "offset_minutes": 30},))
+    await repo.process_due(now=instant(13, 29).value, timezone=ZONE, startup=False)
+    task_id = before.task.id
+    await service.update(task_id, title="电话", description="", deadline=None, expected_version=1,
+                         planning=planning(kind, instant(16)))
+    await repo.process_due(now=instant(13, 30).value, timezone=ZONE, startup=False)
+    with closing(repo._connect()) as db:
+        assert db.execute("SELECT count(*) FROM reminder_occurrences").fetchone()[0] == 0
+    now = instant(15, 30).value
+    await repo.process_due(now=now - timedelta(seconds=10), timezone=ZONE, startup=False)
+    await repo.process_due(now=now, timezone=ZONE, startup=False)
+    notifications = NotificationService(repo, clock=lambda: now)
+    notification, = (await notifications.list()).items
+    claim = await notifications.claim_delivery(notification.id, channel="browser")
+    failed = await notifications.report_delivery(notification.id, claim_id=claim.claim_id,
+                                                  status="failed", error="隔离渠道拒收")
+    assert failed.status == "failed" and failed.error == "隔离渠道拒收"
+    await repo.initialize()
+    await repo.process_due(now=now, timezone=ZONE, startup=True)
+    assert (await notifications.get(notification.id)).deliveries == (failed,)
+    task, (reminder,) = await repo.get_detail(task_id)
+    assert task.version == 2 and task.planning.start == instant(16)
+    assert reminder.status.value == "fired" and reminder.next_fire_at is None
+    with closing(repo._connect()) as db:
+        assert db.execute("SELECT count(*) FROM reminder_occurrences").fetchone()[0] == 1

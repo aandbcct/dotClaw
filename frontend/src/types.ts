@@ -218,15 +218,17 @@ export interface CalendarChange {
 }
 export type CalendarDecision = "accept_change" | "accept_overlap" | "accept_risk" | "abandon";
 export interface CalendarCheck {
+  timezone?: string;
   kind: "calendar_check"; changes: CalendarChange[]; conflicts: CalendarReview["conflicts"];
   risks: string[]; alternatives: CalendarInterval[]; violations: string[]; impacts: string[];
 }
 export interface CalendarReview {
+  timezone?: string;
   request_id: string; version: number; display_digest: string; origin: "web" | "tool"; run_id?: string | null;
   summary: string; changes: CalendarChange[]; conflicts: Array<CalendarInterval & { task_id: string; title: string; target_id?: string }>;
-  risks: string[]; alternatives: CalendarInterval[]; decisions: CalendarDecision[];
+  risks: string[]; impacts?: string[]; alternatives: CalendarInterval[]; decisions: CalendarDecision[];
 }
-export interface CalendarReceipt { receipt_id: string; summary: string; changes: CalendarChange[]; can_undo: boolean; }
+export interface CalendarReceipt { operation?: AssistantOperationName; timezone?: string; impacts?: string[]; receipt_id: string; summary: string; changes: CalendarChange[]; can_undo: boolean; }
 export type AssistantOperationName =
   | "calendar.query" | "calendar.freebusy" | "calendar.check" | "calendar.preferences.get" | "calendar.preferences.set"
   | "calendar.resolve" | "calendar.receipt" | "calendar.undo" | "calendar.presented"

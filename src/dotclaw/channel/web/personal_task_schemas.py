@@ -4,7 +4,7 @@ from datetime import date, datetime
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from ...personal_tasks.models import PersonalTaskStatus, PersonalTaskView, TaskDeadline, TaskPlanning, PersonalTaskKind
 from ...personal_tasks.calendar_models import Constraints
@@ -64,6 +64,15 @@ class TaskWriteRequest(BaseModel):
     review_id: str | None = None
     review_version: int | None = Field(default=None, ge=1)
     constraints: Constraints | None = None
+
+    @model_validator(mode="after")
+    def calendar_reference(self):
+        if (self.review_id is None) != (self.review_version is None):
+            raise ValueError("待决编号和版本须一并提供")
+        if self.operation_id is None and (self.review_id is not None or self.constraints is not None
+                or getattr(self, "change_origin", None) == "reported"):
+            raise ValueError("提交日程约束、改选或报告时必须提供 operation_id")
+        return self
 
 
 class CreatePersonalTaskRequest(TaskWriteRequest):

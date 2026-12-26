@@ -8,12 +8,13 @@ from uuid import NAMESPACE_URL, uuid5
 
 from ..personal_tasks.calendar_models import CalendarCheck, CalendarReceipt, CalendarReview, CalendarSnapshot, Decision
 from ..personal_tasks.calendar_store import release_report
-from ..personal_tasks.models import PersonalTask
+from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTask
 from ..personal_tasks.repository import PersonalTaskVersionConflict
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .models import (
-    AssistantInputRef, AssistantOperationResult, AssistantProposal, AssistantRequest, AssistantRequestPayload, CalendarReviewState,
+    AssistantInputRef, AssistantOperationResult, AssistantProposal, AssistantProposalItem, AssistantProposalValues,
+    AssistantRequest, AssistantRequestPayload, CalendarReviewState,
     CalendarWriteGuard, RequestBatchIntent, RequestCreateIntent, RequestStatusIntent, RequestUpdateIntent,
     TaskPlanningInput, TaskStatusAction, TaskUpdateAction, TaskPatch,
 )
@@ -45,7 +46,7 @@ def display(request: AssistantRequest) -> CalendarReview:
     state = request.payload.calendar_review
     check = state.check
     decisions: list[Decision] = []
-    risks = [*check.risks, *check.violations, *check.impacts, *state.unplaced]
+    risks = [*check.risks, *check.violations, *state.unplaced]
     if state.change_origin == "reported":
         risks.append("已报告改期，仍按原安排和原提醒执行，待明确处理")
     if state.reason == "rejected":
@@ -59,8 +60,10 @@ def display(request: AssistantRequest) -> CalendarReview:
             decisions.append("accept_change")
     decisions.append("abandon")
     review = CalendarReview(request_id=request.id, version=request.version, display_digest="", origin=state.origin,
+                            timezone=check.timezone,
                             run_id=state.run_id, summary=request.summary, changes=check.changes,
-                            conflicts=check.conflicts, risks=risks, alternatives=check.alternatives, decisions=decisions)
+                            conflicts=check.conflicts, risks=risks, impacts=check.impacts,
+                            alternatives=check.alternatives, decisions=decisions)
     canonical = json.dumps(review.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return review.model_copy(update={"display_digest": sha256(canonical.encode()).hexdigest()})
 
@@ -76,13 +79,33 @@ def presented_at(db: sqlite3.Connection, review: CalendarReview) -> datetime:
     return datetime.fromisoformat(row[0])
 
 
+def require_independent(db: sqlite3.Connection, *, task_id: str | None = None, title: str | None = None,
+                        current: str | None = None) -> None:
+    """单项工具不能把待审的计划、重排或整组撤销拆开执行。"""
+    found = db.execute("""SELECT 1 FROM assistant_requests r,
+            json_each(r.payload_json,'$.calendar_review.check.changes') c
+        WHERE r.assistant_id='personal' AND r.status IN ('awaiting_input','awaiting_confirmation')
+          AND r.id IS NOT ? AND json_extract(r.payload_json,'$.calendar_review.origin')='tool'
+          AND (json_extract(r.payload_json,'$.calendar_review.operation') IN ('plans.apply','batch.apply')
+               OR json_extract(r.payload_json,'$.calendar_review.reason')='replan')
+          AND (json_extract(c.value,'$.task_id')=? OR (r.kind='create_task' AND json_extract(c.value,'$.title')=?))
+        LIMIT 1""", (current, task_id, title)).fetchone()
+    if found:
+        raise AssistantRequestConflict("该事项已有待审方案，请接受、修订或放弃原方案后再办理")
+
+
 def load_review(db: sqlite3.Connection, request_id: str, origin: str | None,
-                version: int | None = None) -> AssistantRequest:
+                version: int | None = None, *, associated: bool = False) -> AssistantRequest:
     row = db.execute("SELECT * FROM assistant_requests WHERE assistant_id='personal' AND id=?", (request_id,)).fetchone()
     if not row:
         raise CalendarFailure("not_found", "日程待决不存在")
     request = SqliteAssistantRepository._request(row)
     state = request.payload.calendar_review
+    if associated and request.payload.planning_stage:
+        raise InvalidPersonalTaskInput("单项更新不要传规划 request_id，请单独更新事件，规划用 plans.save")
+    if (associated and not state and request.status == "awaiting_input" and request.version == version
+            and not request.payload.planning_stage and request.kind != "batch"):
+        return request
     if not state or (origin and state.origin != origin):
         raise CalendarFailure("forbidden", "请从原入口办理")
     if request.status not in ("awaiting_input", "awaiting_confirmation") or (
@@ -94,7 +117,23 @@ def load_review(db: sqlite3.Connection, request_id: str, origin: str | None,
 def same_basis(before: CalendarCheck, after: CalendarCheck) -> bool:
     # 备选可能随当前时间变化，接受的对象仅限原安排、关联依据及列出的全部冲突。
     return all(getattr(before, field) == getattr(after, field)
-               for field in ("changes", "conflicts", "risks", "violations", "versions", "source_versions"))
+               for field in ("changes", "conflicts", "risks", "violations", "versions", "source_versions", "linked_versions", "timezone"))
+
+
+async def batch_proposal(assistant, tasks, prepared: PreparedCalendar,
+                    submission: CalendarSubmission) -> AssistantProposal:
+    intent = prepared.intent
+    items = []
+    for command, target in zip(intent.items, prepared.targets, strict=True):
+        original = assistant._task_ref(await tasks.get(target.id))
+        before = AssistantProposalValues(status=original.status, version=original.version)
+        after = AssistantProposalValues(status=target.status.value, version=target.version)
+        if isinstance(command, TaskUpdateAction):
+            before.planning = original.planning
+            after.planning = command.patch.planning
+        items.append(AssistantProposalItem(target=original, before=before, after=after, command=command))
+    return AssistantProposal(mode="calendar", summary=intent.summary, items=items,
+        constraints=submission.constraints, locked=prepared.locked, undo_of=submission.undo_of)
 
 
 def save_review(db: sqlite3.Connection, repository: SqliteAssistantRepository, prepared: PreparedCalendar,
@@ -189,7 +228,9 @@ def record_receipt(db: sqlite3.Connection, result: AssistantOperationResult, sna
         guards.append(_guard(db, task.id, TaskPlanningInput.from_domain(before.planning) if before else None))
     receipt_id = str(uuid5(NAMESPACE_URL, f"dotclaw:calendar-receipt:{operation_key}"))
     summary = "已保存" + "、".join(f"“{t.title}”" for t in prepared.targets)
-    receipt = CalendarReceipt(receipt_id=receipt_id, summary=summary,
+    receipt = CalendarReceipt(operation=result.operation, receipt_id=receipt_id, summary=summary,
+                              timezone=snapshot.timezone.key,
+                              impacts=prepared.check.impacts,
                               changes=prepared.check.changes, can_undo=reversible)
     return result.model_copy(update={"receipt_id": receipt_id, "calendar_receipt": receipt,
         "calendar_guards": guards, "impacts": prepared.check.impacts})

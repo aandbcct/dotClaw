@@ -29,15 +29,15 @@ export function CalendarChanges({ changes, timezone, onOpen }: {
   </li>)}</ol>;
 }
 
-export function CalendarReviewContent({ review, timezone, onChoose, slots }: {
+export function CalendarReviewContent({ review, timezone = review.timezone, onChoose, slots }: {
   review: CalendarReview | CalendarCheck; timezone?: string; slots?: CalendarSlots; onChoose?: (alternative: CalendarInterval) => void;
 }) {
   return <>
     {"summary" in review ? <strong>{review.summary} · v{review.version}</strong> : <>
       <strong>日程检查 · 尚未保存</strong>
       {review.violations.map((text, i) => <p className="calendar-warning" key={i}>无法安排 · {text}</p>)}
-      {review.impacts.map((text, i) => <p key={i}>联动 · {text}</p>)}
     </>}
+    {review.impacts?.map((text, i) => <p key={i}>联动 · {text}</p>)}
     {slots && <Coverage sources={slots.coverage} timezone={slots.timezone} />}
     <CalendarChanges changes={review.changes} timezone={timezone} />
     {review.conflicts.map((item, index) => <p key={index} className="calendar-warning">{review.changes.length > 1 && review.changes.find((change) => change.task_id === item.target_id)?.title} 与「{item.title}」重叠 · {showInterval(item, timezone)}</p>)}
@@ -74,6 +74,7 @@ function PresentedReview(props: ReviewProps) {
   const presentationKey = useRef("");
   const web = props.origin === "web" ? props : null;
   const suggestion = props.origin === "tool" && props.suggestion;
+  const group = suggestion && review.changes.length > 1;
 
   useEffect(() => {
     let current = true, started = false;
@@ -139,17 +140,17 @@ function PresentedReview(props: ReviewProps) {
     } finally { setBusy(false); web.onBusy?.(false); }
   }
 
-  return <section ref={card} aria-label={suggestion ? "空闲时段建议" : "日程待确认"} className="calendar-card">
+  return <section ref={card} aria-label={group ? "日程试排" : suggestion ? "空闲时段建议" : "日程待确认"} className="calendar-card">
     {!invalid && <>
       <CalendarReviewContent review={review} timezone={props.timezone} slots={props.origin === "tool" ? props.slots : undefined} onChoose={presented && !busy && !pending && web?.onEdit ? (slot) => web.onEdit!(review, slot) : undefined} />
-      <p>{suggestion ? "本次仅查询空闲，尚未安排。安排时会重新核对。" : "当前请求尚未执行，原安排和提醒仍有效。"}</p>
+      <p>{group ? "试排未改动事务，安排时会重新核对。" : suggestion ? "本次仅查询空闲，尚未安排。安排时会重新核对。" : "当前请求尚未执行，原安排和提醒仍有效。"}</p>
       {web ? <div className="calendar-actions">
         {pending ? <button type="button" disabled={busy} onClick={() => void decide(pending.decision)}>{busy ? "提交中…" : "按原请求重试"}</button> : <>
           {review.decisions.map((decision) => <button type="button" disabled={!presented || busy} key={decision} onClick={() => void decide(decision)}>{labels[decision]}</button>)}
           {web.onEdit && <button type="button" disabled={!presented || busy} onClick={() => web.onEdit!(review)}>改选时间</button>}
         </>}
       </div> : <p>{presented
-        ? suggestion ? "请在助理对话中说明要安排的时段。" : "请在助理对话中说明你的选择。" + review.decisions.map((decision) => labels[decision]).join("、")
+        ? group ? "请在助理对话中说明要安排的事项。" : suggestion ? "请在助理对话中说明要安排的时段。" : "请在助理对话中说明你的选择。" + review.decisions.map((decision) => labels[decision]).join("、")
         : "正在登记展示，请稍后再回复。"}</p>}
     </>}
     {error && <p role="alert">{error}</p>}

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+import sqlite3
 
 from .calendar_inputs import CalendarCheckInput, CalendarSubmission, ProposedCreate, ProposedStatus
 from .models import (
@@ -9,8 +10,9 @@ from .models import (
     RequestStatusIntent, RequestUpdateIntent, TaskPatch, TaskPlanningInput, TaskStatusAction, TaskUpdateAction,
 )
 from .schemas import _parse_task_deadline
-from ..personal_tasks.calendar import check_changes, find_slots
+from ..personal_tasks.calendar import ACTIVE, check_changes, find_slots
 from ..personal_tasks.calendar_models import CalendarCheck, CalendarSnapshot, Constraints
+from ..personal_tasks.calendar_store import linked_effects
 from ..personal_tasks.models import (
     InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline,
     TaskPlanning, deadline_sort_at,
@@ -25,6 +27,7 @@ class PreparedCalendar:
     check: CalendarCheck
     locked: dict[str, int]
     unplaced: list[str]
+    selections: list[str]
 
 
 def _deadline(value: str | None) -> TaskDeadline | None:
@@ -60,6 +63,10 @@ def _derive(plan: TaskPlanningInput | None, old: TaskPlanning | None,
         if start and isinstance(start.value, datetime):
             end = start.value.astimezone(UTC) + timedelta(minutes=rule.duration_minutes)
             plan = plan.model_copy(update={"end_time": start.model_copy(update={"value": end})})
+    if (rule.duration_minutes and plan.estimated and plan.kind == "task" and not plan.scheduled_time
+            and not plan.end_time):
+        # 估计区间要等候选落定以后才构成合法的正式安排。
+        plan = plan.model_copy(update={"estimated": False})
     return plan.to_domain(old)
 
 
@@ -114,15 +121,15 @@ def _freeze(command, target: PersonalTask):
 
 
 def _ordered_placements(snapshot: CalendarSnapshot, tasks: list[PersonalTask], rules: dict[str, Constraints],
-                        priorities: dict[str, str], check: CalendarCheck) -> list[str]:
+                        priorities: dict[str, str], estimated: set[str]) -> tuple[list[str], list[str]]:
     """固定项先占用。待选行按优先级、最早截止及原顺序择时，未排项单列。"""
     moving = {task.id for task in tasks}
     fixed = [t for t in snapshot.tasks if t.id not in moving]
-    unplaced = []
+    unplaced, selections = [], []
     queue = []
     for index, task in enumerate(tasks):
         rule = rules[task.id]
-        if task.planning.start or not rule.duration_minutes:
+        if task.status not in (PersonalTaskStatus.PENDING, PersonalTaskStatus.IN_PROGRESS) or task.planning.start or not rule.duration_minutes:
             fixed.append(task)
             continue
         if task.planning.kind == PersonalTaskKind.EVENT:
@@ -139,29 +146,47 @@ def _ordered_placements(snapshot: CalendarSnapshot, tasks: list[PersonalTask], r
             rule = rule.model_copy(update={"deadline": limit})
         if task.planning.related_task_id:
             rule = rule.model_copy(update={"related_task_id": task.planning.related_task_id})
-        result = find_slots(replace(snapshot, tasks=tuple(fixed)), rule)
+        if rule.deadline and rule.deadline <= max(rule.from_ or snapshot.as_of, snapshot.as_of):
+            unplaced.append(f"{task.title} 需要连续 {rule.duration_minutes} 分钟，截止时间已过或早于可排范围，请修改期限")
+            continue
+        result = find_slots(replace(snapshot, tasks=tuple(fixed)), rule, split_days=True)
         if not result.candidates:
             unplaced.append(f"{task.title} 需要连续 {rule.duration_minutes} 分钟，{'，'.join(result.reasons)}")
             continue
         chosen = result.candidates[0]
         plan = replace(task.planning, scheduled_time=TaskDeadline("datetime", chosen.start),
-                       end_time=TaskDeadline("datetime", chosen.end))
+                       end_time=TaskDeadline("datetime", chosen.end), estimated=task.id in estimated)
         tasks[index] = replace(task, planning=plan)
         fixed.append(tasks[index])
-        check.impacts.append(f"{task.title}：{'，'.join(chosen.reasons)}")
-    return unplaced
+        selections.append(f"{task.title}：{'，'.join(chosen.reasons)}")
+    return unplaced, selections
 
 
 def _rules(shared: Constraints, local: Constraints | None) -> Constraints:
     if not local:
         return shared
-    raw = shared.model_dump(exclude_unset=True)
-    raw.update(local.model_dump(exclude_unset=True))
-    return Constraints.model_validate(raw)
+    # 行内硬限制与整组取交集，空数组或省略字段不能扩大委托范围。
+    start = max((v for v in (shared.from_, local.from_) if v is not None), default=None)
+    end = min((v for v in (shared.until, local.until) if v is not None), default=None)
+    deadline = min((v for v in (shared.deadline, local.deadline) if v is not None), default=None)
+    if start and end and start >= end:
+        raise InvalidPersonalTaskInput("事项与整组可排范围没有交集")
+    windows = local.windows or shared.windows
+    if local.windows and shared.windows:
+        windows = [i for a in local.windows for b in shared.windows if (i := a.intersect(b))]
+        if not windows:
+            raise InvalidPersonalTaskInput("事项与整组指定窗口没有交集")
+    if shared.related_task_id and local.related_task_id and shared.related_task_id != local.related_task_id:
+        raise InvalidPersonalTaskInput("事项与整组的关联事件不一致")
+    return Constraints(from_=start, until=end, deadline=deadline, windows=windows,
+        duration_minutes=local.duration_minutes or shared.duration_minutes,
+        prefer=[*shared.prefer, *local.prefer], avoid=[*shared.avoid, *local.avoid],
+        related_task_id=local.related_task_id or shared.related_task_id,
+        sources=list(dict.fromkeys([*shared.sources, *local.sources])))
 
 
 def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Constraints,
-              locks: list[str]) -> tuple[list[PersonalTask], CalendarCheck, dict[str, int], list[str]]:
+              locks: list[str]) -> tuple[list[PersonalTask], CalendarCheck, dict[str, int], list[str], list[str]]:
     items = {task.id: task for task in snapshot.tasks}
     if len(set(keys)) != len(keys):
         raise InvalidPersonalTaskInput("不能重复使用行号或目标")
@@ -175,17 +200,30 @@ def _evaluate(snapshot: CalendarSnapshot, commands, keys: list[str], shared: Con
     rules = {key: _rules(shared, getattr(command, "constraints", None)) for key, command in zip(keys, commands, strict=True)}
     priorities = {key: getattr(command, "priority", "normal") for key, command in zip(keys, commands, strict=True)}
     tasks = [_target(snapshot, items, cmd, key, rules[key]) for key, cmd in zip(keys, commands, strict=True)]
-    ranking = CalendarCheck()
-    unplaced = _ordered_placements(snapshot, tasks, rules, priorities, ranking)
+    estimated = {key for key, cmd in zip(keys, commands, strict=True)
+                 if isinstance(cmd, (RequestCreateIntent, PlanItem)) and cmd.planning and cmd.planning.estimated}
+    unplaced, selections = _ordered_placements(snapshot, tasks, rules, priorities, estimated)
     check = check_changes(snapshot, tasks, per_task=rules)
-    check.impacts.extend(ranking.impacts)
+    check.impacts.extend(selections)
     for key in locked:
         check.impacts.append(f"锁定“{items[key].title}”，保持原位")
-    return tasks, check, locked, unplaced
+    return tasks, check, locked, unplaced, selections
 
 
-def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocated_ids: list[str]) -> PreparedCalendar:
+def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocated_ids: list[str],
+            db: sqlite3.Connection | None = None) -> PreparedCalendar:
     intent = submission.intent
+    if submission.change_origin == "reported":
+        if not isinstance(intent, RequestUpdateIntent):
+            raise InvalidPersonalTaskInput("只有已有事件可登记已报告改期")
+        original = _existing({t.id: t for t in snapshot.tasks}, intent.task_id, intent.expected_version)
+        planning = intent.patch.planning
+        if (original.status not in ACTIVE or original.planning.kind != PersonalTaskKind.EVENT
+                or not planning or not planning.event_time):
+            raise InvalidPersonalTaskInput("只有未结束事件的时间变更可登记为已报告改期")
+        # 网页提交的是整表。先限定到时间字段，再计算占用和联动，首轮直存与后续重算一致。
+        fields = planning.model_dump(include={"kind", "event_time", "end_time"}, exclude_unset=True)
+        intent = intent.model_copy(update={"patch": TaskPatch(planning=TaskPlanningInput.model_validate(fields))})
     if isinstance(intent, RequestCreateIntent):
         commands = intent.plan_items or [intent]
         keys = allocated_ids
@@ -198,8 +236,40 @@ def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocate
     else:
         commands = [intent]
         keys = [intent.task_id]
-    tasks, check, locked, unplaced = _evaluate(snapshot, commands, keys, submission.constraints,
-                                             submission.locked_task_ids)
+    tasks, check, locked, unplaced, selections = _evaluate(
+        snapshot, commands, keys, submission.constraints, submission.locked_task_ids)
+    check.impacts.extend(submission.selections)
+    if db is not None:
+        linked_effects(db, snapshot, tasks, check)
+    if isinstance(intent, RequestCreateIntent):
+        for item in commands:
+            for reminder in item.reminders:
+                if reminder.kind in ("before_event", "before_scheduled", "before_deadline"):
+                    anchor = "截止" if reminder.kind == "before_deadline" else "开始"
+                    check.impacts.append(f"“{item.title}”将在{anchor}前 {reminder.offset_minutes} 分钟提醒")
+                elif reminder.kind == "at":
+                    at = datetime.fromisoformat(reminder.at).astimezone(snapshot.timezone)
+                    check.impacts.append(f"“{item.title}”将在 {at.isoformat()} 提醒")
+                else:
+                    if reminder.kind == "before_date":
+                        when = f"截止日期前 {reminder.days_before} 天" if reminder.days_before else "截止当天"
+                    elif reminder.kind == "daily":
+                        when = "每天"
+                    elif reminder.kind == "weekly":
+                        when = "每周" + "、".join("一二三四五六日"[day] for day in reminder.weekdays)
+                    elif reminder.kind == "monthly":
+                        when = f"每月 {reminder.day} 日"
+                    else:
+                        when = f"每年 {reminder.month} 月 {reminder.day} 日"
+                    check.impacts.append(f"“{item.title}”将在{when} {reminder.local_time} 提醒")
+        if intent.initial_followup:
+            initial = intent.initial_followup
+            check.impacts.append(f"跟进约定：{initial.agreement}")
+            if initial.first_checkpoint:
+                checkpoint = initial.first_checkpoint
+                check.impacts.append(f"首个节点：{checkpoint.at.astimezone(snapshot.timezone).isoformat()} {checkpoint.purpose}")
+    if isinstance(intent, RequestFollowupIntent):
+        check.impacts.append(f"同时记录原反馈：{intent.feedback.source_quote}")
     frozen = [_freeze(c, target) for c, target in zip(commands, tasks, strict=True)]
     if isinstance(intent, RequestCreateIntent) and intent.plan_items:
         intent = intent.model_copy(update={"plan_items": frozen})
@@ -207,15 +277,12 @@ def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocate
         intent = intent.model_copy(update={"items": frozen})
     else:
         intent = frozen[0]
-    if submission.change_origin == "reported":
-        if (not isinstance(intent, RequestUpdateIntent) or tasks[0].planning.kind != PersonalTaskKind.EVENT
-                or not tasks[0].planning.event_time):
-            raise InvalidPersonalTaskInput("只有已有事件的时间变更可登记为已报告改期")
-        intent = intent.model_copy(update={"patch": TaskPatch(planning=intent.patch.planning)})
-    return PreparedCalendar(intent, tasks, check, locked, unplaced)
+    if submission.change_origin == "reported" and tasks[0].planning == original.planning:
+        raise InvalidPersonalTaskInput("已报告改期必须包含实际的时间变化")
+    return PreparedCalendar(intent, tasks, check, locked, unplaced, selections)
 
 
-def check_proposal(snapshot: CalendarSnapshot, value: CalendarCheckInput) -> CalendarCheck:
+def check_proposal(snapshot: CalendarSnapshot, value: CalendarCheckInput, db: sqlite3.Connection) -> CalendarCheck:
     commands, keys = [], []
     for row in value.changes:
         if isinstance(row, ProposedCreate):
@@ -231,6 +298,7 @@ def check_proposal(snapshot: CalendarSnapshot, value: CalendarCheckInput) -> Cal
             commands.append(TaskUpdateAction(action="update_task", task_id=row.task_id, expected_version=row.expected_version,
                 patch=TaskPatch.model_validate(row.patch.model_dump(mode="json", exclude_unset=True)),
                 constraints=row.constraints, priority=row.priority))
-    _, result, _, unplaced = _evaluate(snapshot, commands, keys, value.constraints, value.locked_task_ids)
+    targets, result, _, unplaced, _ = _evaluate(snapshot, commands, keys, value.constraints, value.locked_task_ids)
+    linked_effects(db, snapshot, targets, result)
     result.violations.extend(unplaced)
     return result

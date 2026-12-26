@@ -77,7 +77,8 @@ function ReceiptDetail({ id, onOpen }: { id: string; onOpen: (taskId: string) =>
     return () => { active = false; };
   }, [id]);
   if (error) return <p role="alert">{error}</p>;
-  return receipt && <><p>日程回执 · {receipt.summary}</p><small>操作时的快照 · {receipt.receipt_id}</small><CalendarChanges changes={receipt.changes} onOpen={onOpen} />
+  return receipt && <><p>日程回执 · {receipt.summary}</p><small>操作时的快照 · {receipt.receipt_id}</small><CalendarChanges changes={receipt.changes} timezone={receipt.timezone} onOpen={onOpen} />
+    {receipt.impacts?.map((impact, i) => <p key={i}>联动 · {impact}</p>)}
     {receipt.can_undo && <small>如需撤销，请在助理对话中说明。</small>}</>;
 }
 

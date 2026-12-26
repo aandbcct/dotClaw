@@ -21,7 +21,7 @@ from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKin
 from .followup_models import FollowupContactPreferenceSnapshot
 from .followup_rules import earliest_contact_at
 from .repository import ReminderNotFound, ReminderVersionConflict, NotificationNotFound, NotificationDeliveryConflict, NotificationInputLinkConflict
-from .reminder_rules import ONE_SHOT, START_REASONS, next_fire_at, reschedule_relative
+from .reminder_rules import ONE_SHOT, START_REASONS, next_fire_at, reminder_change
 from .calendar_schema import migrate_v12
 from .calendar_store import before_task_write, release_report
 from .models import is_overdue, PersonalTaskStatus
@@ -597,36 +597,19 @@ class SqlitePersonalTaskRepository:
                 if old_task is not None:
                     from .followup_repository import apply_task_change_sync
                     apply_task_change_sync(connection, old_task, task, FollowupSource(FollowupSourceKind.TASK_CHANGE, now, task_version=task.version), now=now, timezone=timezone or self._timezone)
-                if task.status not in (PersonalTaskStatus.PENDING, PersonalTaskStatus.IN_PROGRESS):
-                    rows = connection.execute("SELECT id,reason,next_fire_at,version FROM task_reminders WHERE task_id=? AND status IN ('active','paused')", (task.id,)).fetchall()
-                    connection.execute("UPDATE task_reminders SET status='cancelled',reason='task_ended',next_fire_at=NULL,version=version+1,updated_at=? WHERE task_id=? AND status IN ('active','paused')", (self._stamp(now), task.id))
-                    changes.extend(ReminderChange(row["id"], "cancelled", "task_ended", None, row["version"] + 1) for row in rows)
-                elif old_task and (old_task.deadline != task.deadline or old_task.planning.event_time != task.planning.event_time
-                                   or old_task.planning.scheduled_time != task.planning.scheduled_time):
-                    reminders = connection.execute("SELECT * FROM task_reminders WHERE task_id=? AND status IN ('active','paused')", (task.id,)).fetchall()
-                    for row in reminders:
-                        reminder = self._row_to_reminder(row)
-                        kind = reminder.rule["kind"]
-                        if kind in START_REASONS:
-                            field = "event_time" if kind == "before_event" else "scheduled_time"
-                            start = getattr(task.planning, field)
-                            if getattr(old_task.planning, field) == start:
-                                continue
-                            invalid_time = start is None or start.kind != "datetime"
-                            cancel_reason = f"{field}_removed_or_changed_kind"
-                        elif kind in ("before_deadline", "before_date") and old_task.deadline != task.deadline:
-                            invalid_time = task.deadline is None or task.deadline.kind != ("datetime" if kind == "before_deadline" else "date")
-                            cancel_reason = "deadline_removed_or_changed_kind"
-                        else:
+                if old_task and (old_task.status != task.status or old_task.deadline != task.deadline
+                                 or old_task.planning.start != task.planning.start or old_task.planning.kind != task.planning.kind):
+                    rows = connection.execute("SELECT * FROM task_reminders WHERE task_id=? AND status IN ('active','paused') ORDER BY id",
+                                              (task.id,)).fetchall()
+                    for row in rows:
+                        change = reminder_change(old_task, task, self._row_to_reminder(row), now)
+                        if change is None:
                             continue
-                        if invalid_time:
-                            connection.execute("UPDATE task_reminders SET status='cancelled',reason=?,next_fire_at=NULL,version=version+1,updated_at=? WHERE id=?", (cancel_reason, self._stamp(now), reminder.id))
-                            changes.append(ReminderChange(reminder.id, "cancelled", cancel_reason, None, reminder.version + 1))
-                        elif reminder.status == ReminderStatus.ACTIVE or (kind in START_REASONS and reminder.reason == START_REASONS[kind]):
-                            adjusted = reschedule_relative(reminder, task, now)
-                            connection.execute("UPDATE task_reminders SET status=?,reason=?,next_fire_at=?,version=?,updated_at=? WHERE id=?", (adjusted.status.value, adjusted.reason, self._stamp(adjusted.next_fire_at), adjusted.version, self._stamp(now), reminder.id))
-                            action = "paused" if adjusted.status == ReminderStatus.PAUSED else "rescheduled"
-                            changes.append(ReminderChange(reminder.id, action, adjusted.reason, adjusted.next_fire_at, adjusted.version))
+                        status = "active" if change.action == "rescheduled" else change.action
+                        connection.execute("""UPDATE task_reminders SET status=?,reason=?,next_fire_at=?,version=?,updated_at=?
+                                              WHERE id=?""", (status, change.reason, self._stamp(change.next_fire_at),
+                                              change.version, self._stamp(now), change.reminder_id))
+                        changes.append(change)
                 return task, tuple(changes)
             except (PersonalTaskNotFound, PersonalTaskVersionConflict):
                 raise

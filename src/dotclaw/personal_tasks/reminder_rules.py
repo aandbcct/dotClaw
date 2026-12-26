@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.date import DateTrigger
 
-from .models import PersonalTask
+from .models import PersonalTask, PersonalTaskStatus, ReminderChange
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
 from ..scheduler.calendar_rules import _local_candidates
 
@@ -103,3 +103,31 @@ def reschedule_relative(reminder: Reminder, task: PersonalTask, now: datetime) -
     return Reminder(reminder.id, reminder.task_id, reminder.rule, reminder.timezone,
                     ReminderStatus.ACTIVE if candidate else ReminderStatus.PAUSED, reason,
                     candidate, reminder.version + 1, reminder.created_at, now)
+
+
+def reminder_change(before: PersonalTask, after: PersonalTask, reminder: Reminder, now: datetime) -> ReminderChange | None:
+    """预览和提交共用同一联动规则。已结束的提醒不再参与。"""
+    if reminder.status not in (ReminderStatus.ACTIVE, ReminderStatus.PAUSED):
+        return None
+    if after.status not in (PersonalTaskStatus.PENDING, PersonalTaskStatus.IN_PROGRESS):
+        return ReminderChange(reminder.id, "cancelled", "task_ended", None, reminder.version + 1)
+    kind = reminder.rule["kind"]
+    if kind in START_REASONS:
+        field = "event_time" if kind == "before_event" else "scheduled_time"
+        start = getattr(after.planning, field)
+        if getattr(before.planning, field) == start:
+            return None
+        invalid_time = start is None or start.kind != "datetime"
+        cancel_reason = f"{field}_removed_or_changed_kind"
+    elif kind in ("before_deadline", "before_date") and before.deadline != after.deadline:
+        invalid_time = after.deadline is None or after.deadline.kind != ("datetime" if kind == "before_deadline" else "date")
+        cancel_reason = "deadline_removed_or_changed_kind"
+    else:
+        return None
+    if invalid_time:
+        return ReminderChange(reminder.id, "cancelled", cancel_reason, None, reminder.version + 1)
+    if reminder.status != ReminderStatus.ACTIVE and not (kind in START_REASONS and reminder.reason == START_REASONS[kind]):
+        return None
+    adjusted = reschedule_relative(reminder, after, now)
+    action = "paused" if adjusted.status == ReminderStatus.PAUSED else "rescheduled"
+    return ReminderChange(reminder.id, action, adjusted.reason, adjusted.next_fire_at, adjusted.version)

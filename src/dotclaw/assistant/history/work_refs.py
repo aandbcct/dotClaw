@@ -109,7 +109,7 @@ class AssistantHistoryWorkRefs:
                 return
             refs[key] = TurnWorkRef(kind=kind, entity_id=entity_id, turn_id=turn.id, run_id=turn.run_id,
                                     call_id=actual_call_id, relation=relation, source_receipt_ref=evidence)
-        operation_name = result.operation
+        operation_name = (result.calendar_receipt and result.calendar_receipt.operation) or result.operation
         task_relation: Literal["created", "updated", "read"] = "read"
         reminder_relation: Literal["created", "updated", "read"] = "read"
         if operation_name in {"tasks.create", "plans.apply"}:

@@ -72,7 +72,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
     onClearReplyReference, onJumpToFollowup, onNavigateWork, onOpenFollowupSettings, onLoadOlderFollowups,
     canLoadOlderFollowups = false, loadingFollowups = false,
   } = props;
-  // 带事项的空闲查询只存在于该轮操作结果中，不纳入待确认请求。
+  // 空档建议和多项试排只存在于该轮查询结果中，不纳入待确认请求。
   const suggestions = results.flatMap((run) => run.operations.flatMap(({ result, origin, run_id }) => {
     const card = result.calendar_suggestion;
     if (origin === "web" || result.outcome !== "succeeded" || run_id !== run.run_id ||

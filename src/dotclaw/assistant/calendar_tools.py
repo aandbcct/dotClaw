@@ -3,21 +3,21 @@
 import asyncio
 from contextlib import closing
 from hashlib import sha256
-import json
 import re
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from ..personal_tasks.calendar import find_slots, query_calendar
-from ..personal_tasks.calendar_models import CalendarQuery, CalendarReceipts, CalendarReview, Constraints, Interval
+from ..personal_tasks.calendar_models import CalendarCheck, CalendarQuery, CalendarReceipts, CalendarReview, Constraints, Interval
 from ..personal_tasks.calendar_store import get_preferences, read_snapshot
 from ..personal_tasks.followup_models import FollowupFeedbackInput
 from ..personal_tasks.models import InvalidPersonalTaskInput
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    decision_matches, preflight, require_direct, tool_caller, verify_input, verify_quote,
+    decision_matches, matches_choice, matches_group, preflight, require_direct, tool_caller,
+    verify_initial, verify_input, verify_quote,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -40,13 +40,12 @@ if TYPE_CHECKING:
     from .service import AssistantService
 
 
-def _suggestion(caller: CalendarCaller, subject: str, candidates) -> CalendarReview:
-    intervals = [Interval(start=c.start, end=c.end) for c in candidates]
-    digest = sha256(json.dumps([caller.key, subject, [i.model_dump(mode="json") for i in intervals]],
-                               sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    return CalendarReview(request_id="slots-" + allocated(caller.key, 1)[0], version=1, display_digest=digest,
-        origin="tool", run_id=caller.current.run_id, summary=f"“{subject}”可选时段，尚未安排",
-        changes=[], conflicts=[], risks=[], alternatives=intervals, decisions=[])
+def _suggestion(caller: CalendarCaller, summary: str, check: CalendarCheck) -> CalendarReview:
+    card = CalendarReview(request_id="slots-" + allocated(caller.key, 1)[0], version=1, display_digest="",
+        timezone=check.timezone, origin="tool", run_id=caller.current.run_id, summary=summary, changes=check.changes,
+        conflicts=[], risks=[], impacts=check.impacts, alternatives=check.alternatives, decisions=[])
+    digest = sha256(card.model_dump_json().encode()).hexdigest()
+    return card.model_copy(update={"display_digest": digest})
 
 
 class CalendarTools:
@@ -97,9 +96,16 @@ class CalendarTools:
                             verify_quote(caller.text, value.subject)
                             data.subject = value.subject
                             if data.candidates:
-                                suggestion = _suggestion(caller, value.subject, data.candidates)
+                                check = CalendarCheck(timezone=data.timezone, alternatives=[
+                                    Interval(start=c.start, end=c.end) for c in data.candidates])
+                                suggestion = _suggestion(caller, f"“{value.subject}”可选时段，尚未安排", check)
                     else:
-                        data = check_proposal(snapshot, value)
+                        data = check_proposal(snapshot, value, db)
+                        if (len(data.changes) > 1 and not (data.violations or data.conflicts or data.risks)
+                                and all(c.before is None and c.before_version and c.after for c in data.changes)
+                                and all(row.action == "update" and row.patch.model_fields_set == {"planning"}
+                                        for row in value.changes)):
+                            suggestion = _suggestion(caller, f"{len(data.changes)} 项试排，尚未保存", data)
                 return AssistantOperationResult(operation=operation, outcome="succeeded", data=data,
                                                 calendar_suggestion=suggestion)
             return await self.calendar._execute(operation, caller, value, action)
@@ -116,30 +122,33 @@ class CalendarTools:
 
         return await self.invoke("calendar.preferences.set", value, context, run)
 
-    def _candidate(self, db, caller: CalendarCaller, prepared: PreparedCalendar) -> bool:
-        if len(prepared.targets) != 1 or not re.search(r"就|选|去|这个|第一|第二|第三", caller.text):
+    def candidate(self, db, caller: CalendarCaller, prepared: PreparedCalendar) -> bool:
+        group = len(prepared.targets) > 1
+        if group and not matches_group(caller.text, len(prepared.targets)):
             return False
-        row = db.execute("""SELECT o.* FROM assistant_operations o JOIN assistant_turns t ON t.run_id=o.run_id
-            WHERE o.assistant_id='personal' AND o.origin='tool' AND o.tool_name='builtin.assistant.calendar.freebusy'
+        if not group and not re.search(r"就|选|去|这个|第|好|可以", caller.text):
+            return False
+        # 只接续紧邻的前台轮次。多个展示集合即使数量相同也不猜用户选了哪份。
+        rows = db.execute("""SELECT o.* FROM assistant_operations o JOIN assistant_turns t ON t.run_id=o.run_id
+            WHERE o.assistant_id='personal' AND o.origin='tool'
+            AND json_extract(o.result_json,'$.calendar_suggestion.request_id') IS NOT NULL
             AND t.seq=(SELECT max(seq) FROM assistant_turns WHERE assistant_id='personal'
                 AND seq<(SELECT seq FROM assistant_turns WHERE run_id=?))
-            ORDER BY o.rowid DESC LIMIT 1""", (caller.current.run_id,)).fetchone()
-        if not row:
+            LIMIT 2""", (caller.current.run_id,)).fetchall()
+        if len(rows) != 1:
             return False
-        result = self.repo._operation(row).result
+        result = self.repo._operation(rows[0]).result
         suggestion = result.calendar_suggestion
-        target = prepared.targets[0]
-        if not suggestion or result.data.subject != target.title or caller.current.created_at <= presented_at(db, suggestion):
-            return False
-        choice = prepared.check.changes[0].after
-        if choice not in suggestion.alternatives:
-            return False
-        for index, label in enumerate(("第一", "第二", "第三")):
-            if label in caller.text:
-                return suggestion.alternatives.index(choice) == index
-        hour = choice.start.astimezone(self.calendar.zone).hour
-        chinese = ("十二", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一")[hour % 12]
-        return len(suggestion.alternatives) == 1 or bool(re.search(f"{hour}[:：点]|{chinese}点", caller.text))
+        if group:
+            if (result.operation != "calendar.check" or suggestion.changes != prepared.check.changes
+                    or suggestion.impacts != prepared.check.impacts):
+                return False
+        else:
+            if result.operation != "calendar.freebusy" or result.data.subject != prepared.targets[0].title:
+                return False
+            if not matches_choice(caller.text, prepared.check.changes[0].after, suggestion.alternatives, self.calendar.zone):
+                return False
+        return caller.current.created_at > presented_at(db, suggestion)
 
     async def _validate_origin(self, request: AssistantRequest) -> None:
         state = request.payload.calendar_review
@@ -147,7 +156,9 @@ class CalendarTools:
         verify_quote(text, state.source_quote)
         intent = request.payload.intent_args
         if isinstance(intent, RequestCreateIntent) and intent.initial_followup:
-            verify_quote(text, intent.initial_followup.source_quote)
+            if state.initial_source:
+                _, text = await verify_input(self.assistant, state.initial_source.run_id, state.initial_source.message_id)
+            verify_initial(text, intent)
         if isinstance(intent, RequestFollowupIntent):
             verify_quote(text, intent.feedback.source_quote)
 
@@ -191,9 +202,30 @@ class CalendarTools:
         return CalendarSubmission(intent=intent, source_quote=value.source_quote,
             constraints=getattr(value, "constraints", None) or Constraints(),
             mode=getattr(value, "mode", "direct"), change_origin=getattr(value, "change_origin", "requested"),
-            review_id=getattr(value, "review_id", None) or value.request_id,
+            review_id=getattr(value, "review_id", None) or value.request_id, associated=value.request_id is not None,
             review_version=getattr(value, "review_version", None) or value.expected_request_version,
             locked_task_ids=getattr(value, "locked_task_ids", []), undo_of=getattr(value, "undo_of", None))
+
+    async def _confirm_original(self, value: TaskCreateInput | TaskUpdateInput, submission: CalendarSubmission,
+                                caller: CalendarCaller) -> AssistantOperationResult:
+        """由原工具完成自身审批，确认主体仍是完整展示过的服务器版本。"""
+        snapshot = await asyncio.to_thread(self.calendar.snapshot)
+        with closing(self.repo._connect()) as db:
+            previous = load_review(db, value.review_id, "tool", value.review_version)
+            state = previous.payload.calendar_review
+            self._decision(db, caller, previous, value.decision)
+            if state.operation != submission.operation or state.undo_of:
+                raise CalendarFailure("forbidden", "请通过原始动作办理")
+            prepared = prepare(snapshot, submission, state.allocated_ids)
+            if (prepared.intent != previous.payload.intent_args or submission.change_origin != state.change_origin
+                    or value.constraints is not None and value.constraints != state.constraints
+                    or submission.locked_task_ids and submission.locked_task_ids != list(state.locked)):
+                raise CalendarFailure("forbidden", "原动作确认不能同时改变待决内容")
+        await reconcile(self.assistant, [previous], caller.context)
+        await self._validate_origin(previous)
+        await preflight(self.executor, caller, prepared.intent, state.allocated_ids, include_original=False)
+        decision = CalendarResolveInput(request_id=previous.id, expected_version=previous.version, decision=value.decision)
+        return await self.calendar.resolve(decision, caller, operation=submission.operation, arguments=value)
 
     async def single(self, value: TaskCreateInput | TaskUpdateInput | TaskStatusInput | FollowupFeedbackToolInput,
                      context: ToolExecutionContext) -> AssistantOperationResult:
@@ -203,9 +235,10 @@ class CalendarTools:
 
         async def run(caller):
             verify_quote(caller.text, submission.source_quote)
-            if isinstance(value, TaskCreateInput) and value.followup:
-                verify_quote(caller.text, value.followup.source_quote)
+            if isinstance(value, (TaskCreateInput, TaskUpdateInput)) and value.decision:
+                return await self._confirm_original(value, submission, caller)
             command = submission
+            previous = None
             ids = allocated(caller.key, 1) if isinstance(value, TaskCreateInput) else []
             snapshot = await asyncio.to_thread(self.calendar.snapshot)
             with closing(self.repo._connect()) as db:
@@ -217,26 +250,57 @@ class CalendarTools:
                         raise CalendarFailure("forbidden", "请明确撤销原回执中的同一事项")
                     if isinstance(value, TaskStatusInput) and value.status != "cancelled":
                         raise CalendarFailure("forbidden", "撤销新建只能取消原项")
-                    if isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:
+                    if isinstance(value, TaskUpdateInput) and (value.patch.model_fields_set != {"planning"}
+                            or value.patch.planning != command.intent.patch.planning):
                         raise CalendarFailure("forbidden", "撤销只恢复原安排，不允许附带修改")
                     command = command.model_copy(update={"source_quote": submission.source_quote})
                 if submission.review_id:
-                    previous = load_review(db, submission.review_id, "tool", submission.review_version)
-                    ids = previous.payload.calendar_review.allocated_ids
-                    if caller.current.created_at <= presented_at(db, display(previous)):
-                        raise CalendarFailure("forbidden", "须在完整展示后再明确改选")
+                    prior = self.calendar._previous(db, submission, caller)
+                    if prior.payload.calendar_review:
+                        previous = prior
+                        state = previous.payload.calendar_review
+                        ids = state.allocated_ids
+                        if caller.current.created_at <= presented_at(db, display(previous)):
+                            raise CalendarFailure("forbidden", "须在完整展示后再明确改选")
+                        if getattr(value, "constraints", None) is None:
+                            command = command.model_copy(update={"constraints": state.constraints})
+                        if isinstance(value, TaskCreateInput):
+                            old = previous.payload.intent_args
+                            if (any(getattr(old, field) != getattr(value, field) for field in ("description", "reminders")
+                                    if field in value.model_fields_set)
+                                    or "followup" in value.model_fields_set and old.initial_followup != value.followup
+                                    or "deadline" in value.model_fields_set and old.deadline != submission.intent.deadline):
+                                raise CalendarFailure("forbidden", "改选时段不能丢弃或替换原提醒、跟进和事务内容")
+                            command = command.model_copy(update={
+                                "intent": old.model_copy(update={"planning": submission.intent.planning})})
+                        elif isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:
+                            raise CalendarFailure("forbidden", "改选时段只能调整安排")
+                if isinstance(value, TaskCreateInput) and not previous:
+                    verify_initial(caller.text, command.intent)
                 prepared = prepare(snapshot, command, ids)
-                if not submission.undo_of and not isinstance(value, FollowupFeedbackToolInput) and command.mode == "direct":
+                if not submission.undo_of and command.mode == "direct":
+                    if previous:
+                        pending = db.execute("""SELECT count(*) FROM assistant_requests WHERE assistant_id='personal'
+                            AND status IN ('awaiting_input','awaiting_confirmation')
+                            AND json_extract(payload_json,'$.calendar_review.origin')='tool'""").fetchone()[0]
+                        choice = prepared.check.changes[0].after
+                        candidate = pending == 1 and matches_choice(caller.text, choice,
+                            previous.payload.calendar_review.check.alternatives, self.calendar.zone)
+                    else:
+                        candidate = self.candidate(db, caller, prepared)
                     try:
                         require_direct(caller, prepared, snapshot, reported=command.change_origin == "reported",
-                                       candidate=self._candidate(db, caller, prepared))
+                                       candidate=candidate)
                     except CalendarFailure as error:
-                        if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput):
+                        if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput) or previous:
                             raise
                         command = command.model_copy(update={"mode": "preview"})
+            if previous:
+                await reconcile(self.assistant, [previous], context)
+                await self._validate_origin(previous)
             if command.mode == "direct":
                 await preflight(self.executor, caller, prepared.intent, ids, include_original=False)
-            frozen = command.model_copy(update={"intent": prepared.intent})
+            frozen = command.model_copy(update={"intent": prepared.intent, "selections": prepared.selections})
             if command.undo_of:
                 async def undo_action(db, tasks, reminders, now):
                     verified = inverse(db, caller.origin, command.undo_of)

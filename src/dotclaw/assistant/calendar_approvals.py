@@ -1,6 +1,7 @@
 """从实际调用的运行账本投影审批，不把提案所在轮当作审批所在轮。"""
 
 from contextlib import closing
+import json
 from typing import TYPE_CHECKING
 
 from ..runtime.domain.tool_recovery import ToolCallRecord, ToolCallState
@@ -18,6 +19,9 @@ def _matches(record: ToolCallRecord, request: AssistantRequest) -> bool:
     action = record.call.name
     args = record.call.arguments
     state = request.payload.calendar_review
+    if action in ("builtin.assistant.tasks.create", "builtin.assistant.tasks.update"):
+        return (action == "builtin.assistant." + state.operation and args.get("decision") is not None
+                and args.get("review_id") == request.id and args.get("review_version") == request.version)
     if action == "builtin.assistant.calendar.resolve":
         if args.get("display_digest") not in (None, display(request).display_digest):
             return False
@@ -39,11 +43,12 @@ async def reconcile(assistant: "AssistantService", requests: list[AssistantReque
     if run_id:
         run_ids = [run_id]
     else:
-        earliest = min(pending.values(), key=lambda r: r.created_at).payload.calendar_review.run_id
         with closing(assistant._repository._connect()) as db:
+            # 修订后的更新时间不代表创建或申请审批的先后顺序。
             run_ids = [row[0] for row in db.execute("""SELECT run_id FROM assistant_turns
-                WHERE assistant_id='personal' AND seq >= (SELECT seq FROM assistant_turns WHERE run_id=?)
-                ORDER BY seq""", (earliest,))]
+                WHERE assistant_id='personal' AND seq >= (SELECT min(seq) FROM assistant_turns
+                    WHERE assistant_id='personal' AND run_id IN (SELECT value FROM json_each(?)))
+                ORDER BY seq""", (json.dumps([r.payload.calendar_review.run_id for r in pending.values()]),))]
     rejected = set()
     active = set()
     repository = assistant._run_repo()
@@ -52,7 +57,10 @@ async def reconcile(assistant: "AssistantService", requests: list[AssistantReque
         if ledger is None:
             continue
         for record in ledger.calls:
-            request = pending.get(record.call.arguments.get("request_id"))
+            request_id = record.call.arguments.get("review_id") or record.call.arguments.get("request_id")
+            if not isinstance(request_id, str):
+                continue
+            request = pending.get(request_id)
             if not request or not _matches(record, request):
                 continue
             if context and (candidate, record.call.call_id) == (context.agentrun_id, context.tool_call_id):
