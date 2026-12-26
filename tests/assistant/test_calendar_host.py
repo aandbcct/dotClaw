@@ -1,12 +1,20 @@
 """通过真实前台消息、运行账本和网页验证日程。在临时宿主中只替换模型。"""
 
+import asyncio
+from contextlib import closing
 from datetime import datetime, timedelta
 import json
+import multiprocessing
+import sqlite3
 
 import httpx
 import pytest
 
+from dotclaw.assistant.service import AssistantService
+from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.bootstrap.application_host import ApplicationHost
+from dotclaw.runtime.adapters.approval_repository import ApprovalRepositoryAdapter
+from dotclaw.runtime.adapters.run_repository import RunRepositoryAdapter
 from dotclaw.channel.web.app import create_app
 from tests.background.test_host_e2e import answer, call, live_client
 
@@ -149,3 +157,99 @@ async def test_g24_foreground_history_tool_discovery_conflict_and_web_display(li
                 assert undone["outcome"] == "succeeded"
                 start = datetime.fromisoformat(after["planning"]["event_time"]["value"])
                 assert after["version"] == 3 and start.astimezone(zone).isoformat() == at("10:00")
+
+
+def _recover_rejected_batch(database, runtime, zone, request_id):
+    """在新进程重放实际拒批账本，不依赖原宿主内存或已结算的业务库。"""
+    async def recover():
+        repo = SqliteAssistantRepository(database)
+        service = AssistantService(database, timezone=zone, repository=repo)
+        service.bind_run_repository(RunRepositoryAdapter(runtime, approval_repository=ApprovalRepositoryAdapter(runtime)))
+        before = await repo.get_request("personal", request_id)
+        assert before.status == "awaiting_confirmation" and before.proposal_hash
+        await service.reconcile_controls("personal")
+        await service.reconcile_controls("personal")
+        after = await repo.get_request("personal", request_id)
+        assert after.status == "awaiting_input" and after.version == before.version + 1
+        assert after.proposal_hash is None and after.payload.calendar_review.reason == "rejected"
+
+    asyncio.run(recover())
+
+
+async def test_g27_real_rejection_ledger_recovers_after_lost_projection_in_another_process(live_client, tmp_path):
+    client, host = live_client
+    zone = host.assistant_service._timezone
+    day = (datetime.now(zone) + timedelta(days=2)).date()
+
+    def timing(hour):
+        def point(value):
+            instant = datetime.combine(day, datetime.min.time(), zone).replace(hour=value)
+            return {"kind": "datetime", "value": instant.isoformat()}
+        return {"kind": "task", "scheduled_time": point(hour), "end_time": point(hour + 1)}
+
+    items = []
+    for index, title in enumerate(("阅读", "锻炼")):
+        response = await client.post("/api/v1/personal-tasks", json={
+            "operation_id": title, "title": title, "planning": timing(10 + index)})
+        assert response.status_code == 201, response.text
+        items.append({"action": "update", "task_id": response.json()["id"], "expected_version": 1,
+                      "patch": {"planning": timing(14 + index)}})
+
+    async def invoke(key, text, action, arguments):
+        name = "builtin.assistant.batch." + action
+
+        def script(user, outputs):
+            if not outputs:
+                return call("builtin.tools.discover", query="batch." + action)
+            if len(outputs) == 1:
+                return call("builtin.tools.load", names=[name, "builtin.assistant.tasks.update"])
+            if len(outputs) == 2:
+                return call(name, **arguments)
+            return answer("批量调用结束。")
+
+        host._llm_proxy.scenario = script
+        response = await client.post("/api/v1/assistant/messages", json={"client_request_id": key, "content": text})
+        assert response.status_code == 200, response.text[-800:]
+        return await host.assistant_history_service.repository.find_turn("personal", client_request_id=key)
+
+    text = "重新安排阅读和锻炼"
+    prepared = await invoke("prepare", text, "prepare",
+                            {"mode": "calendar", "summary": text, "source_quote": text, "items": items})
+    result = json.loads(host._llm_proxy.requests[-1][2][-1])
+    request = result["data"]["request"]
+    card = result["calendar_review"]
+    display = await client.post(f"/api/v1/calendar/reviews/{request['id']}/presented", json={
+        "operation_id": "display", "version": card["version"], "display_digest": card["display_digest"]})
+    assert display.status_code == 200
+    # 仅在临时宿主为本次应用开启独立审批。实际申请和决定都经过运行时和网页入口。
+    host.tool_executor._approval_commands.add("builtin.assistant.batch.apply")
+    host.tool_executor._unattended_allow_profiles.discard("assistant.write")
+    args = {"request_id": request["id"], "expected_version": request["version"], "proposal_hash": request["proposal_hash"]}
+    applying = await invoke("apply", "确认执行", "apply", args)
+    assert applying.run_id != prepared.run_id
+    runs = host._runtime_services.run_repository
+    scope = host.assistant_entry_service.foreground_scope
+    pending = (await runs.load_tool_ledger(scope, applying.run_id)).calls[-1]
+    assert pending.call.arguments == args and pending.approval_id and pending.approval_decision is None
+    # 保存拒批投影之前的业务快照，以复现运行账本已落盘而事务库尚未更新的中断点。
+    database = tmp_path / "unreconciled.sqlite3"
+    with closing(sqlite3.connect(host.assistant_service._db_path)) as source, closing(sqlite3.connect(database)) as target:
+        source.backup(target)
+    denied = await client.post(f"/api/v1/approvals/{pending.approval_id}", json={"approved": False})
+    assert denied.status_code == 200, denied.text[-800:]
+    rejected = (await runs.load_tool_ledger(scope, applying.run_id)).calls[-1]
+    assert rejected.approval_decision is False and rejected.call.call_id == pending.call.call_id
+    current = await host.assistant_service._repository.get_request("personal", request["id"])
+    assert current.payload.calendar_review.reason == "rejected" and not current.proposal_hash
+    for item in items:
+        assert (await client.get("/api/v1/personal-tasks/" + item["task_id"])).json()["version"] == 1
+    await host.shutdown()
+    child = multiprocessing.get_context("spawn").Process(target=_recover_rejected_batch,
+        args=(database, host.config.runtime.directory, zone, request["id"]))
+    child.start()
+    await asyncio.to_thread(child.join, 45)
+    if child.is_alive():
+        child.terminate()
+        child.join()
+        pytest.fail("独立进程未能按时恢复拒批记录")
+    assert child.exitcode == 0
