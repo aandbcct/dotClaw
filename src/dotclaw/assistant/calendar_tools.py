@@ -269,7 +269,8 @@ class CalendarTools:
             if isinstance(value, (TaskCreateInput, TaskUpdateInput)) and value.decision:
                 return await self._confirm_original(value, submission, caller)
             limits = submission.constraints
-            if not submission.undo_of and isinstance(value, (TaskCreateInput, TaskUpdateInput)):
+            if not submission.undo_of and (isinstance(value, (TaskCreateInput, TaskUpdateInput))
+                    or isinstance(submission.intent, RequestFollowupIntent) and submission.intent.feedback.scheduled_time):
                 limits = combine_constraints(limits, spoken_window(caller, submission, self.calendar.zone))
             command = submission.model_copy(update={"constraints": limits, "source_quote": quote})
             previous = None

@@ -19,8 +19,8 @@ from .calendar_planning import PreparedCalendar
 from .calendar_reviews import CalendarFailure, inverse, receipts
 from .calendar_service import CalendarCaller
 from .models import (
-    AssistantInputRef, AssistantRequest, RequestBatchIntent, RequestCreateIntent,
-    RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
+    AssistantInputRef, AssistantRequest, AssistantTaskRef, RequestBatchIntent, RequestCreateIntent,
+    RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction, TaskUpdateAction,
 )
 
 if TYPE_CHECKING:
@@ -99,9 +99,13 @@ def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: Zon
     day = next((today + timedelta(days=n) for n, label in enumerate(("今天", "明天", "后天")) if label in timing), None)
     if day is None:
         intent = command.intent
-        plan = intent.planning if isinstance(intent, RequestCreateIntent) else (
-            intent.patch.planning if isinstance(intent, RequestUpdateIntent) else None)
+        if isinstance(intent, RequestCreateIntent):
+            plan = (intent.plan_items or [intent])[0].planning
+        else:
+            plan = intent.patch.planning if isinstance(intent, RequestUpdateIntent) else None
         stamp = (plan.event_time or plan.scheduled_time) if plan else None
+        if isinstance(intent, RequestFollowupIntent):
+            stamp = intent.feedback.scheduled_time
         hint = stamp.value if stamp else command.constraints.from_
         if not isinstance(hint, datetime):
             raise CalendarFailure("needs_confirmation", "请明确可排时间所属的日期")
@@ -334,6 +338,59 @@ def _same_name_target(text: str, snapshot: CalendarSnapshot, caller: CalendarCal
         raise CalendarFailure("needs_confirmation", "有同名事项，请提供原日期或时刻以明确目标")
 
 
+def _release_matches(text: str, title: str, action: str) -> bool:
+    # 操作与对象必须在同一分句。不把“取消面试，组会照常”解释成取消组会。
+    clauses = [part for part in re.split(r"[，,。；;]|然后|但是|另外", text) if title in part]
+    if len(clauses) != 1:
+        return False
+    clause = clauses[0]
+    if action == "completed":
+        return bool(re.search(r"完成|做完|办完|结束", clause) and not re.search(
+            r"未完成|没(?:有)?(?:完成|做完|办完)|还没|没结束", clause))
+    if action == "cancelled":
+        return bool(re.search(r"取消|撤掉|撤销", clause))
+    return bool(re.search(r"清除|清空|取消.*(?:时间|安排)|暂不定|不占|透明|标为空闲", clause))
+
+
+async def require_release_batch(assistant: "AssistantService", context: ToolExecutionContext,
+                                request: AssistantRequest) -> None:
+    current, text = await foreground_input(assistant, context)
+    releases = []
+    for item in request.proposal.items:
+        if not isinstance(item.target, AssistantTaskRef):
+            continue
+        before = item.target.planning.to_domain()
+        if not before.start:
+            continue
+        command = item.command
+        if isinstance(command, TaskStatusAction) and command.status in ("completed", "cancelled"):
+            releases.append((item.target.title, command.status))
+        elif isinstance(command, TaskUpdateAction) and command.patch.planning:
+            after = command.patch.planning.to_domain(before)
+            if not after.start or before.busy and not after.busy:
+                releases.append((item.target.title, "release"))
+    if not releases:
+        return
+    # 已有普通提案的确认或断点续办仍须能回查原委托，不能将无关输入视作整组同意。
+    approval = re.fullmatch(rf"(?:{_DECISIONS['accept_change']}|继续(?:刚才的)?(?:这)?({_NUMBER})(?:项|个任务))[。！!]*",
+                            text.strip())
+    if approval and current.run_id != request.proposal_run_id:
+        ref = next((ref for ref in request.source_refs if ref.run_id == request.proposal_run_id), None)
+        if not ref or approval[1] and _number(approval[1]) != len(request.proposal.items):
+            raise CalendarFailure("forbidden", "请按完整待办范围重新确认批量操作")
+        _, text = await verify_input(assistant, ref.run_id, ref.message_id)
+    if _NO_COMMIT.search(text) or _PREVIEW.search(text):
+        raise CalendarFailure("forbidden", "未明确委托变更这组已排事项")
+    count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
+    if (count and _number(count[1]) == len(releases) == len(request.proposal.items)
+            and len({kind for _, kind in releases}) == 1 and re.search(r"都|全部|一起", text)
+            and _release_matches(text, count[0], releases[0][1])):
+        return
+    if len({title for title, _ in releases}) != len(releases) or any(
+            not _release_matches(text, title, action) for title, action in releases):
+        raise CalendarFailure("forbidden", "请明确每项已排事项的完成、取消或释放操作")
+
+
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
                    *, reported: bool = False, candidate: bool = False) -> None:
     text = caller.text
@@ -363,6 +420,12 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             raise CalendarFailure("needs_confirmation", "请明确本次委托所含的事项，不能扩大办理范围")
         if before and not candidate:
             _same_name_target(text, snapshot, caller, target.id, name)
+        if len(prepared.targets) == 1 and not candidate and target.status in ACTIVE:
+            masked = text.replace(name, "◆")
+            count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", masked)
+            if (count and _number(count[1]) > 1 or re.search(
+                    r"(?:、|和|与|以及|还有)◆|◆(?:、|和|与|以及|还有)(?!提醒|跟进|通知)", masked)):
+                raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
         if before and isinstance(prepared.intent, RequestUpdateIntent) and (
                 target.title != before.title and target.title not in text
                 or target.description != before.description and not re.search(r"说明|描述|备注", text)
@@ -380,11 +443,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 if duration_changed and not (_DURATION.search(text) or len(exact) >= 2
                                              or re.search(r"结束|延长|缩短|时长", text)):
                     raise CalendarFailure("needs_preview", "原时长发生变化，请先核对起止")
-        if target.status == "completed" and (not re.search(r"完成|做完|办完|结束", text)
-                                             or re.search(r"未完成|没(?:有)?(?:完成|做完|办完)|还没|没结束", text)):
-            raise CalendarFailure("forbidden", "未明确说明该事项已经完成")
-        if target.status == "cancelled" and not re.search(r"取消|撤掉|撤销", text):
-            raise CalendarFailure("forbidden", "未明确授权取消该事项")
+        if target.status in ("completed", "cancelled") and not _release_matches(text, name, target.status):
+            raise CalendarFailure("needs_preview" if len(prepared.targets) > 1 else "forbidden",
+                                  "未明确说明该事项已经完成或授权取消该事项")
         if not target.planning.busy and (not before or before.planning.busy) and not re.search(r"不占|透明|标为空闲", text):
             raise CalendarFailure("forbidden", "不能通过改为不占用来消除冲突")
     if len(prepared.targets) > 1:

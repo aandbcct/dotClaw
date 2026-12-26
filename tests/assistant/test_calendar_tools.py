@@ -680,3 +680,12 @@ async def test_g20_bare_status_needs_user_authority_for_the_scheduled_item(chat)
     done = await chat.call("tasks.status", status)
     assert done["task_refs"][0]["status"] == "cancelled"
     assert (await chat.tasks.get_detail(task_id))[1][0].status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words,status", [("请取消面试，组会照常", "cancelled"), ("面试已完成，组会照常", "completed")])
+async def test_g20_terminal_action_must_belong_to_the_named_target_clause(chat, words, status):
+    task_id = (await chat.create("组会", "10:00", "11:00"))["task_refs"][0]["id"]
+    chat.turn(words)
+    await chat.call("tasks.status", {"task_id": task_id, "expected_version": 1, "status": status}, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1

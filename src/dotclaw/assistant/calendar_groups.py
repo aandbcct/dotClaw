@@ -10,10 +10,10 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
-from .calendar_access import preflight, require_direct, verified_inverse, verify_quote
+from .calendar_access import preflight, require_direct, spoken_window, verified_inverse, verify_quote
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
-from .calendar_planning import prepare
+from .calendar_planning import combine_constraints, prepare
 from .calendar_reviews import (
     CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at,
     require_independent, retire, save_review,
@@ -118,6 +118,9 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                 constraints = prior.constraints
             submission = CalendarSubmission(intent=intent, mode="preview", source_quote=quote,
                 constraints=constraints or {}, locked_task_ids=locks, undo_of=undo_of)
+            if not undo_of and (single or plan and len(value.items) == 1):
+                limits = spoken_window(caller, submission, tools.calendar.zone)
+                submission = submission.model_copy(update={"constraints": combine_constraints(submission.constraints, limits)})
             if undo_of:
                 actual = verified_inverse(db, caller, undo_of)
                 if (not isinstance(actual.intent, RequestBatchIntent) or actual.intent.items != intent.items

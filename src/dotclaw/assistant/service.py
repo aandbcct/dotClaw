@@ -138,7 +138,7 @@ from .sqlite_repository import (
     SqliteAssistantTransaction,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
-from .calendar_access import FOREGROUND, foreground_input, preflight_calls
+from .calendar_access import FOREGROUND, foreground_input, preflight_calls, require_release_batch
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
@@ -1680,7 +1680,7 @@ class AssistantService:
                 for item in request.proposal.items):
             # 已排事项的纯释放和旧提案续办也要先核对全部未执行子动作。已提交项只读回执。
             try:
-                await foreground_input(self, context)
+                await require_release_batch(self, context, request)
                 pending = []
                 for index, item in enumerate(request.proposal.items):
                     key = self._batch_child_key(request.id, input.proposal_hash, index)

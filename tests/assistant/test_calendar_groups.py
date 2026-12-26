@@ -658,3 +658,43 @@ async def test_g27_pure_release_checks_every_pending_action_before_the_first_wri
     assert [row["outcome"] for row in done["items"]] == ["succeeded", "succeeded"]
     assert (await chat.tasks.get_detail(first["id"]))[0].status == "completed"
     assert not (await chat.tasks.get_detail(second["id"]))[0].planning.busy
+
+
+@pytest.mark.asyncio
+async def test_g06_g12_single_row_plan_keeps_spoken_limits_and_complete_scope(chat):
+    quote = chat.turn("明天18点后直接安排复习一小时")
+    args = plan_args(quote, mode="direct")
+    args["items"] = args["items"][:1]
+    outside = await chat.call("plans.save", args)
+    preview = outside["calendar_review"]
+    assert preview and preview["decisions"] == ["abandon"]
+    await chat.show(preview)
+    chat.turn("放弃")
+    await chat.call("calendar.resolve", decision(preview, "abandon"))
+    args["source_quote"] = chat.turn("把复习、写作和练琴都直接排进本周")
+    split = await chat.call("plans.save", args)
+    assert split["calendar_review"] is not None
+    await chat.call("plans.apply", apply_args(split), error="review_not_presented")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g12_split_single_creation_cannot_omit_other_named_tasks(chat):
+    quote = chat.turn("把复习、写作和练琴都直接排进本周")
+    await chat.call("tasks.create", {"title": "复习", "source_quote": quote, "planning": plan("10:00", "11:00")},
+                    error="needs_preview")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g27_ordinary_release_batch_cannot_cancel_scheduled_items_for_a_query(chat):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    chat.turn("想查一下阅读和锻炼有没有冲突")
+    draft = await chat.call("batch.prepare", {"summary": "取消时间", "items": [
+        {"action": "status", "task_id": row["id"], "expected_version": 1, "status": "cancelled"}
+        for row in (first, second)]})
+    for text in ("不执行", "确认阅读", "我只想查一下时间"):
+        chat.turn(text)
+        await chat.call("batch.apply", apply_args(draft), error="forbidden")
+    assert all(item.version == 1 for item in await chat.tasks.list(None))
