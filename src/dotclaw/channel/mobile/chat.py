@@ -277,7 +277,11 @@ async def results(run_id: str, request: Request) -> dict:
         if result.error:
             summary += f"（{result.error.code}）"
         if result.items:
-            summary += f"（{sum(sub.outcome == 'succeeded' for sub in result.items)}/{len(result.items)} 项成功）"
+            # 失败子项没有变更引用，沿用审批卡从 1 开始的项次供用户核对。
+            failed = [str(sub.index + 1) for sub in result.items if sub.outcome == "failed"]
+            summary += f"（{len(result.items) - len(failed)}/{len(result.items)} 项成功）"
+            if failed:
+                summary += f"第 {'、'.join(failed)} 项未生效"
         operations.append({"operation": result.operation, "status": result.outcome,
                            "summary": summary, "changes": changes})
     return {"run_id": run_id, "operations": operations}

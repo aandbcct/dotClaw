@@ -29,7 +29,8 @@ from dotclaw.tools.registry import ToolRegistry
 from tests.assistant.test_runtime_integration import BatchApprovalModel, _runtime_engine
 
 
-async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply", with_reminder=False):
+async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply", with_reminder=False,
+                      with_third=False):
     zone = ZoneInfo("UTC")
     tasks = PersonalTaskService(mobile.db, timezone=zone)
     reminders = ({"kind": "at", "at": (datetime.now(UTC) + timedelta(days=1)).isoformat()},) if with_reminder else ()
@@ -40,6 +41,9 @@ async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply",
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     model = BatchApprovalModel(first.id, second.id)
+    if with_third:
+        third = (await tasks.create(title="原名丙")).task
+        model._task_ids += (third.id,)
     if with_reminder:
         _, (reminder,) = await tasks.get_detail(first.id)
         complete = model.complete
@@ -202,18 +206,22 @@ async def test_mobile_approval_checks_one_snapshot_then_reports_later_conflict(m
 
 
 async def test_desktop_partial_result_keeps_both_outcomes_and_one_mobile_summary(mobile, tmp_path):
-    case = await start_batch(mobile, tmp_path)
+    case = await start_batch(mobile, tmp_path, with_third=True)
     card = (await mobile.phone.get(case.path + "/approval")).json()
-    await case.tasks.update(case.first.id, title="电脑先修改", description="", deadline=None, expected_version=1)
-    # 电脑走原决策入口，执行时第一项版本冲突，第二项仍提交。手机只能如实展示实际回执。
+    first, second, third = [item["target"]["id"] for item in card["items"]]
+    for task_id in (first, third):
+        await case.tasks.update(task_id, title="电脑先修改", description="", deadline=None, expected_version=1)
+    # 电脑走原决策入口。失败回执没有变更引用，手机仍应能按原卡片项次辨认失败项。
     await mobile.host.session_interaction.resolve_approval(card["approval_id"], True)
     operations = (await mobile.phone.get(case.path + "/results")).json()["operations"]
     summary, = [item for item in operations if item["operation"] == "batch.apply"]
-    assert summary["status"] == "partial" and "1/2" in summary["summary"]
+    assert summary["status"] == "partial" and "1/3" in summary["summary"]
+    assert "第 1、3 项未生效" in summary["summary"]
+    assert [change["id"] for change in summary["changes"]] == [second]
     assert sorted(item["status"] for item in operations if item["operation"] == "tasks.update") == [
-        "failed", "succeeded"]
-    assert (await case.tasks.get(case.first.id)).task.title == "电脑先修改"
-    assert (await case.tasks.get(case.second.id)).task.title == "新标题2"
+        "failed", "failed", "succeeded"]
+    assert (await case.tasks.get(first)).task.title == (await case.tasks.get(third)).task.title == "电脑先修改"
+    assert (await case.tasks.get(second)).task.title == "新标题2"
 
 
 async def test_other_tools_and_default_policy(mobile, tmp_path):
