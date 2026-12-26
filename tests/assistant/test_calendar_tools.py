@@ -446,3 +446,49 @@ async def test_g09_empty_constraints_cannot_clear_a_previously_approved_limit(ch
     await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
         "planning": plan("13:00", "14:00", event=True), **link})
     assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+async def test_g05_preference_queries_and_local_changes_cannot_replace_the_week(chat):
+    blocked = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "block"}
+    chat.turn("查一下每周可排时间")
+    initial = (await chat.call("calendar.preferences.get", {}))["data"]
+    save = {"timezone": initial["timezone"], "expected_version": initial["version"], "windows": [blocked]}
+    quote = chat.turn("把每周一19点到22点设为禁排时间")
+    saved = (await chat.call("calendar.preferences.set", {**save, "source_quote": quote}))["data"]
+    assert saved["windows"] == [blocked]
+    reset = {**save, "expected_version": saved["version"], "windows": []}
+    for text in ("请查一下我每周的可排时间", "不打算清空长期可排时间", "能不能恢复每周默认可排时间",
+                 "记住每周一19点到22点禁排", "这次清空我的可排时间", "查看清空每周可排时间的办法"):
+        quote = chat.turn(text)
+        await chat.call("calendar.preferences.set", {**reset, "source_quote": quote}, error="forbidden")
+    quote = chat.turn("请查一下我每周的可排时间")
+    await chat.call("calendar.preferences.set", {**reset, "windows": [{**blocked, "mode": "allow"}],
+                    "source_quote": quote}, error="forbidden")
+    assert (await chat.call("calendar.preferences.get", {}))["data"] == saved
+    quote = chat.turn("请清空我的每周可排时间，恢复默认")
+    cleared = (await chat.call("calendar.preferences.set", {**reset, "source_quote": quote}))["data"]
+    assert cleared["windows"] == [] and cleared["version"] == saved["version"] + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,choice", [("保留所列重叠及风险", "accept_overlap"),
+                                             ("接受所列时间风险", "accept_risk"),
+                                             ("放弃本次请求", "abandon")])
+async def test_g26_the_exact_decision_labels_on_the_card_are_actionable(chat, answer, choice):
+    if choice == "accept_risk":
+        quote = chat.turn("安排明天14点的面试")
+        await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+                                       "planning": plan("14:00", event=True)})
+        error = "calendar_uncertain"
+    else:
+        await chat.create("会议", "14:00", "15:00")
+        error = "calendar_conflict"
+    quote = chat.turn("安排健身明天14:00到15:00")
+    pending = await chat.call("tasks.create", {"title": "健身", "source_quote": quote,
+                              "planning": plan("14:00", "15:00")}, error=error)
+    card = pending["calendar_review"]
+    await chat.show(card)
+    chat.turn(answer)
+    await chat.call("calendar.resolve", decision(card, choice))
+    assert len(await chat.tasks.list(None)) == (1 if choice == "abandon" else 2)

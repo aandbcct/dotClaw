@@ -96,12 +96,12 @@ def matches_choice(text: str, choice: Interval | None, alternatives: list[Interv
         re.fullmatch(r"(?:那|好|行|可以|就|按|选|这个|这段|时间|安排|去|吧|了|[，。！\s])+", text))
 
 _DECISIONS = {
-    "accept_overlap": r"保留(?:原时间|原安排|重叠|冲突|两[项个])|允许重叠|接受(?:重叠|冲突)|就按原时间(?:办|安排)?|确认重叠|照常安排",
-    "accept_risk": r"接受(?:这个|该)?风险|(?:知道|明白)(?:了|这个)?风险，?(?:仍然?|还是)?(?:安排|保留)|仍然安排|确认风险",
+    "accept_overlap": r"保留所列重叠及风险|保留(?:原时间|原安排|重叠|冲突|两[项个])|允许重叠|接受(?:重叠|冲突)|就按原时间(?:办|安排)?|确认重叠|照常安排",
+    "accept_risk": r"接受所列时间风险|接受(?:这个|该)?风险|(?:知道|明白)(?:了|这个)?风险，?(?:仍然?|还是)?(?:安排|保留)|仍然安排|确认风险",
     "accept_change": (r"(?:同意|接受|确认|执行|应用|保存|照办|可以|好的?|确定|安排)"
                       r"(?:(?:之前的|当前|这份|这个|这一|这版|最新|本|新|原)?(?:计划|安排|版本|版|提案|方案|改期|修改|变更|执行))?"
                       r"|(?:就)?按(?:之前的|当前|这份|这个|最新|本|新|原)?(?:计划|安排|版本|版|提案|方案|时间|这个)(?:来|办|排|执行|安排)?"),
-    "abandon": r"算了|放弃|不要了|不办了|撤回|作废|取消(?:这次|本次|提案|计划|修改|申请)",
+    "abandon": r"算了|放弃本次请求|放弃|不要了|不办了|撤回|作废|取消(?:这次|本次|提案|计划|修改|申请)",
 }
 
 
@@ -180,8 +180,16 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
                 matches.add(item.id)
         if matches != {request.id}:
             raise CalendarFailure("forbidden", "请明确要办理的待决事项和时间")
-    for change in changes:
-        choice = choice.replace(change.title, "")
+    titles = {c.title for c in changes}
+    mentioned = set()
+    for title in sorted(titles, key=len, reverse=True):
+        if title in choice:
+            mentioned.add(title)
+            choice = choice.replace(title, "")
+    if len(changes) > 1 and mentioned:
+        if len(mentioned) != len(changes):
+            raise CalendarFailure("forbidden", "只提及了部分事项，不能据此办理整组")
+        choice = re.sub(r"和|以及|与", "", choice)
     choice = _TIME.sub("", _WEEKDAY.sub("", choice))
     choice = re.sub(r"今天|明天|后天|[，、,\s]", "", choice)
     if review.undo_of and decision == "accept_change" and re.fullmatch(r"(?:我)?(?:同意|确认|执行)撤销", choice):
@@ -247,6 +255,17 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if len(prepared.targets) > 1:
         if _OPTIMIZE.search(text) or not re.search(r"直接|都|全部|一起|把|请|同时", text):
             raise CalendarFailure("needs_preview", "没有明确的整组执行委托")
+        if not candidate:
+            names = {existing[t.id].title if t.id in existing else t.title for t in prepared.targets}
+            count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
+            # 先遮住完整标题，避免标题自带连接词。列表中未匹配的事项不能被静默略过。
+            pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
+            terms = pattern.findall(text)
+            masked = pattern.sub("◆", text.replace("◆", ""))
+            clauses = re.split(r"[，,；;。、]|以及|还有|和|与|及", masked.strip("。！!"))
+            if (len(set(terms)) != len(prepared.targets) or count and _number(count[1]) != len(names)
+                    or any("◆" not in clause for clause in clauses)):
+                raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
         # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。
         parts = re.split(r"[，,；;。、]", text)
         today = caller.current.created_at.astimezone(snapshot.timezone).date()

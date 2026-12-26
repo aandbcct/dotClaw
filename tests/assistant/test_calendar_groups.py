@@ -68,7 +68,10 @@ async def test_g11_plan_edit_old_version_invalid_and_failed_reminder_rolls_back(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text,direct", [("把复习和写作直接排进本周", True),
                                           ("仅规划复习和写作，不要执行", False),
-                                          ("把复习直接排进本周", False)])
+                                          ("把复习直接排进本周", False),
+                                          ("把复习、写作和练琴直接排进本周", False),
+                                          ("把练琴、复习和写作都直接排进本周", False),
+                                          ("把复习和写作这三项直接排进本周", False)])
 async def test_g12_g26_full_utterance_limits_direct_group(chat, text, direct):
     draft = await chat.call("plans.save", plan_args(chat.turn(text), mode="direct"))
     if direct:
@@ -81,7 +84,7 @@ async def test_g12_g26_full_utterance_limits_direct_group(chat, text, direct):
         chat.turn("好的")
         await chat.show(draft["calendar_review"])
         await chat.call("plans.apply", apply_args(draft), error="forbidden")
-        for answer in ("为什么要执行？", "确认收到邮件", "我同意撤销", "同意另一个计划"):
+        for answer in ("为什么要执行？", "确认收到邮件", "我同意撤销", "同意另一个计划", "确认复习", "只确认写作"):
             chat.turn(answer)
             await chat.call("plans.apply", apply_args(draft), error="forbidden")
         assert not await chat.tasks.list(None)

@@ -115,9 +115,17 @@ class CalendarTools:
     async def preferences(self, value: CalendarPreferencesUpdate, context: ToolExecutionContext):
         async def run(caller):
             verify_quote(caller.text, value.source_quote)
-            if (not re.search(r"以后|每周|长期|从今|默认|始终|记住|清空|恢复默认", caller.text)
-                    or re.search(r"不保存|不要|这次|临时|只限|如果|[?？]", caller.text)):
+            text = caller.text
+            if (re.search(r"不(?:要|想|打算|保存|用|必)|没让|别|临时|这次|只限|如果|假设|[?？“”「」]|"
+                          r"查|看看|是否|能否|能不能|怎么|如何|办法|吗", text)
+                    or not re.search(r"可排|禁排|排期|排程|日程|安排时间|时间偏好", text)):
                 raise CalendarFailure("forbidden", "长期调整可排时间需要本人明确委托")
+            clearing = bool(re.search(r"清空|清除全部|重置|恢复默认", text))
+            if clearing != (not value.windows):
+                raise CalendarFailure("forbidden", "清空需要单独明确要求，不能同时设置其他窗口")
+            if not clearing and (not re.search(r"以后|每周|长期|从今|默认|始终|记住", text)
+                                 or not re.search(r"设为|设置|改为|改成|保存|记住|禁止安排|只排|只许|只允许", text)):
+                raise CalendarFailure("forbidden", "请明确要求长期设置可排时间")
             return await self.calendar.preferences(value, caller)
 
         return await self.invoke("calendar.preferences.set", value, context, run)
