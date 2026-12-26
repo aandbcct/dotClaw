@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import { Dialog } from "./Dialog";
-import { desktopConnected } from "./desktop/transport";
+import { ChevronRight } from "lucide-react";
 import { ApiError, getTaskFollowup, recordTaskFollowupFeedback, retryTaskFollowup, setTaskFollowup, stopTaskFollowup } from "./api";
 import { CalendarReviewCard, webReviewFromError } from "./CalendarReviewCard";
 import { CalendarTimeFields } from "./CalendarTimeFields";
 import { draftTime, timeDraft } from "./calendarTime";
-import type { CalendarReview, PersonalTaskKind, AssistantOperationResult, FollowupDetail, FollowupFeedbackRequest, FollowupRetryRequest, FollowupSetRequest, FollowupStopRequest, PersonalTaskStatus } from "./types";
+import { dateTimeToRfc3339 } from "./reminderTime";
+import type { PersonalTask, CalendarReview, PersonalTaskKind, AssistantOperationResult, FollowupDetail, FollowupFeedbackRequest, FollowupRetryRequest, FollowupSetRequest, FollowupStopRequest, PersonalTaskStatus } from "./types";
 
 interface PendingAction { requestId: string; label: string; send: () => Promise<AssistantOperationResult>; }
 
-export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, timezone, schedulerEnabled, onChanged }: {
+export function FollowupDetails({ taskKind, taskId, desktopTask, taskVersion, taskStatus, timezone, schedulerEnabled, onChanged }: {
   taskId: string;
   taskKind?: PersonalTaskKind;
+  desktopTask?: Pick<PersonalTask, "title" | "planning" | "deadline">;
   taskVersion: number;
   taskStatus: PersonalTaskStatus;
   timezone: string;
@@ -28,6 +30,10 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
   const [retryAction, setRetryAction] = useState<PendingAction | null>(null);
   const [editingAgreement, setEditingAgreement] = useState(false);
   const [agreement, setAgreement] = useState("");
+  const [checkAt, setCheckAt] = useState("");
+  const arrangement = detail?.arrangement || null;
+  const needsTime = desktopTask && !desktopTask.deadline && !desktopTask.planning?.scheduled_time
+    && !desktopTask.planning?.event_time && (!arrangement || arrangement.status === "stopped");
   const [report, setReport] = useState<FollowupFeedbackRequest["report"]>("updated");
   const [summary, setSummary] = useState("");
   const [blocker, setBlocker] = useState("");
@@ -50,6 +56,7 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
       setDetail(response.followup);
       if (updateDrafts) {
         setAgreement(response.followup?.arrangement?.agreement || "");
+        setCheckAt("");
         const nextContact = response.followup?.arrangement?.next_contact;
         setContact(timeDraft(nextContact ? { kind: "datetime", value: nextContact.at } : null, timezone));
         setNextContactPurpose(nextContact?.purpose || "");
@@ -118,8 +125,20 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
   function saveAgreement(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     const text = agreement.trim();
-    const arrangement = detail?.arrangement || null;
-    if (!text) return;
+    if (!canSaveAgreement) return;
+    let first: FollowupSetRequest["first_checkpoint"];
+    if (needsTime) {
+      const [date, time] = checkAt.split("T");
+      try {
+        const at = dateTimeToRfc3339(date, time, timezone);
+        if (Date.parse(at) <= Date.now()) { setError("请选择将来的检查时间。"); return; }
+        // 用户指定的是进度检查，不能据此授权届时主动联系。
+        first = { kind: "progress", at, purpose: "检查事务进展", explicit_time: true };
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "检查时间无效");
+        return;
+      }
+    }
     submitAction("保存跟进约定", (requestId) => {
       const input: FollowupSetRequest = {
         task_id: taskId,
@@ -127,7 +146,8 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
         expected_followup_version: arrangement?.version ?? null,
         agreement: text,
         remove_checkpoint_ids: [],
-        source_quote: text,
+        ...(first && { first_checkpoint: first }),
+        source_quote: desktopTask ? Array.from(text).slice(0, 1000).join("") : text,
         request_id: requestId,
       };
       return setTaskFollowup(taskId, input);
@@ -252,12 +272,19 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
     });
   }
 
-  const arrangement = detail?.arrangement || null;
   const next = arrangement?.checkpoints[0];
   const retrying = retryAction !== null;
+  const canSaveAgreement = !busy && !retrying && !!agreement.trim() && (!needsTime || !!checkAt);
   const isEnded = taskStatus === "completed" || taskStatus === "cancelled";
 
+  const addTime = needsTime && <>
+    <label>首次检查时间（{timezone}）
+      <input type="datetime-local" required disabled={busy || retrying} value={checkAt} onChange={(event) => setCheckAt(event.target.value)} />
+    </label>
+    <p className="followup-details__hint">到时检查进展。需要定时通知，请使用事务提醒。</p>
+  </>;
   const content = expanded && <div className="followup-details__content">
+      {desktopTask && <strong className="desk-followup-title">{desktopTask.title}</strong>}
       {schedulerEnabled === false && <p className="followup-details__notice" role="status">调度器已关闭。当前可读取和修改跟进，但后台检查暂不会运行。</p>}
       {loading && !loaded && <p role="status">正在读取跟进…</p>}
       {error && <p className="followup-details__error" role="alert">{error}{conflict && <span> 请刷新后按最新版本重试。</span>}</p>}
@@ -284,8 +311,8 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
         </> : <p>尚未设置主动跟进。</p>}
         {!isEnded && (!arrangement || editingAgreement) && <form className="followup-details__form" onSubmit={saveAgreement}>
           <label>{arrangement?.mode === "observed" ? "持续跟进约定" : arrangement ? "跟进说明" : "跟进约定"}<textarea required maxLength={2000} value={agreement} onChange={(event) => setAgreement(event.target.value)} disabled={busy || retrying} /></label>
-          <p className="followup-details__hint">{arrangement?.mode === "observed" ? "此操作将从事件后主动关注改为委托持续跟进，现有联系时间保持。" : arrangement ? "只修改跟进说明，不会调整检查或联系时间。" : "持续跟进需要你明确委托。若事务没有截止或安排时间，请先补充检查时间。"}</p>
-          <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>{arrangement?.mode === "observed" ? "确认委托持续跟进" : arrangement?.status === "stopped" ? "恢复跟进" : arrangement ? "保存说明" : "开启跟进"}</button>
+          {addTime || <p className="followup-details__hint">{arrangement?.mode === "observed" ? "此操作将从事件后主动关注改为委托持续跟进，现有联系时间保持。" : arrangement ? "只修改跟进说明，不会调整检查或联系时间。" : desktopTask ? "开启后，助理会按事务安排或截止时间检查进展。" : "持续跟进需要你明确委托。若事务没有截止或安排时间，请先补充检查时间。"}</p>}
+          <button className="task-primary-action" type="submit" disabled={!canSaveAgreement}>{arrangement?.mode === "observed" ? "确认委托持续跟进" : arrangement?.status === "stopped" ? "恢复跟进" : arrangement ? "保存说明" : "开启跟进"}</button>
         </form>}
         {!isEnded && arrangement?.status === "active" && <details className="followup-details__feedback">
           <summary>调整下次联系</summary>
@@ -334,18 +361,18 @@ export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, tim
         </details>}
       </>}
       {retryAction && <button type="button" disabled={busy} onClick={() => void runAction(retryAction)}>{busy ? "正在重试…" : `重试：${retryAction.label}`}</button>}
-      {loaded && !detail && !error && !isEnded && <form className="followup-details__form" onSubmit={saveAgreement}>
+      {loaded && !detail && (desktopTask || !error) && !isEnded && <form className="followup-details__form" onSubmit={saveAgreement}>
         <label>跟进约定<textarea required maxLength={2000} value={agreement} onChange={(event) => setAgreement(event.target.value)} disabled={busy || retrying} /></label>
-        <p className="followup-details__hint">约定必须由用户明确授权。若事务没有截止或安排时间，请先在助理对话中补充检查时间。</p>
-        <button className="task-primary-action" type="submit" disabled={busy || !agreement.trim()}>开启跟进</button>
+        {addTime || <p className="followup-details__hint">{desktopTask ? "开启后，助理会按事务安排或截止时间检查进展。" : "约定必须由用户明确授权。若事务没有截止或安排时间，请先在助理对话中补充检查时间。"}</p>}
+        <button className="task-primary-action" type="submit" disabled={!canSaveAgreement}>开启跟进</button>
       </form>}
       {loaded && <button type="button" className="followup-details__refresh" disabled={busy || loading} onClick={() => void reload(false, false)}>{loading ? "正在刷新…" : "刷新跟进"}</button>}
     </div>;
   return <section className="followup-details">
     <button className="followup-details__toggle" type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
-      {expanded ? "收起跟进" : "跟进设置"}
+      {desktopTask ? <>设置跟进<ChevronRight size={15} aria-hidden /></> : expanded ? "收起跟进" : "跟进设置"}
     </button>
-    {expanded && desktopConnected()
+    {expanded && desktopTask
       ? <Dialog title="跟进设置" className="desk-followup-dialog" onClose={() => { if (!busy) setExpanded(false); }}>{content}</Dialog>
       : content}
   </section>;

@@ -1,7 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
 
 /** 共用原生模态语义，限制焦点、处理 Esc 并在关闭后归还焦点。 */
-export function Dialog({ title, className = "", onClose, children }: { title: string; className?: string; onClose: () => void; children: ReactNode }) {
+export function Dialog({ title, className = "", onClose, children, backLabel }: { title: string; backLabel?: string; className?: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const closeRef = useRef(onClose);
@@ -24,7 +25,11 @@ export function Dialog({ title, className = "", onClose, children }: { title: st
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
     }} onCancel={(event) => { event.preventDefault(); closeRef.current(); }}>
-    <header className="modal-header"><h2>{title}</h2><button type="button" aria-label={`关闭${title}`} onClick={onClose}>×</button></header>
+    <header className="modal-header">
+      {backLabel && <button type="button" className="desk-back" aria-label={`关闭${title}`} onClick={onClose}><ArrowLeft />{backLabel}</button>}
+      <h2>{title}</h2>
+      {!backLabel && <button type="button" aria-label={`关闭${title}`} onClick={onClose}>×</button>}
+    </header>
     {children}
   </dialog>;
 }

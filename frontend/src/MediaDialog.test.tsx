@@ -3,6 +3,7 @@ import { ChatWorkspace } from "./ChatWorkspace";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AssistantWorkspace } from "./AssistantWorkspace";
+import * as transport from "./desktop/transport";
 
 const send = vi.hoisted(() => vi.fn());
 const recovery = vi.hoisted(() => vi.fn());
@@ -113,6 +114,37 @@ it("附件回答引用到助理草稿后，手机原轮恢复失败与重试均�
   ]));
   expect(send).not.toHaveBeenCalled();
   expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ chat: "普通会话保留", "assistant:personal": "周五" });
+});
+
+it.each([["删除原件", "/file"], ["删除整组", ""]])("桌面%s必须显式确认，取消保留材料且不发送删除请求", async (action, suffix) => {
+  vi.spyOn(transport, "desktopConnected").mockReturnValue(true);
+  const native = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const fetchMock = assistant()
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(json({ items: suffix ? [{ ...saved, deleted: true }] : [] }));
+  click("附件问答");
+  fireEvent.change(await screen.findByRole("combobox"), { target: { value: "a" } });
+  fireEvent.click(screen.getByText("管理材料"));
+  click(action);
+  const cancel = screen.getByRole("button", { name: "取消" });
+  expect(document.activeElement).toBe(cancel);
+  expect(native).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  fireEvent.click(cancel);
+  expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
+  expect(screen.getByText("周五")).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  click(action);
+  click("确认删除");
+  await waitFor(() => expect(screen.queryByRole("button", { name: "下载原件" })).toBeNull());
+  expect(fetchMock.mock.calls.filter(([, init]) => init.method === "DELETE").map(([url]) => url))
+    .toEqual(["/api/v1/media/items/a" + suffix + "?owner=assistant"]);
+  if (suffix) {
+    await screen.findByText("原件已删除");
+    expect(screen.getByText("周五")).toBeTruthy();
+  } else {
+    expect(screen.queryByText("周五")).toBeNull();
+  }
 });
 
 it("切换历史后普通追问只带标识与版本，单删保留问答，整组删除后移出列表", async () => {

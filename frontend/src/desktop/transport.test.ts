@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -41,6 +42,59 @@ describe("桌面请求边界", () => {
       expect(() => apiFetch(path)).toThrow("超出工作区范围");
     }
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("同一连接双工作区交替编辑和单侧清空后可重载，与网页和其他连接隔离", async () => {
+    const open = async (scope: string) => {
+      vi.resetModules();
+      const { bindDesktop } = await import("./transport");
+      bindDesktop({ port: 31215, token: "ephemeral", scope });
+      const { useDraft } = await import("../useDraft");
+      return renderHook(() => ({ chat: useDraft("s1"), assistant: useDraft("assistant:personal") }));
+    };
+    localStorage.setItem("dotclaw.drafts", '{"s1":"网页草稿"}');
+    const first = await open("local");
+    expect(first.result.current.chat.draft).toBe("");
+    act(() => first.result.current.chat.setDraft("普通聊天"));
+    act(() => first.result.current.assistant.setDraft("助理事项"));
+    act(() => first.result.current.chat.setDraft("普通聊天修改"));
+    first.unmount();
+    const remote = await open("account-a");
+    expect(remote.result.current.chat.draft).toBe("");
+    expect(remote.result.current.assistant.draft).toBe("");
+    act(() => remote.result.current.assistant.setDraft("另一份记录"));
+    remote.unmount();
+    const local = await open("local");
+    expect(local.result.current.chat.draft).toBe("普通聊天修改");
+    expect(local.result.current.assistant.draft).toBe("助理事项");
+    act(() => local.result.current.chat.setDraft(""));
+    local.unmount();
+    const last = await open("local");
+    expect(last.result.current.chat.draft).toBe("");
+    expect(last.result.current.assistant.draft).toBe("助理事项");
+    last.unmount();
+    const again = await open("account-a");
+    expect(again.result.current.assistant.draft).toBe("另一份记录");
+    expect(localStorage.getItem("dotclaw.drafts")).toBe('{"s1":"网页草稿"}');
+  });
+
+  it("附件原件下载和删除复用当前连接与授权，转写模型显示真实标识", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response("附件正文")).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const { bindDesktop, displayModel } = await import("./transport");
+    bindDesktop({ port: 31215, token: "temporary", scope: "local", settings: { model: "chat", transcription: "speech" } });
+    expect(displayModel("desktop-transcription")).toBe("speech");
+    const { downloadMedia, deleteMedia } = await import("../api");
+    const { signal } = new AbortController();
+    expect(await (await downloadMedia("s1", "attachment", signal)).text()).toBe("附件正文");
+    await deleteMedia("s1", "attachment", true, signal);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe("http://127.0.0.1:31215/api/v1/media/items/attachment/file?owner=s1");
+      expect(init.headers.get("Authorization")).toBe("Bearer temporary");
+      expect(init.redirect).toBe("error");
+    }
+    expect(fetch.mock.calls[1][1].method).toBe("DELETE");
   });
 
   it("切换工作区后重新载入只找回同一分区的偏好和请求记录", async () => {

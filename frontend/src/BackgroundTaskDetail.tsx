@@ -219,34 +219,49 @@ export function BackgroundTaskDetail({ jobId, executionId, backLabel, onBack, on
     {historyCursor && <button type="button" disabled={loadingMoreHistory} onClick={() => void loadOlder()}>{loadingMoreHistory ? "正在加载…" : "加载更早执行"}</button>}
     {!history.length && <p>暂无执行记录</p>}
   </section>;
-  const selectedExecution = execution && execution.job_id === jobId && execution.id === selectedId && <>
-    {onWork && <ExecutionLinks key={`links:${execution.id}`} execution={execution} onWork={onWork} onOpenTask={onOpenTask} onSelectExecution={onSelectExecution} />}
+  const current = execution && execution.job_id === jobId && execution.id === selectedId;
+  const links = current && onWork && <ExecutionLinks key={`links:${execution.id}`} execution={execution} onWork={onWork} onOpenTask={onOpenTask} onSelectExecution={onSelectExecution} />;
+  const selectedExecution = current && <>
+    {!desktop && links}
     <BackgroundExecutionControls key={execution.id} execution={execution} disabled={controlsDisabled} refresh={() => refresh(undefined, true)} />
+    {desktop && links}
+  </>;
+
+  const management = <div className="background-detail__actions">
+      <label>通知方式<select value={job.notification_mode} disabled={controlsDisabled} onChange={(event) => void perform("通知方式更新", request((requestId) => updateBackgroundJob(job.id, job.version, requestId, { notification_mode: event.target.value as "each" | "silent" })))}><option value="each">每次通知</option><option value="silent">仅保留站内记录</option></select></label>
+      {job.lifecycle === "active" && <button type="button" disabled={controlsDisabled} onClick={() => void perform("停止未来安排", request((requestId) => stopBackgroundJob(job.id, job.version, requestId)))}>停止未来安排</button>}
+      {job.lifecycle !== "archived" && <button type="button" disabled={controlsDisabled || !archiveAllowed} onClick={() => void perform("归档", request((requestId) => archiveBackgroundJob(job.id, job.version, requestId)))}>归档</button>}
+    </div>;
+  const schedule = <p>{!desktop && "安排："}{scheduleLabel(job.schedule)}{job.next_fire_at ? ` · 下次：${new Date(job.next_fire_at).toLocaleString("zh-CN")}` : ""}</p>;
+  const description = <>
+    <section><h2>工作内容</h2><p>{job.objective}</p>{!desktop && schedule}{job.instructions && <div><h3>执行说明</h3><p className="background-detail__pre-wrap">{job.instructions}</p></div>}{job.expected_output && <p><strong>交付要求：</strong>{job.expected_output}</p>}{job.constraints.length > 0 && <div><h3>约束</h3><ul>{job.constraints.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
+      {job.input_refs.length > 0 && <div><h3>资料</h3><ul>{job.input_refs.map((item, index) => <li key={`${item.kind}:${item.value}:${index}`}>{item.label || item.value} <small>({item.kind})</small></li>)}</ul></div>}
+    </section>
+    <section><h2>{desktop ? "委托来源" : "来源与关联"}</h2><p>来源：{sourceLabel}{job.source.session_id ? ` · 会话 ${job.source.session_id}` : ""}{job.source.run_id ? ` · 运行 ${job.source.run_id}` : ""}{job.source.call_id ? ` · 调用 ${job.source.call_id}` : ""}</p>{job.source.session_id && <SourceSessionStatus sessionId={job.source.session_id} onOpen={() => onOpenSourceSession(job.source.session_id!)} />}{job.task_id ? detail.task_title ? <p>关联事务：<button type="button" onClick={() => onOpenTask(job.task_id!)}>{detail.task_title}</button></p> : <p>关联事务已删除</p> : !desktop && <p>未关联事务</p>}</section>
   </>;
 
   return <section className="background-detail">
-    <header className="background-detail__header">{back}<div><h1 title={job.title}>{job.title}</h1><p>{lifecycleLabels[job.lifecycle]} · {job.notification_mode === "each" ? "每次通知" : "静默通知"}</p></div>
+    <header className="background-detail__header">{back}<div><h1 title={job.title}>{job.title}</h1>{!desktop && <p>{lifecycleLabels[job.lifecycle]} · {job.notification_mode === "each" ? "每次通知" : "静默通知"}</p>}</div>
       <button type="button" onClick={() => void refresh(undefined, true)} disabled={loading} aria-label="刷新" title="刷新委托">
         {desktop ? <RefreshCw size={16} aria-hidden /> : "刷新"}
       </button>
     </header>
     {error && <p className="background-detail__error" role="alert">{error}{retry && <button type="button" disabled={busy} onClick={() => void perform(retry.label, retry.send)}>重试本次请求</button>}<button type="button" onClick={() => void refresh(undefined, true)}>重新读取</button></p>}
     {notice && <p role="status">{notice}</p>}
-    <div className="background-detail__actions">
-      <label>通知方式<select value={job.notification_mode} disabled={controlsDisabled} onChange={(event) => void perform("通知方式更新", request((requestId) => updateBackgroundJob(job.id, job.version, requestId, { notification_mode: event.target.value as "each" | "silent" })))}><option value="each">每次通知</option><option value="silent">仅保留站内记录</option></select></label>
-      {job.lifecycle === "active" && <button type="button" disabled={controlsDisabled} onClick={() => void perform("停止未来安排", request((requestId) => stopBackgroundJob(job.id, job.version, requestId)))}>停止未来安排</button>}
-      {job.lifecycle !== "archived" && <button type="button" disabled={controlsDisabled || !archiveAllowed} onClick={() => void perform("归档", request((requestId) => archiveBackgroundJob(job.id, job.version, requestId)))}>归档</button>}
-    </div>
-    <section><h2>工作内容</h2><p>{job.objective}</p><p>安排：{scheduleLabel(job.schedule)}{job.next_fire_at ? ` · 下次：${new Date(job.next_fire_at).toLocaleString("zh-CN")}` : ""}</p>{job.instructions && <div><h3>执行说明</h3><p className="background-detail__pre-wrap">{job.instructions}</p></div>}{job.expected_output && <p><strong>交付要求：</strong>{job.expected_output}</p>}{job.constraints.length > 0 && <div><h3>约束</h3><ul>{job.constraints.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
-      {job.input_refs.length > 0 && <div><h3>资料</h3><ul>{job.input_refs.map((item, index) => <li key={`${item.kind}:${item.value}:${index}`}>{item.label || item.value} <small>({item.kind})</small></li>)}</ul></div>}
-    </section>
-    <section><h2>来源与关联</h2><p>来源：{sourceLabel}{job.source.session_id ? ` · 会话 ${job.source.session_id}` : ""}{job.source.run_id ? ` · 运行 ${job.source.run_id}` : ""}{job.source.call_id ? ` · 调用 ${job.source.call_id}` : ""}</p>{job.source.session_id && <SourceSessionStatus sessionId={job.source.session_id} onOpen={() => onOpenSourceSession(job.source.session_id!)} />}{job.task_id ? detail.task_title ? <p>关联事务：<button type="button" onClick={() => onOpenTask(job.task_id!)}>{detail.task_title}</button></p> : <p>关联事务已删除</p> : <p>未关联事务</p>}</section>
-    {desktop ? <div className="desk-executions">
-      {historyList}
-      <div className="desk-execution" tabIndex={-1} ref={executionPane}>
-        {selectedExecution || (loading && <p role="status">正在读取执行…</p>)}
+    {desktop ? <>
+      <div className="desk-executions">
+        <div className="desk-execution" tabIndex={-1} ref={executionPane}>
+          {selectedExecution || (!error && <p>暂无本次执行详情</p>)}
+        </div>
+        {(history.length > 0 || executionId) && historyList}
       </div>
-    </div> : <>{historyList}{selectedExecution}</>}
+      <section className="desk-job-schedule">
+        <h2>委托安排 · {lifecycleLabels[job.lifecycle]}</h2>
+        {schedule}
+        <details><summary>管理委托</summary>{management}</details>
+      </section>
+      {description}
+    </> : <>{management}{description}{historyList}{selectedExecution}</>}
   </section>;
 }
 
@@ -270,7 +285,7 @@ function ExecutionLinks({ execution, onWork, onOpenTask, onSelectExecution }: {
     });
     return () => controller.abort();
   }, [id, job_id, revision]);
-  return <section><div className="work-row"><h2>本轮归属</h2>
+  return <section><div className="work-row"><h2>{desktopConnected() ? "本次执行的关联" : "本轮归属"}</h2>
     <button type="button" onClick={() => setRevision((value) => value + 1)}>刷新归属</button></div>
     {error && <p role="alert">{error}</p>}
     {row && <WorkReferences refs={row} current={{ kind: "job", id: job_id }} onOpenTask={onOpenTask}

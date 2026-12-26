@@ -200,3 +200,65 @@ it("G18/G28 反馈以双版本一次提交原进展、执行、联系。409 后�
   expect(writes[2].body).toEqual({ operation_id: expect.any(String), request_id: "review-feedback", expected_version: 2, display_digest: "display", decision: "accept_overlap" });
   expect(writes[2].body.operation_id).not.toBe(writes[0].body.request_id);
 });
+
+it.each([false, true])("桌面设置跟进只在没有计划和截止时要求首次检查时间，有截止 %s", async (scheduled) => {
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ outcome: "succeeded" });
+    }
+    return Response.json({ followup: null });
+  }));
+  render(<FollowupDetails taskId="task-1" taskVersion={2} taskStatus="pending" timezone="Asia/Shanghai"
+    desktopTask={{ title: "检查录屏", deadline: scheduled ? { kind: "date", value: "2099-12-01" } : null,
+      planning: { kind: "task", event_time: null, scheduled_time: null, time_text: "", related_task_id: null } }}
+    schedulerEnabled onChanged={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "设置跟进" }));
+  fireEvent.change(await screen.findByLabelText("跟进约定"), { target: { value: "检查能否正常播放" } });
+  const save = screen.getByRole("button", { name: "开启跟进" }) as HTMLButtonElement;
+  expect(save.disabled).toBe(!scheduled);
+  if (scheduled) expect(screen.queryByLabelText(/首次检查时间/)).toBeNull();
+  else {
+    const input = screen.getByLabelText(/首次检查时间/);
+    fireEvent.change(input, { target: { value: "2000-01-01T09:00" } });
+    fireEvent.click(save);
+    expect(screen.getByRole("alert").textContent).toContain("将来");
+    expect(writes).toHaveLength(0);
+    fireEvent.change(input, { target: { value: "2099-12-01T16:00" } });
+  }
+  fireEvent.click(save);
+  await waitFor(() => expect(writes).toHaveLength(1));
+  if (scheduled) expect(writes[0]).not.toHaveProperty("first_checkpoint");
+  else expect(writes[0]).toMatchObject({ expected_task_version: 2, first_checkpoint: {
+    at: "2099-12-01T08:00:00.000Z", kind: "progress", explicit_time: true,
+  } });
+});
+
+it("桌面开启跟进未收到结果时只能按原请求重试", async () => {
+  const writes: { request_id: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "PUT") return Response.json({ followup: null });
+    writes.push(JSON.parse(String(init.body)));
+    if (writes.length === 1) throw new TypeError("连接中断");
+    return Response.json({ outcome: "succeeded" });
+  }));
+  const changed = vi.fn();
+  render(<FollowupDetails taskId="task-1" taskVersion={2} taskStatus="pending" timezone="Asia/Shanghai"
+    desktopTask={{ title: "检查录屏", deadline: null,
+      planning: { kind: "task", event_time: null, scheduled_time: null, time_text: "", related_task_id: null } }}
+    schedulerEnabled onChanged={changed} />);
+  fireEvent.click(screen.getByRole("button", { name: "设置跟进" }));
+  fireEvent.change(await screen.findByLabelText("跟进约定"), { target: { value: "检查能否正常播放" } });
+  fireEvent.change(screen.getByLabelText(/首次检查时间/), { target: { value: "2099-12-01T16:00" } });
+  const save = screen.getByRole("button", { name: "开启跟进" }) as HTMLButtonElement;
+  fireEvent.click(save);
+  const retry = await screen.findByRole("button", { name: /重试：保存跟进约定/ });
+  expect(save.disabled).toBe(true);
+  fireEvent.submit(save.form!);
+  expect(writes).toHaveLength(1);
+  fireEvent.click(retry);
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  expect(writes[0].request_id).toBeTruthy();
+  expect(writes).toEqual([writes[0], writes[0]]);
+});

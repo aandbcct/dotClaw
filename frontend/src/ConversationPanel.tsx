@@ -109,7 +109,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
   const resultsButtonRef = useRef<HTMLButtonElement>(null);
   const [sidebar, setSidebar] = useState<"followups" | "results" | null>(null);
-  const { conversationRef, onScroll, scrollToBottom, awayFromBottom, hasNewContent } = useConversationScroll(conversationKey, messages);
+  const { conversationRef, onScroll, scrollToBottom, awayFromBottom, hasNewContent } = useConversationScroll(conversationKey, messages, desktop ? active && !loading : undefined);
   useEffect(() => { if (active && ready && !conversationKey) inputRef.current?.focus(); }, [active, conversationKey, ready]);
   useEffect(() => {
     if (!active || !props.wakeRevision || props.wakeRevision === handledWake.current || modalOpen) return;
@@ -129,7 +129,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
   useEffect(() => {
     if (!assistantMode || !active || !sidebar || modalOpen || media) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !document.querySelector("dialog[open]")) { closeSidebar(); (sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }
+      if (event.key === "Escape" && !document.querySelector("dialog[open]")) { closeSidebar(); (!desktop && sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -173,28 +173,48 @@ export function ConversationPanel(props: ConversationPanelProps) {
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submit(); }
   }
   function submit(): void { if (!media) { scrollToBottom(); void onSubmit(); } }
+  const latest = desktop && assistantMode && !externalError
+    ? followupMessages.filter((item) => !item.superseded_at && !item.read_at).at(-1) : undefined;
+  const lastMessage = messages.at(-1);
+  const showProgress = latest && !loading && !busy && (!lastMessage || Date.parse(latest.created_at) > Date.parse(lastMessage.created_at));
+  function replyToProgress(id: number, title: string) {
+    const narrow = desktop ? window.innerWidth < 1040 : window.matchMedia("(max-width: 640px)").matches;
+    onReplyToFollowup?.(id, title);
+    if (narrow) closeSidebar();
+    requestAnimationFrame(() => { if (narrow) scrollToBottom(); inputRef.current?.focus(); });
+  }
   const mediaActions = <>
     <button type="button" title="附件问答" aria-label="附件问答" disabled={mediaDisabled} onClick={() => openMedia([])}>{desktop ? <Paperclip /> : "附件问答"}</button>
     <VoiceInput key={scope(conversationKey || "new")} active={active && !media} disabled={Boolean(mediaDisabled)} onInsert={restoreQuestion} />
   </>;
   return <>
     <header className="workspace-header">{header}
-      {assistantMode && <>
-        {onOpenFollowupSettings && <button className="assistant-followup-settings-toggle" type="button" aria-label="跟进设置" title="跟进设置" onClick={onOpenFollowupSettings}>{desktop ? <SlidersHorizontal /> : "跟进设置"}</button>}
-        <button ref={detailsButtonRef} className="assistant-followups-toggle" type="button" aria-label="事务跟进" title="事务跟进" aria-expanded={sidebar === "followups"} aria-controls="assistant-sidebar" onClick={() => toggleSidebar("followups")}>{desktop ? <><MessageSquareText />跟进</> : "事务跟进"}</button>
-        <button ref={resultsButtonRef} className="assistant-details-toggle" type="button" aria-label="事务结果" title="事务结果" aria-expanded={sidebar === "results"} aria-controls="assistant-sidebar" onClick={() => toggleSidebar("results")}>{desktop ? <><ListChecks />结果</> : "事务结果"}</button>
+      {assistantMode && desktop && <button type="button" className="desk-progress-toggle" ref={detailsButtonRef}
+        onClick={() => sidebar ? closeSidebar() : setSidebar("followups")} aria-expanded={!!sidebar} aria-controls="assistant-sidebar">
+        <MessageSquareText />进展{latest && <i aria-label="有未读跟进" />}
+      </button>}
+      {assistantMode && !desktop && <>
+        {onOpenFollowupSettings && <button className="assistant-followup-settings-toggle" type="button" aria-label="跟进设置" title="跟进设置" onClick={onOpenFollowupSettings}>跟进设置</button>}
+        <button ref={detailsButtonRef} className="assistant-followups-toggle" type="button" aria-label="事务跟进" title="事务跟进" aria-expanded={sidebar === "followups"} aria-controls="assistant-sidebar" onClick={() => toggleSidebar("followups")}>事务跟进</button>
+        <button ref={resultsButtonRef} className="assistant-details-toggle" type="button" aria-label="事务结果" title="事务结果" aria-expanded={sidebar === "results"} aria-controls="assistant-sidebar" onClick={() => toggleSidebar("results")}>事务结果</button>
       </>}
     </header>
     <section className="conversation" aria-label={assistantMode ? "助理对话内容" : "对话内容"} ref={conversationRef} onScroll={onScroll}>
       {statusMessage && <p className="assistant-entry-status" role={ready ? "status" : "alert"}>{statusMessage}{showRetryEntry && onRetryEntry && <button type="button" onClick={onRetryEntry}>重试加载</button>}</p>}
       {loading ? <p className="empty-note muted">正在读取会话…</p> : <div className="message-column">
-        {!messages.length && !activity && <h1 className="welcome-title">{desktop ? (assistantMode ? "今天想安排什么？" : "开始新对话") : assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
+        {!messages.length && !activity && !showProgress && <h1 className="welcome-title">{desktop ? (assistantMode ? "今天想安排什么？" : conversationKey ? "还没有消息" : "开始新对话") : assistantMode ? "告诉我想安排什么" : "有什么可以帮你？"}</h1>}
         {messages.map((message) => {
+          const actions = message.role === "assistant" && !message.pending && <>
+              {message.content && <CopyButton getText={() => message.content} label="复制回答" />}
+              {message.content.trim() && (!message.execution || message.execution.stage === "completed") &&
+                <ReadAloud rendered key={conversationKey} active={active && !media} text={message.content} />}
+              {message.content && <button type="button" title="引用到输入框" aria-label="引用到输入框" onClick={() => restoreQuestion(message.content)}>{desktop ? <Quote /> : "引用到输入框"}</button>}
+            </>;
           return <article id={`message-${message.id}`} className={`message message--${message.role} ${highlight === message.id ? "message--highlight" : ""}`} key={`conversation-${message.id}`}>
             <span className="sr-only">{message.role === "user" ? "你" : "dotClaw"}</span>
             <div className="message-body" title={message.created_at}>
               {message.role === "assistant" ? <RunActivityPanel
-                message={message}
+                message={message} desktopActions={desktop ? actions : undefined}
                 activities={(message.run_ids || []).map((id) => activitiesByRunId[id]).filter((activity) => Boolean(activity))}
                 canControl={activeMessageId === message.id && !abandoningRunId && !streaming && ["suspended", "recoverable"].includes(phase)}
                 abandoningRunId={abandoningRunId}
@@ -225,19 +245,21 @@ export function ConversationPanel(props: ConversationPanelProps) {
                 ...suggestions.filter(({ card }) => card.run_id === id).map(({ card, slots }) =>
                   <CalendarReviewCard origin="tool" key={card.request_id} review={card} runId={id} suggestion slots={slots} timezone={slots?.timezone} />),
               ])}
-            {message.role === "assistant" && !message.pending && <div className="message-actions">
-              {message.content && <CopyButton getText={() => message.content} label="复制回答" />}
-              {message.content.trim() && (!message.execution || message.execution.stage === "completed") &&
-                <ReadAloud rendered key={conversationKey} active={active && !media} text={message.content} />}
-              {message.content && <button type="button" title="引用到输入框" aria-label="引用到输入框" onClick={() => restoreQuestion(message.content)}>{desktop ? <Quote /> : "引用到输入框"}</button>}
-            </div>}
+            {!desktop && actions && <div className="message-actions">{actions}</div>}
             {message.role === "assistant" && !message.pending && renderSources?.(message)}
           </article>;
         })}
+        {showProgress && <AssistantFollowupMessage inline message={latest} revision={props.followupRevision} onDenied={props.onFollowupDenied}
+          onNavigateWork={onNavigateWork} onOpenMessage={onJumpToFollowup} onReply={replyToProgress} onOpenTask={onFocusTask || (() => undefined)} />}
         {creating && <article className="message message--assistant"><div className="execution-status" role="status"><span className="execution-spinner" aria-hidden="true" />正在发送</div></article>}
       </div>}
     </section>
-    {assistantMode && active && sidebar && <aside id="assistant-sidebar" className={`assistant-sidebar assistant-sidebar--${sidebar}`} aria-label={sidebar === "results" ? "事务结果" : "事务跟进"}><header><h2>{sidebar === "results" ? "事务结果" : "事务跟进"}</h2><button type="button" title="关闭" aria-label="关闭" onClick={() => { closeSidebar(); (sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }}>{desktop ? <X /> : "关闭"}</button></header>{sidebar === "results" ? <div className="assistant-details-content"><AssistantResults results={results} errors={resultErrors} loading={resultsLoading} onRetry={onRetryResults || (() => undefined)} onOpenTask={onFocusTask || (() => undefined)} /></div> : <div className="assistant-followups-content">{followupMessages.length === 0 && !externalError && <p className="assistant-followup-empty" role={loadingFollowups ? "status" : "note"}>{loadingFollowups ? "正在读取跟进…" : "暂无事务跟进"}</p>}{followupMessages.slice().sort((a, b) => b.id - a.id).map((message) => <div key={`followup-${message.id}`} className={highlight === `followup-message-${message.id}` ? "message--highlight" : ""}><AssistantFollowupMessage revision={props.followupRevision} onDenied={props.onFollowupDenied} onNavigateWork={onNavigateWork} message={message} onOpenMessage={onJumpToFollowup} onReply={(id, title) => { const narrow = desktop ? window.innerWidth < 1040 : window.matchMedia("(max-width: 640px)").matches; onReplyToFollowup?.(id, title); if (narrow) closeSidebar(); requestAnimationFrame(() => { if (narrow) scrollToBottom(); inputRef.current?.focus(); }); }} onOpenTask={onFocusTask || (() => undefined)} /></div>)}{canLoadOlderFollowups && <button className="assistant-followup-older" type="button" disabled={loadingFollowups} onClick={onLoadOlderFollowups}>{loadingFollowups ? "正在读取跟进…" : "加载更早跟进"}</button>}{externalError && <p role="alert">{externalError}</p>}</div>}</aside>}
+    {assistantMode && active && sidebar && <aside id="assistant-sidebar" className={`assistant-sidebar assistant-sidebar--${sidebar}`} aria-label={sidebar === "results" ? "事务结果" : "事务跟进"}><header>
+      {desktop ? <><nav className="desk-progress-tabs" aria-label="助理进展">
+        <button type="button" aria-label="事务跟进" aria-pressed={sidebar === "followups"} onClick={() => setSidebar("followups")}><MessageSquareText />跟进</button>
+        <button type="button" aria-label="事务结果" aria-pressed={sidebar === "results"} onClick={() => setSidebar("results")}><ListChecks />结果</button>
+      </nav>{onOpenFollowupSettings && <button type="button" title="跟进设置" aria-label="跟进设置" onClick={onOpenFollowupSettings}><SlidersHorizontal /></button>}</>
+        : <h2>{sidebar === "results" ? "事务结果" : "事务跟进"}</h2>}<button type="button" title="关闭" aria-label="关闭" onClick={() => { closeSidebar(); (!desktop && sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }}>{desktop ? <X /> : "关闭"}</button></header>{sidebar === "results" ? <div className="assistant-details-content"><AssistantResults results={results} errors={resultErrors} loading={resultsLoading} onRetry={onRetryResults || (() => undefined)} onOpenTask={onFocusTask || (() => undefined)} /></div> : <div className="assistant-followups-content">{followupMessages.length === 0 && !externalError && <p className="assistant-followup-empty" role={loadingFollowups ? "status" : "note"}>{loadingFollowups ? "正在读取跟进…" : "暂无事务跟进"}</p>}{followupMessages.slice().sort((a, b) => b.id - a.id).map((message) => <div key={`followup-${message.id}`} className={highlight === `followup-message-${message.id}` ? "message--highlight" : ""}><AssistantFollowupMessage revision={props.followupRevision} onDenied={props.onFollowupDenied} onNavigateWork={onNavigateWork} message={message} onOpenMessage={onJumpToFollowup} onReply={replyToProgress} onOpenTask={onFocusTask || (() => undefined)} /></div>)}{canLoadOlderFollowups && <button className="assistant-followup-older" type="button" disabled={loadingFollowups} onClick={onLoadOlderFollowups}>{loadingFollowups ? "正在读取跟进…" : "加载更早跟进"}</button>}{externalError && <p role="alert">{externalError}</p>}</div>}</aside>}
     <div className="composer-region"
       onPaste={(event) => {
         if (event.clipboardData.files.length) { event.preventDefault(); openMedia(Array.from(event.clipboardData.files)); }
@@ -251,7 +273,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
       <form className="composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
         {inputReference}
         {assistantMode && replyReference && <div className="assistant-reply-reference" role="status">
-          <span>回复跟进：{replyReference.title}</span>
+          <span title={replyReference.body}>回复跟进：{replyReference.title}{desktop && <small>{replyReference.body}</small>}</span>
           <button type="button" onClick={onClearReplyReference}>清除</button>
         </div>}
         <label className="sr-only" htmlFor={assistantMode ? "assistant-message-input" : "message-input"}>{assistantMode ? "输入助理消息" : "输入消息"}</label>

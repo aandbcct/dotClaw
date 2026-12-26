@@ -264,12 +264,21 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
       <button className="menu-button" aria-label="打开导航" onClick={onOpenNavigation}>☰</button>
       <div><h1>通知中心</h1><p>{restoring ? "正在同步…" : `${unreadCount} 条未读通知`}</p></div>
       <button type="button" onClick={() => void loadLatest(true)} disabled={loading} aria-label="刷新通知" title="刷新通知">{desktop ? <RefreshCw size={16} aria-hidden /> : loading ? "正在刷新…" : "刷新"}</button>
+      {desktop && <>
+        <button type="button" aria-label="通知设置" title="通知设置" popoverTarget="notification-settings"><Settings2 size={16} aria-hidden /></button>
+        <section id="notification-settings" className="desk-notify-options" popover="auto">
+          <strong><Bell size={15} aria-hidden />通知设置</strong>
+          <p>{desktopStatus}</p>
+          {desktopMode === "local" && onOpenConnection && <button type="button" onClick={(event) => {
+            event.currentTarget.parentElement?.hidePopover();
+            onOpenConnection();
+          }}>更改 Windows 提醒</button>}
+        </section>
+      </>}
       <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly((value) => !value)}>{desktop && <ListFilter size={16} aria-hidden />}{unreadOnly && !desktop ? "显示全部" : "仅未读"}</button>
     </header>
     <aside className="notification-workspace__status" aria-label="通知状态">
       {desktop ? <>
-        <span><Bell size={15} aria-hidden />{desktopStatus}</span>
-        {desktopMode === "local" && onOpenConnection && <button type="button" onClick={onOpenConnection}><Settings2 size={15} aria-hidden />通知设置</button>}
         {connectionError && <span role="alert">通知同步失败：{connectionError}</span>}
         {error && <span role="alert">{error} <button type="button" onClick={() => void loadLatest(true)}>重新读取</button></span>}
       </> : <span>{connectionError ? `通知连接中断：${connectionError}` : capabilities?.native_enabled ? "Windows 原生通知已启用；站内列表持续更新。" : permissionText[permission]}</span>}
@@ -315,7 +324,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
               <button key={member.task_id} type="button" onClick={() => onOpenTask(member.task_id)}>查看事务：{member.title_snapshot}</button>)}
           </>}
           {selected.kind === "background" && selected.background_job_id && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenBackground(selected.background_job_id!, selected.background_execution_id || null)}>查看后台执行</button>}
-          {selected.kind === "background" && selected.background_execution_id && onHandleBackground && <button className="notification-workspace__primary-action" type="button" onClick={() => onHandleBackground(selected.background_execution_id!)}>在助理中处理</button>}
+          {selected.kind === "background" && selected.background_execution_id && onHandleBackground && <button className={desktop && selected.background_job_id ? undefined : "notification-workspace__primary-action"} type="button" onClick={() => onHandleBackground(selected.background_execution_id!)}>在助理中处理</button>}
           {selected.kind === "reminder" && selected.members.length === 1 && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenTask(selected.members[0].task_id)}>查看事务：{selected.members[0].title_snapshot}</button>}
           {selected.kind !== "followup" && selected.members.length === 1 && <section className="notification-workspace__related"><h3>提醒事项</h3><p>{selected.members[0].missed ? "错过提醒" : "提醒"}{selected.members[0].overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(selected.members[0].current_status)}</p></section>}
           {selected.kind !== "followup" && selected.members.length > 1 && <details className="notification-workspace__more-members"><summary>查看相关事务（{selected.members.length}）</summary><ul>{selected.members.map((member) => <li key={member.task_id}><button type="button" onClick={() => onOpenTask(member.task_id)}>{member.title_snapshot}</button><span>{member.missed ? "错过提醒" : "提醒"}{member.overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(member.current_status)}</span></li>)}</ul></details>}

@@ -16,5 +16,6 @@
 
 - 用户确认 A。窗口关闭隐藏到托盘，明确退出停止所管进程，外部服务不受影响。不安装常驻系统服务。
 - 用户要求学习 Codex 和 Orca，解决沿用网页样式、常用功能未适配的问题。参考 [Codex Windows 界面](https://developers.openai.com/images/codex/windows/codex-windows-dark.webp) 的侧栏、正文宽度与输入区，参考 [Orca 工作区](https://github.com/stablyai/orca/blob/main/docs/assets/readme-hero.jpg) 的多标签及[快速跳转](https://orca.dev/docs/model/quick-open)。保留 dotClaw 的助理、事务、通知与后台工作流程。
+- 两次独立审美评审先看 Windows 实机截图。参考 [WinUI 桌面设计指引](https://github.com/openai/skills/tree/main/skills/.curated/winui-app) 和 [Impeccable 评审维度](https://github.com/pbakaus/impeccable/blob/main/plugin/skills/impeccable/reference/critique-rubric.md)，用同一任务改版前后的首屏、操作路径和窄窗反馈检验结果。依照 [Windows 标题栏指引](https://learn.microsoft.com/en-us/windows/apps/design/basics/titlebar-design) 保留原生窗口标题栏，移除重复品牌与常驻标签行，改用“已打开”和快捷键。助理短汇报靠近输入区，明确追问后再引用。后台任务先显示结果和文件。
 - 依据开发目标能判断的技术、交互和验收细节由 W 负责人确定。只讨论无法据此消解的需求分歧。
 - 保护已有数据优先。新装使用专属目录，连接旧部署走接口，不自动接管旧库。

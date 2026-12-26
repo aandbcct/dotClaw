@@ -10,12 +10,13 @@ export function followupTitle(message: FollowupMessage) {
 }
 
 export function AssistantFollowupMessage({
-  message,
+  message, inline = false,
   onReply,
   onOpenTask,
   onOpenMessage, onNavigateWork, onDenied, revision,
 }: {
   message: FollowupMessage;
+  inline?: boolean;
   onReply: (notificationId: number, title: string) => void;
   onOpenTask: (taskId: string) => void;
   onNavigateWork?: (ref: WorkTarget) => void;
@@ -34,27 +35,33 @@ export function AssistantFollowupMessage({
           ? "通知已跳过，站内消息仍可查看。"
           : "";
   const title = followupTitle(message);
+  const subject = inline && message.task_refs.length === 1 ? message.task_refs[0] : undefined;
   const allowed = message.can_reply ?? message.task_refs.length > 0;
   const heading = message.strategy === "awareness" || message.purpose === "report" ? title : "事务跟进";
 
-  return <article id={`followup-message-${message.id}`} className="message followup-message" aria-label={`${heading}消息`}>
+  return <article id={inline ? undefined : `followup-message-${message.id}`} className={`message followup-message${inline ? " desk-report" : ""}`} aria-label={`${heading}消息`}>
     <span className="sr-only">dotClaw 跟进</span>
     <div className="followup-message__heading">
       <strong>{heading}</strong>
+      {subject && <button type="button" title={subject.title} aria-label={`查看事务：${subject.title}`}
+        onClick={() => onOpenTask(subject.id)}>{subject.title}</button>}
       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time>
     </div>
     <div className="message-content">{message.body}</div>
     <FollowupEvidence onNavigateWork={onNavigateWork} message={message} onOpen={onOpenMessage} onDenied={onDenied} revision={revision} />
-    {message.task_refs.length ? <div className="followup-message__tasks">
+    {!subject && message.task_refs.length ? <div className="followup-message__tasks">
       {message.task_refs.map((task) => <button key={task.id} type="button" onClick={() => onOpenTask(task.id)}>查看事务：{task.title}</button>)}
     </div> : null}
-    <details className="followup-message__delivery-details">
+    {!inline && <details className="followup-message__delivery-details">
       <summary>投递详情</summary>
       <p>尝试 {delivery.attempted} · 已接受 {delivery.accepted} · 失败 {delivery.failed} · 跳过 {delivery.skipped}</p>
       {deliveryText && <p className="followup-message__delivery">{deliveryText}</p>}
-    </details>
-    {allowed && <div className="message-actions"><button type="button" onClick={() => onReply(message.id, title)}>
-      {message.basis_status === "unavailable" ? "询问原文" : "回复这条跟进"}
-    </button></div>}
+    </details>}
+    {(allowed || inline) && <div className="message-actions">
+      {allowed && <button type="button" onClick={() => onReply(message.id, subject?.title || title)}>
+        {message.basis_status === "unavailable" ? "询问原文" : inline ? "追问" : "回复这条跟进"}
+      </button>}
+      {inline && <button type="button" onClick={() => onOpenMessage?.(message.id)}>查看进展</button>}
+    </div>}
   </article>;
 }

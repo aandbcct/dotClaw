@@ -8,6 +8,7 @@ import { MobileDevices } from "./MobileDevices";
 type Section = "connection" | "desktop" | "models" | "general" | "tools" | "skills" | "connectors" | "mobile" | "mcp" | "about";
 interface SettingsPanelProps {
   desktop?: DesktopControls;
+  theme?: "light" | "dark"; onTheme?: (value: "light" | "dark") => void;
   settings: RuntimeSettings | null; loading: boolean; busyKey: string | null; error?: string; onRetry?: () => void;
   onClose: () => void; onToggleTool: (name: string, enabled: boolean) => void;
   onToggleSkill: (name: string, enabled: boolean) => void; onReconnectMcp: () => void;
@@ -15,16 +16,31 @@ interface SettingsPanelProps {
 const SECTIONS: Array<[Section, string]> = [["models", "模型"], ["general", "运行设置"], ["mobile", "手机访问"], ["tools", "工具"], ["skills", "Skills"], ["connectors", "连接器"], ["mcp", "MCP"], ["about", "关于"]];
 
 /** 配置只读项与实际可用开关明确区分，读取失败留在弹层内处理。 */
-export function SettingsPanel({ desktop, settings, loading, busyKey, error, onRetry, onClose, onToggleTool, onToggleSkill, onReconnectMcp }: SettingsPanelProps) {
+export function SettingsPanel({ desktop, theme, onTheme, settings, loading, busyKey, error, onRetry, onClose, onToggleTool, onToggleSkill, onReconnectMcp }: SettingsPanelProps) {
   const [section, setSection] = useState<Section>(desktop ? "connection" : "models");
-  const sections: [Section, string][] = desktop ? [["connection", "工作区连接"], ["desktop", "桌面行为"], ...SECTIONS] : SECTIONS;
   const local = desktop?.mode === "local";
-  return <Dialog title="设置" className="settings-panel" onClose={onClose}>
+  const sections: [Section, string][] = desktop ? [
+    ["connection", "工作区连接"], ["desktop", "桌面行为"],
+    ...SECTIONS.filter(([id]) => local || id !== "connectors"),
+  ] : SECTIONS;
+  return <Dialog title="设置" className="settings-panel" onClose={onClose} backLabel={desktop ? "返回工作区" : undefined}>
     <div className="settings-layout">
       <nav aria-label="设置分类">{sections.map(([id, label]) => <button className={section === id ? "active" : ""} aria-pressed={section === id} type="button" key={id} onClick={() => setSection(id)}>{label}</button>)}</nav>
+      {desktop && <select className="desk-settings-picker" aria-label="设置分类" value={section} onChange={(event) => setSection(event.target.value as Section)}>
+        {sections.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select>}
       <div className="settings-content">
         {desktop && <div hidden={section !== "connection"}>{desktop.connection}</div>}
-        {section === "desktop" && desktop?.options}
+        {section === "desktop" && <>
+          {onTheme && <section className="desk-appearance">
+            <h3>外观</h3>
+            <div className="connection-switch">
+              <button type="button" aria-pressed={theme === "light"} onClick={() => onTheme("light")}>浅色</button>
+              <button type="button" aria-pressed={theme === "dark"} onClick={() => onTheme("dark")}>深色</button>
+            </div>
+          </section>}
+          {desktop?.options}
+        </>}
         {section !== "connection" && section !== "desktop" && <>
         {error && <div className="inline-error" role="alert">{error}{onRetry && <button type="button" onClick={onRetry}>重新读取</button>}</div>}
         {loading ? <p className="settings-loading">{desktop ? "正在读取工作区配置…" : "正在读取本地配置…"}</p> : section === "about" ? <section><Heading title="关于 dotClaw" note={desktop ? "Windows 桌面客户端" : "本地聊天工作区"} /><p>{desktop ? local ? "会话和任务保存在这台电脑上。" : "会话、任务和文件保存在所连接的服务端。" : "会话与运行记录存储在当前后端所在的本机。"}使用远程模型或网络工具时，请求内容会发送到相应服务。</p></section> : settings ? <>
@@ -44,7 +60,7 @@ export function SettingsPanel({ desktop, settings, loading, busyKey, error, onRe
 function ModelSection({ settings, mode }: { settings: RuntimeSettings; mode?: "local" | "external" }) {
   return <section><Heading title="模型" readOnly note={mode === "local" ? "在工作区连接中修改本机的模型接口和密钥。" : mode === "external" ? "可用模型由外部服务配置。切换对话模型请使用输入框下方的模型菜单。" : "修改本地 model_router_config.yaml 并重启后生效；密钥不回传浏览器。"} />
     <div className="settings-cards">{settings.models.map((model) => <details className="settings-card model-row" key={model.name}>
-      <summary><div className="settings-card-title"><div><strong>{model.name}</strong><span>{model.provider} · {model.model_id}</span></div><div className="model-labels"><span>{model.capabilities.includes("embedding") ? "向量模型" : "对话模型"}</span>{model.preferred && <span>默认</span>}</div></div></summary>
+      <summary><div className="settings-card-title"><div><strong>{model.name}</strong><span>{model.provider} · {model.model_id}</span></div><div className="model-labels"><span>{model.capabilities.includes("embedding") ? "向量模型" : model.capabilities.includes("transcription") && !model.capabilities.includes("chat") ? "转写模型" : "对话模型"}</span>{model.preferred && <span>默认</span>}</div></div></summary>
       <div className="model-facts"><span>{model.status === "active" ? "已启用" : "已停用"}</span><span>上下文 {model.context_window.toLocaleString()} tokens</span><span>推理模式 {model.reasoning_mode}</span><span>{model.api_key_configured ? "密钥已配置" : "密钥未配置"}</span></div>
       <div className="tag-row">{model.capabilities.map((item) => <span key={item}>{item}</span>)}</div>
     </details>)}</div>

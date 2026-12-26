@@ -17,15 +17,13 @@ const result = (body: unknown, status = 200) => Response.json(body, { status });
 beforeAll(() => bindDesktop({ port: 31233, token: "isolated", scope: "local", settings: { model: "sample-model" } }));
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
 
-function fixture(handleSessions?: (path: string, init: RequestInit) => Response | Promise<Response> | undefined) {
+function fixture(handleRequest?: (path: string, init: RequestInit) => Response | Promise<Response> | undefined) {
   const access = { allowed: true };
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams } = new URL(url);
     const path = pathname.replace("/api/v1", "");
-    if (path.startsWith("/sessions")) {
-      const override = handleSessions?.(path, init);
-      if (override) return override;
-    }
+    const override = handleRequest?.(path, init);
+    if (override) return override;
     if (path === "/options") return result({ models: ["desktop-chat"], agents: [], default_agent_id: "default", default_model: "desktop-chat" });
     if (path === "/sessions") return result([session, { ...session, id: "archived", title: "历史对话", archived: true }]);
     if (path === "/sessions/s1") return result({ ...session, messages: [
@@ -100,7 +98,7 @@ it.each([true, false])("创建对话期间继续输入，迟到的回执不改�
   expect(button("准备材料").getAttribute("aria-current")).toBe(switchChat ? "page" : null);
 });
 
-it("窄窗可从图标栏找到会话、归档和设置，唤起助理收起详情并聚焦", async () => {
+it("窄窗可从抽屉找到会话、归档和设置，唤起助理收起详情并聚焦", async () => {
   vi.stubGlobal("innerWidth", 520);
   fixture();
   const { rerender } = render(<App desktop={desktop} />);
@@ -116,7 +114,7 @@ it("窄窗可从图标栏找到会话、归档和设置，唤起助理收起详�
   const query = await screen.findByRole("searchbox");
   fireEvent.change(query, { target: { value: "个人助理" } });
   fireEvent.keyDown(query, { key: "Enter" });
-  fireEvent.click(button("事务跟进"));
+  fireEvent.click(button("进展"));
   expect(screen.getByRole("complementary", { name: "事务跟进" })).toBeTruthy();
   rerender(<App desktop={{ ...desktop, action: { kind: "assistant" } }} />);
   await waitFor(() => expect(document.activeElement?.id).toBe("assistant-message-input"));
@@ -162,4 +160,35 @@ it("后台详情返回通知时重新核对权限，撤权后不保留正文", a
   fireEvent.click(button("通知"));
   await waitFor(() => expect(screen.queryAllByText("后台已结束")).toHaveLength(0));
   expect(screen.queryByRole("button", { name: "查看后台执行" })).toBeNull();
+});
+
+it("仅展示未被取代的最新跟进，追问、撤销或撤权都不覆盖当前草稿", async () => {
+  const report = { id: 82, kind: "followup", purpose: "report", body: "还要确认录屏环境。", created_at: time,
+    read_at: null, superseded_at: null, can_reply: true, task_refs: [{ id: "t", title: "试播录屏" }],
+    delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
+  const { fetcher } = fixture((path) => {
+    if (path === "/assistant/followup-messages") return result({ next_before_id: null, items: [
+      { ...report, id: 84, superseded_at: time, body: "过期跟进" },
+      { ...report, id: 83, read_at: time, body: "已读跟进" }, report,
+    ] });
+    if (path === "/assistant/followup-messages/82") return result({ message: "已无权查看" }, 403);
+  });
+  render(<App desktop={desktop} />);
+  const entry = await screen.findByRole("textbox", { name: "输入助理消息" }) as HTMLTextAreaElement;
+  await screen.findByText(report.body);
+  expect(screen.queryByText("过期跟进")).toBeNull();
+  expect(screen.queryByText("已读跟进")).toBeNull();
+  expect(screen.queryByRole("button", { name: "清除" })).toBeNull();
+  fireEvent.change(entry, { target: { value: "留给下次的问题" } });
+  fireEvent.click(button("追问"));
+  expect(screen.getByTitle(report.body)).toBeTruthy();
+  fireEvent.click(button("清除"));
+  expect(screen.queryByTitle(report.body)).toBeNull();
+  expect(entry.value).toBe("留给下次的问题");
+  fireEvent.click(button("追问"));
+  fireEvent.click(button("查看进展"));
+  await waitFor(() => expect(screen.queryAllByText(report.body)).toHaveLength(0));
+  expect(screen.queryByRole("button", { name: "清除" })).toBeNull();
+  expect(entry.value).toBe("留给下次的问题");
+  expect(fetcher.mock.calls.every(([, init]) => !init.method || init.method === "GET")).toBe(true);
 });

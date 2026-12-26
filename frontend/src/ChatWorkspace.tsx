@@ -159,7 +159,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
       header={<>
         {!desktop && <button className="menu-button" type="button" aria-label="打开会话列表" onClick={onOpenNavigation}>☰</button>}
         {!desktop && picker}
-        <span className="header-title" title={selected?.title}>{desktop && (!selected || selected.title === "新对话") ? "" : selected?.title || "新对话"}</span>
+        <span className="header-title" title={selected?.title}>{desktop && selected?.title === "新对话" ? view.messages.find((item) => item.role === "user")?.content.split("\n")[0] || "新对话" : selected?.title || "新对话"}</span>
         {!desktop && <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>}
         {selected && onOpenSessionMenu && <button className="icon-button" type="button" aria-label="当前会话更多操作" onClick={() => onOpenSessionMenu(selected)}>{desktop ? <Ellipsis /> : "⋯"}</button>}
       </>} />

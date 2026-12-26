@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, backgroundArtifactDownloadUrl, cancelBackgroundExecution, decideBackgroundApproval, getBackgroundExecution, resumeBackgroundExecution } from "./api";
+import { desktopConnected } from "./desktop/transport";
+import { FileDown } from "lucide-react";
 import { Dialog } from "./Dialog";
 import { MessageContent } from "./MessageContent";
 import type { BackgroundControlReceipt, BackgroundExecution } from "./types";
@@ -101,8 +103,27 @@ export function BackgroundExecutionControls({ execution, disabled, refresh }: {
   }
   const status = executionStatus(execution);
   const completionLabel = execution.result?.completion === "completed" ? "执行者报告已完成" : execution.result?.completion === "partial" ? "执行者报告部分完成" : execution.result?.completion === "blocked" ? "执行者报告受阻" : null;
-  return <section className="background-execution"><h2>本次执行 · {status}</h2><p>触发：{execution.trigger_kind} · 创建于 {new Date(execution.created_at).toLocaleString("zh-CN")}</p>{execution.started_at && <p>开始：{new Date(execution.started_at).toLocaleString("zh-CN")}</p>}{execution.settled_at && <p>结束：{new Date(execution.settled_at).toLocaleString("zh-CN")}</p>}{execution.effective_deadline && <p>有效截止：{new Date(execution.effective_deadline).toLocaleString("zh-CN")}</p>}{execution.stop_reason && <p>停止原因：{execution.stop_reason}</p>}{execution.run_id && <p>运行 ID：{execution.run_id}</p>}{execution.child_run_ids.length > 0 && <p>子运行：{execution.child_run_ids.join("、")}</p>}{execution.previous_execution_id && <p>延续上次执行：{execution.previous_execution_id}</p>}{completionLabel && <p>{completionLabel}{execution.result?.made_progress ? " · 已记录进展" : ""}</p>}{execution.error_message && <p className="background-detail__error">{execution.error_code ? `${execution.error_code}：` : ""}{execution.error_message}</p>}
-    {execution.result && <div className="background-execution__result"><h3>结果</h3><MessageContent content={execution.result.answer} />{execution.result.completed_items.length > 0 && <ListSection title="已完成" items={execution.result.completed_items} />}{execution.result.remaining_items.length > 0 && <ListSection title="待完成" items={execution.result.remaining_items} />}{execution.result.conclusions.length > 0 && <ListSection title="结论" items={execution.result.conclusions} />}</div>}
+  const desktop = desktopConnected();
+  const confirmed = execution.outcome === "completed" && execution.result?.completion === "completed";
+  const completion = completionLabel && <p>{completionLabel}{execution.result?.made_progress ? " · 已记录进展" : ""}</p>;
+  const at = execution.settled_at || execution.created_at;
+  const info = <><p>触发：{execution.trigger_kind} · 创建于 {new Date(execution.created_at).toLocaleString("zh-CN")}</p>{execution.started_at && <p>开始：{new Date(execution.started_at).toLocaleString("zh-CN")}</p>}{execution.settled_at && <p>结束：{new Date(execution.settled_at).toLocaleString("zh-CN")}</p>}{execution.effective_deadline && <p>有效截止：{new Date(execution.effective_deadline).toLocaleString("zh-CN")}</p>}{execution.stop_reason && <p>停止原因：{execution.stop_reason}</p>}{execution.run_id && <p>运行 ID：{execution.run_id}</p>}{execution.child_run_ids.length > 0 && <p>子运行：{execution.child_run_ids.join("、")}</p>}{execution.previous_execution_id && <p>延续上次执行：{execution.previous_execution_id}</p>}</>;
+  const artifacts = execution.artifacts.length > 0 && <div className="background-execution__artifacts">
+    {!desktop && <h3>已登记文件</h3>}
+    <ul>{execution.artifacts.map((artifact) => {
+      const meta = `${artifact.size_bytes.toLocaleString("zh-CN")} 字节 · ${artifact.mime_type}`;
+      return <li key={artifact.id}><a href={backgroundArtifactDownloadUrl(artifact.id)} title={desktop ? meta : undefined}>
+        {desktop && <FileDown size={16} aria-hidden />}{artifact.display_name}
+      </a>{!desktop && " · " + meta}</li>;
+    })}</ul>
+  </div>;
+  return <section className="background-execution">
+    <h2>{desktop && execution.result ? "本次结果" : "本次执行"} · {status}</h2>
+    {desktop ? <time dateTime={at}>{new Date(at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time> : info}
+    {!desktop || !confirmed ? completion : null}
+    {execution.error_message && <p className="background-detail__error">{execution.error_code ? `${execution.error_code}：` : ""}{execution.error_message}</p>}
+    {execution.result && <div className="background-execution__result">{!desktop && <h3>结果</h3>}<MessageContent content={execution.result.answer} />{execution.result.completed_items.length > 0 && <ListSection title="已完成" items={execution.result.completed_items} />}{execution.result.remaining_items.length > 0 && <ListSection title="待完成" items={execution.result.remaining_items} />}{execution.result.conclusions.length > 0 && <ListSection title="结论" items={execution.result.conclusions} />}</div>}
+    {desktop && artifacts}
     {execution.control_reason && execution.control_reason !== execution.error_message && <p>{execution.control_reason}</p>}
     {last && <p role="status">{receiptLabels[last.status]}{last.reason && ` · ${last.reason}`}</p>}
     {error && <p className="background-detail__error" role="alert">{error}</p>}
@@ -130,7 +151,8 @@ export function BackgroundExecutionControls({ execution, disabled, refresh }: {
     {active && stopping && <p role="status">停止请求已登记，正在等待执行事实更新。</p>}
     {active && <div className="background-detail__actions"><button type="button" disabled={disabled || busy || cancelled} onClick={() => void submit("cancel", (id) => cancelBackgroundExecution(execution.id, id))}>{cancelled ? "正在停止本次执行…" : "停止本次执行"}</button></div>}
     {!execution.result && execution.raw_final_text && <details><summary>查看无法解析的原始最终文本</summary><pre>{execution.raw_final_text}</pre></details>}
-    {execution.artifacts.length > 0 && <div><h3>已登记文件</h3><ul>{execution.artifacts.map((artifact) => <li key={artifact.id}><a href={backgroundArtifactDownloadUrl(artifact.id)}>{artifact.display_name}</a> · {artifact.size_bytes.toLocaleString("zh-CN")} 字节 · {artifact.mime_type}</li>)}</ul></div>}
+    {!desktop && artifacts}
+    {desktop && <details className="desk-execution-info"><summary>执行信息</summary>{confirmed && completion}{info}</details>}
     {execution.run_state != null && <details><summary>运行状态投影</summary><pre>{JSON.stringify(execution.run_state, null, 2)}</pre></details>}
   </section>;
 }

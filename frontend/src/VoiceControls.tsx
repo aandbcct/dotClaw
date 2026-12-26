@@ -245,7 +245,7 @@ export function ReadAloud({ active, text, rendered = false }: { active: boolean;
         if (state === "paused") { window.speechSynthesis.resume(); setState("playing"); }
         else { window.speechSynthesis.pause(); setState("paused"); }
       }}>{state === "paused" ? "继续朗读" : "暂停朗读"}</button>
-      <button type="button" onClick={() => ownStop.current?.()}>停止朗读</button>
+      <button type="button" data-reading onClick={() => ownStop.current?.()}>停止朗读</button>
     </>}
     {error && <span role="alert">{error}</span>}
   </>;

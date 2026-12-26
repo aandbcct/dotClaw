@@ -35,8 +35,9 @@ export function DesktopOptions({ local }: { local: boolean }) {
       {shortcut ? <kbd>Ctrl + Alt + Space</kbd> : <span>快捷键不可用，请使用托盘菜单</span>}</div>}
     <div className="connection-line"><span>搜索与跳转</span><kbd>Ctrl + K</kbd></div>
     <div className="connection-line"><span>新对话</span><kbd>Ctrl + N</kbd></div>
-    <div className="connection-line"><span>切换标签</span><kbd>Ctrl + Tab</kbd></div>
+    <div className="connection-line"><span>切换已打开的页面</span><kbd>Ctrl + Tab</kbd></div>
     <div className="connection-line"><span>折叠或展开侧栏</span><kbd>Ctrl + B</kbd></div>
+    <div className="connection-line"><span>关闭当前页，保留工作</span><kbd>Ctrl + W</kbd></div>
     <div className="connection-line"><span>打开设置</span><kbd>Ctrl + ,</kbd></div>
     {updates !== null && <div className="connection-line"><span>客户端更新</span>{updates ?
       <button type="button" disabled={pending} onClick={() => void apply()}>检查更新</button> : <span>此版本未配置更新渠道</span>}</div>}

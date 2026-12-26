@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Archive, Bell, Blocks, CheckCheck, ChevronRight, CircleAlert, Ellipsis, FolderClock, Globe, ListChecks,
-  MessageCircle, Monitor, Moon, PanelLeft, Plus, Search, Settings2, Sparkles, SquarePen, Sun, X,
+  Archive, Bell, Blocks, Check, ChevronDown, CircleAlert, Ellipsis, FolderClock, Globe, ListChecks,
+  MessageCircle, Monitor, PanelLeft, PanelsTopLeft, Search, Settings2, Sparkles, SquarePen, X,
 } from "lucide-react";
 import { Dialog } from "../Dialog";
 import { SearchDialog } from "../SearchDialog";
@@ -37,7 +37,6 @@ export interface LayoutProps {
   onSelectHit: (hit: SearchHit) => void;
   onNavigate: (page: Section) => void;
   onSettings: () => void;
-  onTheme: () => void;
 }
 
 function sessionTime(value: string) {
@@ -49,9 +48,9 @@ function sessionTime(value: string) {
   return (time.getMonth() + 1) + "/" + time.getDate();
 }
 
-/** 标签只记住已打开的目的地。运行、草稿与会话生命周期仍由工作区管理。 */
+/** 已打开的页面只记录导航历史，关闭入口不删除数据或中断运行。 */
 export function DesktopLayout({ children, theme, active, selectedId, sessions, preview, pinned, activeIds,
-  unread, syncError, loading, sessionError, onRetrySessions, onNew, onOpen, onMenu, onSelectHit, onNavigate, onSettings, onTheme,
+  unread, syncError, loading, sessionError, onRetrySessions, onNew, onOpen, onMenu, onSelectHit, onNavigate, onSettings,
   local, host, notice, clearNotice,
 }: LayoutProps & { local: boolean; host: string; notice: string; clearNotice: () => void }) {
   const [compact, setCompact] = useState(() => readPreference("dotclaw.desktop.compact", false));
@@ -61,27 +60,25 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
   const [archived, setArchived] = useState(false);
   const current: Tab = active === "chat" ? selectedId ? `chat:${selectedId}` : "new" : active;
   const [opened, setOpened] = useState<Tab[]>(["assistant"]);
-  const tabStrip = useRef<HTMLDivElement>(null);
+  const switcher = useRef<HTMLDivElement>(null);
   const rail = narrow || compact;
   const tabs = opened.filter((tab) => {
     if (tab === "new") return active !== "chat" || !selectedId;
     return !tab.startsWith("chat:") || sessions.some((s) => s.id === tab.slice(5));
   });
   if (!tabs.includes(current)) tabs.push(current);
-  function revealCurrentTab() {
-    tabStrip.current?.querySelector('[aria-current="page"]')?.parentElement?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }
   useLayoutEffect(() => {
     if (opened.length !== tabs.length || opened.some((tab, i) => tab !== tabs[i])) setOpened(tabs);
-    revealCurrentTab();
-  }, [current, sessions, rail]);
+  }, [current, sessions]);
+  useLayoutEffect(() => { switcher.current?.hidePopover?.(); }, [current]);
   useEffect(() => {
-    const size = () => { setNarrow(window.innerWidth < 920); setDrawer(false); revealCurrentTab(); };
+    const size = () => { setNarrow(window.innerWidth < 920); setDrawer(false); };
     window.addEventListener("resize", size);
     return () => window.removeEventListener("resize", size);
   }, []);
 
   function go(tab: Tab) {
+    switcher.current?.hidePopover?.();
     setDrawer(false);
     setSearch(false);
     if (tab === "new") { onNew(); return; }
@@ -137,22 +134,20 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
     return preview?.(session.id)?.trim().split("\n")[0].slice(0, 48) || "对话 · " +
       new Date(session.created_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
   }
-  const themeTitle = theme === "dark" ? "切换浅色外观" : "切换深色外观";
 
   function navigation(small: boolean) {
     return <>
-      {!drawer && <div className="desk-brand">
-        {!small && <><img src="/desktop-icon.svg" alt="" width="24" height="24" /><strong>dotClaw</strong></>}
-        <button type="button" aria-label={toggleTitle} title={toggleTitle + "  Ctrl+B"} onClick={toggleNav}><PanelLeft /></button>
-      </div>}
       <nav className="desk-nav" aria-label="切换工作区">
+        <button type="button" className="desk-assistant" aria-label="个人助理" title="个人助理" aria-pressed={active === "assistant"} onClick={() => go("assistant")}>
+          <Sparkles />{!small && <span>个人助理</span>}
+        </button>
         <button type="button" aria-label="新对话" title="新对话  Ctrl+N" onClick={() => go("new")} aria-pressed={current === "new"}>
           <SquarePen />{!small && <><span>新对话</span><kbd>Ctrl N</kbd></>}
         </button>
         <button type="button" aria-label="快速跳转" title="搜索对话与快速跳转  Ctrl+K" onClick={quickOpen}>
-          <Search />{!small && <><span>搜索与跳转</span><kbd>Ctrl K</kbd></>}
+          <Search />{!small && <><span>搜索</span><kbd>Ctrl K</kbd></>}
         </button>
-        {pages.map((id) => {
+        {pages.filter((id) => id !== "assistant").map((id) => {
           const { title, icon: Icon } = sections[id];
           const notifications = id === "notifications";
           const label = title + (notifications && unread ? "，" + unread + " 条未读" : "");
@@ -171,7 +166,10 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
           </button>}
           {grouped.map(([heading, items]) => (!items.length && heading === "置顶") ? null :
             <section key={heading}>
-              <h2>{heading}</h2>
+              <h2>{heading}{heading !== "置顶" && <button type="button" title={archived ? "返回最近会话" : "已归档"}
+                aria-label={archived ? "返回最近会话" : "已归档"} onClick={() => setArchived(!archived)}>
+                {archived ? <FolderClock /> : <Archive />}
+              </button>}</h2>
               {!items.length && !sessionError && <p>{loading ? "正在读取…" : archived ? "暂无归档会话" : "暂无最近对话"}</p>}
               {items.map((session) => {
                 const more = () => { setDrawer(false); onMenu(session); };
@@ -187,41 +185,38 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
             </section>)}
         </nav>}
       <div className="desk-bottom">
-        {!small && <button type="button" aria-pressed={archived} onClick={() => setArchived(!archived)}>
-          <Archive /><span>{archived ? "返回最近会话" : "已归档"}</span><ChevronRight />
-        </button>}
-        <button type="button" title={themeTitle} aria-label={themeTitle} onClick={onTheme}>
-          {theme === "dark" ? <Sun /> : <Moon />}{!small && <span>{theme === "dark" ? "浅色外观" : "深色外观"}</span>}
-        </button>
         <button type="button" title={connection + " · 设置  Ctrl+,"} aria-label="连接与桌面设置" onClick={settings} className="desk-connection">
-          <Settings2 />{!small && <><span>设置</span><kbd>Ctrl ,</kbd></>}
+          {small ? <Settings2 /> : <>{local ? <Monitor /> : <Globe />}<span>{local ? "本机工作区" : "外部工作区"}</span><Settings2 /></>}
         </button>
       </div>
     </>;
   }
 
-  return <div className={"desktop-shell" + (rail ? " desk-compact" : "")} data-theme={theme}>
-    <aside className="desk-sidebar" aria-label="工作区导航">{navigation(rail)}</aside>
-    <div className="desktop-stage">
-      <div className="desk-strip">
-        <div role="navigation" aria-label="打开的页面" ref={tabStrip} className="desk-tabs" onWheel={(event) => {
-          if (!event.ctrlKey && !event.deltaX) event.currentTarget.scrollLeft += event.deltaY;
-        }}>
-          {tabs.map((tab) => {
-            const session = sessions.find((s) => s.id === tab.slice(5));
-            const { icon: Icon, title } = tab === "new" || tab.startsWith("chat:") ?
-              { icon: MessageCircle, title: session ? label(session) : "新对话" } : sections[tab as Section];
-            return <div key={tab} className="desk-tab" onAuxClick={(e) => { if (e.button === 1) closeTab(tab); }}>
-              <button type="button" aria-current={current === tab ? "page" : undefined} aria-label={"切换标签：" + title} title={title} onClick={() => go(tab)}><Icon /><span>{title}</span></button>
-              {tab !== "assistant" && <button type="button" aria-label={"关闭标签：" + title} title="关闭标签  Ctrl+W" onClick={() => closeTab(tab)}><X /></button>}
-            </div>;
-          })}
-        </div>
-        <button type="button" title="新对话  Ctrl+N" aria-label="打开新对话" onClick={() => go("new")}><Plus /></button>
-        <button type="button" className="desk-location" title={connection} aria-label={"工作区位置：" + connection} onClick={settings}>
-          {local ? <Monitor /> : <Globe />}<span>{local ? "本机" : host}</span>
+  return <div className={"desktop-shell" + (narrow ? " desk-narrow" : compact ? " desk-compact" : "")} data-theme={theme}>
+    <aside className="desk-sidebar" aria-label="工作区导航">
+      <div className="desk-sidehead">
+        <button type="button" aria-label={toggleTitle} title={toggleTitle + "  Ctrl+B"} onClick={toggleNav}><PanelLeft /></button>
+        <button type="button" className="desk-switch" aria-label="已打开的页面" title="切换已打开的页面  Ctrl+Tab" popoverTarget="opened-pages">
+          <PanelsTopLeft />{!rail && <><span>已打开</span><b>{tabs.length}</b><ChevronDown /></>}
         </button>
       </div>
+      {!narrow && navigation(compact)}
+    </aside>
+    <div popover="auto" className="desk-switcher" ref={switcher} id="opened-pages" role="navigation" aria-label="打开的页面">
+      <header>已打开的页面<kbd>Ctrl Tab</kbd></header>
+      {tabs.map((tab) => {
+        const session = sessions.find((s) => s.id === tab.slice(5));
+        const { icon: Icon, title } = tab === "new" || tab.startsWith("chat:") ?
+          { icon: MessageCircle, title: session ? label(session) : "新对话" } : sections[tab as Section];
+        return <div key={tab} className="desk-tab" onAuxClick={(e) => { if (e.button === 1) closeTab(tab); }}>
+          <button type="button" aria-current={current === tab ? "page" : undefined} aria-label={"切换标签：" + title} title={title} onClick={() => go(tab)}>
+            <Icon /><span>{title}</span>{current === tab && <Check />}
+          </button>
+          {tab !== "assistant" && <button type="button" aria-label={"关闭标签：" + title} title="关闭标签  Ctrl+W" onClick={() => closeTab(tab)}><X /></button>}
+        </div>;
+      })}
+    </div>
+    <div className="desktop-stage">
       {notice && <div role="status" className="desk-notice"><CircleAlert /><span>{notice}</span><button type="button" aria-label="关闭提示" onClick={clearNotice}><X /></button></div>}
       {children}
     </div>

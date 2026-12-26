@@ -269,7 +269,7 @@ export function AssistantWorkspace({ wakeRevision, locateNotificationId, onLocat
       header={<>
         {!desktop && <button className="menu-button" type="button" aria-label="打开会话列表" onClick={onOpenNavigation}>☰</button>}
         {!desktop && picker}
-        <span className="header-title">{workspace.state?.current_episode?.title || (desktop ? "" : "个人助理")}</span>
+        <span className="header-title">{desktop ? "个人助理" : workspace.state?.current_episode?.title || "个人助理"}</span>
         <button type="button" title="历史" aria-label="历史" onClick={() => { setHistoryTopic(undefined); setHistoryOpen(true); }}>{desktop && <History />}历史</button>
         {!desktop && <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>}
       </>}

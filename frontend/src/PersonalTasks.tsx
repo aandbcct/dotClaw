@@ -189,6 +189,9 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     return value.kind === "date" ? value.value : new Date(value.value).toLocaleString("zh-CN", { timeZone: tasks.timezone });
   }
   function taskDetails(task: PersonalTask, summary?: ReminderSummary) {
+    const reminder = summary && <div className="task-reminder-summary" aria-live="polite">
+        {summary.active_count > 0 && summary.next_fire_at ? <span>下次提醒：{new Date(summary.next_fire_at).toLocaleString("zh-CN", { timeZone: tasks.timezone })} · {tasks.timezone}{summary.active_count > 1 ? `（另有 ${summary.active_count - 1} 条）` : ""}</span> : <span>无待触发提醒</span>}
+      </div>;
     const primaryStatus = task.status === "pending" || task.status === "in_progress" ? "completed" : "pending";
     const planningTime = task.planning?.kind === "event" ? task.planning.event_time : task.planning?.scheduled_time;
     const planState = task.status === "completed" || task.status === "cancelled" ? "已结束" : !planningTime ? "待安排" : !task.planning.end_time ? planningTime.kind === "date" ? "时间待定" : "结束未知" : planningTime.kind === "date" ? "全天" : "已安排";
@@ -196,12 +199,13 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
       <div className="task-row-heading">
         <strong>{task.title}</strong>
         <span>{task.planning?.kind === "event" ? "事件" : "任务"}</span>
-        <span className={`task-status task-status--${task.status}`}>{labels[task.status]}</span><span>{planState}</span>
+        {!desktop && <span className={`task-status task-status--${task.status}`}>{labels[task.status]}</span>}<span>{planState}</span>
         {planningTime && <span>{task.planning?.kind === "event" ? "发生：" : "计划："}{taskTime(planningTime)}</span>}
         {task.deadline && <span>截止：{taskTime(task.deadline)}</span>}
         {task.is_overdue && <b>逾期</b>}
         {desktop && (planningTime?.kind === "datetime" || task.deadline?.kind === "datetime") && <span>{tasks.timezone}</span>}
       </div>
+      {desktop && reminder}
       {desktop && <div className="desk-task-actions">
         <select aria-label="事务状态" value={task.status} disabled={tasks.pending} onChange={(event) => changeTaskStatus(task, event.target.value as PersonalTaskStatus)}>
           <option value={task.status}>{labels[task.status]}</option>
@@ -216,10 +220,8 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
       {task.planning?.time_text && <p>时间原文：{task.planning.time_text}</p>}
       {task.planning?.related_task_id && <p><button type="button" onClick={() => locate({ taskId: task.planning!.related_task_id! })}>查看关联事件</button></p>}
       {task.description && <p>{task.description}</p>}
-      {summary && <div className="task-reminder-summary" aria-live="polite">
-        {summary.active_count > 0 && summary.next_fire_at ? <span>下次提醒：{new Date(summary.next_fire_at).toLocaleString("zh-CN", { timeZone: tasks.timezone })} · {tasks.timezone}{summary.active_count > 1 ? `（另有 ${summary.active_count - 1} 条）` : ""}</span> : <span>无待触发提醒</span>}
-      </div>}
-      <FollowupDetails taskKind={task.planning?.kind} taskId={task.id} taskVersion={task.version} taskStatus={task.status} timezone={tasks.timezone} schedulerEnabled={schedulerEnabled} onChanged={(result) => {
+      {!desktop && reminder}
+      <FollowupDetails taskKind={task.planning?.kind} taskId={task.id} desktopTask={desktop ? task : undefined} taskVersion={task.version} taskStatus={task.status} timezone={tasks.timezone} schedulerEnabled={schedulerEnabled} onChanged={(result) => {
         if (result.receipt_id || result.impacts?.length || result.changes?.length) {
           setTaskSuccess({ text: "跟进与日程变更已保存", effects: result.changes, impacts: result.impacts, receipt_id: result.receipt_id });
         }
@@ -273,6 +275,11 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
         const action = active ? "完成" : "重新打开";
         const event = task.planning.kind === "event";
         const time = event ? task.planning.event_time : task.planning.scheduled_time;
+        const context = [
+          task.status !== "pending" && labels[task.status],
+          event && "事件",
+          time && `${event ? "发生" : "计划"} ${taskTime(time)}`,
+        ].filter(Boolean).join(" · ");
         return <li className="desk-task-row" key={task.id} data-current={selectedId === task.id}>
           <button type="button" className="desk-task-check" disabled={tasks.pending} title={action} aria-label={`${action}：${task.title}`}
             onClick={() => changeTaskStatus(task, active ? "completed" : "pending")}>
@@ -281,7 +288,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
           <button className="desk-task-open" type="button" aria-current={selectedId === task.id} title={task.title}
             onClick={(click) => { opener.current = click.currentTarget; setSelectedId(task.id); }}>
             <strong>{task.title}</strong>
-            <span>{labels[task.status]} · {event ? "事件" : "任务"}{time ? ` · ${event ? "发生" : "计划"} ${taskTime(time)}` : active ? " · 待安排" : ""}</span>
+            {context && <span>{context}</span>}
             {task.deadline && <span className="desk-task-due" data-overdue={task.is_overdue}>{task.is_overdue ? "逾期" : "截止"} {taskTime(task.deadline)}</span>}
           </button>
           {task.reminder_summary.active_count > 0 && <button type="button" aria-label={`查看提醒：${task.title}`} title="查看提醒" onClick={() => setReminding(task)}><Bell size={15} aria-hidden /></button>}

@@ -114,7 +114,7 @@ export function ConnectionForm({ saved, initial, bound, hasSecret, busy, error, 
       {local && <label className="connection-check"><input type="checkbox" checked={fields.notifications}
         onChange={(event) => setFields({ ...fields, notifications: event.target.checked })} />允许向 Windows 发送本机提醒</label>}
       {editing && <p className="connection-hint">{saved?.mode === "local" ? "重新连接会停止本机工作区。请先处理正在执行的任务。" : "重新连接会关闭当前页面，外部服务继续运行。"}</p>}
-      {editing && saved?.mode === "external" && (local || fields.endpoint.trim() !== saved.endpoint || (hasSecret && !reuseSecret) || !!secret) &&
+      {saved?.mode === "external" && (local || fields.endpoint.trim() !== saved.endpoint || (hasSecret && !reuseSecret) || !!secret) &&
         <p className="connection-hint">切换工作区或更换令牌后，即使再连回原服务，也无法恢复这里的草稿和置顶。请先复制需要保留的内容。</p>}
       {(error || pickerError) && <p role="alert" className="connection-error">{pickerError || error}</p>}
       <div className="connection-actions">

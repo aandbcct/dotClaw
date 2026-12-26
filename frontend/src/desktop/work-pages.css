@@ -1,6 +1,6 @@
 /* 使用工作区实际宽度，侧栏展开与折叠时分别计算可用空间。 */
 .desktop-shell .desktop-page > :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) {
-  --work-pad: clamp(14px, 2vw, 28px);
+  --work-pad: clamp(16px, 2vw, 28px);
   container: work-page / inline-size;
   width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0;
   background: var(--canvas); color: var(--text); font-size: 13px; line-height: 1.55;
@@ -26,7 +26,7 @@
   min-height: 48px; padding: 9px var(--work-pad); border: 0; background: var(--canvas);
 }
 .desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header h1 {
-  font-size: 16px; font-weight: 600; line-height: 1.5; margin: 0;
+  font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0;
 }
 .desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header > button:not(.menu-button) {
   flex: none; min-height: 30px; padding: 5px 8px; border: 0; color: var(--muted); background: transparent;
@@ -74,7 +74,7 @@
 .desktop-shell .desk-task-browser {
   flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0;
 }
-.desktop-shell .desk-task-browser[data-open=true] { grid-template-columns: minmax(0, 1fr) minmax(356px, 42%); }
+.desktop-shell .desk-task-browser[data-open=true] { grid-template-columns: clamp(304px, 32cqi, 336px) minmax(0, 1fr); }
 .desktop-shell .desk-task-list, .desktop-shell .desk-task-detail { min-width: 0; overflow: auto; padding: 8px calc(var(--work-pad) - 8px) 24px; }
 .desktop-shell .desk-task-list { container: task-list / inline-size; }
 .desktop-shell .personal-tasks .task-list { margin: 0; }
@@ -108,7 +108,7 @@
 .desktop-shell .personal-tasks .desk-task-back { margin-left: -8px; color: var(--muted); }
 .desktop-shell .desk-task-detail .task-row-heading { gap: 4px 12px; padding-block: 12px; }
 .desktop-shell .desk-task-detail .task-row-heading > strong { flex-basis: 100%; margin: 0 0 4px; font-size: 17px; font-weight: 600; }
-.desktop-shell .desk-task-detail .task-status { min-height: 0; padding: 0; background: transparent; }
+.desktop-shell .desk-followup-title { font-size: 16px; overflow-wrap: anywhere; }
 .desktop-shell .desk-task-actions { gap: 4px; margin-bottom: 12px; }
 .desktop-shell .personal-tasks .desk-task-actions button:last-child { margin-left: auto; color: var(--muted); }
 .desktop-shell .personal-tasks .desk-task-actions button:last-child:hover { color: var(--danger); }
@@ -118,6 +118,7 @@
 .desktop-shell .personal-tasks .desk-task-detail .followup-details__toggle {
   min-height: 36px; padding: 8px 2px; color: var(--text); cursor: pointer; font-size: 13px;
 }
+.desktop-shell .personal-tasks .desk-task-detail .followup-details__toggle { color: var(--accent); }
 .desktop-shell .desk-task-detail summary::marker { color: var(--muted); font-size: 11px; }
 .desktop-shell .desk-task-detail .followup-details__form { padding: 10px; border: 0; border-radius: 6px; }
 .desktop-shell .desk-task-detail .followup-date-fields { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); }
@@ -208,12 +209,22 @@
 .desktop-shell .background-detail .work-counts strong { font-size: 15px; font-weight: 600; }
 .desktop-shell .background-detail :is(.work-refs, .work-row, .work-link) { min-width: 0; gap: 4px; }
 .desktop-shell .desk-executions {
-  display: grid; align-items: start; grid-template-columns: minmax(232px, 28%) minmax(0, 1fr); gap: var(--work-pad);
+  display: grid; align-items: start; grid-template-columns: minmax(0, 1fr); gap: var(--work-pad);
   margin-inline: var(--work-pad); padding-block: 16px 28px; border-top: 1px solid var(--line);
 }
+.desktop-shell .desk-executions:has(.background-detail__history) { grid-template-columns: minmax(0, 1fr) minmax(224px, 27%); }
+.desktop-shell .background-detail .desk-execution .background-execution { padding-top: 0; border: 0; }
+.desktop-shell .background-detail .desk-execution .background-execution > h2 { font-size: 17px; }
+.desktop-shell .desk-execution time { font-size: 12px; color: var(--muted); }
+.desktop-shell .background-detail .background-execution__result { font-size: 15px; }
+.desktop-shell .background-execution__artifacts ul { list-style: none; margin: 6px 0; padding: 0; }
+.desktop-shell .background-execution__artifacts a { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 7px 11px; border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 14px; text-decoration: none; }
+.desktop-shell .background-execution__artifacts a:hover { text-decoration: underline; }
+.desktop-shell :is(.desk-job-schedule,.desk-execution-info) summary { cursor: pointer; font-weight: 500; color: var(--muted); padding: 6px 0; }
+.desktop-shell .desk-job-schedule { border-top: 1px solid var(--line); }
 .desktop-shell .background-detail__history {
   position: sticky; top: 76px; display: grid; gap: 3px; max-height: 55dvh; overflow: auto;
-  padding-right: 10px; border-right: 1px solid var(--line);
+  padding-left: 12px; border-left: 1px solid var(--line);
 }
 .desktop-shell .background-detail .background-detail__history h2 { margin-bottom: 6px; }
 .desktop-shell .background-detail button.background-detail__history-item {
@@ -232,6 +243,14 @@
 .desktop-shell .notification-workspace__header > div { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .desktop-shell .notification-workspace__header p { margin: 0; font-size: 12px; }
 .desktop-shell .notification-workspace > header > button[aria-pressed=true]:not(.menu-button) { background: var(--accent-soft); color: var(--accent); }
+.desktop-shell .desk-notify-options {
+  inset: 46px 14px auto auto; margin: 0; width: min(288px, 90vw); padding: 16px;
+  background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.desktop-shell .desk-notify-options strong { display: flex; align-items: center; gap: 6px; }
+.desktop-shell .desk-notify-options p { margin: 8px 0; color: var(--muted); font-size: 13px; }
+.desktop-shell .notification-workspace .desk-notify-options button { color: var(--accent); margin-left: -8px; }
+.desktop-shell .notification-workspace__status:empty { display: none; }
 .desktop-shell .notification-workspace__status {
   grid-row: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0;
   min-height: 34px; max-height: 25dvh; padding: 4px var(--work-pad); overflow: auto;
@@ -241,7 +260,7 @@
 .desktop-shell .notification-workspace__status > span[role=alert] { flex-basis: 100%; }
 .desktop-shell .notification-workspace .notification-workspace__status button { flex: none; min-height: 26px; padding: 4px 6px; font-size: 12px; color: var(--accent); }
 .desktop-shell .notification-workspace__body {
-  grid-row: 2; display: grid; grid-template-columns: clamp(302px, 35%, 446px) minmax(0, 1fr);
+  grid-row: 2; display: grid; grid-template-columns: clamp(304px, 32cqi, 336px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr); min-width: 0; overflow: hidden;
 }
 /* 恢复标签时等待服务重新确认访问权限，保留原来的滚动位置。 */
@@ -284,13 +303,19 @@
 .desktop-shell .notification-workspace:not(.notification-workspace--detail):has(.notification-workspace__empty) .notification-workspace__list-pane { border-right: 0; }
 .desktop-shell .notification-workspace:not(.notification-workspace--detail):has(.notification-workspace__empty) .notification-workspace__detail { display: none; }
 
-@container work-page (max-width: 740px) {
-  .desktop-shell .desk-task-browser[data-open=true], .desktop-shell .notification-workspace__body, .desktop-shell .desk-executions { grid-template-columns: minmax(0, 1fr); }
+@container work-page (min-width: 760px) {
+  .desktop-shell .personal-tasks .desk-task-back,
+  .desktop-shell .notification-workspace .notification-workspace__back { display: none; }
+}
+@container work-page (width < 760px) {
+  .desktop-shell .personal-tasks:has(.desk-task-detail) :is(.desk-task-toolbar, .desk-task-create),
+  .desktop-shell .notification-workspace--detail > header > button[aria-pressed] { display: none; }
+  .desktop-shell .desk-task-browser[data-open=true], .desktop-shell .notification-workspace__body, .desktop-shell .desk-executions:has(.background-detail__history) { grid-template-columns: minmax(0, 1fr); }
   .desktop-shell .desk-task-browser[data-open=true] .desk-task-list, .desktop-shell .notification-workspace--detail .notification-workspace__list-pane,
   .desktop-shell .notification-workspace:not(.notification-workspace--detail) .notification-workspace__detail { display: none; }
   .desktop-shell .desk-task-detail { border-left: 0; }
   .desktop-shell .notification-workspace .notification-workspace__list-pane { border-right: 0; }
-  .desktop-shell .background-detail__history { position: static; max-height: 28dvh; border: 0; padding-right: 0; }
+  .desktop-shell .background-detail__history { position: static; max-height: 28dvh; border: 0; padding-left: 0; }
   .desktop-shell .background-workspace button.background-workspace__job { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .desktop-shell .background-workspace__job .work-totals { grid-column: 1; grid-row: auto; justify-self: start; }
 }
