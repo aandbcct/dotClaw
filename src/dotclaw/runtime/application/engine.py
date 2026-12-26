@@ -7,16 +7,20 @@ import json
 import time
 import logging
 import uuid
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from hashlib import sha256
 
 from ...common.logging_setup import exception_diagnostic
+from ...common.resource_errors import ResourceCleanupError
 from ...common.tool_replay import ToolExecutionEvidence
 
 logger = logging.getLogger(__name__)
+
+_UNVERIFIED_CLEANUP = {"orphaned_tool_cleanup_unverified", "browser_cleanup_unverified"}
 
 from ..domain.events import (
     AbandonRequested,
@@ -158,6 +162,8 @@ class RuntimeEngine:
         run_change_notifier: RunChangeNotifier | None = None,
         *,
         tool_recovery: ToolRecoveryService,
+        release_run_tools: Callable[[str], Awaitable[None]] | None = None,
+        confirm_run_tools: Callable[[str], None] | None = None,
         repeat_policy: ToolRepeatPolicy | None = None,
     ) -> None:
         """绑定执行所需 Ports；不保存任何单次运行的状态。"""
@@ -166,6 +172,8 @@ class RuntimeEngine:
         self._context_port: ContextPort = context_port
         self._llm_port: LLMPort = llm_port
         self._tool_port: ToolPort = tool_port
+        self._release_run_tools = release_run_tools
+        self._confirm_run_tools = confirm_run_tools
         self._policy_port: RunPolicyPort = policy_port
         self._approval_service: ApprovalService = approval_service
         self._tool_recovery: ToolRecoveryService = tool_recovery
@@ -927,8 +935,10 @@ class RuntimeEngine:
                         opened = {item.call.call_id: item.call.name for item in active_records}
                         unverified = any(name not in known_io and not remote(name) for name in opened.values())
                     effect = CancellationEffect.REMOTE_UNKNOWN if open_llm or any(name not in known_local for name in opened.values()) else record.effect
-                    phase = CancellationPhase.BLOCKED if unverified or record.diagnostic_code == "orphaned_tool_cleanup_unverified" else CancellationPhase.DRAINING
-                    diagnostic = "orphaned_tool_cleanup_unverified" if phase is CancellationPhase.BLOCKED else None
+                    diagnostic = record.diagnostic_code if record.diagnostic_code in _UNVERIFIED_CLEANUP else None
+                    if unverified and diagnostic is None:
+                        diagnostic = "orphaned_tool_cleanup_unverified"
+                    phase = CancellationPhase.BLOCKED if diagnostic else CancellationPhase.DRAINING
                     if (record.phase, record.effect, record.diagnostic_code) != (phase, effect, diagnostic):
                         updated = replace(record, revision=record.revision + 1, phase=phase, effect=effect,
                             diagnostic_code=diagnostic, updated_at=utc_now_iso())
@@ -956,6 +966,8 @@ class RuntimeEngine:
                 self._cancellation_service.confirm_cleanup(run_id)
                 await self._run_repository.save_cancellation(run.scope, replace(record, revision=record.revision + 1,
                     phase=CancellationPhase.DRAINING, diagnostic_code=None, pending_operation_ids=(), updated_at=utc_now_iso()), expected_revision=record.revision)
+                if self._confirm_run_tools is not None:
+                    self._confirm_run_tools(run_id)
                 self._run_change_notifier.notify(run_id)
             await _await_control(confirm())
         return await self.complete_cancellation(run_id)
@@ -1209,7 +1221,7 @@ class RuntimeEngine:
             raise ValueError("完整恢复请求与 Runtime 已创建运行事实不匹配")
     async def abandon_run(self, run_id: str) -> RunResult:
         """终态决定与取消受理共享同一 gate。"""
-        async with self._cancellation_service.gate(run_id):
+        async with AsyncExitStack() as cleanup, self._cancellation_service.gate(run_id):
             target = await _await_control(self._run_repository.find_run(run_id))
             if target is not None:
                 committing_result = await self._pending_success_result_locked(target)
@@ -1226,10 +1238,10 @@ class RuntimeEngine:
             if cancellation is None and self._cancellation_service.pending_operations(run_id):
                 raise ValueError("运行仍有能力任务或清理失败证据，不能放弃")
             if cancellation is None:
-                return await _await_control(self._abandon_run_locked(run_id))
+                return await _await_control(self._abandon_run_locked(run_id, cleanup))
         return await self.complete_cancellation(run_id)
 
-    async def _abandon_run_locked(self, run_id: str) -> RunResult:
+    async def _abandon_run_locked(self, run_id: str, cleanup: AsyncExitStack) -> RunResult:
         """显式放弃未结束 Run：经状态机收口为 AgentRunState(mode=Ended(ABANDONED)) 并删除检查点。"""
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         if run is None or run.state.is_ended():
@@ -1275,8 +1287,9 @@ class RuntimeEngine:
         self._run_change_notifier.notify(abandoned.run_id)
         await self._checkpoint_repository.delete(run.scope, run.run_id)
         await self._event(abandoned, event_sequence, RunEventType.RUN_ABANDONED, ())
-        result: RunResult = RunResult(run.run_id, run.scope, abandon_transition.state, error=abandoned.error)
-        await self._release_run_context_if_terminal(result)
+        result = RunResult(run.run_id, run.scope, abandon_transition.state, error=abandoned.error)
+        # 终态写入与登记清理不可拆开，先退出运行锁，再等待浏览器与上下文释放。
+        cleanup.push_async_callback(_await_control, self._release_run_context_if_terminal(result))
         return result
 
     def _resources_blocked_result_locked(self, run: AgentRun) -> RunResult | None:
@@ -1371,7 +1384,7 @@ class RuntimeEngine:
             operations = self._cancellation_service.pending_operations(run_id)
             children = await self._run_repository.list_child_runs(run_id)
             diagnostic = next((handle.cleanup_error for handle in operations if handle.cleanup_error), None)
-            if diagnostic is None and record.diagnostic_code == "orphaned_tool_cleanup_unverified":
+            if diagnostic is None and record.diagnostic_code in _UNVERIFIED_CLEANUP:
                 diagnostic = record.diagnostic_code
             if diagnostic is None and any(time.monotonic() - handle.started_monotonic >= 5 for handle in operations):
                 diagnostic = "cleanup_pending"
@@ -1427,15 +1440,13 @@ class RuntimeEngine:
                     recovered_result = await self._result_from_run(run)
                 elif record is None:
                     raise ValueError("运行尚未请求取消")
-            elif record is None:
-                raise ValueError("运行尚未请求取消")
         if recovered_result is not None:
             self._run_change_notifier.notify(run_id)
             await self._release_run_context_if_terminal(recovered_result)
             return recovered_result
         await self.refresh_cancellation_progress(run_id)
         current_progress = await self._run_repository.load_cancellation(run.scope, run_id)
-        if self._cancellation_service.pending_operations(run_id) or current_progress.diagnostic_code == "orphaned_tool_cleanup_unverified":
+        if self._cancellation_service.pending_operations(run_id) or current_progress.diagnostic_code in _UNVERIFIED_CLEANUP:
             return RunResult(run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "资源清理尚未完成"), control_status="cancelling")
         children = await self._run_repository.list_child_runs(run_id)
         pending_children = tuple(child for child in children if not child.state.is_ended())
@@ -1444,6 +1455,26 @@ class RuntimeEngine:
         for child in pending_children:
             await self._delegation_port.cancel(child.run_id, record.request.reason, record.request.request_id)
             await self._delegation_port.wait_terminal(child.run_id)
+        release = self._release_run_tools
+        if release is not None:
+            # 关页在运行锁外等待。调用方取消时也要先保存清理失败证据，再传播取消。
+            async def release_and_record_failure() -> None:
+                try:
+                    await release(run_id)
+                except ResourceCleanupError as error:
+                    async with self._cancellation_service.gate(run_id):
+                        current = await self._run_repository.load_cancellation(run.scope, run_id)
+                        blocked = replace(current, revision=current.revision + 1, phase=CancellationPhase.BLOCKED,
+                                          diagnostic_code=error.diagnostic_code, updated_at=utc_now_iso())
+                        await self._run_repository.save_cancellation(run.scope, blocked, expected_revision=current.revision)
+                        self._run_change_notifier.notify(run_id)
+                    raise
+
+            try:
+                await _await_control(release_and_record_failure())
+            except ResourceCleanupError as error:
+                return RunResult(run_id, run.scope, run.state,
+                                 error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)), control_status="cancelling")
         async with self._cancellation_service.gate(run_id):
             run = await _await_control(self._run_repository.load_run(run.scope, run_id))
             record = await self._run_repository.load_cancellation(run.scope, run_id)
@@ -1508,16 +1539,20 @@ class RuntimeEngine:
                 self._run_change_notifier.notify(run_id)
             await _await_control(commit_control())
         result = RunResult(run_id, run.scope, cancelled_state, error=cancelled.error)
-        await self._release_run_context_if_terminal(result)
+        await self._release_run_context_if_terminal(result, tools_released=True)
         return result
 
-    async def _release_run_context_if_terminal(self, result: RunResult) -> None:
-        """仅在 Run 终态释放 Run Owner 的私有 Slot 实例。"""
+    async def _release_run_context_if_terminal(self, result: RunResult, *, tools_released: bool = False) -> None:
+        """仅在运行终态释放私有工具资源和上下文，审批挂起时保留。"""
         if result.state.is_ended():
-            await self._context_port.release_scope(ContextOwner.RUN, result.run_id)
-            run = await self._run_repository.find_run(result.run_id)
-            if run is not None and run.parent_run_id and self._delegation_port is not None:
-                await self._delegation_port.result(run.run_id)
+            try:
+                if not tools_released and self._release_run_tools is not None:
+                    await self._release_run_tools(result.run_id)
+            finally:
+                await self._context_port.release_scope(ContextOwner.RUN, result.run_id)
+                run = await self._run_repository.find_run(result.run_id)
+                if run is not None and run.parent_run_id and self._delegation_port is not None:
+                    await self._delegation_port.result(run.run_id)
 
     async def _drive(self, execution: RunExecution, run: AgentRun, initial_messages: tuple[RunMessage, ...], pending_calls: tuple[ToolCall, ...], event_sequence: int = 0, output_port: LLMOutputPort | None = None) -> RunResult:
         """驱动局部状态机，并在每个事实边界按顺序持久化。

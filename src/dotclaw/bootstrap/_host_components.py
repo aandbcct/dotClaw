@@ -183,6 +183,7 @@ def _build_tools(
 
     registry = ToolRegistry()
     file_access_guard = FileAccessGuard()
+    browser_sessions = None
 
     # 阶段二：通过可信包 Discovery 自动发现并注册 builtin，不再手工 register_all。
     # Discovery 完成后才应用 disabled_tools（使用迁移后的新规范名）。
@@ -190,6 +191,10 @@ def _build_tools(
         for handler in ToolDiscovery.discover_builtin():
             registry.register(handler)
         register_discovery_tools(registry)
+        if config.tools.browser.enabled:
+            from dotclaw.tools.browser_tools import register_browser_tools
+
+            browser_sessions = register_browser_tools(registry, config.tools.browser.sites)
         if memory_use is not None:
             from dotclaw.tools.shared_memory import register_shared_memory_tools
 
@@ -218,6 +223,8 @@ def _build_tools(
 
     # 阶段三：构造策略作用域（全局上限 + 资源约束），合并配置覆盖后回退设计默认值。
     scope = default_policy_scope(workspace_root=config.tools.policy.workspace_root)
+    if browser_sessions is not None:
+        scope.global_rules.update({"browser.read": PolicyDecision.ALLOW, "browser.write": PolicyDecision.ALLOW})
     for profile, decision in config.tools.policy.rules.items():
         scope.global_rules[profile] = PolicyDecision(decision)
     if config.tools.policy.denied_paths:
@@ -244,12 +251,16 @@ def _build_tools(
             PolicyDecision.ALLOW if enabled_services else PolicyDecision.DENY
         )
 
+    if browser_sessions is not None and browser_sessions.sites:
+        scope.network_services["browser"] = [
+            rule["origin"].removeprefix("https://") for rule in browser_sessions.sites.values()
+        ]
     policy_engine = PolicyEngine(scope)
     capability_broker = CapabilityBroker()
     approval_mgr = ApprovalManager()
 
     for name, role in config.rbac.roles.items():
-        unknown = set(role.rules) - scope.global_rules.keys() - {"background.artifact.create"}
+        unknown = set(role.rules) - scope.global_rules.keys() - {"background.artifact.create", "browser.read", "browser.write"}
         if unknown:
             raise ValueError(f"rbac.roles.{name}.rules 未知资源策略: {sorted(unknown)}")
 
@@ -269,6 +280,7 @@ def _build_tools(
         ),
         http_client=http_client,
         file_access_guard=file_access_guard,
+        browser_sessions=browser_sessions,
     )
     return executor
 

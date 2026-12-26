@@ -211,6 +211,20 @@ class NetworkToolsConfig:
 
 
 @dataclass
+class BrowserConfig:
+    enabled: bool = False
+    sites: dict[str, dict] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("tools.browser.enabled 必须是布尔值")
+        if self.enabled:
+            from ..browser.session import validate_sites
+
+            validate_sites(self.sites)
+
+
+@dataclass
 class ToolsConfig:
     # Phase 5 新增：source 级启停
     builtin_enabled: bool = True
@@ -238,6 +252,7 @@ class ToolsConfig:
 
     # Tool v1 阶段三：策略配置（全局上限 + 资源约束），缺省回退设计默认值。
     policy: "ToolPolicyConfig" = field(default_factory=lambda: ToolPolicyConfig())
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
 @dataclass
@@ -855,6 +870,7 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
     disabled_tools = _migrate_tool_names(list(tools_raw.get("disabled_tools", [])))
 
     tools = ToolsConfig(
+        browser=BrowserConfig(**tools_raw.get("browser", {})),
         builtin_enabled=tools_raw.get("builtin_enabled", True),
         mcp_enabled=tools_raw.get("mcp_enabled", True),
         skill_enabled=tools_raw.get("skill_enabled", True),

@@ -107,6 +107,8 @@ class _FakeMCP:
 
 
 class _FakeTools:
+    browser_sessions = None
+
     def granted_tool_names(self, agent_id: str) -> tuple[str, ...]:
         return tuple(_ASSISTANT_TOOL_NAMES) if agent_id == "personal-assistant" else ()
 

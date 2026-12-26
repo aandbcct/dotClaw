@@ -31,6 +31,8 @@ class ToolPolicy(str, Enum):
     MCP = "mcp.call"
     ASSISTANT_READ = "assistant.read"
     ASSISTANT_WRITE = "assistant.write"
+    BROWSER_READ = "browser.read"
+    BROWSER_WRITE = "browser.write"
 
 
 @dataclass(frozen=True)
