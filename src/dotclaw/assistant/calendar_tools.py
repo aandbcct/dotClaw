@@ -16,7 +16,7 @@ from ..personal_tasks.models import InvalidPersonalTaskInput
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    decision_matches, matches_choice, matches_group, preflight, require_direct, tool_caller,
+    decision_matches, matches_choice, matches_group, preflight, require_direct, spoken_window, tool_caller,
     verify_initial, verify_input, verify_quote,
 )
 from .calendar_inputs import (
@@ -264,7 +264,10 @@ class CalendarTools:
             verify_quote(caller.text, submission.source_quote)
             if isinstance(value, (TaskCreateInput, TaskUpdateInput)) and value.decision:
                 return await self._confirm_original(value, submission, caller)
-            command = submission
+            limits = submission.constraints
+            if not submission.undo_of and isinstance(value, (TaskCreateInput, TaskUpdateInput)):
+                limits = combine_constraints(limits, spoken_window(caller, submission, self.calendar.zone))
+            command = submission.model_copy(update={"constraints": limits})
             previous = None
             ids = allocated(caller.key, 1) if isinstance(value, TaskCreateInput) else []
             snapshot = await asyncio.to_thread(self.calendar.snapshot)
@@ -290,7 +293,7 @@ class CalendarTools:
                         if caller.current.created_at <= presented_at(db, display(previous)):
                             raise CalendarFailure("forbidden", "须在完整展示后再明确改选")
                         command = command.model_copy(update={
-                            "constraints": combine_constraints(state.constraints, submission.constraints, reselect=True)})
+                            "constraints": combine_constraints(state.constraints, limits, reselect=True)})
                         if isinstance(value, TaskCreateInput):
                             old = previous.payload.intent_args
                             if (any(getattr(old, field) != getattr(value, field) for field in ("description", "reminders")
@@ -332,7 +335,7 @@ class CalendarTools:
             if command.mode == "direct":
                 await preflight(self.executor, caller, prepared.intent, ids, include_original=False)
             frozen = command.model_copy(update={"intent": prepared.intent, "selections": prepared.selections,
-                                                "constraints": submission.constraints})
+                                                "constraints": limits})
             if command.undo_of:
                 async def undo_action(db, tasks, reminders, now):
                     verified = inverse(db, caller.origin, command.undo_of)

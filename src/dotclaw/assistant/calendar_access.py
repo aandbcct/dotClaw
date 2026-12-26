@@ -8,11 +8,12 @@ from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo
 
 from ..personal_tasks.calendar import ACTIVE
-from ..personal_tasks.calendar_models import CalendarSnapshot, Interval
+from ..personal_tasks.calendar_models import CalendarSnapshot, Constraints, Interval
 from ..personal_tasks.models import PersonalTaskKind
 from ..runtime.domain.facts import MessageRole, RunMessageKind
 from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..tools.base import ToolExecutionContext
+from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .calendar_reviews import CalendarFailure
 from .calendar_service import CalendarCaller
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
 
 FOREGROUND = RunScope(RunScopeKind.ASSISTANT, "personal", "foreground")
 _NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不安排|不保存|先不|不想|没说|仅|只(?:想|看|查|需|给|规划|推荐|讨论)|"
-                        r"假如|如果|假设|举例|比如|是否|能不能|可以吗|有空吗|何时|什么时候|哪(?:段|天)|先看|先给|[?？]|[“”「」\"]")
+                        r"没(?:有)?(?:让|要求|叫|打算|准备)|不(?:打算|准备|同意|允许|去|应该)|不再|怎么|如何|为什么|能否|可否|吗|"
+                        r"假如|如果|假设|举例|比如|是否|能不能|有空吗|何时|什么时候|哪(?:段|天)|先看|先给|[?？]|[“”「」\"]")
 _PREVIEW = re.compile(r"规划|建议|推荐|方案|草案|预览|看看|可不可以")
 _DO = re.compile(r"安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增|改到|改成|改为|挪到|调整到|改期|提前到|推迟到|延长到|取消|清除|清空|撤销|撤掉|完成|保留|就.*去")
 _REPORTED = re.compile(r"(?:对方|通知|刚刚|已经|已|临时).*(?:改|调整|提前|推迟|挪|延)")
@@ -52,15 +54,73 @@ def _number(value: str) -> int:
     return _DIGITS.get(value, -1)
 
 
-def _matches_time(match: re.Match, local: datetime) -> bool:
+def _clock_parts(match: re.Match) -> tuple[int, int]:
     hour = _number(match["h"])
     minute = match["m"] or match["cn"] or "0"
     minute = 30 if minute == "半" else _number(minute.rstrip("分"))
     if match["period"] in ("中午", "下午", "晚上") and hour < 12:
         hour += 12
+    return hour, minute
+
+
+def _matches_time(match: re.Match, local: datetime) -> bool:
+    hour, minute = _clock_parts(match)
     if not match["period"] and not match["m"] and 1 <= hour <= 12:
         return hour % 12 == local.hour % 12 and minute == local.minute
     return (hour, minute) == (local.hour, local.minute)
+
+
+def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
+    """只看要办理的时间，原时刻、提醒和联系约定不算新安排的指定时刻。"""
+    timing = re.split(r"[，,。；;](?:并|再|请|记得|还要|提前|跟进|提醒)", text, maxsplit=1)[0]
+    timing = _MOVE.split(timing)[-1]
+    clocks = list(_TIME.finditer(_WEEKDAY.sub("", timing)))
+    exact, bounds = [], []
+    for index, match in enumerate(clocks):
+        prefix = match.string[:match.start()].rstrip()
+        suffix = match.string[match.end():].lstrip()
+        if len(clocks) == 2 and re.search(r"之间|时段内|找(?:个|一个|一段)?空", timing):
+            bounds.append(("from_" if index == 0 else "until", match))
+        elif re.match(r"[以之]?前", suffix) or re.search(r"(?:最晚|最迟|截止到?|不晚于)$", prefix):
+            bounds.append(("until", match))
+        elif re.match(r"[以之]?后", suffix) or re.search(r"(?:最早|不早于)$", prefix):
+            bounds.append(("from_", match))
+        else:
+            exact.append(match)
+    return timing, exact, bounds
+
+
+def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: ZoneInfo) -> Constraints | None:
+    timing, _, bounds = _clocks(caller.text)
+    if not bounds:
+        return None
+    today = caller.current.created_at.astimezone(zone).date()
+    day = next((today + timedelta(days=n) for n, label in enumerate(("今天", "明天", "后天")) if label in timing), None)
+    if day is None:
+        intent = command.intent
+        plan = intent.planning if isinstance(intent, RequestCreateIntent) else (
+            intent.patch.planning if isinstance(intent, RequestUpdateIntent) else None)
+        stamp = (plan.event_time or plan.scheduled_time) if plan else None
+        hint = stamp.value if stamp else command.constraints.from_
+        if not isinstance(hint, datetime):
+            raise CalendarFailure("needs_confirmation", "请明确可排时间所属的日期")
+        day = hint.astimezone(zone).date()
+    start = datetime.combine(day, datetime.min.time(), zone)
+    end = start + timedelta(days=1)
+    for edge, match in bounds:
+        hour, minute = _clock_parts(match)
+        if not 0 <= hour < 24 or not 0 <= minute < 60:
+            raise CalendarFailure("invalid_time", "委托时刻无效")
+        bound = start.replace(hour=hour, minute=minute)
+        if bound.utcoffset() != bound.replace(fold=1).utcoffset():
+            raise CalendarFailure("needs_confirmation", "时限落在当地跳时或回拨，请明确实际时刻")
+        if edge == "from_":
+            start = max(start, bound)
+        else:
+            end = min(end, bound)
+    if start >= end:
+        raise CalendarFailure("invalid_time", "委托时段没有交集")
+    return Constraints(from_=start, until=end)
 
 
 def _matches_day(text: str, day: date, today: date) -> bool:
@@ -236,11 +296,18 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                    *, reported: bool = False, candidate: bool = False) -> None:
     text = caller.text
     target = prepared.targets[0]
-    date_fact = (len(prepared.targets) == 1 and isinstance(prepared.intent, RequestCreateIntent)
-                 and target.planning.kind == PersonalTaskKind.EVENT and target.planning.start
-                 and target.planning.start.kind == "date" and not target.planning.end_time
-                 and re.fullmatch(rf"(?:[本这下]?周[一二三四五六日天]|今天|明天|后天)(?:有一场|有)?{re.escape(target.title)}[。！]?", text.strip()))
-    if _NO_COMMIT.search(text) or _PREVIEW.search(text) or not (_DO.search(text) or reported or candidate or date_fact):
+    fact = False
+    if (len(prepared.targets) == 1 and isinstance(prepared.intent, RequestCreateIntent)
+            and target.planning.kind == PersonalTaskKind.EVENT and target.planning.start):
+        # 仅承接本人确定的事件事实。原文只给日期或开始，就不允许模型补出时段。
+        statement = text.strip().rstrip("。！")
+        prefix = statement.removesuffix(target.title)
+        scope, count = _TIME.subn("时", _WEEKDAY.sub("当天", prefix))
+        fact = (prefix != statement and re.fullmatch(
+            r"我?(?:当天|今天|明天|后天)(?:时(?:[到至-]时)?)?我?(?:有(?:一场|一个|个)?)?", scope)
+            and (target.planning.start.kind == "datetime") == bool(count)
+            and bool(target.planning.end_time) == (count == 2))
+    if _NO_COMMIT.search(text) or _PREVIEW.search(text) or not (_DO.search(text) or reported or candidate or fact):
         raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
     if reported and not _REPORTED.search(text):
         raise CalendarFailure("forbidden", "未核实对方已改期的事实，不能以报告登记")
@@ -262,12 +329,13 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         if before and before.planning.start and target.status in ACTIVE and (
                 before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
             releasing = not target.planning.start and re.search(r"清空|清除|取消.*(?:时间|安排)|暂不定", text)
-            if not releasing and (_OPTIMIZE.search(text) or not _TIME.search(text) and not reported):
+            _, exact, bounds = _clocks(text)
+            if not releasing and (_OPTIMIZE.search(text) or not exact and (bounds or not reported)):
                 raise CalendarFailure("needs_preview", "由助理重新选择已有时段时，须先展示差异")
             if change.before and not releasing and len(prepared.targets) == 1:
                 duration_changed = not change.after or (
                     change.after.end - change.after.start != change.before.end - change.before.start)
-                if duration_changed and not (_DURATION.search(text) or len(_TIME.findall(_WEEKDAY.sub("", text))) >= 2
+                if duration_changed and not (_DURATION.search(text) or len(exact) >= 2
                                              or re.search(r"结束|延长|缩短|时长", text)):
                     raise CalendarFailure("needs_preview", "原时长发生变化，请先核对起止")
         if target.status == "completed" and (not re.search(r"完成|做完|办完|结束", text)
@@ -306,8 +374,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 continue
             if len(clauses) != 1 or not task.planning.start or task.planning.start.kind != "datetime":
                 raise CalendarFailure("needs_preview", "须逐项核对安排时间，请先展示差异")
-            clause = _MOVE.split(clauses[0])[-1]
-            stated = list(_TIME.finditer(_WEEKDAY.sub("", clause)))
+            clause, stated, bounds = _clocks(clauses[0])
+            if bounds:
+                raise CalendarFailure("needs_preview", "多项时间窗口须先展示整组安排")
             start = task.planning.start.value.astimezone(snapshot.timezone)
             if (prior and prior.planning.start and not stated or stated and not _matches_time(stated[0], start)
                     or not _matches_day(clause, start.date(), today)):
@@ -349,11 +418,8 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
             if start.date() < week or end > datetime.combine(week + timedelta(days=7), datetime.min.time(), zone):
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
-            # 提醒、跟进和另一个时刻不属于本次指定的执行区间。
-            timing = re.split(r"[，,。；;](?:并|再|请|记得|还要|提前|跟进|提醒)", text, maxsplit=1)[0]
-            timing = _MOVE.split(timing)[-1]
-            times = list(_TIME.finditer(_WEEKDAY.sub("", timing)))
-            if times and not re.search(r"点前|点后|之前|以后|之内|之间|找.*(?:空|时间)|最晚|截止", timing):
+            timing, times, _ = _clocks(text)
+            if times:
                 if target.planning.start.kind != "datetime" or not _matches_time(times[0], start):
                     raise CalendarFailure("invalid_time", "安排开始与指定时刻不一致")
                 if len(times) == 2 and re.search(r"到|至|[-–—]", timing) and not _matches_time(times[1], end):

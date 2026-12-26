@@ -541,3 +541,65 @@ async def test_g02_g19_same_name_reschedule_needs_the_original_time_not_just_a_m
     await chat.call("tasks.update", {**change, "source_quote": quote})
     assert (await chat.tasks.get_detail(early["id"]))[0].version == 1
     assert (await chat.tasks.get_detail(late["id"]))[0].version == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,start,end", [
+    ("明天18点后安排健身一小时", "10:00", "11:00"),
+    ("明天下午六点以后安排健身一小时", "16:00", "17:00"),
+    ("明天18:00之前安排健身一小时", "17:30", "18:30"),
+    ("安排明天健身一小时，最晚18点结束", "18:00", "19:00"),
+    ("明天16点到18点之间安排健身一小时", "15:30", "16:30"),
+    ("明天16点到18点之间安排健身一小时", "17:30", "18:30"),
+])
+async def test_g06_time_limits_in_the_actual_message_cannot_be_omitted(chat, text, start, end):
+    await chat.call("tasks.create", {"title": "健身", "source_quote": chat.turn(text),
+                                    "planning": plan(start, end)}, error="invalid_time")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g06_first_allocation_after_a_spoken_limit_can_still_be_autonomous(chat):
+    quote = chat.turn("明天18点后安排健身一小时")
+    result = await chat.call("tasks.create", {"title": "健身", "source_quote": quote, "planning": {"kind": "task"},
+                                              "constraints": {"duration_minutes": 60}})
+    assert result["task_refs"][0]["planning"]["scheduled_time"]["value"] == at("18:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["把面试改到明天18点前", "把面试改到明天13点以后",
+                                  "把面试改到明天13点到18点之间", "把原来10点的面试改到明天下午"])
+async def test_g31_a_bound_or_old_clock_does_not_authorize_direct_rescheduling(chat, text):
+    original = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    result = await chat.call("tasks.update", {"task_id": original["id"], "expected_version": 1,
+        "source_quote": chat.turn(text), "patch": {"planning": plan("14:00", "15:00", event=True)}})
+    card = result["calendar_review"]
+    assert card and card["decisions"] == ["accept_change", "abandon"]
+    assert (await chat.tasks.get_detail(original["id"]))[0].version == 1
+    await chat.show(card)
+    chat.turn("接受这版变更")
+    await chat.call("calendar.resolve", decision(card, "accept_change"))
+    assert (await chat.tasks.get_detail(original["id"]))[0].version == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["我没让你安排面试", "目前不打算安排面试", "怎么安排面试比较好",
+                                  "我不准备安排面试", "小王明天下午三点有面试", "我没说过要安排面试"])
+async def test_g26_negative_question_and_third_party_event_cannot_authorize_creation(chat, text):
+    await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn(text),
+                                    "planning": plan("15:00", event=True)}, error="needs_confirmation")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,end", [("我明天下午三点有面试", None), ("明天15:00到16:00我有一场面试", "16:00")])
+async def test_g06_definite_first_person_event_uses_only_stated_times(chat, text, end):
+    quote = chat.turn(text)
+    args = {"title": "面试", "source_quote": quote}
+    if end is None:
+        await chat.call("tasks.create", {**args, "planning": plan("15:00", "16:00", event=True)},
+                        error="needs_confirmation")
+    result = await chat.call("tasks.create", {**args, "planning": plan("15:00", end, event=True)})
+    event = result["task_refs"][0]["planning"]
+    assert event["event_time"]["value"] == at("15:00")
+    assert (event["end_time"]["value"] if event["end_time"] else None) == (at(end) if end else None)
