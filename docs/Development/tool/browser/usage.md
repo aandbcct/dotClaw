@@ -35,4 +35,14 @@ revoke 撤销许可，close 关闭页面并撤销许可。两者都不清除本�
 
 取消时先关闭浏览器，再结算运行。若关闭失败，取消记录保留 `browser_cleanup_unverified`，重复取消或重启都不能代替清理证明。维护人员核实浏览器确已退出后，可通过现有的人工清理确认入口记录依据并继续结算。
 
-本轮只做静态检查。替身回归位于 `tests/browser/test_browser_tools.py`，尚未执行，实际浏览器与通道审批仍待环境验收。
+## 本地验收
+
+在已装好可选依赖和配套 Chromium 的本树中执行下列 PowerShell 命令。浏览器用例默认跳过，验收时确认输出没有跳过项。
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
+$env:DOTCLAW_RUN_BROWSER_TESTS = "1"
+.\.venv\Scripts\python.exe -m pytest -q tests/browser/test_session.py tests/browser/test_browser_tools.py tests/browser/test_runtime_browser_e2e.py
+```
+
+贯通用例使用脚本模型和内置离线页，核对工具发现与加载、两页去重和出处。通过进程内 Web 接口批准后应有两条收藏回执，拒绝或在等待审批时取消应无提交。三种结果都检查页面关闭、浏览器断开。它不验证前端按钮交互、真实模型决策、外站接入或个人登录态。旧同步入口的 `test_collect_results.py` 另需 Node 版 Playwright 和 Chrome，可用 `PLAYWRIGHT_PACKAGE` 和 `CHROME_PATH` 指定。
