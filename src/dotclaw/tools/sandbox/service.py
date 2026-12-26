@@ -25,6 +25,7 @@ from .docker_backend import DockerBackend, DockerError
 from .files import OUTPUT_LIMIT, publish, read_regular
 
 ENVIRONMENT_LIFETIME = 1800
+_PROCESS_UNVERIFIED = "sandbox_process_cleanup_unverified"
 logger = logging.getLogger(__name__)
 
 
@@ -41,10 +42,19 @@ def _claim(directory: Path) -> BinaryIO | None:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:
         lease.close()
-        if error.errno in (errno.EACCES, errno.EAGAIN):
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
             return None
         raise
     return lease
+
+
+def _owner(directory: Path) -> tuple[str, str]:
+    """运行和沙箱的身份由创建容器前原子写入的归属记录确定。"""
+    owner = json.loads(read_regular(directory / "owner", 4096))
+    if (not isinstance(owner, list) or len(owner) != 2 or not all(isinstance(item, str) for item in owner)
+            or not owner[0] or not re.fullmatch("[0-9a-f]{32}", owner[1])):
+        raise ValueError("沙箱归属记录无效")
+    return owner[0], owner[1]
 
 
 @dataclass(frozen=True)
@@ -135,9 +145,9 @@ class SandboxService:
             await _await_io_completion(asyncio.to_thread(prepare))
             await _finish_owned_task(asyncio.create_task(start()))
             task.expiry = asyncio.get_running_loop().call_later(task.deadline - time.monotonic(), self._expire, task)
-        except BaseException:
+        except BaseException as error:
             # 任何退出路径都要交还已登记的资源，保留原异常或更严重的清理失败。
-            await self.release(permit.run_id)
+            await self._abort(permit.run_id, error)
             raise
 
     def active(self, run_id: str) -> Permit | None:
@@ -160,8 +170,8 @@ class SandboxService:
                 raise TimeoutError
             script.write_bytes(code.replace("\r\n", "\n").encode())
             result = await self.backend.execute(task.container_id, language, script, timeout)
-        except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError):
-            await self.release(run_id)
+        except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
+            await self._abort(run_id, error)
             raise
         finally:
             script.unlink(missing_ok=True)
@@ -182,11 +192,39 @@ class SandboxService:
                 raise PermissionError("沙箱已结束，无法发布结果")
             await _await_io_completion(asyncio.to_thread(publish, task.permit.destination / name, data, self.guard))
             return data
-        except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError):
-            await self.release(run_id)
+        except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError) as error:
+            await self._abort(run_id, error)
             raise
 
-    async def _remove(self, directory: Path, container_id: str | None, lease: BinaryIO | None) -> None:
+    async def _abort(self, run_id: str, error: BaseException) -> None:
+        """先尝试删除容器，不能用删除结果覆盖原命令的客户端清理故障。"""
+        if not isinstance(error, ResourceCleanupError) or error.resource_kind != "process_tree":
+            await self.release(run_id)
+            return
+        self._mark_process_failure(run_id)
+        try:
+            await self._release_local(run_id)
+        except ResourceCleanupError as cleanup:
+            raise ResourceCleanupError(
+                "process_tree", _PROCESS_UNVERIFIED, "沙箱客户端与容器清理均未确认",
+            ) from ExceptionGroup("沙箱操作及回收失败", [error, cleanup])
+        raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, str(error)) from error
+
+    def _process_marker(self, run_id: str) -> Path:
+        # 客户端故障可能早于取消请求，证据须独立于容器和快照的生命周期。
+        return self.root / ("process-unverified-" + hashlib.sha256(run_id.encode()).hexdigest())
+
+    def _mark_process_failure(self, run_id: str) -> None:
+        try:
+            self._process_marker(run_id).touch(mode=0o600)
+        except OSError as error:
+            raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "无法保存客户端清理失败记录") from error
+
+    def confirm_cleanup(self, run_id: str) -> None:
+        """仅在本次运行的客户端人工确认已写入审计后解除标记。"""
+        self._process_marker(run_id).unlink(missing_ok=True)
+
+    async def _remove(self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None) -> None:
         if directory.parent != self.root or directory.resolve() != directory or not re.fullmatch(
             r"dotclaw-sbx-[0-9a-f]{32}", directory.name
         ):
@@ -198,11 +236,14 @@ class SandboxService:
                 lease.close()
             await asyncio.to_thread(shutil.rmtree, directory)
         except (OSError, ResourceCleanupError) as error:
+            if isinstance(error, ResourceCleanupError) and error.resource_kind == "process_tree":
+                self._mark_process_failure(run_id)
+                raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, str(error)) from error
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "沙箱清理未确认") from error
 
     def _begin_cleanup(self, task: _Task) -> asyncio.Task[None]:
         async def finish() -> None:
-            await self._remove(task.directory, task.container_id, task.lease)
+            await self._remove(task.permit.run_id, task.directory, task.container_id, task.lease)
             del self._tasks[task.permit.run_id]
 
         # 取消收尾、宿主关闭可能同时到达。回收开始即撤权，失败保留任务供重试。
@@ -220,11 +261,37 @@ class SandboxService:
 
         self._begin_cleanup(task).add_done_callback(report)
 
-    async def release(self, run_id: str) -> None:
-        """只有容器和快照都清理成功才允许忘记本任务。"""
+    async def _release_local(self, run_id: str) -> None:
         task = self._tasks.get(run_id)
         if task is not None:
             await _finish_owned_task(self._begin_cleanup(task))
+
+    async def release(self, run_id: str) -> None:
+        """删除本地容器后仍要核实同一运行的其他租约及客户端清理证据。"""
+        await self._release_local(run_id)
+        await asyncio.to_thread(self._verify_absent, run_id)
+
+    def _verify_absent(self, run_id: str) -> None:
+        """另一个宿主可能仍持有租约。这里只检查，不接管也不删除它的资源。"""
+        try:
+            try:
+                directories = tuple(self.root.iterdir())
+            except FileNotFoundError:
+                return
+            for directory in directories:
+                if not re.fullmatch(r"dotclaw-sbx-[0-9a-f]{32}", directory.name):
+                    continue
+                try:
+                    owner_run, _ = _owner(directory)
+                except FileNotFoundError:
+                    # 归属发布前不会创建容器，删除归属前已经确认容器退出。
+                    continue
+                if owner_run == run_id:
+                    raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "其他宿主的沙箱尚未确认释放")
+            if self._process_marker(run_id) in directories:
+                raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
+        except (OSError, ValueError) as error:
+            raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "无法核实沙箱归属") from error
 
     async def recover(self) -> None:
         """启动时按随机名称和标签核对遗留容器，绝不恢复旧的执行许可。"""
@@ -242,15 +309,12 @@ class SandboxService:
                 if lease is None:
                     continue
                 with lease:
-                    owner = json.loads(read_regular(directory / "owner", 4096))
-                    if (not isinstance(owner, list) or len(owner) != 2 or not all(isinstance(item, str) for item in owner)
-                            or not owner[0] or not re.fullmatch("[0-9a-f]{32}", owner[1])):
-                        raise ValueError("沙箱归属记录无效")
+                    owner = _owner(directory)
                     # 创建后还未写完标识就断电时，改用随机名称和标签重新核对归属。
                     raw = read_regular(identity, 64) if identity.exists() else b""
                     container_id = raw.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", raw) else None
-                    await self._remove(directory, container_id, lease)
-                    self.recovered.add((owner[0], owner[1]))
+                    await self._remove(owner[0], directory, container_id, lease)
+                    self.recovered.add(owner)
             except (ResourceCleanupError, OSError, ValueError) as error:
                 failures.append(error)
         if failures:

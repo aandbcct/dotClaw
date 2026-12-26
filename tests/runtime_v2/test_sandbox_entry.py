@@ -59,6 +59,7 @@ async def test_foreground_freezes_restricted_tools_and_next_message_returns_to_r
     interaction = SessionInteractionService(sessions, registry, services.coordinator,
                                             run_repository=services.run_repository)
     assert services.engine._release_sandbox == sandbox.release
+    assert services.engine._confirm_sandbox == sandbox.confirm_cleanup
     session = await sessions.create(agent_id=identity.agent_id, model="synthetic")
     first = await interaction.submit(session, "/sandbox 仅查看环境")
     isolated = await interaction.get_run(session.id, first.run_id)

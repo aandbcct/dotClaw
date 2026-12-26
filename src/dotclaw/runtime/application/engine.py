@@ -22,7 +22,12 @@ from .sandbox import SANDBOX_TOOLS, approval_preview
 logger = logging.getLogger(__name__)
 
 _JOINT_CLEANUP = "browser_and_sandbox_cleanup_unverified"
-_MANUAL_CLEANUP = {"orphaned_tool_cleanup_unverified", "browser_cleanup_unverified", _JOINT_CLEANUP}
+_SANDBOX_PROCESS_CLEANUP = "sandbox_process_cleanup_unverified"
+_JOINT_PROCESS_CLEANUP = "browser_and_sandbox_process_cleanup_unverified"
+_MANUAL_CLEANUP = {
+    "orphaned_tool_cleanup_unverified", "browser_cleanup_unverified", _JOINT_CLEANUP,
+    _SANDBOX_PROCESS_CLEANUP, _JOINT_PROCESS_CLEANUP,
+}
 _UNVERIFIED_CLEANUP = _MANUAL_CLEANUP | {"sandbox_cleanup_unverified"}
 
 from ..domain.events import (
@@ -169,6 +174,7 @@ class RuntimeEngine:
         confirm_run_tools: Callable[[str], None] | None = None,
         repeat_policy: ToolRepeatPolicy | None = None,
         release_sandbox: Callable[[str], Awaitable[None]] | None = None,
+        confirm_sandbox: Callable[[str], None] | None = None,
         recovered_sandboxes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         """绑定执行所需 Ports；不保存任何单次运行的状态。"""
@@ -185,6 +191,7 @@ class RuntimeEngine:
         self._repeat_policy: ToolRepeatPolicy = ConsecutiveFailurePolicy() if repeat_policy is None else repeat_policy
         self._cancellation_service: CancellationService = cancellation_service
         self._release_sandbox = release_sandbox
+        self._confirm_sandbox = confirm_sandbox
         self._recovered_sandboxes = recovered_sandboxes
         self._run_change_notifier = run_change_notifier or RunChangeNotifier()
         self._delegation_port: DelegationPort | None = delegation_port
@@ -988,10 +995,13 @@ class RuntimeEngine:
                 events = await self._run_repository.load_events(run.scope, run_id)
                 await self._event(run, len(events), RunEventType.CANCELLATION_CLEANUP_CONFIRMED, (),
                     "人工确认资源已经停止", {"request_id": record.request.request_id, "manual": True, "reason": reason})
+                if (record.diagnostic_code in {_SANDBOX_PROCESS_CLEANUP, _JOINT_PROCESS_CLEANUP}
+                        and self._confirm_sandbox is not None):
+                    self._confirm_sandbox(run_id)
                 self._cancellation_service.confirm_cleanup(run_id)
                 await self._run_repository.save_cancellation(run.scope, replace(record, revision=record.revision + 1,
                     phase=CancellationPhase.DRAINING, diagnostic_code=None, pending_operation_ids=(), updated_at=utc_now_iso()), expected_revision=record.revision)
-                if self._confirm_run_tools is not None:
+                if self._confirm_run_tools is not None and record.diagnostic_code != _SANDBOX_PROCESS_CLEANUP:
                     self._confirm_run_tools(run_id)
                 self._run_change_notifier.notify(run_id)
             await _await_control(confirm())
@@ -1440,8 +1450,9 @@ class RuntimeEngine:
 
     async def _release_before_commit(self, run: AgentRun, *, cancelling: bool = False) -> None:
         """在同一屏蔽区内完成释放及失败记录，避免外层反复取消丢失证据。"""
+        sandbox = self._release_sandbox if run.execution_binding and run.execution_binding.sandbox_id else None
         try:
-            await _release_run_resources(run.run_id, self._release_run_tools if cancelling else None, self._release_sandbox)
+            await _release_run_resources(run.run_id, self._release_run_tools if cancelling else None, sandbox)
         except ResourceCleanupError as error:
             async with self._cancellation_service.gate(run.run_id):
                 record = await self._run_repository.load_cancellation(run.scope, run.run_id)
@@ -2055,6 +2066,12 @@ class RuntimeEngine:
             return ToolStepResult(ToolStepKind.CANCEL_PENDING,
                 run_result=RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.CANCELLED, "工具执行已取消"), control_status="cancelling"))
         except RunOperationCleanupError as error:
+            if record.call.name in SANDBOX_TOOLS:
+                # 超时也可能导致清理失败。保留未结操作供后续处理，不凭失败虚构取消请求。
+                cancellation = await self.refresh_cancellation_progress(run.run_id)
+                if cancellation is None:
+                    return ToolStepResult(ToolStepKind.BLOCKED, run_result=RunResult(
+                        run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error))))
             return ToolStepResult(ToolStepKind.CANCEL_PENDING,
                 run_result=RunResult(run.run_id, run.scope, run.state, error=RunError(RunErrorCode.PERSISTENCE_FAILURE, str(error)), control_status="cancelling"))
         if result.status is ToolResultStatus.APPROVAL_REQUIRED:
@@ -3322,7 +3339,8 @@ async def _release_run_resources(
         if errors:
             failures = BaseExceptionGroup("浏览器和沙箱均未完成回收", errors)
             if all(isinstance(error, ResourceCleanupError) for error in errors):
-                raise ResourceCleanupError("browser_and_sandbox", _JOINT_CLEANUP, "浏览器与沙箱清理均未确认") from failures
+                diagnostic = _JOINT_PROCESS_CLEANUP if errors[1].resource_kind == "process_tree" else _JOINT_CLEANUP
+                raise ResourceCleanupError("browser_and_sandbox", diagnostic, "浏览器与沙箱清理均未确认") from failures
             raise failures
 
 

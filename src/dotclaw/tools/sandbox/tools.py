@@ -254,7 +254,8 @@ class SandboxHandler(ToolHandler):
 
     async def execute(self, arguments: BaseModel, context: ToolExecutionContext | None = None) -> ToolResult:
         if context is None or not isinstance(arguments, self.args_model):
-            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="缺少运行许可")
+            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="缺少运行许可",
+                                         execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         try:
             identity = self._check_scope(context)
             run_id = context.agentrun_id
@@ -263,6 +264,22 @@ class SandboxHandler(ToolHandler):
                 if not context.approved and context.scope.kind is not RunScopeKind.BACKGROUND:
                     raise PermissionError("需要本次沙箱范围审批")
                 permit, snapshots = await self._prepare(arguments, context, preflight=False)
+            elif isinstance(arguments, (ExecuteArgs, ExportArgs)):
+                if permit is None or permit.sandbox_id != identity:
+                    raise PermissionError("没有有效的沙箱环境，请先申请导入")
+                await self._check_active(permit, context)
+                if isinstance(arguments, ExportArgs):
+                    name = relative_file(arguments.filename, flat=True).name
+                    if name not in permit.outputs:
+                        raise PermissionError("该产物未获授权")
+        except (PermissionError, ValueError) as error:
+            return replace(_failure(error), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+        except (OSError, DockerError, OutputLimitExceeded) as error:
+            return _failure(error)
+
+        # 进入服务后即使遇到同类权限或参数错误，也不能断言尚未创建、执行或发布。
+        try:
+            if isinstance(arguments, ImportArgs):
                 await self.service.open(permit, snapshots)
                 result = {"inputs": list(snapshots), "outputs": permit.outputs, "environment": permit.environment,
                           "image_id": permit.image_id, "return_output": permit.return_output}
@@ -277,25 +294,20 @@ class SandboxHandler(ToolHandler):
                           "active": permit.environment if permit else None,
                           "inputs": [name for name, _ in permit.inputs] if permit else [],
                           "outputs": permit.outputs if permit else []}
+            elif isinstance(arguments, ExecuteArgs):
+                result = await self.service.execute(run_id, arguments.language, arguments.code)
             else:
-                if permit is None or permit.sandbox_id != identity:
-                    raise PermissionError("没有有效的沙箱环境，请先申请导入")
-                await self._check_active(permit, context)
-                if isinstance(arguments, ExecuteArgs):
-                    result = await self.service.execute(run_id, arguments.language, arguments.code)
+                background = context.scope.kind is RunScopeKind.BACKGROUND
+                data = await self.service.export(run_id, name)
+                media_type = MEDIA_TYPES[Path(name).suffix.lower()]
+                if background:
+                    result = self.service.guard.artifacts.build_receipt(context.scope.context_id, name, media_type, data)
                 else:
-                    name = relative_file(arguments.filename, flat=True).name
-                    background = context.scope.kind is RunScopeKind.BACKGROUND
-                    data = await self.service.export(run_id, name)
-                    media_type = MEDIA_TYPES[Path(name).suffix.lower()]
-                    if background:
-                        result = self.service.guard.artifacts.build_receipt(context.scope.context_id, name, media_type, data)
-                    else:
-                        token = hashlib.sha256(context.tool_call_id.encode()).hexdigest()
-                        session = quote(context.scope.owner_id, safe="")
-                        result = {"path": (permit.destination / name).relative_to(permit.workspace).as_posix(),
-                                  "href": f"/api/v1/sessions/{session}/runs/{quote(run_id, safe='')}/sandbox/{token}",
-                                  "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mime_type": media_type}
+                    token = hashlib.sha256(context.tool_call_id.encode()).hexdigest()
+                    session = quote(context.scope.owner_id, safe="")
+                    result = {"path": (permit.destination / name).relative_to(permit.workspace).as_posix(),
+                              "href": f"/api/v1/sessions/{session}/runs/{quote(run_id, safe='')}/sandbox/{token}",
+                              "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mime_type": media_type}
             return ToolResult(output=json.dumps(result, ensure_ascii=False), execution_evidence=ToolExecutionEvidence.RETURNED)
         except (OSError, ValueError, DockerError, OutputLimitExceeded) as error:
             return _failure(error)
