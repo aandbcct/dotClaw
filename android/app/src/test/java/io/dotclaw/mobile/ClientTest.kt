@@ -223,6 +223,54 @@ class ClientTest {
         assertNull(store.data!!.pending)
     }
 
+    @Test fun rejectedRetryChecksOriginalBeforeReleasingAndNeverOverwritesDraft() = runTest {
+        val pending = Pending(Draft("这封邮件呢？", Reference("notification", "7")))
+        val other = Draft("明日开会")
+        store.data = bound.copy(pending = pending, draft = other)
+        val client = client()
+        assertTrue(client.states.value.canRetry)
+        remote.reply = { path ->
+            when {
+                path == "/messages" -> throw ResponseError(403, "forbidden")
+                path.startsWith("/receipts/") -> throw ResponseError(503, "unavailable")
+                else -> null
+            }
+        }
+        client.send(retry = true)
+        runCurrent()
+        assertEquals(PendingState.UNAVAILABLE, client.states.value.check)
+        client.releaseRejected(pending.key)
+        assertEquals(pending.key, store.data!!.pending!!.key)
+        assertNull(store.data!!.pending!!.input.reference)
+        remote.reply = { null }
+        client.refresh()
+        runCurrent()
+        assertEquals(PendingState.REJECTED, client.states.value.check)
+        assertFalse(client.states.value.canRetry)
+        client.releaseRejected("different")
+        assertNotNull(client.states.value.local!!.pending)
+        client.releaseRejected(pending.key)
+        runCurrent()
+        assertNull(store.data!!.pending)
+        assertEquals(other, store.data!!.draft)
+        assertEquals(1, remote.posts.size)
+    }
+
+    @Test fun rejectedRetryWithEmptyDraftKeepsTextAndRequiresChoosingAnotherReference() = runTest {
+        val pending = Pending(Draft("这封邮件呢？", Reference("notification", "7")))
+        store.data = bound.copy(pending = pending)
+        val client = client()
+        remote.reply = { if (it == "/messages") throw ResponseError(404, "not_found") else null }
+        client.send(retry = true)
+        runCurrent()
+        assertEquals(PendingState.REJECTED, client.states.value.check)
+        client.releaseRejected(pending.key)
+        runCurrent()
+        assertEquals(Draft(pending.input.content, needsSelection = true), store.data!!.draft)
+        assertFalse(client.states.value.canSend)
+        assertEquals(1, remote.posts.size)
+    }
+
     @Test fun latePageDoesNotOverwriteNewNavigationAndPausePurgesSensitiveViews() = runTest {
         remote.reply = { path ->
             when (path) {

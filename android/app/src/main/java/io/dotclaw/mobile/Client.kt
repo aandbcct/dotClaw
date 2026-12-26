@@ -25,7 +25,7 @@ import java.time.Instant
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 
-internal enum class PendingState { CHECK, ABSENT, MISSING, UNAVAILABLE, ACCEPTED, PREPARE_FAILED, CONFLICT }
+internal enum class PendingState { CHECK, ABSENT, MISSING, UNAVAILABLE, ACCEPTED, PREPARE_FAILED, CONFLICT, REJECTED }
 
 private fun IOException.isIdentityFailure() = this is SSLPeerUnverifiedException ||
     this is SSLHandshakeException && generateSequence(cause) { it.cause }.any { it is CertificateException }
@@ -301,7 +301,11 @@ internal class Client(
                 }
             } catch (e: ResponseError) {
                 check = when (e.status) {
-                    404 -> if (pending.accepted == null) PendingState.ABSENT else PendingState.MISSING
+                    404 -> when {
+                        pending.accepted != null -> PendingState.MISSING
+                        pending.rejected -> PendingState.REJECTED
+                        else -> PendingState.ABSENT
+                    }
                     503 -> PendingState.UNAVAILABLE
                     else -> throw e
                 }
@@ -498,9 +502,14 @@ internal class Client(
                             notice = "助理正忙或请求号冲突，原请求已保留")
                         flush()
                     }
-                    !retry && e.status in setOf(400, 403, 404, 422) -> {
-                        ui = ui.copy(local = device, notice = "输入未被接受，请修改后再发送")
-                        if (e.status == 403 || e.status == 404) invalidateReference()
+                    pending.accepted == null && e.status in setOf(400, 403, 404, 422) -> {
+                        val input = if (e.status == 403 || e.status == 404)
+                            pending.input.copy(reference = null, needsSelection = true) else pending.input
+                        // 第一次发包结果未知时，重试的明确拒绝还需与回执核对。另写的草稿不能被它覆盖。
+                        val saved = if (retry) device.copy(pending = pending.copy(input = input, rejected = true))
+                            else device.copy(draft = input)
+                        ui = ui.copy(local = saved, notice = if (input.needsSelection)
+                            "原引用已失效，请重新选择引用或明确改为普通输入" else "输入未被接受，请修改后再发送")
                         flush()
                     }
                     else -> throw e
@@ -512,6 +521,15 @@ internal class Client(
     fun discardConflict() {
         if (!ui.writable || ui.check != PendingState.CONFLICT) return
         ui = ui.copy(local = ui.local!!.copy(pending = null), check = PendingState.CHECK)
+        scope.launch { flush() }
+    }
+
+    fun releaseRejected(key: String) {
+        val device = ui.local ?: return
+        val pending = device.pending ?: return
+        if (!ui.writable || pending.key != key || ui.check != PendingState.REJECTED) return
+        val draft = if (device.draft == Draft()) pending.input else device.draft
+        ui = ui.copy(local = device.copy(pending = null, draft = draft), check = PendingState.CHECK)
         scope.launch { flush() }
     }
 

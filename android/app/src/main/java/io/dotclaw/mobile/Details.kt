@@ -228,7 +228,7 @@ private fun TaskDetail(task: JsonObject, zone: String?, ui: UiState, client: Cli
                 val tz = it.required("timezone")
                 Text(ruleText(it.child("rule")!!, tz))
                 Meta("${label(it.text("status"))} · 下次 ${stamp(it.text("next_fire_at"), tz)} · $tz")
-                it.text("reason")?.let { reason -> Meta(reason) }
+                it.text("reason")?.let { reason -> Meta(label(reason)) }
             }
         }
         Panel {

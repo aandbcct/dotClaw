@@ -60,6 +60,12 @@ internal fun label(value: String?) = when (value) {
     "pause" -> "暂停"
     "resume" -> "恢复"
     "cancel" -> "取消"
+    "task_ended" -> "事务已结束"
+    "invalid_local_time" -> "提醒时间在当地时区无效"
+    "event_moved_past" -> "事件提醒时间已过"
+    "deadline_moved_past" -> "截止提醒时间已过"
+    "event_time_removed_or_changed_kind" -> "事件时间已移除或类型已变更"
+    "deadline_removed_or_changed_kind" -> "截止时间已移除或类型已变更"
     else -> value
 }
 

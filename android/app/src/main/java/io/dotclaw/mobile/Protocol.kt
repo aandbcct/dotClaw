@@ -76,6 +76,7 @@ internal data class Pending(
     val key: String = UUID.randomUUID().toString(),
     val conflict: Boolean = false,
     val accepted: Origin? = null,
+    val rejected: Boolean = false,
 ) {
     fun payload() = JsonObject().apply {
         require(input.content.isNotBlank() && !input.needsSelection)

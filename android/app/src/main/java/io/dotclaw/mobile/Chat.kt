@@ -95,6 +95,7 @@ private fun Running(ui: UiState, client: Client) {
                 PendingState.PREPARE_FAILED -> "已保存，但准备失败"
                 PendingState.ACCEPTED -> if (ui.receipt?.phase == "preparing") "已保存，准备中" else "已接收"
                 PendingState.CONFLICT -> "请求号与原内容冲突，请先核对"
+                PendingState.REJECTED -> "重试已被拒绝，未查到原记录"
                 PendingState.CHECK -> "结果待核对"
             })
             if (ui.receipt?.turn != active?.turn || ui.check != PendingState.ACCEPTED) {
@@ -107,6 +108,7 @@ private fun Running(ui: UiState, client: Client) {
                         client.send(retry = true)
                     }
                     if (ui.check == PendingState.CONFLICT) Link("移除冲突副本") { discard = true }
+                    if (ui.check == PendingState.REJECTED) Link("处理未受理请求") { discard = true }
                 }
             }
         }
@@ -129,8 +131,15 @@ private fun Running(ui: UiState, client: Client) {
     }
     if (stop && snap != null) Confirm("停止当前运行？", "已生效的操作不会撤销，最终状态以电脑回执为准。",
         "请求停止", { stop = false }) { client.cancel(snap.run) }
-    if (discard) Confirm("移除冲突副本？", "这个请求号已对应其他内容。移除本机副本不会操作电脑上的原轮次。",
+    if (discard && ui.check == PendingState.CONFLICT) Confirm("移除冲突副本？", "这个请求号已对应其他内容。移除本机副本不会操作电脑上的原轮次。",
         "移除", { discard = false }, client::discardConflict)
+    if (discard && ui.check == PendingState.REJECTED && pending != null) {
+        val empty = ui.local.draft == Draft()
+        Confirm("处理未受理的请求？",
+            "请先在电脑核对原请求。此操作不会发送或撤销消息。" +
+                if (empty) "将原文放回草稿供修改。" else "保留现有草稿并移除被拒绝的原文。",
+            if (empty) "退回草稿" else "移除原文", { discard = false }) { client.releaseRejected(pending.key) }
+    }
 }
 
 @Composable
