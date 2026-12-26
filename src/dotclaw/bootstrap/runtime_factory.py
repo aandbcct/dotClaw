@@ -126,6 +126,8 @@ def build_runtime_services(
         context_port=context_port,
         llm_port=LLMProxyAdapter(llm_proxy),
         tool_port=ToolExecutorAdapter(tool_executor, agent_registry=agent_registry),
+        release_run_tools=tool_executor.browser_sessions.release if tool_executor.browser_sessions else None,
+        confirm_run_tools=tool_executor.browser_sessions.confirm_cleanup if tool_executor.browser_sessions else None,
         policy_port=AgentPolicyResolver(
             identity,
             config,

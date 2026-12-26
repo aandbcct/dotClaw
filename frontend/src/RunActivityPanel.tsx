@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DisplayMessage, RunActivity, ToolExecution } from "./types";
 import { CopyButton } from "./MessageContent";
-import { ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
+import { parseBrowserApproval, ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import { AssistantBatchPreview } from "./AssistantBatchPreview";
 import type { AssistantPreviewState } from "./useAssistantResults";
 import { watchRunActivity } from "./api";
@@ -63,7 +63,7 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
             ? assistantPreviewFor?.(runId, approvalTool.call_id) || null
             : { status: "error" as const, preview: null, error: "批准参数不完整，无法核对保存的提案。" }
           : null;
-        const previewReady = !batchApply || assistantPreview?.status === "loaded";
+        const previewReady = batchApply ? assistantPreview?.status === "loaded" : parseBrowserApproval(approvalTool) !== null;
         return <section className="run-activity" aria-label={`运行过程 ${runId}`} key={runId}>
           {!activity ? <p className="muted">执行记录尚未读取。<button type="button" onClick={() => onLoadRun(runId)}>读取执行记录</button></p> : <>
             {activity.committing && !activity.cancellation && <p role="status">正在保存结果，请稍候。</p>}

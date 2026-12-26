@@ -850,6 +850,12 @@ class ApplicationHost:
                     await self._background_coordinator.wait_drivers()
             except Exception as error:
                 logger.error("运行关闭未完成: %s", error)
+        if self._tool_executor is not None and self._tool_executor.browser_sessions is not None:
+            try:
+                await self._tool_executor.browser_sessions.shutdown()
+            except ExceptionGroup as error:
+                shutdown_error = shutdown_error or error
+                logger.error("浏览器资源未完整关闭")
         if self._assistant_history_organizer is not None:
             try:
                 await self._assistant_history_organizer.shutdown()

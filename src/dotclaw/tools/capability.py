@@ -43,6 +43,8 @@ class ResourceKind(str, Enum):
     MCP_CALL = "mcp.call"
     ASSISTANT_READ = "assistant.read"
     ASSISTANT_WRITE = "assistant.write"
+    BROWSER_READ = "browser.read"
+    BROWSER_WRITE = "browser.write"
 
 
 @dataclass
@@ -141,6 +143,14 @@ class CapabilityBroker:
         except ValueError:
             # 未知档案不翻译，交回调用方按 passthrough 处理。
             return []
+
+        if policy in (ToolPolicy.BROWSER_READ, ToolPolicy.BROWSER_WRITE):
+            kind = ResourceKind(policy.value)
+            requests = [CapabilityRequest(kind, policy.value)]
+            # 部署外站后同时服从网络策略，站点和请求边界由浏览器执行层逐次校验。
+            if definition.network_service:
+                requests.extend(self._network_requests(definition))
+            return requests
 
         if policy in (ToolPolicy.ASSISTANT_READ, ToolPolicy.ASSISTANT_WRITE):
             if isinstance(validated_args, BaseModel):

@@ -42,6 +42,9 @@ tools:
   unattended_allow_profiles: []
   disabled_tools: []
   exec_timeout: 60
+  browser:
+    enabled: false
+    sites: {}
   network:
     tavily:
       enabled: false
@@ -167,6 +170,16 @@ rbac:
       rules: {}
     assistant:
       tools:
+        # 按需取消注释，写操作仅限前台直接发起。
+        # - builtin.browser.open
+        # - builtin.browser.observe
+        # - builtin.browser.act
+        # - builtin.browser.extract
+        # - builtin.browser.close
+        # - builtin.browser.authorize
+        # - builtin.browser.submit
+        # - builtin.browser.confirm
+        # - builtin.browser.revoke
         - builtin.tools.discover
         - builtin.tools.load
         - builtin.web.search

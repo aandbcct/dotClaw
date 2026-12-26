@@ -57,6 +57,7 @@ from dotclaw.journal import Journal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .browser_tools import BrowserSessions
     from ..config.settings import ReadGrant
     from ..mcp.tool_adapter import McpToolAdapter
     from .http_client import HttpClient, ProviderHttpResponse
@@ -83,8 +84,10 @@ class ToolExecutor:
         file_access_guard: Any | None = None,
         agent_tools_resolver: Callable[[str], tuple[str, ...]] | None = None,
         read_grants: Callable[[], list[ReadGrant]] | None = None,
+        browser_sessions: BrowserSessions | None = None,
     ):
         self._registry = registry
+        self.browser_sessions = browser_sessions
         self._approval = approval_manager or ApprovalManager()
         self._policy_scope = (
             policy_engine.scope
@@ -208,6 +211,8 @@ class ToolExecutor:
         self, profile: str | None, execution_context: ToolExecutionContext | None
     ) -> bool:
         """仅当全局与 Agent 最终策略均为 ALLOW 时跳过声明式人工审批。"""
+        if profile in (ToolPolicy.BROWSER_READ.value, ToolPolicy.BROWSER_WRITE.value):
+            return False
         if profile is None or profile not in self._unattended_allow_profiles:
             return False
         scope = self._effective_scope(execution_context)
@@ -515,6 +520,28 @@ class ToolExecutor:
                 journal.tool_policy_resolved(name, "deny", outcome.matched_rule, summary)
             return self._finish(result, name, journal, handler)
 
+        if name.startswith("builtin.browser."):
+            from .browser_tools import approval_keys, foreground
+
+            context = execution_context
+            reason = None
+            if (not runtime_approval or not context or not context.agentrun_id or not context.scope
+                    or not context.tool_call_id or name not in context.available_tool_names):
+                reason = "浏览器仅允许本次运行中已绑定的工具调用"
+            elif definition.policy_profile == ToolPolicy.BROWSER_WRITE.value and not foreground(context):
+                reason = "浏览器业务操作仅允许前台会话直接发起"
+            else:
+                approval_operation_keys = approval_keys(name, validated, context)
+                if pre_approved and (not context.approved or context.approval_operation_keys != approval_operation_keys):
+                    reason = "浏览器审批与当前调用或参数不匹配"
+                elif preflight_only or not pre_approved:
+                    reason = handler.preflight(validated, context)
+            if reason:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message=reason,
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+
         if background and name == "builtin.files.write_text":
             if self._file_access_guard is None:
                 return self._finish(ToolResult.from_error(
@@ -661,7 +688,8 @@ class ToolExecutor:
             return False
         if profile and any(scope.decision(profile) is PolicyDecision.DENY for scope in scopes):
             return False
-        if definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value:
+        if (definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value
+                or (name.startswith("builtin.browser.") and definition.network_service)):
             requests = self._broker.resolve(definition, {}, scopes[0].workspace_root)
             return all(self._policy_engine.evaluate(requests, scope).decision is not PolicyDecision.DENY for scope in scopes)
         return True
@@ -737,6 +765,11 @@ class ToolExecutor:
         if tool_name in DISCOVERY_TOOL_NAMES:
             # 在实际调用时重查可变的注册表和角色权限，不能依靠加载回执自行扩权。
             names = set(context.granted_tool_descriptions)
+            if self.browser_sessions is not None:
+                from .browser_tools import foreground
+
+                if not foreground(context):
+                    names.difference_update({"builtin.browser.authorize", "builtin.browser.confirm", "builtin.browser.submit"})
             binding = context.execution_binding
             if binding is not None:
                 names.intersection_update(binding.allowed_tool_names)
