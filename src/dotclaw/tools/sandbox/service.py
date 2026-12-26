@@ -34,8 +34,12 @@ _PROCESS_UNVERIFIED = "sandbox_process_cleanup_unverified"
 logger = logging.getLogger(__name__)
 
 
-class SandboxExpired(PermissionError):
-    """使用容器前许可已失效，本次执行或导出尚未发起。"""
+class SandboxNotStarted(Exception):
+    """未替换环境、未发起本次操作，已完成必要的本地收尾。"""
+
+    def __init__(self, reason: OSError | ValueError):
+        super().__init__(str(reason))
+        self.reason = reason
 
 
 def _claim(path: Path, *, temporary: bool = False) -> BinaryIO | None:
@@ -177,18 +181,15 @@ class SandboxService:
     async def open(self, permit: Permit, snapshots: dict[str, bytes]) -> None:
         """先关闭旧授权，再落盘本次归属。创建期间收到取消也要先取得容器身份。"""
         async with self.operation(permit.run_id, permit.sandbox_id):
+            replacing = permit.run_id in self._tasks
             await self._release_local(permit.run_id)
             await asyncio.to_thread(self._verify_absent, permit.run_id)
-            await self._open(permit, snapshots)
+            await self._open(permit, snapshots, replacing=replacing)
 
-    async def _open(self, permit: Permit, snapshots: dict[str, bytes]) -> None:
+    async def _open(self, permit: Permit, snapshots: dict[str, bytes], *, replacing: bool) -> None:
         directory = self.root / ("dotclaw-sbx-" + uuid4().hex)
-        if directory.resolve() != directory:
-            raise PermissionError("沙箱私有目录被重定向")
         inputs = directory / "input"
-        directory.mkdir(mode=0o700, parents=True)
         task = _Task(permit, directory, time.monotonic() + ENVIRONMENT_LIFETIME)
-        self._tasks[permit.run_id] = task
 
         def prepare() -> None:
             task.lease = _claim(directory / "lease")
@@ -213,13 +214,20 @@ class SandboxService:
             (directory / "container").write_text(task.container_id, encoding="ascii")
 
         try:
+            if directory.resolve() != directory:
+                raise PermissionError("沙箱私有目录被重定向")
+            directory.mkdir(mode=0o700, parents=True)
+            self._tasks[permit.run_id] = task
             await _await_io_completion(asyncio.to_thread(prepare))
             await self._check_run(permit.run_id, permit.sandbox_id)
             await _finish_owned_task(asyncio.create_task(start()))
             task.expiry = asyncio.get_running_loop().call_later(task.deadline - time.monotonic(), self._expire, task)
         except BaseException as error:
-            # 任何退出路径都要交还已登记的资源，保留原异常或更严重的清理失败。
+            # 清理成功会清除待删除标记，须在清理前确定是否已经发起创建。
+            not_started = not replacing and not task.remove_pending
             await self._abort(permit.run_id, error)
+            if not_started and isinstance(error, (OSError, ValueError)):
+                raise SandboxNotStarted(error) from error
             raise
 
     def active(self, run_id: str) -> Permit | None:
@@ -229,7 +237,7 @@ class SandboxService:
     def _current(self, run_id: str) -> _Task:
         """后台策略复核中途可能到期，使用容器前再检查一次。"""
         if self.active(run_id) is None:
-            raise SandboxExpired("沙箱已结束，请重新申请")
+            raise SandboxNotStarted(PermissionError("沙箱已结束，请重新申请"))
         return self._tasks[run_id]
 
     async def _remaining_before_start(self, task: _Task) -> float:
@@ -237,7 +245,8 @@ class SandboxService:
         await self._check_run(task.permit.run_id, task.permit.sandbox_id)
         remaining = task.deadline - time.monotonic()
         if task.cleanup is not None or remaining <= 0:
-            raise SandboxExpired("沙箱已结束，请重新申请")
+            await self._release_local(task.permit.run_id)
+            raise SandboxNotStarted(PermissionError("沙箱已结束，请重新申请"))
         return remaining
 
     async def execute(self, run_id: str, language: str, code: str) -> dict[str, int | str]:
@@ -247,10 +256,13 @@ class SandboxService:
             script = task.directory / "program"
             try:
                 timeout = min(60.0, await self._remaining_before_start(task))
-                script.write_bytes(code.replace("\r\n", "\n").encode())
+                try:
+                    script.write_bytes(code.replace("\r\n", "\n").encode())
+                except (OSError, ValueError) as error:
+                    # 仍须经过下方的文件清理，清理失败时不得视为可以安全重试。
+                    raise SandboxNotStarted(error) from error
                 result = await self.backend.execute(task.container_id, language, script, timeout)
-            except (asyncio.CancelledError, TimeoutError, SandboxExpired, DockerError,
-                    OutputLimitExceeded, ResourceCleanupError) as error:
+            except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
                 await self._abort(run_id, error)
                 raise
             finally:
@@ -277,7 +289,7 @@ class SandboxService:
                     raise PermissionError("沙箱已结束，无法发布结果")
                 await _await_io_completion(asyncio.to_thread(publish, task.permit.destination / name, data, self.guard))
                 return data
-            except (asyncio.CancelledError, TimeoutError, SandboxExpired, OutputLimitExceeded, ResourceCleanupError) as error:
+            except (asyncio.CancelledError, TimeoutError, OutputLimitExceeded, ResourceCleanupError) as error:
                 await self._abort(run_id, error)
                 raise
 

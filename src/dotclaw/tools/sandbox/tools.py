@@ -26,7 +26,7 @@ from ..process_supervisor import OutputLimitExceeded
 from ..schema import to_json_schema, validate_args
 from .docker_backend import DockerError
 from .files import INPUT_LIMIT, MEDIA_TYPES, TEXT_TYPES, input_snapshot, relative_file, require_file_policy
-from .service import Permit, SandboxExpired, SandboxService
+from .service import Permit, SandboxNotStarted, SandboxService
 
 INSPECT, IMPORT, EXECUTE, EXPORT = SANDBOX_TOOLS
 
@@ -315,7 +315,7 @@ class SandboxHandler(ToolHandler):
                               "href": f"/api/v1/sessions/{session}/runs/{quote(run_id, safe='')}/sandbox/{token}",
                               "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mime_type": media_type}
             return ToolResult(output=json.dumps(result, ensure_ascii=False), execution_evidence=ToolExecutionEvidence.RETURNED)
-        except SandboxExpired as error:
-            return replace(_failure(error), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+        except SandboxNotStarted as error:
+            return replace(_failure(error.reason), execution_evidence=ToolExecutionEvidence.NOT_STARTED)
         except (OSError, ValueError, DockerError, OutputLimitExceeded) as error:
             return _failure(error)

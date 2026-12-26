@@ -1,8 +1,10 @@
 """通过真实运行账本核对沙箱纠错和未知副作用的边界。"""
 
+import errno
 import hashlib
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +19,108 @@ from tests.tools.test_sandbox_runtime import import_call, scenario
 
 CODE = {"language": "python", "code": "print('synthetic')"}
 OUTPUT = {"filename": "result.txt"}
+
+
+@pytest.mark.parametrize("phase", ["first", "replacement", "cleanup"])
+async def test_snapshot_staging_failure_requires_intact_prior_state(tmp_path, monkeypatch, phase):
+    source = import_call()
+    smaller = replace(source, call_id="smaller", arguments={**source.arguments, "inputs": []})
+    calls = [source, smaller]
+    if phase == "replacement":
+        calls.insert(0, replace(smaller, call_id="old"))
+    engine, request, service, _ = scenario(tmp_path, calls)
+    original = Path.open
+    unlink = Path.unlink
+
+    def fill_disk(path, mode="r", *args, **kwargs):
+        if mode == "xb" and path.parent.name == "input" and path.is_relative_to(service.root):
+            with original(path, mode, *args, **kwargs) as stream:
+                stream.write(b"n")
+            raise OSError(errno.ENOSPC, "模拟私有盘余量不足")
+        return original(path, mode, *args, **kwargs)
+
+    def occupied(path, *args, **kwargs):
+        if path.name == "owner" and path.is_relative_to(service.root):
+            raise PermissionError("模拟撤下归属失败")
+        return unlink(path, *args, **kwargs)
+
+    try:
+        waiting = await engine.execute(request)
+        if phase == "replacement":
+            waiting = await engine.resolve_approval(waiting.approval_id, True)
+            assert service.active(waiting.run_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", fill_disk)
+            if phase == "cleanup":
+                patch.setattr(Path, "unlink", occupied)
+            result = await engine.resolve_approval(waiting.approval_id, True)
+        if phase == "cleanup":
+            pending, = engine._cancellation_service.pending_operations(waiting.run_id)
+            assert pending.cleanup_error == "sandbox_cleanup_unverified"
+            assert not result.state.is_ended()
+            service.backend.create.assert_not_awaited()
+            return
+        assert not list(service.root.glob("dotclaw-sbx-*"))
+        ledger = await engine._run_repository.load_tool_ledger(request.scope, waiting.run_id)
+        failed, retry = ledger.calls[-2:]
+        assert failed.result.tool_error_code == "EXECUTION_ERROR"
+        if phase == "replacement":
+            assert failed.result.execution_evidence is ToolExecutionEvidence.UNKNOWN
+            assert retry.result.tool_error_code == "TOOL_BLOCKED_UNCERTAIN"
+            service.backend.remove.assert_awaited_once()
+        else:
+            assert failed.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED, retry.result
+            service.backend.create.assert_not_awaited()
+            assert result.state.is_waiting_approval() and result.approval_id != waiting.approval_id
+            assert (await engine.resolve_approval(result.approval_id, True)).state.outcome() is RunOutcome.COMPLETED
+        service.backend.create.assert_awaited_once()
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.parametrize("discarded", [True, False])
+async def test_program_staging_failure_can_retry_after_discard(tmp_path, monkeypatch, discarded):
+    calls = [import_call(), ToolCall("bad", EXECUTE, CODE), ToolCall("fixed", EXECUTE, CODE)]
+    engine, request, service, _ = scenario(tmp_path, calls)
+    original = Path.write_bytes
+    unlink = Path.unlink
+    writes = []
+
+    def write(path, data):
+        if path.name == "program" and path.is_relative_to(service.root):
+            assert not path.exists()
+            writes.append(path)
+            if len(writes) == 1:
+                original(path, data[:1])
+                raise OSError(errno.ENOSPC, "模拟程序暂存失败")
+        return original(path, data)
+
+    def remove(path, *args, **kwargs):
+        # 仅在程序暂存后第一次删除时制造占用，环境回收仍能完成。
+        if not discarded and writes and path == writes[0] and service.active(run_id):
+            raise PermissionError("模拟程序暂存文件被占用")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_bytes", write)
+    try:
+        waiting = await engine.execute(request)
+        run_id = waiting.run_id
+        monkeypatch.setattr(Path, "unlink", remove)
+        result = await engine.resolve_approval(waiting.approval_id, True)
+        ledger = await engine._run_repository.load_tool_ledger(request.scope, result.run_id)
+        failed, retry = ledger.calls[-2:]
+        service.backend.create.assert_awaited_once()
+        if not discarded:
+            assert failed.result.execution_evidence is ToolExecutionEvidence.UNKNOWN
+            assert retry.result.tool_error_code == "TOOL_BLOCKED_UNCERTAIN"
+            service.backend.execute.assert_not_awaited()
+            return
+        assert failed.result.execution_evidence is ToolExecutionEvidence.NOT_STARTED, retry.result
+        assert failed.result.tool_error_code == "EXECUTION_ERROR"
+        assert retry.state is ToolCallState.SUCCEEDED and len(writes) == 2
+        service.backend.execute.assert_awaited_once()
+    finally:
+        await service.shutdown()
 
 
 async def test_missing_deferred_input_can_be_corrected_with_new_approval(tmp_path):
