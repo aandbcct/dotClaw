@@ -74,8 +74,10 @@ class MobileAccess:
                 # 保存身份后才尝试监听，端口被占用时也可沿用原身份重试。
                 self.devices.configure(pin, None)
                 app = create_mobile_app(self._host, self.devices, self._tasks)
+                # 前台每 15 秒同步。留出两轮余量，避免手机拿上次的空闲连接发送时恰逢服务端关闭。
                 config = uvicorn.Config(app, lifespan="off", ws="none", proxy_headers=False,
-                                        access_log=False, log_config=None, timeout_graceful_shutdown=2)
+                                        access_log=False, log_config=None, timeout_keep_alive=45,
+                                        timeout_graceful_shutdown=2)
                 config.load()
                 config.ssl = context
                 server = uvicorn.Server(config)

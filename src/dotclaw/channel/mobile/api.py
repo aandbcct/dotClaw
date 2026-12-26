@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException
 
 from ...assistant.entry_service import AssistantPrepareError
 from ...assistant.history.repository import HistoryConflict, HistoryNotFound, HistoryValidationError
@@ -36,9 +38,21 @@ async def conflict(request: Request, exc: Exception) -> JSONResponse:
     return failure(409, "conflict", "当前状态已变化或已有运行，请核对原请求")
 
 
+async def declared_query(request: Request) -> None:
+    """查询参数也只接受路由声明的单值字段，不能用额外的身份或来源切换权限。"""
+    query = request.query_params
+    if not query:
+        return
+    route: APIRoute = request.scope["route"]
+    allowed = {field.alias for field in route.dependant.query_params}
+    if not allowed.issuperset(query) or len(query.multi_items()) != len(query):
+        raise MobileError(422, "invalid_request", "查询字段未知或重复")
+
+
 def create_mobile_app(host: ApplicationHost, devices: Devices, tasks: set[asyncio.Task[None]]) -> FastAPI:
     """移动监听不挂载原 Web 应用，也不持有第二份宿主生命周期。"""
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,
+                  dependencies=[Depends(declared_query)])
     app.state.host = host
     app.state.devices = devices
     app.state.pending_approvals = set()
@@ -69,6 +83,12 @@ def create_mobile_app(host: ApplicationHost, devices: Devices, tasks: set[asynci
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         return failure(422, "invalid_request", "请核对请求内容")
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        if exc.status_code == 404:
+            return await not_found(request, exc)
+        return failure(exc.status_code, "invalid_request", "请核对请求方式和内容")
 
     @app.post(PREFIX + "/pair")
     async def pair(body: PairInput) -> dict:

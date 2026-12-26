@@ -104,6 +104,21 @@ async def test_failure_status_distinguishes_missing_and_unavailable(mobile, monk
     assert not mobile.case.runtime.prepares
 
 
+async def test_mobile_rejects_undeclared_scope_and_duplicate_or_invalid_cursor(mobile):
+    for path in ("state?session_id=private", "episodes?limit=1&limit=20", "tasks?desktop=true",
+                 f"notifications/{2**63}", f"tasks?offset={2**63}"):
+        response = await mobile.phone.get(path)
+        assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_request"
+        assert "private" not in response.text
+    assert (await mobile.phone.get("episodes?limit=1")).status_code == 200
+    response = await mobile.phone.post("messages?assistant_id=other", json={
+        "client_request_id": str(uuid4()), "content": "不能代入额外身份"})
+    assert response.status_code == 422 and not mobile.case.runtime.prepares
+    for path in ("desktop/maintenance", "connectors/confirm", "browser/approve"):
+        denied = await mobile.phone.post(path, json={"desktop": True})
+        assert denied.status_code == 404 and denied.json()["error"]["code"] == "not_found"
+
+
 async def test_device_revocation_interrupts_quiet_observer_only(mobile):
     accepted = await mobile.entry.accept("电脑已接收", "computer")
     assert (await mobile.phone.post("messages", json={"content": "并发", "client_request_id": str(uuid4())})).status_code == 409

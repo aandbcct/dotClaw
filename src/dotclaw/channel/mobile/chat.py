@@ -40,6 +40,7 @@ class MessageInput(AssistantMessageRequest):
     """不同设备的请求键由主机分别命名，手机只提供 UUID。"""
 
     client_request_id: str = Field(pattern=_REQUEST_ID)
+    reply_to_notification_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
 
     @model_validator(mode="after")
     def one_reference(self) -> MessageInput:
@@ -73,7 +74,7 @@ async def episodes(request: Request, before: str | None = Query(default=None, mi
 
 
 @router.get("/episodes/{episode_id}/turns")
-async def turns(request: Request, episode_id: str, before_seq: int | None = Query(default=None, ge=1),
+async def turns(request: Request, episode_id: str, before_seq: int | None = Query(default=None, ge=1, le=2**63 - 1),
                 limit: int = Query(default=30, ge=1, le=100)) -> dict:
     host: ApplicationHost = request.app.state.host
     await host.assistant_entry_service.reconcile()

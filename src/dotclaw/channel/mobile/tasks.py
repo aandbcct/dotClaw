@@ -24,7 +24,8 @@ class CompleteInput(MobileInput):
 
 @router.get("/tasks")
 async def tasks(request: Request, filter: PersonalTaskFilter = PersonalTaskFilter.ACTIVE,
-                offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100)) -> PersonalTaskListResponse:
+                offset: int = Query(default=0, ge=0, le=2**63 - 1),
+                limit: int = Query(default=50, ge=1, le=100)) -> PersonalTaskListResponse:
     page = await request.app.state.host.personal_task_service.query(PersonalTaskQuery(filter, offset=offset, limit=limit))
     items = [PersonalTaskListItemResponse(
         **to_task_response(item).model_dump(), reminder_summary=ReminderSummaryResponse(

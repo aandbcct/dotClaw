@@ -4,8 +4,9 @@ import asyncio
 from datetime import UTC, datetime
 from hashlib import sha256
 import sqlite3
+from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Path, Query, Request
 from pydantic import Field
 
 from ...personal_tasks.notification_access import followup_visible
@@ -15,6 +16,7 @@ from .devices import MobileError
 from .work import MobileWork, missing
 
 router = APIRouter()
+NotificationId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
 
 class ReadInput(MobileInput):
@@ -92,27 +94,27 @@ def _detail(work: MobileWork, key: int, revision: str | None = None) -> dict:
 
 
 @router.get("/notifications")
-async def notifications(request: Request, before_id: int | None = Query(default=None, ge=1),
+async def notifications(request: Request, before_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
                         limit: int = Query(default=30, ge=1, le=100)) -> dict:
     work = MobileWork(request.app.state.host.assistant_history_service)
     return await asyncio.to_thread(_page, work, before_id, limit)
 
 
 @router.get("/notifications/{notification_id}")
-async def notification(request: Request, notification_id: int) -> dict:
+async def notification(request: Request, notification_id: NotificationId) -> dict:
     work = MobileWork(request.app.state.host.assistant_history_service)
     return await asyncio.to_thread(_detail, work, notification_id)
 
 
 @router.post("/notifications/{notification_id}/read")
-async def read(request: Request, notification_id: int, body: ReadInput) -> dict:
+async def read(request: Request, notification_id: NotificationId, body: ReadInput) -> dict:
     work = MobileWork(request.app.state.host.assistant_history_service)
     check_device(request)
     return await asyncio.to_thread(_detail, work, notification_id, body.expected_revision)
 
 
 @router.get("/reports/{notification_id}")
-async def report(request: Request, notification_id: int) -> dict:
+async def report(request: Request, notification_id: NotificationId) -> dict:
     """保留可见原文、当时依据与当前结论，剔除采集错误、投递账本和来源内部标识。"""
     report = await asyncio.to_thread(request.app.state.host.report_service.resolve_report, notification_id)
     result = {key: report[key] for key in ("notification_id", "title", "body", "created_at", "summary",
