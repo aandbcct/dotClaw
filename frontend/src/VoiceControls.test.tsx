@@ -137,11 +137,59 @@ it("普通消息朗读仅取本条渲染后的正文，排除引用定义、控�
   fireEvent.click(screen.getByText("停止朗读"));
 });
 
-it("没有本机声音时明确提示，不把内容送给远程声音", () => {
-  const synth = { getVoices: () => [{ localService: false, lang: "zh-CN" }], speak: vi.fn() };
+it("始终只有远程声音时到期提示，不把内容送给远程声音", () => {
+  vi.useFakeTimers();
+  try {
+    const synth = Object.assign(new EventTarget(), { getVoices: () => [{ localService: false, lang: "zh-CN" }], speak: vi.fn() });
+    vi.stubGlobal("speechSynthesis", synth);
+    render(<ReadAloud active text="私人信息" />);
+    fireEvent.click(screen.getByText("朗读"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => { vi.advanceTimersByTime(2500); });
+    expect(screen.getByRole("alert").textContent).toContain("未找到本机");
+    expect(synth.speak).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["空", "仅远程"])("首次声音列表为%s时等待本机声音加载，就绪后仅播放一次原正文", (initial) => {
+  const voice = { localService: true, lang: "zh-CN" };
+  const synth = Object.assign(new EventTarget(), {
+    getVoices: vi.fn().mockReturnValueOnce(initial === "空" ? [] : [{ localService: false, lang: "zh-CN" }]).mockReturnValueOnce([])
+      .mockReturnValueOnce([{ localService: false, lang: "zh-CN" }]).mockReturnValue([voice]),
+    speak: vi.fn(), cancel: vi.fn(),
+  });
   vi.stubGlobal("speechSynthesis", synth);
-  render(<ReadAloud active text="私人信息" />);
+  vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(public text: string) {} });
+  render(<article><div className="message-content">实际正文</div><ReadAloud active rendered text="原文" /></article>);
   fireEvent.click(screen.getByText("朗读"));
-  expect(screen.getByRole("alert").textContent).toContain("未找到本机");
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(synth.speak).not.toHaveBeenCalled();
+  act(() => { synth.dispatchEvent(new Event("voiceschanged")); synth.dispatchEvent(new Event("voiceschanged")); });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(synth.speak).not.toHaveBeenCalled();
+  act(() => { synth.dispatchEvent(new Event("voiceschanged")); synth.dispatchEvent(new Event("voiceschanged")); });
+  expect(synth.speak).toHaveBeenCalledTimes(1);
+  expect(synth.speak.mock.calls[0][0]).toMatchObject({ voice, text: "实际正文" });
+  fireEvent.click(screen.getByText("停止朗读"));
+});
+
+it("等待声音时可取消，切换会话或超时后也不会迟到播放", () => {
+  vi.useFakeTimers();
+  try {
+    const synth = Object.assign(new EventTarget(), { getVoices: vi.fn().mockReturnValue([]), speak: vi.fn() });
+    vi.stubGlobal("speechSynthesis", synth);
+    const view = render(<ReadAloud active text="旧回答" />);
+    fireEvent.click(screen.getByText("朗读"));
+    fireEvent.click(screen.getByText("取消朗读"));
+    fireEvent.click(screen.getByText("朗读"));
+    view.rerender(<ReadAloud active text="新回答" />);
+    act(() => { vi.runOnlyPendingTimers(); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByText("朗读"));
+    act(() => { vi.runOnlyPendingTimers(); });
+    expect(screen.getByRole("alert").textContent).toContain("未找到本机");
+    synth.getVoices.mockReturnValue([{ localService: true, lang: "zh-CN" }]);
+    act(() => { synth.dispatchEvent(new Event("voiceschanged")); });
+    expect(synth.speak).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
 });

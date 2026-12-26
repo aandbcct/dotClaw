@@ -26,7 +26,7 @@ afterEach(() => {
   localStorage.removeItem("dotclaw.drafts");
 });
 
-const options = { model: "test", vision_models: ["test"], transcription_model: null };
+const options = { model: "test", vision_models: ["test"], transcription_model: null, file_extensions: [".txt", ".jpeg", ".jpg", ".png", ".pdf"] };
 const saved = { id: "a", revision: 1, name: "memo.txt", deleted: false, notice: "仅取第一页", turns: [{ question: "何时", answer: "周五" }] };
 const file = new File(["abc"], "memo.txt");
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -239,4 +239,63 @@ it("新会话临时核对不创建会话，结束后清除", async () => {
   expect(screen.queryByText("周五")).toBeNull();
   expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v1/media/options?owner=new", "/api/v1/media/ask?owner=new"]);
   expect(setDraft).not.toHaveBeenCalled();
+});
+
+it("拖入不支持的附件时不建会话，重新选择可继续发送", async () => {
+  const fetchMock = vi.fn().mockResolvedValueOnce(json(options));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<Chat setDraft={vi.fn()} />);
+  fireEvent.drop(screen.getByLabelText("输入消息"), { dataTransfer: { files: [new File(["abc"], "未知.wav")] } });
+  await screen.findByText("不支持这种附件格式，请重新选择。");
+  expect(screen.queryByText("发送附件问题")).toBeNull();
+  const input = screen.getByLabelText("选择附件");
+  expect(input.getAttribute("accept")).toBe(options.file_extensions.join(","));
+  fireEvent.change(input, { target: { files: [new File(["文本"], "备忘.TXT")] } });
+  await waitFor(() => expect((screen.getByText("发送附件问题") as HTMLButtonElement).disabled).toBe(false));
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it.each([[101, 100], [3, 1]])("临时问答 %i 轮时只回传最近 %i 轮完整记录，窗口仍能回看首轮", async (count, keep) => {
+  const turns = Array.from({ length: count }, (_, i) => ({ question: "问题" + i, answer: "答复" + i }));
+  if (count === 3) turns[1].answer = "长".repeat(16000);
+  const first = { ...saved, id: null, turns };
+  const next = { ...first, turns: [...turns.slice(-keep), { question: "继续", answer: "新回复" }] };
+  const fetchMock = assistant([]).mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json(next));
+  fireEvent.paste(screen.getByLabelText("输入助理消息"), { clipboardData: { files: [file] } });
+  fireEvent.click(screen.getByLabelText("临时问答"));
+  await submitFile();
+  await screen.findByText("答复" + (count - 1));
+  ask("继续");
+  fireEvent.click(screen.getByText("发送追问"));
+  await screen.findByText("新回复");
+  expect(JSON.parse(fetchMock.mock.calls[3][1].body).history).toEqual(turns.slice(-keep));
+  expect(screen.getByText("答复0")).toBeTruthy();
+  expect(screen.getByText(new RegExp("最近 " + keep + " 轮"))).toBeTruthy();
+});
+
+it.each(["图片", "PDF", "文本"])("临时%s末轮长于接口上限时保留原文，按用户授权重读", async (kind) => {
+  const sample = kind === "图片" ? pngHeader(2, 2) : kind === "PDF" ? new File(["%PDF-"], "scan.pdf") : file;
+  const first = { ...saved, name: sample.name, id: null, turns: [{ question: "首问", answer: "长".repeat(65537) }] };
+  const next = { ...first, turns: [{ question: "继续", answer: "重读结果" }] };
+  const fetchMock = assistant([]).mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json(next));
+  fireEvent.paste(screen.getByLabelText("输入助理消息"), { clipboardData: { files: [sample] } });
+  fireEvent.click(screen.getByLabelText("临时问答"));
+  await submitFile();
+  await screen.findByText("发送追问");
+  ask("继续");
+  if (kind !== "文本") {
+    click("发送追问");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("alert").textContent).toContain("最近一轮问答过长");
+    if (kind === "图片") fireEvent.click(screen.getByLabelText("重新读图"));
+    else fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "2" } });
+  }
+  click("发送追问");
+  await screen.findByText("重读结果");
+  const body = JSON.parse(fetchMock.mock.calls[3][1].body);
+  expect(body.history).toEqual([]);
+  if (kind === "图片") expect(body.reread).toBe(true);
+  if (kind === "PDF") expect(body.page).toBe(2);
+  expect(screen.getByRole("note").textContent).toContain("仅依据重新读取的材料");
+  expect(screen.getByText("首问").closest("article")?.querySelector("p")?.textContent?.length).toBe(65537);
 });

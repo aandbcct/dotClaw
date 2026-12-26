@@ -104,7 +104,14 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
   }, [initialOwner]);
 
   useLayoutEffect(() => {
-    if (!file) return;
+    if (!file || !options) return;
+    // 粘贴和拖入也要在读取文件、创建会话前使用同一份格式清单。
+    const filename = file.name.toLowerCase();
+    if (!options.file_extensions.some((extension) => filename.endsWith(extension))) {
+      setError("不支持这种附件格式，请重新选择。");
+      setFile(null);
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const encoded = (reader.result as string).split(",")[1];
@@ -115,7 +122,7 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
     reader.onerror = () => setError("文件读取失败，请重新选择。");
     reader.readAsDataURL(file);
     return () => reader.abort();
-  }, [file]);
+  }, [file, options]);
   useEffect(() => { lastTurn.current?.scrollIntoView({ block: "nearest" }); }, [item]);
 
   function select(next: MediaItem | null, upload: File | null = null) {
@@ -141,7 +148,23 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
       body.id = item.id; body.revision = item.revision;
     } else {
       body.file = { name, data };
-      if (item) body.history = item.turns;
+      if (item) {
+        // 超出模型参考范围的问答仅留在窗口，始终回传完整轮次。
+        let start = item.turns.length;
+        let budget = 16000;
+        while (start > 0 && item.turns.length - start < 100) {
+          const turn = item.turns[start - 1];
+          budget -= [...turn.question].length + [...turn.answer].length;
+          if (budget < 0) break;
+          start--;
+        }
+        body.history = item.turns.slice(start);
+        // 没有历史时服务端按首问处理，不能因此擅自重发图片或扩大 PDF 读取范围。
+        if (!body.history.length && ((image && !reread) || (pdf && !page))) {
+          setError(image ? "最近一轮问答过长，请勾选「重新读图」后重试。" : "最近一轮问答过长，请指定 PDF 页码后重试。");
+          return;
+        }
+      }
     }
     if (page) body.page = Number(page);
     if (reread || (page && item)) body.reread = true;
@@ -154,6 +177,11 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
       if (result.id) {
         setItems((current) => [result, ...current.filter((entry) => entry.id !== result.id)]);
         setFile(null); setData("");
+      } else if (item && body.history && body.history.length < item.turns.length) {
+        const kept = body.history.length;
+        result.turns = [...item.turns.slice(0, item.turns.length - kept), ...result.turns];
+        result.notice += kept ? `\n本次仅回传最近 ${kept} 轮问答，更早内容仍可在本窗口查看。`
+          : "\n最近一轮问答过长，本次仅依据重新读取的材料。";
       }
       setItem(result); setQuestion(""); setReread(false); setPage("");
     } catch (reason) {
@@ -205,7 +233,7 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
       <p className="muted">只读核对，不执行操作。材料和问题将发送给模型 <strong>{expected || (loading ? "读取中…" : "不可用")}</strong>。</p>
       {loadError && <p role="alert">{loadError}</p>}
       <label className="media-upload">选择、粘贴或拖入一份材料 · 最多 5 MiB
-        <input type="file" aria-label="选择附件" disabled={busy} onChange={(event) => {
+        <input type="file" aria-label="选择附件" accept={options?.file_extensions.join(",")} disabled={busy} onChange={(event) => {
           choose(Array.from(event.currentTarget.files || [])); event.currentTarget.value = "";
         }} />
         <small>PNG、JPEG、文本、代码、Markdown、CSV、PDF、DOCX、XLSX</small>

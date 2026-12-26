@@ -431,7 +431,7 @@ export interface MediaItem {
   id: string | null; name: string; revision: number; deleted: boolean;
   turns: { question: string; answer: string }[]; notice: string;
 }
-export interface MediaOptions { model: string; vision_models: string[]; transcription_model: string | null }
+export interface MediaOptions { model: string; vision_models: string[]; transcription_model: string | null; file_extensions: string[] }
 export interface MediaQuestion {
   expected_model: string; question: string; temporary: boolean;
   file?: { name: string; data: string }; history?: MediaItem["turns"];

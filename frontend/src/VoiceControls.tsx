@@ -156,7 +156,7 @@ let stopCurrent: (() => void) | undefined;
 
 /** 仅朗读用户点击的最终正文，不将内容交给远程合成服务。 */
 export function ReadAloud({ active, text, rendered = false }: { active: boolean; text: string; rendered?: boolean }) {
-  const [state, setState] = useState<"idle" | "playing" | "paused">("idle");
+  const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle");
   const [error, setError] = useState("");
   const ownStop = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => ownStop.current?.(), [active, text]);
@@ -182,10 +182,36 @@ export function ReadAloud({ active, text, rendered = false }: { active: boolean;
       .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1").replace(/https?:\/\/\S+/g, "").trim();
     if (!body) { setError("没有可朗读的正文。"); return; }
     const synth = window.speechSynthesis;
-    const local = synth?.getVoices().filter((voice) => voice.localService);
-    const voice = local?.find((item) => /^zh/i.test(item.lang)) || local?.[0];
+    const voices = synth?.getVoices();
+    if (!synth || voices.some((voice) => voice.localService)) { speak(body, voices || []); return; }
+
+    // 首次查询可能为空或只有远程声音。只等待本次点击，切换对话或取消后不补播。
+    stopCurrent?.();
+    function cancel() {
+      window.clearTimeout(timer);
+      synth.removeEventListener("voiceschanged", ready);
+      ownStop.current = stopCurrent = undefined;
+      setState("idle");
+    }
+    function ready(event?: Event) {
+      const loaded = synth.getVoices();
+      // 有些浏览器先公布远程声音，再公布本机声音。到期时才报告缺少本机声音。
+      if (event && !loaded.some((voice) => voice.localService)) return;
+      cancel();
+      speak(body, loaded);
+    }
+    const timer = window.setTimeout(ready, 2500);
+    ownStop.current = stopCurrent = cancel;
+    synth.addEventListener("voiceschanged", ready);
+    setState("loading");
+  }
+
+  function speak(body: string, voices: SpeechSynthesisVoice[]) {
+    const local = voices.filter((voice) => voice.localService);
+    const voice = local.find((item) => /^zh/i.test(item.lang)) || local[0];
     if (!voice) { setError("未找到本机朗读声音，请检查系统语音设置。"); return; }
     stopCurrent?.();
+    const synth = window.speechSynthesis;
     const speech = new SpeechSynthesisUtterance(body);
     speech.voice = voice;
     speech.lang = voice.lang;
@@ -209,7 +235,10 @@ export function ReadAloud({ active, text, rendered = false }: { active: boolean;
   }
 
   return <>
-    {state === "idle" ? <button type="button" disabled={!active} onClick={(event) => play(event.currentTarget)}>朗读</button> : <>
+    {state === "idle" ? <button type="button" disabled={!active} onClick={(event) => play(event.currentTarget)}>朗读</button> : state === "loading" ? <>
+      <span role="status">正在加载本机声音…</span>
+      <button type="button" onClick={() => ownStop.current?.()}>取消朗读</button>
+    </> : <>
       <button type="button" onClick={() => {
         if (state === "paused") { window.speechSynthesis.resume(); setState("playing"); }
         else { window.speechSynthesis.pause(); setState("paused"); }
