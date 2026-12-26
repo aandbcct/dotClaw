@@ -603,3 +603,33 @@ async def test_g06_definite_first_person_event_uses_only_stated_times(chat, text
     event = result["task_refs"][0]["planning"]
     assert event["event_time"]["value"] == at("15:00")
     assert (event["end_time"]["value"] if event["end_time"] else None) == (at(end) if end else None)
+
+
+@pytest.mark.asyncio
+async def test_g19_undo_requires_an_affirmative_target_and_matching_recent_receipt(chat):
+    first = await chat.create("面试", "09:00", "10:00", event=True)
+    second = await chat.create("组会", "11:00", "12:00", event=True)
+    task_id = first["task_refs"][0]["id"]
+    args = {"task_id": task_id, "status": "cancelled", "expected_version": 1, "undo_of": first["receipt_id"]}
+    for text in ("不要撤销刚才的面试", "为什么要撤销面试", "撤销刚才的组会", "把刚安排的撤掉",
+                 "能撤销吗", "撤销面试改期", "撤销刚才面试", "我想知道撤销面试有什么影响"):
+        await chat.call("tasks.status", {**args, "source_quote": chat.turn(text)}, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    assert (await chat.tasks.get_detail(second["task_refs"][0]["id"]))[0].version == 1
+    result = await chat.call("tasks.status", {**args, "source_quote": chat.turn("撤销面试的安排")})
+    assert result["task_refs"][0]["status"] == "cancelled"
+    assert (await chat.tasks.get_detail(second["task_refs"][0]["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g19_undo_checks_if_the_previous_slot_has_been_taken(chat):
+    original = (await chat.create("面试", "09:00", "10:00", event=True))["task_refs"][0]
+    moved = await chat.call("tasks.update", {"task_id": original["id"], "expected_version": 1,
+        "patch": {"planning": plan("11:00", event=True)}, "source_quote": chat.turn("面试改到明天11点")})
+    taken = (await chat.create("组会", "09:00", "10:00"))["task_refs"][0]
+    result = await chat.call("tasks.update", {"task_id": original["id"], "expected_version": 2,
+        "source_quote": chat.turn("撤销面试改期"), "undo_of": moved["receipt_id"],
+        "patch": {"planning": original["planning"]}}, error="calendar_conflict")
+    assert result["calendar_review"]["conflicts"][0]["task_id"] == taken["id"]
+    assert (await chat.tasks.get_detail(original["id"]))[0].version == 2
+    assert (await chat.tasks.get_detail(taken["id"]))[0].version == 1

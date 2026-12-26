@@ -17,7 +17,7 @@ from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersio
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
     decision_matches, matches_choice, matches_group, preflight, require_direct, spoken_window, tool_caller,
-    verify_initial, verify_input, verify_quote,
+    verified_inverse, verify_initial, verify_input, verify_quote,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -26,7 +26,7 @@ from .calendar_inputs import (
 from .calendar_approvals import reconcile
 from .calendar_groups import save_group
 from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, derive_planning, prepare
-from .calendar_reviews import CalendarFailure, allocated, display, inverse, load_review, presented_at, receipts
+from .calendar_reviews import CalendarFailure, allocated, display, load_review, presented_at, receipts
 from .calendar_service import CalendarCaller
 from .models import (
     AssistantOperationName, AssistantOperationResult, AssistantRequest, RequestCreateIntent, RequestFollowupIntent,
@@ -273,10 +273,9 @@ class CalendarTools:
             snapshot = await asyncio.to_thread(self.calendar.snapshot)
             with closing(self.repo._connect()) as db:
                 if submission.undo_of:
-                    command = inverse(db, "tool", submission.undo_of)
+                    command = verified_inverse(db, caller, submission.undo_of)
                     if (command.operation != submission.operation or command.intent.task_id != value.task_id
-                            or command.intent.expected_version != value.expected_version
-                            or not re.search(r"撤销|撤掉|还原|恢复原|退回", caller.text)):
+                            or command.intent.expected_version != value.expected_version):
                         raise CalendarFailure("forbidden", "请明确撤销原回执中的同一事项")
                     if isinstance(value, TaskStatusInput) and value.status != "cancelled":
                         raise CalendarFailure("forbidden", "撤销新建只能取消原项")
@@ -338,7 +337,7 @@ class CalendarTools:
                                                 "constraints": limits})
             if command.undo_of:
                 async def undo_action(db, tasks, reminders, now):
-                    verified = inverse(db, caller.origin, command.undo_of)
+                    verified = verified_inverse(db, caller, command.undo_of)
                     return await self.calendar._submit_locked(db, tasks, now, caller,
                         verified.model_copy(update={"source_quote": submission.source_quote}), None)
                 return await self.calendar._execute(command.operation, caller, value, undo_action)

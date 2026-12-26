@@ -10,7 +10,7 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
-from .calendar_access import preflight, require_direct, verify_quote
+from .calendar_access import preflight, require_direct, verified_inverse, verify_quote
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import prepare
@@ -106,7 +106,7 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
         intent = _intent(tools, value)
         if single and value.patch.model_fields_set != {"planning"}:
             raise InvalidPersonalTaskInput("重排只修改原安排")
-        if undo_of and (request_id or not re.search(r"撤销|撤掉|还原|恢复原|退回", caller.text)):
+        if undo_of and request_id:
             raise CalendarFailure("forbidden", "须明确撤销已保存的整组安排")
 
         async def action(db, tasks, reminders, now):
@@ -119,7 +119,7 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             submission = CalendarSubmission(intent=intent, mode="preview", source_quote=quote,
                 constraints=constraints or {}, locked_task_ids=locks, undo_of=undo_of)
             if undo_of:
-                actual = inverse(db, "tool", undo_of)
+                actual = verified_inverse(db, caller, undo_of)
                 if (not isinstance(actual.intent, RequestBatchIntent) or actual.intent.items != intent.items
                         or locks or submission.constraints.model_fields_set):
                     raise CalendarFailure("forbidden", "撤销必须完整匹配原回执中的反向操作")

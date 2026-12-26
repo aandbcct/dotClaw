@@ -235,6 +235,10 @@ async def test_g33_undo_entire_creation_rechecks_every_write_guard(chat, modifie
     created = await chat.call("plans.apply", apply_args(result))
     items = [{"action": "status", "status": "cancelled", "task_id": task["id"], "expected_version": 1}
              for task in created["task_refs"]]
+    for text in ("不要撤销刚才两项安排", "撤销刚才的复习", "撤销刚才三项安排"):
+        await chat.call("batch.prepare", batch_args(chat.turn(text), items,
+                        undo_of=created["receipt_id"]), error="forbidden")
+    assert not await chat.service.calendar.reviews("tool")
     quote = chat.turn("撤销刚才两项安排")
     undo = await chat.call("batch.prepare", batch_args(quote, items, undo_of=created["receipt_id"]))
     await chat.show(undo["calendar_review"])

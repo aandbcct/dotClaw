@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 import re
+import sqlite3
 from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo
 
@@ -15,7 +16,7 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..tools.base import ToolExecutionContext
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
-from .calendar_reviews import CalendarFailure
+from .calendar_reviews import CalendarFailure, inverse, receipts
 from .calendar_service import CalendarCaller
 from .models import (
     AssistantInputRef, AssistantRequest, RequestBatchIntent, RequestCreateIntent,
@@ -258,6 +259,47 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
     if not re.fullmatch(r"(?:我|那|就|请|帮我|决定|确认|明确|可以|好|把|的|这次|这项|本次|都)*"
                         rf"(?:{_DECISIONS[decision]})(?:吧|了|的|这次|本次|这项|安排|提案|计划|申请|修改|冲突)*", choice):
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
+
+
+def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id: str) -> CalendarSubmission:
+    """核对首次提出撤销的整句和原回执。后续接受预览只针对已展示的具体版本。"""
+    text = caller.text.strip()
+    if (_NO_COMMIT.search(text) or _PREVIEW.search(text)
+            or not re.search(r"撤销|撤掉|还原|恢复原|退回", text)):
+        raise CalendarFailure("forbidden", "请明确要撤销哪次日程操作")
+    command = inverse(db, "tool", receipt_id)
+    recent = receipts(db, "tool", None)
+    receipt = next((item for item in recent if item.receipt_id == receipt_id), None)
+    if not receipt:
+        receipt = receipts(db, "tool", receipt_id)[0]
+    titles = [change.title for change in receipt.changes]
+    quantity = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
+    if quantity and _number(quantity[1]) != len(titles):
+        raise CalendarFailure("forbidden", "撤销数量与原回执不符")
+    scope = text.replace(receipt_id, "")
+    named = 0
+    for title in sorted(titles, key=len, reverse=True):
+        if title in scope:
+            scope = scope.replace(title, "", 1)
+            named += 1
+    if named and named != len(titles):
+        raise CalendarFailure("forbidden", "不能据部分事项撤销整组")
+    if quantity:
+        scope = scope.replace(quantity[0], "")
+    if (not re.fullmatch(r"(?:我|请|帮我|把|就|刚刚|刚才|刚|最后|上次|上一笔|这次|这个|上一个|那次|一笔|的|"
+                         r"安排|日程|改期|变更|新建|创建|原时间|原安排|撤销|撤掉|还原|恢复原|退回|"
+                         r"整组|全部|一起|都|和|与|吧|了|[、，,。！!\s])+", scope)
+            or "改期" in scope and receipt.operation not in ("tasks.update", "batch.apply")
+            or re.search(r"新建|创建", scope) and receipt.operation not in ("tasks.create", "plans.apply")):
+        raise CalendarFailure("forbidden", "撤销对象或操作与原回执不符")
+    if not named and receipt_id not in text or re.search(r"刚|上次|上一笔|最后|上一个", scope):
+        if receipt_id != recent[0].receipt_id:
+            raise CalendarFailure("forbidden", "这不是最近一次日程操作，请说明原事项")
+    elif receipt_id not in text and any(
+            item.receipt_id != receipt_id and item.can_undo and sorted(c.title for c in item.changes) == sorted(titles)
+            for item in recent):
+        raise CalendarFailure("forbidden", "有多个同名回执，请明确要撤销哪次操作")
+    return command
 
 
 def verify_initial(text: str, intent: RequestCreateIntent) -> None:
