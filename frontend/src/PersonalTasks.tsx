@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import "./reminder-workspace.css";
 import { ApiError, getNotification, getPersonalTask, getRuntimeSettings } from "./api";
 import { Dialog } from "./Dialog";
@@ -6,7 +6,6 @@ import { BackgroundTaskLinks } from "./BackgroundTasks";
 import { CalendarHistory } from "./CalendarHistory";
 import { CalendarPreferencesDialog } from "./CalendarPreferencesDialog";
 import { CalendarReviewCard, webReviewFromError } from "./CalendarReviewCard";
-import { CalendarView } from "./CalendarView";
 import { showTime } from "./calendarTime";
 import { reminderReasonLabel } from "./reminderPresentation";
 import { PersonalTaskEditor } from "./PersonalTaskEditor";
@@ -15,6 +14,12 @@ import { TaskReminders } from "./TaskReminders";
 import { TaskAttentions } from "./WorkDetail";
 import { FollowupDetails } from "./FollowupDetails";
 import type { AssistantOperationResult, CalendarDecision, CalendarSelection, CalendarReview, WorkTarget, PersonalTask, PersonalTaskFilter, PersonalTaskInput, PersonalTaskStatus, ReminderChange, ReminderRule } from "./types";
+
+// 仅在打开日、周视图时加载网格。静态资源失效时仍可切换到原事务列表。
+const CalendarView = lazy(() => import("./CalendarView").then(
+  (module) => ({ default: module.CalendarView }),
+  (error: Error) => ({ default: () => <p role="alert">日历加载失败，请刷新页面或切换到列表。{error.message}</p> }),
+));
 
 const labels: Record<PersonalTaskStatus, string> = { pending: "待办", in_progress: "进行中", completed: "已完成", cancelled: "已取消" };
 const next: Partial<Record<PersonalTaskStatus, PersonalTaskStatus[]>> = { pending: ["in_progress", "completed", "cancelled"], in_progress: ["pending", "completed", "cancelled"], completed: ["pending"], cancelled: ["pending"] };
@@ -165,9 +170,9 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     {opening && <p role="status">正在读取日程详情…</p>}
     {tasks.timezone && (view !== "list" || taskSuccess?.receipt_id) && <CalendarHistory revision={tasks.revision} timezone={tasks.timezone}
       receiptId={taskSuccess?.receipt_id} onOpen={openTask} onResolved={resolved} />}
-    {view !== "list" ? tasks.timezone && <>
+    {view !== "list" ? tasks.timezone && <Suspense fallback={<p role="status">正在加载日历…</p>}>
       <CalendarView key={tasks.timezone} view={view} timezone={tasks.timezone} revision={tasks.revision} date={date} onDate={setDate} onOpen={openTask} onSelect={newTask} />
-    </> : <>
+    </Suspense> : <>
     {tasks.loading && !visibleTasks.length ? <p>正在读取事务…</p> : !visibleTasks.length ? <p>暂无事务</p> : <ul className="task-list">{visibleTasks.map((task) => {
       const summary = task.reminder_summary;
       const primaryStatus = task.status === "pending" || task.status === "in_progress" ? "completed" : "pending";
