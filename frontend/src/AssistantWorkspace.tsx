@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, checkAssistantScreenshot, getAssistantBatch, getAssistantContactPreferences, getAssistantFollowupMessage, getRuntimeSettings, getWorkspaceOptions, listAssistantFollowupMessages, retryAssistantBatch, retryAssistantTurnIndex, updateAssistantContactPreferences } from "./api";
+import { ApiError, getAssistantBatch, getAssistantContactPreferences, getAssistantFollowupMessage, getRuntimeSettings, getWorkspaceOptions, listAssistantFollowupMessages, retryAssistantBatch, retryAssistantTurnIndex, updateAssistantContactPreferences } from "./api";
 import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
 import { ConversationPanel } from "./ConversationPanel";
 import { followupTitle } from "./AssistantFollowupMessage";
@@ -28,46 +28,6 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
   const [models, setModels] = useState<string[] | null>(null);
   const [modelError, setModelError] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
-  const screenshotInput = useRef<HTMLInputElement>(null);
-  const screenshotModel = useRef("");
-  const [checking, setChecking] = useState(false);
-  const [screenshot, setScreenshot] = useState("");
-  const [screenshotError, setScreenshotError] = useState("");
-  const screenshotDisabled = checking || modelBusy || !workspace.state || workspace.busy || Boolean(workspace.pending || targetNotificationId);
-
-  function clearScreenshot() {
-    setScreenshot("");
-    setScreenshotError("");
-  }
-
-  async function checkImage(files: File[], expectedModel: string) {
-    if (!files.length || screenshotDisabled) return;
-    clearScreenshot();
-    const file = files[0];
-    if (files.length !== 1 || !["image/png", "image/jpeg"].includes(file.type) || !file.size) {
-      setScreenshotError("请选择一张非空 PNG 或 JPEG 截图。");
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setScreenshotError("截图不能超过 5 MiB。");
-      return;
-    }
-    setChecking(true);
-    try {
-      const signature = file.type === "image/png" ? [137, 80, 78, 71, 13, 10, 26, 10] : [255, 216, 255];
-      const head = new Uint8Array(await file.slice(0, signature.length).arrayBuffer());
-      if (!signature.every((byte, index) => head[index] === byte)) {
-        setScreenshotError("文件头与图片类型不符，请重新选择截图。");
-        return;
-      }
-      const result = await checkAssistantScreenshot(file, expectedModel);
-      setScreenshot(result.text);
-    } catch (error) {
-      setScreenshotError(error instanceof ApiError ? error.message : "无法读取或发送截图，请重试。");
-    } finally {
-      setChecking(false);
-    }
-  }
   const [organizerError, setOrganizerError] = useState("");
   const [organizerMessage, setOrganizerMessage] = useState("");
   const [retrying, setRetrying] = useState<string | null>(null);
@@ -231,10 +191,9 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
   }, []);
   async function send(): Promise<void> {
     const content = draft.trim();
-    if (!content || checking || workspace.busy || targetNotificationId) return;
+    if (!content || workspace.busy || targetNotificationId) return;
     const reply = replyReference; const reference = continueReference;
     await workspace.send(content, reply?.notificationId, reference?.target, () => {
-      clearScreenshot();
       setDraft(""); setReplyReference((current) => current === reply ? null : current); setContinueReference((current) => current === reference ? null : current);
     });
   }
@@ -242,7 +201,6 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
     const request = workspace.pending;
     if (!request) return;
     await workspace.retry(() => {
-      clearScreenshot();
       if (draft.trim() === request.content) setDraft("");
       if (request.reply_to_notification_id !== undefined) setReplyReference((current) => current?.notificationId === request.reply_to_notification_id ? null : current);
       const reference = request.continue_ref;
@@ -272,14 +230,14 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
     <ConversationPanel onNavigateWork={onNavigateWork} assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
       messages={workspace.messages} phase={workspace.phase} activity={workspace.activity} activitiesByRunId={workspace.activities}
       activeMessageId={workspace.activeMessageId} abandoningRunId={workspace.abandoningRunId} loading={workspace.loading}
-      error={workspace.error} detached={workspace.detached} busy={workspace.busy || checking} streaming={workspace.streaming}
+      error={workspace.error} detached={workspace.detached} busy={workspace.busy} streaming={workspace.streaming}
       conversationKey={workspace.state?.current_episode?.id} draft={draft} setDraft={setDraft} storageFailed={storageFailed}
       onSubmit={send} onStop={() => void workspace.stop()} onControl={(_messageId, runId, action) => void workspace.control(runId, action)}
       onLoadRun={(runId) => void workspace.loadRun(runId)} onCheckStatus={(runId) => { const target = runId || workspace.activeRunId; if (target) void workspace.loadRun(target); }} onAbandon={(_messageId, runId) => void workspace.abandon(runId)}
       statusMessage={workspace.loading ? "正在读取助理…" : !workspace.state ? workspace.error : ""} showRetryEntry={Boolean(workspace.error)} onRetryEntry={() => void workspace.refresh()}
       header={<>
         <button className="menu-button" type="button" aria-label="打开会话列表" onClick={onOpenNavigation}>☰</button>
-        <div className="model-context"><button className="model-selector" type="button" disabled={workspace.busy || modelBusy || checking} onClick={() => { setModelError(""); void getWorkspaceOptions().then((value) => setModels(value.models)).catch((failure) => setModelError(failure instanceof Error ? failure.message : "模型读取失败")); }}>{workspace.state?.model_id || "选择模型"} ⌄</button>{modelError && !models && <span role="alert">{modelError}</span>}</div>
+        <div className="model-context"><button className="model-selector" type="button" disabled={workspace.busy || modelBusy} onClick={() => { setModelError(""); void getWorkspaceOptions().then((value) => setModels(value.models)).catch((failure) => setModelError(failure instanceof Error ? failure.message : "模型读取失败")); }}>{workspace.state?.model_id || "选择模型"} ⌄</button>{modelError && !models && <span role="alert">{modelError}</span>}</div>
         <span className="header-title">{workspace.state?.current_episode?.title || "个人助理"}</span>
         <button type="button" onClick={() => { setHistoryTopic(undefined); setHistoryOpen(true); }}>历史</button>
         <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>
@@ -288,25 +246,8 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
         {workspace.pending && <div className="assistant-pending-request" role="status"><span>{workspace.streaming ? "正在发送" : "发送结果待确认"}：{workspace.pending.content}</span><button type="button" disabled={workspace.streaming} onClick={() => void retryPending()}>按原请求重试</button><button type="button" onClick={() => void workspace.refresh()}>查询当前状态</button></div>}
         {continueReference && <div className="assistant-reply-reference" role="status"><span>继续：{continueReference.title}</span><button type="button" onClick={() => setContinueReference(null)}>清除引用</button></div>}
       </>}
-      screenshotResult={(checking || screenshot || screenshotError) && <article className="message message--assistant">
-        <div className="message-body" role={screenshotError ? "alert" : "status"}>
-          <strong>截图核对 · 只读，不保存到对话</strong>
-          <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{checking ? "正在核对时间与事项…" : screenshotError || screenshot}</div>
-          {!checking && <button type="button" onClick={clearScreenshot}>关闭核对结果</button>}
-        </div>
-      </article>}
+      mediaModel={workspace.state?.model_id} mediaDisabled={modelBusy}
       extraHint={<>
-        <input hidden type="file" aria-label="选择核对截图" ref={screenshotInput} accept="image/png,image/jpeg" disabled={screenshotDisabled}
-          onChange={(event) => {
-            const files = Array.from(event.currentTarget.files || []);
-            event.currentTarget.value = "";
-            void checkImage(files, screenshotModel.current);
-          }} />
-        <button type="button" disabled={screenshotDisabled} onClick={() => {
-          screenshotModel.current = workspace.state!.model_id;
-          screenshotInput.current?.click();
-        }}
-          title="只发送一张 PNG 或 JPEG（最多 5 MiB）给当前模型，不附带草稿、引用和历史">选图并发送核对</button>
         {workspace.before && <button type="button" onClick={() => void workspace.older()}>加载本段更早原文</button>}
         {workspace.state?.focus && <button type="button" onClick={() => { setHistoryTopic(workspace.state!.focus!.topic_id); setHistoryOpen(true); }}>当前话题：{workspace.state.focus.title}</button>}
         {organizing && (organizing.pending > 0 || organizing.running_batch_id || organizing.failed > 0 || organizing.index_failed_count > 0) && <span className="history-organization-status">待整理 {organizing.pending} · 整理失败 {organizing.failed} · 原文索引失败 {organizing.index_failed_count}</span>}
