@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query, Request, Response, status
 
 from ...personal_tasks.models import PersonalTaskFilter, PersonalTaskQuery, PlanFilter
 from ...personal_tasks.service import PersonalTaskService
-from .calendar_routes import submit_task
+from .calendar_routes import TaskTimeChoice, reselect_time, submit_task
 from .personal_task_schemas import (ChangePersonalTaskStatusRequest, CreatePersonalTaskRequest,
     PersonalTaskDetailResponse, PersonalTaskListItemResponse, PersonalTaskListResponse, PersonalTaskResponse,
     ReminderSummaryResponse, UpdatePersonalTaskRequest, deadline_to_domain, planning_to_domain, to_reminder_response, to_task_response)
@@ -41,7 +41,9 @@ async def list_personal_tasks(request: Request, filter: PersonalTaskFilter = Per
 
 
 @router.post("", response_model=PersonalTaskResponse, status_code=status.HTTP_201_CREATED)
-async def create_personal_task(request: Request, body: CreatePersonalTaskRequest):
+async def create_personal_task(request: Request, body: CreatePersonalTaskRequest | TaskTimeChoice):
+    if isinstance(body, TaskTimeChoice):
+        return await reselect_time(request, None, body)
     if body.operation_id:
         return await submit_task(request, None, body)
     reminders = tuple(rule.model_dump() for rule in body.reminders)
@@ -63,7 +65,9 @@ async def get_personal_task(request: Request, task_id: str):
 
 
 @router.put("/{task_id}", response_model=PersonalTaskResponse)
-async def update_personal_task(request: Request, task_id: str, body: UpdatePersonalTaskRequest):
+async def update_personal_task(request: Request, task_id: str, body: UpdatePersonalTaskRequest | TaskTimeChoice):
+    if isinstance(body, TaskTimeChoice):
+        return await reselect_time(request, task_id, body)
     if body.operation_id:
         return await submit_task(request, task_id, body)
     service = _service(request)

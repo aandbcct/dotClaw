@@ -225,6 +225,7 @@ class CalendarReview(CalendarModel):
     impacts: list[str] = Field(default_factory=list)
     alternatives: list[Interval]
     decisions: list[Decision]
+    reselect: Literal["tasks.create", "tasks.update", "followups.feedback"] | None = None
 
 
 class CalendarReceipt(CalendarModel):

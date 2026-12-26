@@ -8,7 +8,7 @@ from pydantic import Field, ValidationError
 
 from ...assistant.calendar_inputs import (
     CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput,
-    CalendarResolveInput, CalendarSubmission,
+    CalendarReselection, CalendarResolveInput, CalendarSubmission,
 )
 from ...assistant.calendar_reviews import CalendarFailure
 from ...assistant.calendar_service import CalendarCaller, CalendarService
@@ -31,6 +31,14 @@ OperationId = Annotated[str, Field(min_length=1, max_length=128)]
 
 class PreferencesWrite(CalendarPreferencesSet):
     operation_id: OperationId
+
+
+class TaskTimeChoice(CalendarReselection):
+    operation_id: OperationId
+
+
+class FeedbackTimeChoice(CalendarReselection):
+    request_id: OperationId
 
 
 class WebOperation(StrictModel):
@@ -96,6 +104,21 @@ async def submit_task(request: Request, task_id: str | None,
     except ValidationError as exc:
         raise InvalidPersonalTaskInput("事务安排或待决引用不完整") from exc
     result = await _calendar(request).submit(command, CalendarCaller.web(body.operation_id))
+    return _task_result(result)
+
+
+async def reselect_time(request: Request, task_id: str | None, body: TaskTimeChoice | FeedbackTimeChoice):
+    if body.task_id != task_id:
+        return calendar_error("invalid_arguments", "路径事务 ID 与请求不一致")
+    service = _calendar(request)
+    if isinstance(body, FeedbackTimeChoice):
+        result = await service.reselect_web(body, "followups.feedback", CalendarCaller.web(body.request_id, feedback=True))
+        return write_result(result)
+    action = "tasks.create" if task_id is None else "tasks.update"
+    return _task_result(await service.reselect_web(body, action, CalendarCaller.web(body.operation_id)))
+
+
+def _task_result(result: AssistantOperationResult):
     if result.error:
         return write_result(result)
     return to_task_response(result.web_task).model_copy(update={

@@ -276,7 +276,8 @@ async def test_receipt_undo_checks_independent_reminders_after_restart(web, appe
     assert (await client.post(receipt + "/undo", json={"operation_id": "again"})).status_code == 409
 
 
-async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web):
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web, reselect):
     client, repo, restart = web
     base = await client.post(TASKS, json=create("a", "论文", "09:00", "10:00",
         reminders=[{"kind": "before_scheduled", "offset_minutes": 30}]))
@@ -304,10 +305,19 @@ async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web):
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
     assert (await repo.list_reminders(task_id))[0].version == 1
     await present(client, review)
-    saved = await resolve(client, review)
-    assert saved.status_code == 200, saved.text
-    assert (await resolve(client, review)).json() == saved.json()
-    assert (await repo.get(task_id)).planning.end_time.value == datetime.fromisoformat(at("16:00"))
+    if reselect:
+        assert review["reselect"] == "followups.feedback"
+        selection = {"review_id": review["request_id"], "review_version": review["version"],
+            "display_digest": review["display_digest"], "request_id": "new-time", "task_id": task_id,
+            "start": {"kind": "datetime", "value": at("16:00")}}
+        saved = await client.post(url + "/feedback", json=selection)
+        assert saved.status_code == 200, saved.text
+        assert (await client.post(url + "/feedback", json=selection)).json() == saved.json()
+    else:
+        saved = await resolve(client, review)
+        assert saved.status_code == 200, saved.text
+        assert (await resolve(client, review)).json() == saved.json()
+    assert (await repo.get(task_id)).planning.end_time.value == datetime.fromisoformat(at("17:00" if reselect else "16:00"))
     with closing(repo._connect()) as db:
         rows = db.execute("SELECT summary,source_json FROM task_progress").fetchall()
         assert len(rows) == 1 and rows[0][0] == "材料交了一半" and "feedback-original" in rows[0][1]
@@ -767,3 +777,55 @@ async def test_g17_finish_and_reopen_preserves_delivered_contacts_and_fired_remi
         assert db.execute("SELECT status FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()[0] == "stopped"
         assert [tuple(row) for row in db.execute("""SELECT id,body,superseded_at IS NOT NULL FROM notifications
                 WHERE kind='followup' ORDER BY id""")] == [(waiting, "待投递", 1), (delivered, "已投递", 0), (read, "已读", 0)]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+async def test_g23_reload_reselect_only_time_keeps_content_range_and_reminders(web, existing):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("busy", "组会", "15:00", "16:00"))
+    body = create("new", "面试", "15:00", "16:00", planning=plan("15:00", "16:00", event=True),
+        description="会议链接", deadline=None, constraints={"from": at("14:00"), "until": at("17:00"), "duration_minutes": 60})
+    reminders = [{"kind": "before_event", "offset_minutes": 10}]
+    if existing:
+        task = (await client.post(TASKS, json=create("initial", "面试", "10:00", "11:00",
+            planning=plan("10:00", "11:00", event=True), reminders=reminders))).json()
+        task_id, send, path = task["id"], client.put, f"{TASKS}/{task['id']}"
+        body["expected_version"] = 1
+    else:
+        task_id, send, path = None, client.post, TASKS
+        body["reminders"] = reminders
+    blocked = await send(path, json=body)
+    assert blocked.status_code == 409, blocked.text
+    await restart()
+    review, = (await client.get(CAL + "/reviews")).json()["items"]
+    assert review["reselect"] == ("tasks.update" if existing else "tasks.create")
+    choice = {"operation_id": "select", "review_id": review["request_id"], "review_version": review["version"],
+              "task_id": task_id, "display_digest": review["display_digest"],
+              "start": {"kind": "datetime", "value": at("16:00")}}
+    early = await send(path, json={**choice, "operation_id": "early"})
+    assert early.status_code == 409 and early.json()["error"]["code"] == "review_not_presented"
+    await present(client, review)
+    assert (await send(path, json={**choice, "operation_id": "bad", "display_digest": "stale"})).status_code == 409
+    assert (await send(path, json={**choice, "operation_id": "outside",
+        "start": {"kind": "datetime", "value": at("16:01")}})).status_code == 422
+    assert (await send(path, json={**choice, "operation_id": "wrong", "title": "另一事项"})).status_code == 422
+    await client.post(TASKS, json=create("race", "临时会议", "16:00", "16:30"))
+    changed = await send(path, json=choice)
+    assert changed.status_code == 409, changed.text
+    updated = changed.json()["error"]["details"]
+    assert updated["version"] > review["version"] and updated["request_id"] == review["request_id"]
+    assert (await resolve(client, review)).status_code == 409
+    await present(client, updated, "latest")
+    choice.update(review_version=updated["version"], display_digest=updated["display_digest"],
+                  operation_id="final", start={"kind": "datetime", "value": at("14:00")})
+    ok = await send(path, json=choice)
+    assert ok.status_code == (200 if existing else 201), ok.text
+    assert ok.json()["receipt_id"] and ok.json()["description"] == "会议链接"
+    assert ok.json()["id"] == review["changes"][0]["task_id"]
+    assert (await send(path, json=choice)).json() == ok.json()
+    assert (await send(path, json={**choice, "operation_id": "repeat"})).status_code == 409
+    saved = await repo.get(ok.json()["id"])
+    assert saved.planning.event_time.value == datetime.fromisoformat(at("14:00"))
+    assert saved.planning.end_time.value == datetime.fromisoformat(at("15:00"))
+    reminder, = await repo.list_reminders(saved.id)
+    assert reminder.next_fire_at == datetime.fromisoformat(at("13:50"))

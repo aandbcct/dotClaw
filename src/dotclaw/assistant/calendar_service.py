@@ -4,7 +4,7 @@ import asyncio
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
-from datetime import datetime
+from datetime import UTC, datetime
 import sqlite3
 from typing import TYPE_CHECKING, Literal
 
@@ -17,11 +17,11 @@ from ..personal_tasks.calendar_models import (
 )
 from ..personal_tasks.calendar_store import collect_writes, get_preferences, read_snapshot, set_preferences
 from ..personal_tasks.followup_models import FollowupSetInput, FollowupSource, FollowupSourceKind
-from ..personal_tasks.models import PersonalTaskKind
+from ..personal_tasks.models import PersonalTaskKind, TaskDeadline, validate_planning_time
 from ..personal_tasks.service import PersonalTaskService
 from ..tools.base import ToolExecutionContext
 from .calendar_inputs import (
-    CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarResolveInput,
+    CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarReselection, CalendarResolveInput,
     CalendarSubmission,
 )
 from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, prepare
@@ -252,6 +252,41 @@ class CalendarService:
             raise AssistantRequestConflict("重排修订后须重新展示")
         return previous
 
+    async def reselect_web(self, value: CalendarReselection, operation: AssistantOperationName,
+                           caller: CalendarCaller) -> AssistantOperationResult:
+        async def action(db, tasks, reminders, now):
+            previous = load_review(db, value.review_id, "web", value.review_version)
+            review = display(previous)
+            intent = previous.payload.intent_args
+            if review.reselect != operation or getattr(intent, "task_id", None) != value.task_id:
+                raise CalendarFailure("forbidden", "请从当前事项的原入口改选")
+            if review.display_digest != value.display_digest:
+                raise CalendarFailure("review_changed", "原展示已失效，请重新查看")
+            presented_at(db, review)
+            if value.start.kind != "datetime":
+                raise CalendarFailure("invalid_time", "改选需要明确的开始时刻")
+            validate_planning_time(value.start.value, self.zone)
+            start = value.start.value.astimezone(UTC)
+            period = review.changes[0].after
+            if start <= now or start == period.start:
+                raise CalendarFailure("invalid_time", "请选择不同的未来开始时刻")
+            if isinstance(intent, RequestFollowupIntent):
+                feedback = intent.feedback.model_copy(update={"scheduled_time": TaskDeadline("datetime", start)})
+                intent = intent.model_copy(update={"feedback": feedback})
+            else:
+                create = isinstance(intent, RequestCreateIntent)
+                plan = intent.planning if create else intent.patch.planning
+                end = value.start.model_copy(update={"value": start + (period.end - period.start)})
+                plan = plan.model_copy(update={
+                    "event_time" if plan.kind == "event" else "scheduled_time": value.start, "end_time": end})
+                intent = intent.model_copy(update={"planning": plan} if create else {
+                    "patch": intent.patch.model_copy(update={"planning": plan})})
+            command = _submission(previous).model_copy(update={"intent": intent,
+                "review_id": previous.id, "review_version": previous.version})
+            return await self._submit_locked(db, tasks, now, caller, command, previous)
+
+        return await self._execute(operation, caller, value, action)
+
     async def submit(self, submission: CalendarSubmission, caller: CalendarCaller,
                      *, arguments: BaseModel | None = None) -> AssistantOperationResult:
         async def action(db, task_service, reminder_service, now):
@@ -281,6 +316,12 @@ class CalendarService:
         if prepared.check.violations and not prepared.unplaced:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
         state = self._state(submission, prepared, snapshot, caller, ids)
+        if prior and caller.origin == "web" and isinstance(prepared.intent, RequestFollowupIntent):
+            # 只改选时间时保留原反馈的事实来源，新操作键单独记录此次选择。
+            old = previous.payload.intent_args.feedback
+            if old.model_dump(exclude={"scheduled_time"}, exclude_unset=True) == prepared.intent.feedback.model_dump(
+                    exclude={"scheduled_time"}, exclude_unset=True):
+                state.web_id = prior.web_id
         if prior and caller.current and isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.initial_followup:
             state.initial_source = prior.initial_source or AssistantSourceRef(run_id=prior.run_id, message_id=prior.input_id)
             state.session_id = prior.session_id

@@ -31,7 +31,7 @@ from .followup_schemas import (
     FollowupTaskRef,
 )
 from .schemas import WebErrorCode
-from .calendar_routes import calendar_error
+from .calendar_routes import FeedbackTimeChoice, calendar_error, reselect_time
 
 
 router = APIRouter(tags=["assistant-followups"])
@@ -138,7 +138,9 @@ async def set_followup(request: Request, task_id: str, body: FollowupSetRequest)
 
 
 @router.post("/api/v1/personal-tasks/{task_id}/followup/feedback", response_model=AssistantOperationResult)
-async def followup_feedback(request: Request, task_id: str, body: FollowupFeedbackRequest) -> AssistantOperationResult | JSONResponse:
+async def followup_feedback(request: Request, task_id: str, body: FollowupFeedbackRequest | FeedbackTimeChoice) -> AssistantOperationResult | JSONResponse:
+    if isinstance(body, FeedbackTimeChoice):
+        return await reselect_time(request, task_id, body)
     if body.task_id != task_id:
         return _error(422, "invalid_arguments", "路径事务 ID 与请求事务 ID 不一致")
     return await _write(request, FollowupWebOperation.FEEDBACK, body)

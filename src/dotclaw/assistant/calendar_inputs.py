@@ -6,7 +6,7 @@ from pydantic import Field, model_validator
 
 from ..personal_tasks.calendar_models import CalendarPreferencesSet, Constraints, Decision
 from .models import (
-    AssistantRequestIntent, RequestCreateIntent, RequestStatusIntent, RequestUpdateIntent, StrictModel, TaskPlanningInput,
+    AssistantRequestIntent, PlanningDeadline, RequestCreateIntent, RequestStatusIntent, RequestUpdateIntent, StrictModel, TaskPlanningInput,
 )
 from .schemas import TaskPatch
 
@@ -71,6 +71,15 @@ class CalendarPresentedInput(StrictModel):
     request_id: str
     version: int = Field(ge=1)
     display_digest: str = Field(min_length=1)
+
+
+class CalendarReselection(StrictModel):
+    """重载后从原写入口只改开始时间，其他字段在锁内从已展示的版本恢复。"""
+    task_id: str | None
+    review_id: str = Field(min_length=1)
+    review_version: int = Field(ge=1)
+    display_digest: str = Field(min_length=1)
+    start: PlanningDeadline
 
 
 class CalendarSubmission(StrictModel):

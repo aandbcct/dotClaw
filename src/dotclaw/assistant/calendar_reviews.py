@@ -15,7 +15,7 @@ from .calendar_planning import PreparedCalendar
 from .models import (
     AssistantInputRef, AssistantOperationResult, AssistantProposal, AssistantProposalItem, AssistantProposalValues,
     AssistantRequest, AssistantRequestPayload, CalendarReviewState,
-    CalendarWriteGuard, RequestBatchIntent, RequestStatusIntent, RequestUpdateIntent,
+    CalendarWriteGuard, RequestBatchIntent, RequestCreateIntent, RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent,
     TaskPlanningInput, TaskStatusAction, TaskUpdateAction, TaskPatch,
 )
 from .sqlite_repository import AssistantRequestConflict, SqliteAssistantRepository
@@ -60,12 +60,24 @@ def display(request: AssistantRequest, *, too_large: bool = False) -> CalendarRe
             decisions.append("accept_risk")
         else:
             decisions.append("accept_change")
+    reselect = None
+    if (state.origin == "web" and not too_large and not state.undo_of
+            and state.reason in ("conflict", "uncertain") and len(check.changes) == 1 and check.changes[0].after):
+        intent = request.payload.intent_args
+        if isinstance(intent, RequestFollowupIntent):
+            start = intent.feedback.scheduled_time
+        else:
+            planning = (intent.planning if isinstance(intent, RequestCreateIntent) else
+                        intent.patch.planning if isinstance(intent, RequestUpdateIntent) else None)
+            start = (planning.event_time or planning.scheduled_time) if planning else None
+        if start and start.kind == "datetime":
+            reselect = state.operation
     decisions.append("abandon")
     review = CalendarReview(request_id=request.id, version=request.version, display_digest="", origin=state.origin,
                             timezone=check.timezone,
                             run_id=state.run_id, summary=request.summary, changes=check.changes,
                             conflicts=check.conflicts, risks=risks, impacts=check.impacts,
-                            alternatives=[] if too_large else check.alternatives, decisions=decisions)
+                            alternatives=[] if too_large else check.alternatives, decisions=decisions, reselect=reselect)
     canonical = json.dumps(review.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return review.model_copy(update={"display_digest": sha256(canonical.encode()).hexdigest()})
 
