@@ -89,7 +89,7 @@ async def test_g06_g20_refuse_spoofed_source_query_and_wrong_owner(chat):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["expired", "missing", "disabled", None])
+@pytest.mark.parametrize("failure", ["expired", "progress_expired", "missing", "disabled", None])
 async def test_g32_initial_followup_and_reminder_share_original_id_and_source(chat, monkeypatch, failure):
     await chat.create("组会", "14:30", "15:30")
     quote = chat.turn("安排明天15:00到16:00的面试，提前30分钟提醒，并跟进准备进展，今天13点再问")
@@ -107,6 +107,8 @@ async def test_g32_initial_followup_and_reminder_share_original_id_and_source(ch
             "followup": {"agreement": "跟进准备进展", "source_quote": "跟进准备进展，今天13点再问",
                          "first_checkpoint": {"kind": "user_time", "at": at("13:00", 5),
                                               "purpose": "问准备进展", "explicit_time": True}}}
+    if failure == "progress_expired":
+        args["followup"]["first_checkpoint"].update(kind="progress", explicit_time=False)
     original = chat.context.agentrun_id
     result = await chat.call("tasks.create", args, error="calendar_conflict")
     card = result["calendar_review"]
@@ -114,7 +116,7 @@ async def test_g32_initial_followup_and_reminder_share_original_id_and_source(ch
     task_id = card["changes"][0]["task_id"]
     assert {name for name, _ in captured} == {"builtin.assistant.reminders.create", "builtin.assistant.followups.set"}
     assert all(a["task_id"] == task_id and a["expected_task_version"] == 1 for _, a in captured)
-    if failure == "expired":
+    if failure in ("expired", "progress_expired"):
         chat.now += timedelta(hours=2)
     if failure == "missing":
         del chat.runs.messages[original]
@@ -122,7 +124,7 @@ async def test_g32_initial_followup_and_reminder_share_original_id_and_source(ch
     if failure == "disabled":
         chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith("followups.set"))
     if failure:
-        await chat.call("calendar.resolve", decision(card), error="invalid_arguments" if failure == "expired" else "forbidden")
+        await chat.call("calendar.resolve", decision(card), error="invalid_arguments" if failure in ("expired", "progress_expired") else "forbidden")
         assert len(await chat.tasks.list(None)) == 1
         with sqlite3.connect(chat.service._db_path) as db:
             assert db.execute("SELECT count(*) FROM task_reminders").fetchone()[0] == 0

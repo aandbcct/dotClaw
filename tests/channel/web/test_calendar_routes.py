@@ -697,3 +697,32 @@ async def test_g09_reselection_cannot_broaden_original_window_or_change_duration
     valid = await client.post(TASKS, json=create("earlier", "面试", "13:00", "14:00", **link))
     assert valid.status_code == 201, valid.text
     assert len(await repo.list(None)) == 2
+
+
+@pytest.mark.parametrize("event", [False, True])
+async def test_g14_new_past_offset_is_paused_in_review_and_receipt(web, monkeypatch, event):
+    client, repo, restart = web
+    rule = {"kind": "before_event" if event else "before_scheduled", "offset_minutes": 30}
+    monkeypatch.setitem(globals(), "NOW", datetime.fromisoformat(at("09:20")))
+    await client.post(TASKS, json=create("busy", "组会", "10:00", "11:00"))
+    body = create("new", "面试", "10:00", "11:00", planning=plan("10:00", "11:00", event=event), reminders=[rule])
+    review = (await client.post(TASKS, json=body)).json()["error"]["details"]
+    assert any("将在开始前 30 分钟提醒" in s for s in review["impacts"])
+    await present(client, review)
+    monkeypatch.setitem(globals(), "NOW", datetime.fromisoformat(at("09:31")))
+    await restart()
+    changed = await resolve(client, review)
+    assert changed.status_code == 409, changed.text
+    updated = changed.json()["error"]["details"]
+    assert any("暂停" in s for s in updated["impacts"])
+    assert len(await repo.list(None)) == 1
+    await present(client, updated, "new-shown")
+    saved = (await resolve(client, updated, key="new-accept")).json()
+    assert any("暂停" in s for s in saved["impacts"])
+    assert not any("将在开始前" in s for s in saved["impacts"])
+    direct = await client.post(TASKS, json=create("later", "复习", "11:00", "12:00",
+        planning=plan("11:00", "12:00", event=event), reminders=[{**rule, "offset_minutes": 90}]))
+    assert direct.status_code == 201, direct.text
+    assert any("暂停" in s for s in direct.json()["impacts"])
+    with closing(repo._connect()) as db:
+        assert db.execute("SELECT count(*) FROM task_reminders WHERE status='paused' AND next_fire_at IS NULL").fetchone()[0] == 2

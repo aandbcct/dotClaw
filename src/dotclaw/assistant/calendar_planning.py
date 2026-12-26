@@ -17,6 +17,7 @@ from ..personal_tasks.models import (
     InvalidPersonalTaskInput, PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline,
     TaskPlanning, deadline_sort_at, validate_planning_time,
 )
+from ..personal_tasks.reminder_rules import START_REASONS, next_fire_at
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 
 
@@ -250,9 +251,18 @@ def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocate
     if db is not None:
         linked_effects(db, snapshot, tasks, check)
     if isinstance(intent, RequestCreateIntent):
-        for item in commands:
-            for reminder in item.reminders:
-                if reminder.kind in ("before_event", "before_scheduled", "before_deadline"):
+        for item, target in zip(commands, tasks, strict=True):
+            for index, reminder in enumerate(item.reminders):
+                if reminder.kind in START_REASONS:
+                    start = target.planning.event_time if reminder.kind == "before_event" else target.planning.scheduled_time
+                    if start is None or start.kind != "datetime":
+                        continue  # 未排入的事项不能承诺提醒，写入时由原提醒服务校验规则。
+                    rule = reminder.model_dump(mode="python", exclude_unset=True)
+                    if next_fire_at(rule, target, snapshot.timezone, snapshot.as_of) is None:
+                        check.linked_versions[f"reminder:{target.id}:new:{index}:paused"] = 1
+                        check.impacts.append(f"“{item.title}”提前 {reminder.offset_minutes} 分钟的时刻已过，提醒将暂停")
+                        continue
+                if reminder.kind in START_REASONS or reminder.kind == "before_deadline":
                     anchor = "截止" if reminder.kind == "before_deadline" else "开始"
                     check.impacts.append(f"“{item.title}”将在{anchor}前 {reminder.offset_minutes} 分钟提醒")
                 elif reminder.kind == "at":
@@ -275,6 +285,8 @@ def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocate
             check.impacts.append(f"跟进约定：{initial.agreement}")
             if initial.first_checkpoint:
                 checkpoint = initial.first_checkpoint
+                if checkpoint.at <= snapshot.as_of:
+                    raise InvalidPersonalTaskInput("首个跟进节点已过，请重新选择时间")
                 check.impacts.append(f"首个节点：{checkpoint.at.astimezone(snapshot.timezone).isoformat()} {checkpoint.purpose}")
     if isinstance(intent, RequestFollowupIntent):
         check.impacts.append(f"同时记录原反馈：{intent.feedback.source_quote}")
