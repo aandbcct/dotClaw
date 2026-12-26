@@ -30,10 +30,11 @@ class GrantBinding:
     grant_fingerprint: str
     scope_key: str
     output_schema: dict | None
+    managed_github: bool = False
 
     @property
     def github_issues(self) -> bool:
-        return self.grant.server == "github_issues" and self.grant.original_tool == "list_issues"
+        return (self.managed_github or self.grant.server == "github_issues") and self.grant.original_tool == "list_issues"
 
 
 def _digest(value: object) -> str:
@@ -51,7 +52,7 @@ class AwarenessReader:
         self._executor = tool_executor
 
     def _grant(self, grant_id: str) -> ReadGrant:
-        for grant in self._config.awareness.read_grants:
+        for grant in (*self._config.awareness.read_grants, *self._executor.connectors.reads()):
             if grant.id == grant_id:
                 return grant
         raise SourceReadError("grant_unavailable")
@@ -61,7 +62,7 @@ class AwarenessReader:
 
     def list_grants(self, actor: str, *, scope_key: str | None = None) -> tuple[GrantBinding, ...]:
         available = []
-        for grant in self._config.awareness.read_grants:
+        for grant in (*self._config.awareness.read_grants, *self._executor.connectors.reads()):
             # 先按业务范围筛选，避免在通知和会话快照内构造无关工具的定义。
             if grant.agent_id == actor and (scope_key is None or _scope_key(grant) == scope_key):
                 try:
@@ -79,11 +80,12 @@ class AwarenessReader:
         config = self._config
         tools = config.tools
         name = mcp_tool_name(grant.server, grant.original_tool)
+        managed = self._executor.connectors.servers.get(grant.server)
         if (actor != grant.agent_id or actor not in config.rbac.bindings or not tools.mcp_enabled
                 or name in tools.disabled_tools or name in tools.approval_commands
-                or grant.server not in tools.policy.allowed_mcp_servers):
+                or (managed is None and grant.server not in tools.policy.allowed_mcp_servers)):
             raise SourceReadError("grant_unavailable")
-        server = next((item for item in tools.mcp_servers if item.name == grant.server), None)
+        server = managed or next((item for item in tools.mcp_servers if item.name == grant.server), None)
         handler = self._executor.granted_mcp_handler(grant)
         if server is None or handler is None or not handler.matches_connection(server):
             raise SourceReadError("binding_unavailable")
@@ -110,7 +112,8 @@ class AwarenessReader:
         definition_hash = _digest([
             name, grant.original_tool, definition.description, definition.parameters, handler.output_schema,
         ])
-        binding = GrantBinding(grant, name, definition_hash, fingerprint, scope_key, handler.output_schema)
+        binding = GrantBinding(grant, name, definition_hash, fingerprint, scope_key, handler.output_schema,
+                               managed is not None and grant.server.startswith("dc_github_"))
         if binding.github_issues:
             # 探查结构时也必须限制仓库和参数，禁止额外过滤条件缩小快照。
             args = grant.fixed_args

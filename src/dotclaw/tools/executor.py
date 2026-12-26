@@ -26,6 +26,7 @@ import os
 import logging
 from pathlib import Path
 from ..common.resource_errors import ResourceCleanupError
+from ..connectors.access import ConnectorAccess
 
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -101,7 +102,11 @@ class ToolExecutor:
         self._unattended_allow_profiles = set(unattended_allow_profiles or [])
         # 宿主按受信身份解析角色，隔离测试可直接提供策略作用域。
         self._agent_policy_resolver = agent_policy_resolver
-        self._agent_tools_resolver = agent_tools_resolver
+        self.connectors = ConnectorAccess()
+        self._agent_tools_resolver = (
+            (lambda actor: tuple(agent_tools_resolver(actor)) + self.connectors.names(actor))
+            if agent_tools_resolver is not None else None
+        )
         self._read_grants = read_grants
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
         # 仅供网络 Tool 的固定 Provider 使用，Agent 不可见、不可覆盖。
@@ -193,7 +198,9 @@ class ToolExecutor:
             return False
         definition = handler.definition()
         explicit_approval = definition.needs_approval or definition.name in self._approval_commands
-        if explicit_approval and not self._is_unattended_allow(definition.policy_profile, execution_context):
+        if definition.metadata.get("connector_write") or (
+            explicit_approval and not self._is_unattended_allow(definition.policy_profile, execution_context)
+        ):
             return True
         profile = definition.policy_profile
         if profile is not None:
@@ -222,7 +229,7 @@ class ToolExecutor:
         """检查当前原名、身份、资源和审批约束；不连接、不读取。"""
         from ..mcp.tool_adapter import McpToolAdapter, mcp_tool_name
 
-        if self._read_grants is None or not any(item is grant for item in self._read_grants()):
+        if self._read_grants is None or not any(item is grant for item in (*self._read_grants(), *self.connectors.reads())):
             return None
         name = mcp_tool_name(grant.server, grant.original_tool)
         handler = self._registry.get(name)
@@ -424,6 +431,7 @@ class ToolExecutor:
             ))
             or (check_visible and (not execution_context or name not in execution_context.available_tool_names))
             or (binding and name not in binding.allowed_tool_names)
+            or (definition.metadata.get("managed_connector") and (background or parents))
             or (background and (not binding or name.startswith(("builtin.background.jobs.", "builtin.background.executions."))))
             or (definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact")
         ):
@@ -540,6 +548,7 @@ class ToolExecutor:
         )
         needs_approval = not pre_approved and (
             outcome.decision is PolicyDecision.ASK
+            or bool(definition.metadata.get("connector_write"))
             or (background and definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value)
             or (explicit and definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value)
             or ((definition.needs_approval or explicit) and not unattended)
@@ -633,7 +642,8 @@ class ToolExecutor:
             return self._policy_scope
         rules = self._agent_policy_resolver(agent_id) or {}
         return dataclasses.replace(
-            self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()}
+            self._policy_scope, agent_rules={key: PolicyDecision(value) for key, value in rules.items()},
+            allowed_mcp_servers=[*self._policy_scope.allowed_mcp_servers, *self.connectors.aliases(agent_id)],
         )
 
     def _tool_granted(self, agent_id: str, name: str) -> bool:

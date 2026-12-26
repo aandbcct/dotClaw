@@ -109,6 +109,9 @@ def create_app(
                 await asyncio.wait(tuple(tasks), timeout=1.0)
 
     app = FastAPI(title="dotClaw GUI", version="0.1.0", lifespan=lifespan)
+    from .connectors import router as connectors_router
+
+    app.include_router(connectors_router)
     app.include_router(assistant_router)
     app.include_router(followup_router)
     app.include_router(awareness_router)
@@ -296,6 +299,9 @@ def create_app(
         """让工具开关立即作用于后续 Run 的工具快照。"""
         host = _host(request)
         executor = host.tool_executor
+        connectors = getattr(host, "connectors", None)
+        if connectors and tool_name in connectors.access.names("personal-assistant"):
+            return _error_response(400, WebErrorCode.INVALID_REQUEST, "请在连接器中管理授权")
         if executor is None or not executor.registry.set_enabled(tool_name, payload.enabled):
             return _error_response(status.HTTP_404_NOT_FOUND, WebErrorCode.INVALID_REQUEST, "工具不存在")
         _save_runtime_preferences(host)
@@ -720,6 +726,7 @@ def _runtime_settings(host: ApplicationHost) -> RuntimeSettingsResponse:
                 needs_approval=item.needs_approval or item.name in config.tools.approval_commands,
             )
             for item in executor.registry.catalog_snapshot()
+            if not item.metadata.get("managed_connector")
         ]
 
     skill_registry = host.skill_registry
@@ -792,6 +799,16 @@ def _load_runtime_preferences(host: ApplicationHost) -> None:
         logger.warning("Web 运行设置读取失败，已使用默认状态: %s", error)
         return
     executor = host.tool_executor
+    connectors = getattr(host, "connectors", None)
+    if connectors and connectors.migrated:
+        # 仅移除已经写入连接授权的旧标记，保留未加载项与所有其他偏好。
+        payload["disabled_tools"] = [n for n in payload.get("disabled_tools", []) if n not in connectors.migrated]
+        temporary = path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            logger.warning("连接器禁用设置已迁移，但旧标记清理失败，下次启动会重新核对")
     if executor is not None:
         for name in payload.get("disabled_tools", []):
             if isinstance(name, str):
@@ -813,8 +830,11 @@ def _save_runtime_preferences(host: ApplicationHost) -> None:
     if executor is not None:
         disabled_tools = [
             item.name for item in executor.registry.catalog_snapshot()
-            if not executor.registry.is_enabled(item.name)
+            if not item.metadata.get("managed_connector") and not executor.registry.is_enabled(item.name)
         ]
+    connectors = getattr(host, "connectors", None)
+    if connectors:
+        disabled_tools = list(set(disabled_tools).union(connectors.pending_disabled))
     registry = host.skill_registry
     disabled_skills = []
     if registry is not None:
