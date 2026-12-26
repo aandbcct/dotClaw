@@ -19,6 +19,7 @@ EXPECTED_NAMES = {
     "builtin.files.write_text",
     "builtin.files.list_directory",
     "builtin.process.execute",
+    "builtin.sandbox.summarize_csv",
     "builtin.system.get_info",
     "builtin.system.get_time",
     "builtin.web.search",
