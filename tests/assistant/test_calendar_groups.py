@@ -622,3 +622,39 @@ async def test_g12_first_schedule_binds_each_explicit_time_to_its_item(chat, tex
         assert draft["calendar_review"] is not None
         await chat.call("plans.apply", apply_args(draft), error="review_not_presented")
         assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start,end", [("15:00", "16:00"), ("11:00", "13:00")])
+async def test_g27_ordinary_batch_cannot_move_or_extend_a_transparent_item(chat, start, end):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    chat.turn("把阅读改名，调整锻炼并标为不占用")
+    items = [{"action": "update", "task_id": first["id"], "expected_version": 1, "patch": {"title": "新阅读"}},
+             {"action": "update", "task_id": second["id"], "expected_version": 1,
+              "patch": {"planning": {**plan(start, end), "busy": False}}}]
+    result = await chat.call("batch.prepare", {"summary": "更新两项", "items": items}, error="invalid_arguments")
+    assert "mode=calendar" in result["error"]["message"]
+    assert all(t.version == 1 for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", ["tasks.update", "tasks.status"])
+async def test_g27_pure_release_checks_every_pending_action_before_the_first_write(chat, child):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    chat.turn("完成阅读，把锻炼标为不占用")
+    items = [{"action": "status", "task_id": first["id"], "expected_version": 1, "status": "completed"},
+             {"action": "update", "task_id": second["id"], "expected_version": 1,
+              "patch": {"planning": {**plan("11:00", "12:00"), "busy": False}}}]
+    result = await chat.call("batch.prepare", {"summary": "释放时间", "items": items})
+    args = apply_args(result)
+    chat.turn("确认执行")
+    chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith(child))
+    await chat.call("batch.apply", args, error="forbidden")
+    assert all(t.version == 1 for t in await chat.tasks.list(None))
+    chat.turn("确认执行")
+    done = await chat.call("batch.apply", args)
+    assert [row["outcome"] for row in done["items"]] == ["succeeded", "succeeded"]
+    assert (await chat.tasks.get_detail(first["id"]))[0].status == "completed"
+    assert not (await chat.tasks.get_detail(second["id"]))[0].planning.busy

@@ -138,7 +138,7 @@ from .sqlite_repository import (
     SqliteAssistantTransaction,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
-from .calendar_access import FOREGROUND, foreground_input
+from .calendar_access import FOREGROUND, foreground_input, preflight_calls
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
@@ -1413,12 +1413,14 @@ class AssistantService:
         raise TypeError(f"未知助理批量输入：{type(item).__name__}")
 
     @staticmethod
-    def _adds_occupancy(item: AssistantProposalItem) -> bool:
+    def _requires_calendar_batch(item: AssistantProposalItem) -> bool:
         if not isinstance(item.command, TaskUpdateAction) or not item.command.patch.planning:
             return False
         before = item.before.planning.to_domain()
         after = item.command.patch.planning.to_domain(before)
-        return bool(after.busy and after.start and after != before)
+        # 只释放时间可沿用普通批量。即使同时改为透明，移动或改变时长仍属于改期。
+        return bool(after.start and (after.start != before.start or after.end_time != before.end_time
+                                     or after.kind != before.kind or after.busy and after != before))
 
     async def prepare_batch(self, input: BatchPrepareInput, context: ToolExecutionContext) -> AssistantOperationResult:
         if input.mode == "calendar":
@@ -1432,7 +1434,7 @@ class AssistantService:
                 raise InvalidPersonalTaskInput("同一事务在一个批量提案中只能出现一次")
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             prepared = [await self._prepare_item(item, task_service) for item in input.items]
-            if any(self._adds_occupancy(item) for item, _ in prepared):
+            if any(self._requires_calendar_batch(item) for item, _ in prepared):
                 raise InvalidPersonalTaskInput("新增或移动占用请使用 mode=calendar，整组尚未执行")
             proposal = AssistantProposal(summary=input.summary, items=[item for item, _ in prepared])
             proposal_hash = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
@@ -1644,7 +1646,7 @@ class AssistantService:
             if (request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version
                     or request.proposal_hash != input.proposal_hash or request.proposal is None):
                 conflict = AssistantRequestConflict(input.request_id)
-            elif any(self._adds_occupancy(item) for item in request.proposal.items):
+            elif any(self._requires_calendar_batch(item) for item in request.proposal.items):
                 # v11 的普通提案可能含移动占用。首项未执行时整组拦住，已有子回执则按原键续办并逐项复查。
                 first = await self._repository.get_operation(self._batch_child_key(request.id, input.proposal_hash, 0),
                                                              connection=connection)
@@ -1673,6 +1675,25 @@ class AssistantService:
         if isinstance(request_or_failure, AssistantOperationResult):
             return request_or_failure
         request = request_or_failure
+        if any(isinstance(item.target, AssistantTaskRef) and (
+                item.target.planning.event_time or item.target.planning.scheduled_time or self._requires_calendar_batch(item))
+                for item in request.proposal.items):
+            # 已排事项的纯释放和旧提案续办也要先核对全部未执行子动作。已提交项只读回执。
+            try:
+                await foreground_input(self, context)
+                pending = []
+                for index, item in enumerate(request.proposal.items):
+                    key = self._batch_child_key(request.id, input.proposal_hash, index)
+                    if await self._repository.get_operation(key) is not None:
+                        continue
+                    command = item.command
+                    args = command.model_dump(mode="json", exclude_unset=True, exclude={"action", "priority"})
+                    if isinstance(command, ReminderStatusAction):
+                        args["action"] = args.pop("status")
+                    pending.append((self._batch_item_tool_name(command), args))
+                await preflight_calls(self.calendar_tools.executor, context, pending)
+            except CalendarFailure as error:
+                return self._domain_error_result(tool_name, error)
         child_results: list[AssistantBatchItemResult] = []
         final_result: AssistantOperationResult | None = None
 

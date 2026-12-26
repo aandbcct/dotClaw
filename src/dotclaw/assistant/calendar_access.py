@@ -529,9 +529,14 @@ def _subactions(intent, ids: list[str], *, include_original: bool,
 async def preflight(executor: "ToolExecutor | None", caller: CalendarCaller, intent,
                     ids: list[str], *, include_original: bool, group: AssistantRequest | None = None) -> None:
     """沿用真实执行器的当前/冻结许可，外层批准绝不传递给子动作。"""
-    context = replace(caller.context, approved=False, approval_operation_keys=None)
-    for operation, arguments in _subactions(intent, ids, include_original=include_original, group=group):
-        name = f"builtin.assistant.{operation}"
+    actions = _subactions(intent, ids, include_original=include_original, group=group)
+    await preflight_calls(executor, caller.context, ((f"builtin.assistant.{op}", args) for op, args in actions))
+
+
+async def preflight_calls(executor: "ToolExecutor | None", context: ToolExecutionContext,
+                          calls: Iterable[tuple[str, dict]]) -> None:
+    context = replace(context, approved=False, approval_operation_keys=None)
+    for name, arguments in calls:
         if executor is None or name not in context.available_tool_names:
             raise CalendarFailure("forbidden", f"请先按授权发现并加载 {name}，未执行任何子动作")
         result = await executor.preflight_for_runtime(name, arguments, context, approved=False)
