@@ -1,9 +1,12 @@
 """检查桌面发行入口的签名边界，不初始化打包器或访问发布渠道。"""
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from scripts.build_windows import update_arguments
 
@@ -45,3 +48,20 @@ def test_installer_and_webview_only_use_local_assets() -> None:
     [capability] = config["app"]["security"]["capabilities"]
     assert capability["windows"] == ["main"]
     assert set(capability["permissions"]) == {"core:event:allow-listen", "core:event:allow-unlisten"}
+
+
+def test_private_runtime_covers_gui_and_windows_dependencies() -> None:
+    """界面和 Windows 直接依赖必须随私有环境分发，不能借用开发机已装的包。"""
+    root = Path(__file__).resolve().parents[2]
+    extras = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    pins = {}
+    for line in (root / "desktop/requirements.txt").read_text(encoding="utf-8").splitlines():
+        name, version = line.split()[0].split("==")
+        pins[canonicalize_name(name)] = version
+    for value in extras["gui"] + extras["windows"]:
+        dependency = Requirement(value)
+        if dependency.marker and not dependency.marker.evaluate({"sys_platform": "win32"}):
+            continue
+        version = pins.get(canonicalize_name(dependency.name))
+        assert version is not None, f"私有运行环境缺少 {dependency.name}"
+        assert version in dependency.specifier, f"{dependency.name}=={version} 不满足 {value}"
