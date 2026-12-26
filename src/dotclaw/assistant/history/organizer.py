@@ -256,7 +256,7 @@ class AssistantHistoryOrganizer:
 
     def _request(self, batch_id: str, run_id: str, frozen: FrozenBatchInput, now: datetime) -> RunRequest:
         return RunRequest(scope=self.scope, lease_id=str(uuid4()), agent_id=self._agent_id,
-            user_message=ConversationMessage(str(uuid4()), MessageRole.SYSTEM, self._model_input(frozen), _stamp(now)),
+            user_message=ConversationMessage(str(uuid4()), MessageRole.USER, self._model_input(frozen), _stamp(now)),
             input_snapshot=InputSnapshot((), 0), profile=RunProfile(("identity", "conversation", "run_messages"), organizer_prompt(frozen), 1, False),
             projection_session_id=None, execution_binding=ExecutionBinding(None, None, (), (), False),
             run_id=run_id, model_id=frozen.model_id, origin=RunOrigin(RunOriginKind.ASSISTANT_HISTORY, batch_id))
@@ -386,7 +386,9 @@ class AssistantHistoryOrganizer:
             run = await self._runs.find_run(run.run_id)
             if run is None or not run.state.is_ended() or await self._runs.list_active_runs(self.scope):
                 return batch
-            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="interrupted", message="已开始的无工具整理运行已通过Runtime放弃收口，请显式重试", now=_stamp(run.ended_at or now))
+            return await self._repository.fail_batch(self._assistant_id, batch.id, stage="model", code="interrupted",
+                message=f"未取得模型整理结果，原文已保留。可重试整理，若持续失败请查看运行日志（{run.run_id}）。",
+                now=_stamp(run.ended_at or now))
         result = await self._coordinator.get_run_result(run.run_id)
         if result is None or not result.state.is_ended():
             # 运行还有持久提交/取消收尾占用时，不把摘要终态当作已完整落盘。
@@ -495,8 +497,10 @@ class AssistantHistoryOrganizer:
             failure_stage = batch.failure_stage
             if batch.failure_stage in ("model", "validation"):
                 frozen_request = run_request_from_dict(json.loads(batch.frozen_request_json))
+                # 旧批次把资料也标成了系统指令。新尝试保留冻结的提示词和正文，只修正输入角色。
                 request = replace(frozen_request, run_id=str(uuid4()), lease_id=str(uuid4()),
-                    user_message=replace(frozen_request.user_message, message_id=str(uuid4()), created_at=_stamp(now)))
+                    user_message=replace(frozen_request.user_message, role=MessageRole.USER,
+                                         message_id=str(uuid4()), created_at=_stamp(now)))
                 values = {"new_run_id": request.run_id, "frozen_request_json": json.dumps(request.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))}
             batch = await self._repository.retry_batch(self._assistant_id, batch.id, now=_stamp(now), previous_run_stopped=True, **values)
             if batch.state == "prepared":

@@ -9,13 +9,14 @@ from .organizer_support import organizer_case, unassigned
 
 
 @pytest.mark.asyncio
-async def test_runtime_request_is_system_no_tools_and_separate_scope(history, ended):
+async def test_runtime_request_separates_system_prompt_and_user_data_without_tools(history, ended):
     case = organizer_case(history)
     await case.organizer.tick()
     batch = (await history.list_batches("personal"))[0]
     request = case.runtime.requests[batch.run_id]
     assert request.scope.context_id == "history-organizer" and request.scope.owner_id == "personal"
-    assert request.user_message.role is MessageRole.SYSTEM
+    assert request.user_message.role is MessageRole.USER
+    assert request.user_message.content == case.organizer._model_input(batch.frozen_input)
     assert request.projection_session_id is None
     assert request.origin.kind is RunOriginKind.ASSISTANT_HISTORY and request.origin.reference_id == batch.id
     assert request.execution_binding.allowed_tool_names == ()

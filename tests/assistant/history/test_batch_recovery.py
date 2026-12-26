@@ -71,6 +71,7 @@ async def test_started_interruption_is_abandoned_before_new_attempt(history, end
     await case.organizer.recover()
     failed = await history.get_batch("personal", batch.id)
     assert failed.error_code == "interrupted" and case.runtime.abandoned == [batch.run_id]
+    assert "原文已保留" in failed.error_message and batch.run_id in failed.error_message
     await case.organizer.retry(batch.id)
     retried = await history.get_batch("personal", batch.id)
     assert retried.attempt == 2 and retried.run_id != batch.run_id

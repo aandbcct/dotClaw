@@ -44,7 +44,8 @@ class ControlledOrganizerModel:
 
     async def complete(self, context, execution, output_port=None):
         messages = await self.repository.load_messages(execution.scope, execution.run_id)
-        frozen = json.loads(next(message.content for message in messages if message.kind is RunMessageKind.SYSTEM_INPUT))
+        frozen = json.loads(next(message.content for message in messages
+                                 if message.kind in (RunMessageKind.USER_INPUT, RunMessageKind.SYSTEM_INPUT)))
         with self.ledger.open("a", encoding="utf-8") as output:
             output.write(json.dumps({"run_id": execution.run_id, "kind": frozen["kind"]}) + "\n")
         ids = [source["id"] for source in frozen["sources"]]
