@@ -17,6 +17,7 @@ from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
 from dotclaw.channel.web.app import create_app
 from dotclaw.personal_tasks.notification_service import NotificationService
 from dotclaw.personal_tasks.service import PersonalTaskService
+from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
 
 @pytest.fixture
@@ -69,6 +70,43 @@ async def test_same_title_conflict_and_reminder_change(mobile, business):
     assert (await mobile.phone.get(f"tasks/{task.id}")).json()["version"] == 3
     assert (await mobile.phone.get(f"tasks/{other.id}")).json()["status"] == "pending"
     assert (await mobile.phone.delete(f"tasks/{task.id}")).status_code == 405
+
+
+async def test_two_startup_scans_keep_one_recovery_summary_and_one_expired_execution(mobile, business, tmp_path):
+    task_ids = []
+    for minute in (10, 11):
+        at = (business.now + timedelta(minutes=minute)).isoformat()
+        view = await business.tasks.create(title=f"例会{minute}", reminders=({"kind": "at", "at": at},))
+        task_ids.append(view.task.id)
+    job = await business.create(task_ids[0], periodic=True)
+    zone = ZoneInfo("UTC")
+    await mobile.db.process_due(now=business.now, timezone=zone, startup=True)
+    for cycle in range(2):
+        # 模拟离线五天后连续两次打开原库。过期执行保留预分配的运行号，不能据此判断已启动。
+        now = business.now + timedelta(days=5, minutes=cycle)
+        reopened = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
+        await reopened.initialize()
+        await reopened.process_due(now=now, timezone=zone, startup=True)
+        current = await SqliteBackgroundRepository(reopened).enqueue_due_job(job, now, True)
+        if cycle == 0:
+            assert current.outcome is ExecutionOutcome.EXPIRED and current.job_snapshot is None
+            assert current.started_at is None and current.request_json is None
+            assert current.run_id not in mobile.case.runtime.runs
+            expired_id = current.id
+        else:
+            assert current is None
+        inbox = (await mobile.phone.get("notifications")).json()
+        assert inbox["unread_count"] == len(inbox["items"]) == 2
+        summary, = [item for item in inbox["items"] if item["kind"] == "recovery_summary"]
+        assert set(summary["task_ids"]) == set(task_ids)
+        background, = [item for item in inbox["items"] if item["kind"] == "background"]
+        assert background["background_execution_id"] == expired_id and background["body"] == "未启动 · 已过期"
+        record, = (await mobile.phone.get(f"jobs/{job}/executions")).json()["items"]
+        assert record["id"] == expired_id and "run_id" not in record
+        with mobile.history.connection_scope() as db:
+            assert db.execute("SELECT COUNT(*) FROM reminder_occurrences").fetchone()[0] == 2
+            assert db.execute("SELECT COUNT(*) FROM notification_deliveries").fetchone()[0] == 0
+        assert len(mobile.case.runtime.starts) == 1
 
 
 async def test_only_verifiable_assistant_jobs_before_pagination_and_expired_delivery(mobile, business):
