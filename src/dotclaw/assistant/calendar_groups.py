@@ -23,7 +23,7 @@ from .calendar_reviews import (
     require_independent, retire, save_review,
 )
 from .calendar_service import CalendarCaller, _has_conflict, _review_result
-from .calendar_text import require_coverage, spoken_window
+from .calendar_text import ITEM_SEPARATOR, require_coverage, spoken_window
 from .models import (
     AssistantOperationResult, AssistantRequest,
     PlanItem, RequestBatchIntent, RequestCreateIntent, RequestDetailData,
@@ -121,7 +121,7 @@ def _bind_row_windows(caller: CalendarCaller, command: CalendarSubmission, snaps
         return
     if len(rows) < 2:
         return
-    parts = re.split(r"[，,。；;、]|以及|还有|然后|和|与|及|跟(?!进)", caller.text)
+    parts = ITEM_SEPARATOR.split(caller.text)
     for title, row in rows:
         clauses = [part for part in parts if title in part]
         if len(clauses) != 1 or sum(name in clauses[0] for name, _ in rows) != 1:

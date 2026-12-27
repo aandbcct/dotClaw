@@ -37,6 +37,7 @@ TIME = re.compile(rf"(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*(?
 WEEKDAY = re.compile(r"(本|这|下)?周([一二三四五六日天])")
 MOVE = re.compile(r"改期(?:到|至|为)?|改到|改为|改成|挪到|调整到|推迟到|提前到")
 DATE = re.compile(r"今天|明天|后天|周[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{2}-\d{2}")
+ITEM_SEPARATOR = re.compile(r"[，,。；;、]|以及|还有|然后|另外|并且|和|与|及|跟(?!进)")
 RELATED_TIME = re.compile(r"提醒|闹钟|跟进|截止|到期|联系时间|通知时间")
 DURATION = re.compile(rf"({NUMBER})(?:个)?(小时|分钟)")
 LEAD = re.compile(rf"(?P<anchor>截止|到期|开始|执行)?(?:提前|前)(半|{NUMBER})(?:个)?(小时|分钟)(?=提醒|通知|叫我|闹钟)")
@@ -518,7 +519,7 @@ def verify_single_item(text: str, name: str) -> None:
     count = re.search(rf"({NUMBER})(?:项|件事|个任务)", masked)
     if count and number(count[1]) > 1:
         raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
-    for part in re.split(r"[，,。；;、]|以及|还有|然后|另外|并且|和|与|及|跟(?!进)", masked):
+    for part in ITEM_SEPARATOR.split(masked):
         if not part or "◆" in part or _auxiliary_only(part):
             continue
         scope = TIME.sub("", WEEKDAY.sub("", part))

@@ -370,6 +370,13 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         if len(prepared.targets) == 1 and not candidate:
             spoken.verify_single_item(text, name)
         moving = before and target.planning.start != before.planning.start
+        if (not before or moving or reselect) and target.status in ACTIVE and target.planning.start and not candidate:
+            # 同一句可以要求安排甲、取消乙。乙被点名并不表示它也要排入。
+            clauses = spoken.ITEM_SEPARATOR.split(text.replace("◆", "").replace(name, "◆"))
+            if any("◆" in part and re.search(
+                    r"取消|撤掉|撤销|删除|放弃|已(?:经)?(?:结束|完成|做完|办完)|(?:完成|做完|办完)(?:了)?◆", part)
+                    for part in clauses):
+                raise CalendarFailure("needs_confirmation", "请先核对要排入和要结束的事项")
         if (moving or reselect) and target.status in ACTIVE and not candidate:
             if len(prepared.targets) == 1 and target.planning.start and not (
                     reported or spoken.MOVE.search(text) or spoken.CREATE.search(text) or spoken.OPTIMIZE.search(text)):
@@ -409,8 +416,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
             terms = pattern.findall(text)
             masked = pattern.sub("◆", text.replace("◆", ""))
-            clauses = re.split(r"[，,；;。、]|以及|还有|和|与|及", masked.strip("。！!"))
+            clauses = spoken.ITEM_SEPARATOR.split(masked.strip("。！!"))
             if (len(set(terms)) != len(prepared.targets) or count and spoken.number(count[1]) != len(names)
+                    or re.search(r"或者|或是|二选一|选其一", masked)
                     or any("◆" not in clause for clause in clauses)):
                 raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
         # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。

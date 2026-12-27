@@ -1150,3 +1150,36 @@ async def test_g13_g27_ordinary_batch_checks_unplaced_target_before_releasing_ei
         else:
             assert [r["outcome"] for r in result["items"]] == ["succeeded", "succeeded"]
             assert all(t.status == "cancelled" and t.version == 2 for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["batch", "plan"])
+@pytest.mark.parametrize("words", [
+    "请直接安排复习，取消写作",
+    "请直接安排复习，写作已完成",
+    "请把复习跟写作跟运动直接排进本周",
+    "请把复习跟写作直接排进本周",
+])
+async def test_g12_g26_direct_scope_includes_all_names_and_the_requested_action_for_each(chat, mode, words):
+    if mode == "batch":
+        originals = []
+        for title in ("复习", "写作"):
+            chat.turn("记下" + title)
+            originals.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+        draft_args = batch_args(chat.turn(words), [
+            move(originals[0], "10:00", "11:00"), move(originals[1], "11:00", "12:00")], direct=True)
+        prepare, apply = "batch.prepare", "batch.apply"
+    else:
+        draft_args = plan_args(chat.turn(words), mode="direct")
+        prepare, apply = "plans.save", "plans.apply"
+    before = await chat.tasks.list(None)
+    draft = await chat.call(prepare, draft_args)
+    if words == "请把复习跟写作直接排进本周":
+        assert not draft["calendar_review"]
+        saved = await chat.call(apply, apply_args(draft))
+        assert await chat.call(apply, apply_args(draft), replay=True) == saved
+        assert len(saved["task_refs"]) == len(await chat.tasks.list(None)) == 2
+    else:
+        assert draft["calendar_review"] and not draft["receipt_id"]
+        denied = await chat.call(apply, apply_args(draft), error="review_not_presented")
+        assert not denied["receipt_id"] and await chat.tasks.list(None) == before
