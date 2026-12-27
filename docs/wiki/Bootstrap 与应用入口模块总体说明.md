@@ -1,5 +1,7 @@
 # Bootstrap 与应用入口模块总体说明
 
+> **Windows 客户端补充**　[桌面入口](../windows-client.md)由 Tauri 管理私有进程。`src/dotclaw/desktop/local.py` 使用发行模板和内存模型路由创建 ApplicationHost（应用宿主）。外部模式只转发指定服务的 API，不初始化本机业务库。CLI、Web 和本机桌面入口在同一事务库旁持有独占文件锁，先取锁再做备份、迁移和启动恢复，关闭后释放。此锁只约束使用该机制的宿主。详见[桌面边界](../Development/windows-client/spec.md)。
+
 > 适用代码：`aandbcct/dotClaw` 的 `master` 分支  
 > 扫描基准：2026-07-28，包含 ApplicationHost 唯一组合根、Runtime/Context/Tool 装配、MCP 首次发现、SessionInteractionService、reasoning/response 运行级输出与 AgentRun 状态机分层重构（`master@31f30ae75d22f2b384e04a643894eaf9c0607323`）
 > 文档定位：自顶向下解释 dotClaw 如何从配置和基础设施组装为可交互应用，说明启动、降级、恢复、Session 路由、CLI 接入和关闭边界，并记录当前设计取舍、真实痛点和演进方向。  

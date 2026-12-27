@@ -77,10 +77,14 @@ async def test_host_configures_logging_before_infrastructure(tmp_path, monkeypat
         logging.getLogger("dotclaw.bootstrap").info("基础设施初始化")
         raise RuntimeError("测试停止，禁止真实基础设施调用")
     monkeypatch.setattr(application_host, "_build_llm", stop_after_log)
-    for channel in (None, Mock()):
-        host = application_host.ApplicationHost(config, tmp_path, channel)
-        with pytest.raises(RuntimeError, match="测试停止"):
-            await host.initialize()
+    # 保留两个宿主，避免对象回收替代显式关闭而掩盖同库锁泄漏。
+    hosts = [application_host.ApplicationHost(config, tmp_path, channel) for channel in (None, Mock())]
+    for host in hosts:
+        try:
+            with pytest.raises(RuntimeError, match="测试停止"):
+                await host.initialize()
+        finally:
+            await host.shutdown()
     assert (tmp_path / "shared/cli-web.log").read_text(encoding="utf-8").count("基础设施初始化") == 2
 
 

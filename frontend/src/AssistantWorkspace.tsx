@@ -6,6 +6,8 @@ import { ConversationPanel } from "./ConversationPanel";
 import { followupTitle } from "./AssistantFollowupMessage";
 import { AssistantHistory } from "./AssistantHistory";
 import { Dialog } from "./Dialog";
+import { ChevronDown, History } from "lucide-react";
+import { desktopConnected, displayModel } from "./desktop/transport";
 import { SearchSources } from "./SearchSources";
 import { useDraft } from "./useDraft";
 import { useCalendarReviews } from "./useCalendarReviews";
@@ -15,13 +17,16 @@ import type { WorkTarget, AssistantHistoryTarget, AssistantWorkRef, FollowupCont
 import "./assistant-workspace.css";
 
 /** 助理入口持续观察运行，交谈段变化不会切换草稿归属。 */
-export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+export function AssistantWorkspace({ desktopMode, wakeRevision, locateNotificationId, onLocated, onNavigateWork, controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+  desktopMode?: "local" | "external";
+  wakeRevision?: number; locateNotificationId?: number | null; onLocated?: () => void;
   onNavigateWork?: (ref: WorkTarget) => void;
   controlExecutionId?: string | null; onControlExecution?: (id: string | null) => void;
   active: boolean; theme: "light" | "dark"; onToggleTheme: () => void; onOpenNavigation: () => void;
   onFocusTask: (taskId: string) => void; onOpenWork: (ref: AssistantWorkRef) => void; onOperationsCommitted: () => void;
   notificationRevision?: number; targetNotificationId?: number | null; onTargetNotificationHandled?: () => void;
 }) {
+  const desktop = desktopConnected();
   const workspace = useAssistantWorkspace(enabled);
   const { draft, setDraft, storageFailed } = useDraft("assistant:personal");
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -165,6 +170,13 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
     finally { setFollowupLoading(false); }
   }
 
+  // 系统通知仅定位原文，不替换输入框中的回复对象或续聊引用。
+  useEffect(() => {
+    if (!locateNotificationId) return;
+    void jumpToFollowup(locateNotificationId);
+    onLocated?.();
+  }, [locateNotificationId]);
+
   async function jumpToFollowup(notificationId: number) {
     viewedFollowup.current = notificationId;
     const version = ++followupTargetRequest.current;
@@ -227,7 +239,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
     try { const value = await getAssistantBatch(id); setOrganizerMessage(`整理批次 ${value.id} · ${value.state} · 第 ${value.attempt} 次${value.error_message ? " · " + value.error_message : ""}`); }
     catch (failure) { setOrganizerError(failure instanceof Error ? failure.message : "读取整理状态失败"); }
   }
-  const failedMobile = workspace.state?.active_turn?.can_retry_mobile ? workspace.state.active_turn : null;
+  const failedMobile = desktopMode !== "external" && workspace.state?.active_turn?.can_retry_mobile ? workspace.state.active_turn : null;
   const savedInput = failedMobile && workspace.messages.find((message) => message.id === failedMobile.user_message_id);
   const savedTarget = failedMobile?.mobile_continue;
   async function continueMobile() {
@@ -243,10 +255,11 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
       setRetrying(null);
     }
   }
+  const picker = <div className="model-context"><button className="model-selector" type="button" disabled={workspace.busy || modelBusy} onClick={() => { setModelError(""); void getWorkspaceOptions().then((value) => setModels(value.models)).catch((failure) => setModelError(failure instanceof Error ? failure.message : "模型读取失败")); }}><span>{displayModel(workspace.state?.model_id || "选择模型")}</span> {desktop ? <ChevronDown /> : "⌄"}</button>{modelError && !models && <span role="alert">{modelError}</span>}</div>;
   const organizing = workspace.state?.organizing;
   const batchIds = Array.from(new Set([...(organizing?.failed_batch_ids || []), ...(organizing?.blocked_batch_id ? [organizing.blocked_batch_id] : [])]));
   return <>
-    <ConversationPanel onNavigateWork={onNavigateWork} assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
+    <ConversationPanel modelPicker={desktop && picker} wakeRevision={wakeRevision} onNavigateWork={onNavigateWork} assistantMode modalOpen={Boolean(controlExecutionId) || Boolean(models) || preferencesOpen || historyOpen} active={enabled} ready={Boolean(workspace.state) && !workspace.pending && !targetNotificationId}
       messages={workspace.messages} phase={workspace.phase} activity={workspace.activity} activitiesByRunId={workspace.activities}
       activeMessageId={workspace.activeMessageId} abandoningRunId={workspace.abandoningRunId} loading={workspace.loading}
       error={workspace.error} detached={workspace.detached} busy={workspace.busy} streaming={workspace.streaming}
@@ -255,11 +268,11 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
       onLoadRun={(runId) => void workspace.loadRun(runId)} onCheckStatus={(runId) => { const target = runId || workspace.activeRunId; if (target) void workspace.loadRun(target); }} onAbandon={(_messageId, runId) => void workspace.abandon(runId)}
       statusMessage={workspace.loading ? "正在读取助理…" : !workspace.state ? workspace.error : ""} showRetryEntry={Boolean(workspace.error)} onRetryEntry={() => void workspace.refresh()}
       header={<>
-        <button className="menu-button" type="button" aria-label="打开会话列表" onClick={onOpenNavigation}>☰</button>
-        <div className="model-context"><button className="model-selector" type="button" disabled={workspace.busy || modelBusy} onClick={() => { setModelError(""); void getWorkspaceOptions().then((value) => setModels(value.models)).catch((failure) => setModelError(failure instanceof Error ? failure.message : "模型读取失败")); }}>{workspace.state?.model_id || "选择模型"} ⌄</button>{modelError && !models && <span role="alert">{modelError}</span>}</div>
-        <span className="header-title">{workspace.state?.current_episode?.title || "个人助理"}</span>
-        <button type="button" onClick={() => { setHistoryTopic(undefined); setHistoryOpen(true); }}>历史</button>
-        <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>
+        {!desktop && <button className="menu-button" type="button" aria-label="打开会话列表" onClick={onOpenNavigation}>☰</button>}
+        {!desktop && picker}
+        <span className="header-title">{desktop ? "个人助理" : workspace.state?.current_episode?.title || "个人助理"}</span>
+        <button type="button" title="历史" aria-label="历史" onClick={() => { setHistoryTopic(undefined); setHistoryOpen(true); }}>{desktop && <History />}历史</button>
+        {!desktop && <button className="icon-button theme-button" type="button" aria-label={theme === "light" ? "切换深色外观" : "切换浅色外观"} onClick={onToggleTheme}>{theme === "light" ? "☾" : "☀"}</button>}
       </>}
       inputReference={<>
         {failedMobile && savedInput && <div className="assistant-pending-request" role="status">
@@ -306,7 +319,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
     />
     {enabled && controlExecutionId && <BackgroundExecutionDialog key={controlExecutionId} executionId={controlExecutionId} onClose={() => onControlExecution?.(null)} />}
     {historyOpen && <AssistantHistory initialTopicId={historyTopic} onClose={() => setHistoryOpen(false)} onContinue={(target, title) => setContinueReference({ target, title })} onOpenWork={(ref) => { setHistoryOpen(false); onOpenWork(ref); }} />}
-    {models && <Dialog title="选择助理模型" onClose={() => setModels(null)}><p className="muted">用于后续消息，当前运行保持原模型。</p><div className="menu-actions">{models.map((model) => <button key={model} type="button" disabled={modelBusy} aria-pressed={workspace.state?.model_id === model} onClick={() => void changeModel(model)}>{model}</button>)}</div>{modelError && <p role="alert">{modelError}</p>}</Dialog>}
+    {models && <Dialog title="选择助理模型" onClose={() => setModels(null)}><p className="muted">用于后续消息，当前运行保持原模型。</p><div className="menu-actions">{models.map((model) => <button key={model} type="button" disabled={modelBusy} aria-pressed={workspace.state?.model_id === model} onClick={() => void changeModel(model)}>{displayModel(model)}</button>)}</div>{modelError && <p role="alert">{modelError}</p>}</Dialog>}
     {preferencesOpen && <FollowupPreferencesDialog onClose={() => setPreferencesOpen(false)} />}
   </>;
 }

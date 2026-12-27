@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Paperclip } from "lucide-react";
 import { ApiError, askMedia, deleteMedia, downloadMedia, listMedia, mediaOptions, type MediaItem, type MediaOptions, type MediaQuestion } from "./api";
 import { Dialog } from "./Dialog";
+import { desktopConnected, displayModel, saveDesktopFile } from "./desktop/transport";
 import { ReadAloud } from "./VoiceControls";
 import "./media.css";
 
@@ -73,6 +75,7 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
   const [page, setPage] = useState("");
   const [reread, setReread] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState<{ id: string; fileOnly: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -195,18 +198,29 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
     try {
       const blob = await downloadMedia(owner, id, signal);
       if (signal.aborted) return;
+      if (desktopConnected()) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (!signal.aborted) await saveDesktopFile(name, bytes);
+        return;
+      }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = name;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (reason) {
-      if (!signal.aborted) setError(reason instanceof ApiError ? reason.message : "下载原件失败，请检查连接。");
+        if (!signal.aborted) setError(reason instanceof ApiError ? reason.message : desktopConnected() ? "下载或保存原件失败，请检查连接和保存位置。" : "下载原件失败，请检查连接。");
     } finally { if (!signal.aborted) setBusy(false); }
   }
 
+  function requestRemoval(id: string, fileOnly: boolean) {
+    // 桌面插件会把 window.confirm 换成异步调用，必须等用户明确确认再提交。
+    if (desktopConnected()) setDeleting({ id, fileOnly });
+    else if (window.confirm(fileOnly ? "删除原件和解析内容？历史问答会保留。" : "永久删除这份材料和全部问答？")) void remove(id, fileOnly);
+  }
+
   async function remove(id: string, fileOnly: boolean) {
-    if (!window.confirm(fileOnly ? "删除原件和解析内容？历史问答会保留。" : "永久删除这份材料和全部问答？")) return;
+    setDeleting(null);
     const signal = request.current!.signal;
     setBusy(true); setError("");
     try {
@@ -223,66 +237,87 @@ export function MediaDialog({ owner, model, initialFiles, createSession, onCreat
     } finally { if (!signal.aborted) setBusy(false); }
   }
 
-  return <Dialog className="media-dialog" title="附件问答" onClose={onClose}>
+  const desktop = desktopConnected();
+  const removalActions = item?.id && <>
+    {!item.deleted && <button type="button" disabled={busy} onClick={() => requestRemoval(item.id!, true)}>删除原件</button>}
+    <button type="button" disabled={busy} onClick={() => requestRemoval(item.id!, false)}>删除整组</button>
+  </>;
+  return <><Dialog className="media-dialog" title="附件问答" onClose={onClose}>
     <div className="media-body"
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => { event.preventDefault(); choose(Array.from(event.dataTransfer.files)); }}
       onPaste={(event) => {
         if (event.clipboardData.files.length) { event.preventDefault(); choose(Array.from(event.clipboardData.files)); }
       }}>
-      <p className="muted">只读核对，不执行操作。材料和问题将发送给模型 <strong>{expected || (loading ? "读取中…" : "不可用")}</strong>。</p>
-      {loadError && <p role="alert">{loadError}</p>}
-      <label className="media-upload">选择、粘贴或拖入一份材料 · 最多 5 MiB
-        <input type="file" aria-label="选择附件" accept={options?.file_extensions.join(",")} disabled={busy} onChange={(event) => {
-          choose(Array.from(event.currentTarget.files || [])); event.currentTarget.value = "";
-        }} />
-        <small>PNG、JPEG、文本、代码、Markdown、CSV、PDF、DOCX、XLSX</small>
-      </label>
-      {items.length > 0 && <label>附件历史
-        <select disabled={busy} value={item?.id || ""} onChange={(event) => select(items.find((entry) => entry.id === event.target.value) || null)}>
-          <option value="">新材料</option>
-          {items.map((entry) => <option key={entry.id} value={entry.id!}>{entry.name} · {entry.turns[0]?.question.slice(0, 28)}{entry.deleted && " · 原件已删除"}</option>)}
-        </select>
-      </label>}
-      {name && <>
-        <div className="media-actions"><strong>{name}</strong>
-          {file && <span>{file.size.toLocaleString()} 字节</span>}
-          {item?.deleted && <span>原件已删除</span>}
-          {item?.id ? <>
-            {!item.deleted && <>
-              <button type="button" disabled={busy} onClick={() => void download(item.id!)}>下载原件</button>
-              <button type="button" disabled={busy} onClick={() => void remove(item.id!, true)}>删除原件</button>
-            </>}
-            <button type="button" disabled={busy} onClick={() => void remove(item.id!, false)}>删除整组</button>
-          </> : <button type="button" disabled={busy} onClick={() => item ? onClose() : select(null)}>{item ? "结束临时问答" : "移除附件"}</button>}
-        </div>
-        {image && data && <img alt="附件预览" src={`data:image/${/\.png$/i.test(name) ? "png" : "jpeg"};base64,${data}`} />}
-        {item?.notice && <p role="note">{item.notice}</p>}
-        {item?.turns.map((turn, index) => <article key={index} ref={index === item.turns.length - 1 ? lastTurn : null}>
-          <strong>{turn.question}</strong><p>{turn.answer}</p>
-          <div className="media-actions">
-            <ReadAloud active text={turn.answer} key={item.id || "temporary"} />
-            <button type="button" disabled={busy} onClick={() => onQuote(turn.answer)}>引用回答到普通草稿</button>
-          </div>
-        </article>)}
-        {!item?.deleted && <>
-          {!item && <label><input type="checkbox" checked={temporary} disabled={busy} onChange={(event) => setTemporary(event.target.checked)} /> 临时问答</label>}
-          <small>{temporary ? "关闭或更换材料即清除，追问会再次发送原件和本次问答。引用的回答将保存到普通草稿。" : "原件与问答随对话保留，可单独删除原件。"}</small>
-          {item && image && <label><input type="checkbox" checked={reread} disabled={busy} onChange={(event) => setReread(event.target.checked)} /> 重新读图</label>}
-          {pdf && <label>指定 PDF 页码（可选，扫描页需要视觉模型）
-            <input type="number" min="1" step="1" value={page} disabled={busy} onChange={(event) => setPage(event.target.value)} />
+      <div className="media-main">
+        <p className="muted">{desktop ? "只读问答，材料与问题发送给 " : "只读核对，不执行操作。材料和问题将发送给模型 "}<strong>{(expected && displayModel(expected)) || (loading ? "读取中…" : "不可用")}</strong>。</p>
+        {loadError && <p role="alert">{loadError}</p>}
+        <div className={desktop && name ? "desk-materials" : "media-source"}>
+          <label className="media-upload" title={desktop && name ? "更换材料，也可以粘贴或拖入，最多 5 MiB" : undefined}>
+            {desktop ? <span><Paperclip aria-hidden="true" />{name ? "更换材料" : "选择材料"}<small>也可以粘贴或拖入 · 最多 5 MiB</small></span>
+              : "选择、粘贴或拖入一份材料 · 最多 5 MiB"}
+            <input type="file" aria-label="选择附件" accept={options?.file_extensions.join(",")} disabled={busy} onChange={(event) => {
+              choose(Array.from(event.currentTarget.files || [])); event.currentTarget.value = "";
+            }} />
+            <small>PNG、JPEG、文本、代码、Markdown、CSV、PDF、DOCX、XLSX</small>
+          </label>
+          {items.length > 0 && <label><span className={desktop && name ? "sr-only" : undefined}>附件历史</span>
+            <select disabled={busy} value={item?.id || ""} onChange={(event) => select(items.find((entry) => entry.id === event.target.value) || null)}>
+              <option value="">新材料</option>
+              {items.map((entry) => <option key={entry.id} value={entry.id!}>{entry.name} · {entry.turns[0]?.question.slice(0, 28)}{entry.deleted && " · 原件已删除"}</option>)}
+            </select>
           </label>}
-          {noVision && options && <p role="alert">当前模型不支持读图。{options.vision_models.length ? "请切换至 " + options.vision_models.join("、") : "未配置视觉模型。"}</p>}
-          <textarea aria-label="附件问题" autoComplete="off" rows={3} value={question} disabled={busy}
-            placeholder={item ? "继续追问…" : "想核对什么？留空则概述内容并核对时间与事项。"}
-            onChange={(event) => setQuestion(event.target.value)} />
-          <button type="button" className="media-send" onClick={() => void send()}
-            disabled={busy || loading || !options || !expected || noVision || (!!file && !data) || (!!item && !question.trim()) || (!!page && !/^[1-9]\d*$/.test(page))}>
-            {busy ? "处理中…" : item ? "发送追问" : "发送附件问题"}
-          </button>
+        </div>
+        {name && <>
+          <div className="media-actions"><strong title={name}>{name}</strong>
+            {file && <span>{file.size.toLocaleString()} 字节</span>}
+            {item?.deleted && <span>原件已删除</span>}
+            {item?.id ? <>
+              {!item.deleted && <button type="button" disabled={busy} onClick={() => void download(item.id!)}>下载原件</button>}
+              {desktop ? <details className="desk-manage-file" key={item.id}>
+                <summary>管理材料</summary>{removalActions}
+              </details> : removalActions}
+            </> : <button type="button" disabled={busy} onClick={() => item ? onClose() : select(null)}>{item ? "结束临时问答" : "移除附件"}</button>}
+          </div>
+          {image && data && <img alt="附件预览" src={`data:image/${/\.png$/i.test(name) ? "png" : "jpeg"};base64,${data}`} />}
+          {item?.notice && <p role="note">{item.notice}</p>}
+          {item?.turns.map((turn, index) => <article key={index} ref={index === item.turns.length - 1 ? lastTurn : null}>
+            <strong>{turn.question}</strong><p>{turn.answer}</p>
+            <div className="media-actions">
+              <ReadAloud active text={turn.answer} key={item.id || "temporary"} />
+              <button type="button" disabled={busy} onClick={() => onQuote(turn.answer)}>引用回答到普通草稿</button>
+            </div>
+          </article>)}
+          {!item?.deleted && <>
+            {!item && <label><input type="checkbox" checked={temporary} disabled={busy} onChange={(event) => setTemporary(event.target.checked)} /> 临时问答</label>}
+            <small>{temporary ? "关闭或更换材料即清除，追问会再次发送原件和本次问答。引用的回答将保存到普通草稿。" : "原件与问答随对话保留，可单独删除原件。"}</small>
+            {item && image && <label><input type="checkbox" checked={reread} disabled={busy} onChange={(event) => setReread(event.target.checked)} /> 重新读图</label>}
+            {pdf && <label>指定 PDF 页码（可选，扫描页需要视觉模型）
+              <input type="number" min="1" step="1" value={page} disabled={busy} onChange={(event) => setPage(event.target.value)} />
+            </label>}
+            {noVision && options && <p role="alert">当前模型不支持读图。{options.vision_models.length ? "请切换至 " + options.vision_models.map(displayModel).join("、") : "未配置视觉模型。"}</p>}
+          </>}
         </>}
-      </>}
+      </div>
+      {name && !item?.deleted && <div className="media-compose">
+        <textarea aria-label="附件问题" autoComplete="off" rows={desktop ? 2 : 3} value={question} disabled={busy}
+          placeholder={item ? "继续追问…" : "想核对什么？留空则概述内容并核对时间与事项。"}
+          onChange={(event) => setQuestion(event.target.value)} />
+        <button type="button" className="media-send" onClick={() => void send()}
+          disabled={busy || loading || !options || !expected || noVision || (!!file && !data) || (!!item && !question.trim()) || (!!page && !/^[1-9]\d*$/.test(page))}>
+          {busy ? "处理中…" : item ? "发送追问" : "发送附件问题"}
+        </button>
+      </div>}
       {error && <p role="alert">{error}</p>}
     </div>
-  </Dialog>;
+  </Dialog>
+  {deleting && <Dialog title={deleting.fileOnly ? "删除原件" : "删除整组"} onClose={() => setDeleting(null)}>
+    <p>{deleting.fileOnly
+      ? `删除“${name}”的原件和解析内容？已保存的问答会保留。`
+      : `永久删除“${name}”和这组问答？此操作无法撤销。`}</p>
+    <footer className="dialog-actions">
+      <button type="button" className="secondary-button" data-initial-focus onClick={() => setDeleting(null)}>取消</button>
+      <button type="button" className="danger-button" onClick={() => void remove(deleting.id, deleting.fileOnly)}>确认删除</button>
+    </footer>
+  </Dialog>}</>;
 }

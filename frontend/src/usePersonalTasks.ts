@@ -4,18 +4,20 @@ import type { PersonalTask, PersonalTaskFilter, PersonalTaskInput, PersonalTaskL
 
 type TaskFilters = Pick<PersonalTaskQuery, "filter" | "plan_filter" | "keyword" | "deadline_from" | "deadline_until" | "overdue_only">;
 const pageSize = 50;
+const defaultFilters: TaskFilters = { filter: "active", plan_filter: "all", keyword: "", deadline_from: null, deadline_until: null, overdue_only: false };
 
 export function usePersonalTasks() {
   const [items, setItems] = useState<PersonalTaskListItem[]>([]);
   const [timezone, setTimezone] = useState("");
   const [revision, setRevision] = useState(0);
-  const [filters, setFiltersState] = useState<TaskFilters>({ filter: "active", plan_filter: "all", keyword: "", deadline_from: null, deadline_until: null, overdue_only: false });
+  const [filters, setFiltersState] = useState<TaskFilters>(defaultFilters);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [accessDenied, setAccessDenied] = useState(false);
   const queryRef = useRef(filters); queryRef.current = filters;
   const loadedCount = useRef(0);
   const nextOffset = useRef(0);
@@ -23,6 +25,15 @@ export function usePersonalTasks() {
   const controller = useRef<AbortController | null>(null);
   const mutation = useRef(false);
   const loadingRef = useRef(loading); loadingRef.current = loading;
+
+  const listFailed = useCallback((reason: unknown) => {
+    if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+      setAccessDenied(true);
+      setItems([]); setTimezone(""); setTotal(0); setHasMore(false);
+      loadedCount.current = 0; nextOffset.current = 0;
+      setError(reason.message);
+    } else setError("事务列表读取失败，请重试");
+  }, []);
 
   const reload = useCallback(async (preserveLoaded = false): Promise<boolean> => {
     const current = ++sequence.current;
@@ -45,19 +56,19 @@ export function usePersonalTasks() {
       }
       if (current === sequence.current) {
         const loaded = [...collected.values()];
+        setAccessDenied(false);
         setItems(loaded); loadedCount.current = loaded.length; nextOffset.current = offset;
         setHasMore(more && offset < first.total); setTotal(first.total); setTimezone(first.timezone); setError("");
       }
       return true;
     } catch (reason) {
       if ((reason as Error).name === "AbortError" || current !== sequence.current) return true;
-      if (reason instanceof ApiError && reason.status === 403) { setItems([]); setTimezone(""); setHasMore(false); setTotal(0); }
-      setError("事务列表读取失败，请重试");
+      listFailed(reason);
       return false;
     } finally {
       if (current === sequence.current) setLoading(false);
     }
-  }, []);
+  }, [listFailed]);
 
   const loadMore = useCallback(async () => {
     if (loadingMore || loading || !hasMore) return;
@@ -77,9 +88,9 @@ export function usePersonalTasks() {
         setTotal(result.total); setHasMore(result.has_more); setTimezone(result.timezone);
       }
     } catch (reason) {
-      if ((reason as Error).name !== "AbortError" && current === sequence.current) setError("事务列表读取失败，请重试");
+      if ((reason as Error).name !== "AbortError" && current === sequence.current) listFailed(reason);
     } finally { if (current === sequence.current) setLoadingMore(false); }
-  }, [hasMore, loading, loadingMore]);
+  }, [hasMore, listFailed, loading, loadingMore]);
 
   const setFilters = useCallback((update: Partial<TaskFilters>) => {
     const next = { ...queryRef.current, ...update };
@@ -91,7 +102,8 @@ export function usePersonalTasks() {
   }, []);
 
   useEffect(() => {
-    void reload();
+    // 筛选变化会先清零已读条数，标签恢复时则重读之前展开的范围。
+    void reload(true);
     const onFocus = () => { if (!mutation.current && !loadingRef.current) void reload(true); };
     const timer = window.setInterval(onFocus, 60_000);
     window.addEventListener("focus", onFocus);
@@ -114,7 +126,8 @@ export function usePersonalTasks() {
 
   return { items, timezone, revision, filter: filters.filter, planFilter: filters.plan_filter, keyword: filters.keyword,
     deadlineFrom: filters.deadline_from, deadlineUntil: filters.deadline_until, overdueOnly: filters.overdue_only,
-    total, hasMore, loading, loadingMore, pending, error,
+    total, hasMore, loading, loadingMore, pending, error, accessDenied,
+    resetFilters: () => setFilters(defaultFilters),
     setFilter: (filter: PersonalTaskFilter) => setFilters({ filter }),
     setPlanFilter: (plan_filter: PlanFilter) => setFilters({ plan_filter, ...(plan_filter === "ended" ? { filter: "all" as const } : {}) }),
     setKeyword: (keyword: string) => setFilters({ keyword }),

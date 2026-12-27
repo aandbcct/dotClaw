@@ -140,6 +140,20 @@ it("深链接仅精确读取未加载跟进，且使用目标跟进作为回复�
   expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
 });
 
+it("桌面通知只定位跟进，不把正在起草的回复改给另一条消息", async () => {
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
+  mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));
+  const props = { onOpenWork: vi.fn(), active: true, theme: "dark" as const, onToggleTheme: vi.fn(), onOpenNavigation: vi.fn(), onFocusTask: vi.fn(), onOperationsCommitted: vi.fn() };
+  const { rerender } = render(<AssistantWorkspace {...props} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("51"));
+  rerender(<AssistantWorkspace {...props} targetNotificationId={51} />);
+  await waitFor(() => expect(screen.getByTestId("reply-reference").textContent).toBe("51"));
+  rerender(<AssistantWorkspace {...props} locateNotificationId={7} />);
+  await waitFor(() => expect(screen.getByTestId("followup-ids").textContent).toContain("7"));
+  expect(screen.getByTestId("reply-reference").textContent).toBe("51");
+  expect(screen.getByTestId("target-message").textContent).toBe("followup-message-7");
+});
+
 it("历史引用精确补载未见跟进供查看，不选择composer引用", async () => {
   mocks.listAssistantFollowupMessages.mockResolvedValue(page([item(51)], 50));
   mocks.getAssistantFollowupMessage.mockResolvedValue(item(7));

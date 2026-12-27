@@ -1,6 +1,7 @@
 .composer-hint { flex-wrap:wrap; gap:0 8px; }
 .modal.media-dialog { width:min(660px,calc(100vw - 24px)); padding:20px; overflow-wrap:anywhere; }
 .media-body { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; font-size:14px; }
+.media-main,.media-compose,.media-source { display:contents; }
 .media-body p { margin:0; white-space:pre-wrap; }
 .media-body small { color:var(--muted); line-height:1.6; }
 .media-upload { display:grid; gap:8px; padding:16px; border:1px dashed var(--accent); border-radius:12px; background:var(--surface); }

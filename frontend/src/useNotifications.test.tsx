@@ -33,6 +33,24 @@ async function settlePromises() {
 }
 
 describe("全局通知轮询", () => {
+  it("读取通知能力单独失败时保留错误，并在下一轮恢复 Windows 状态", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/notifications/capabilities")) {
+        if (++attempts === 1) return json({ error: { message: "暂时无法读取系统通知", code: "offline" } }, 503);
+        return json({ system_channel: "windows", native_enabled: true, native_error: null });
+      }
+      return json({ items: [], unread_count: 1, watermark: 1, next_after_id: 1, has_more: false });
+    });
+    const delivery: NotificationDeliveryPort = { permission: () => "default", requestPermission: async () => "default", deliver: vi.fn() };
+    render(<Harness delivery={delivery} />);
+    await settlePromises();
+    expect(screen.getByRole("alert").textContent).toBe("暂时无法读取系统通知");
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(attempts).toBe(2);
+    expect(screen.getByRole("alert").textContent).toBe("");
+  });
   it("同一后台通知更新水位而无新 ID 时刷新站内列表，不重新投递", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {

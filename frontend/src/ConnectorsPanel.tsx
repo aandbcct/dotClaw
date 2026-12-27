@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, requestJson } from "./api";
+import { desktopConnected } from "./desktop/transport";
 import "./connectors.css";
 
 const endpoint = "/api/v1/connectors";
@@ -69,7 +70,7 @@ export function ConnectorsPanel() {
           {failed ? "重新读取" : "刷新状态"}
         </button>
       </div>
-      <p>Windows 使用 DPAPI 加密保存授权信息，其他系统仅使用当前用户私有文件保存。调用外部服务时会向其发送必要数据，读取结果可能进入模型上下文。</p>
+      <p>{desktopConnected() ? "授权信息由 Windows 按当前用户加密保存。" : "Windows 使用 DPAPI 加密保存授权信息，其他系统仅使用当前用户私有文件保存。"}调用外部服务时会向其发送必要数据，读取结果可能进入模型上下文。</p>
     </div>
     {failed ? <p role="alert" className="settings-error">无法读取连接器，请检查本地服务。</p>
       : !items ? <p role="status" className="settings-loading">正在读取连接器…</p>
@@ -94,7 +95,9 @@ export function ConnectorsPanel() {
                 onClick={() => setOpen(open === item.id ? "" : item.id)}>
                 <span><strong>{item.name}</strong><small>{item.description}</small></span>
                 <span className="connector-state" data-state={item.state}>{states[item.state]}</span>
-                <span aria-hidden="true">{open === item.id ? "−" : "+"}</span>
+                {desktopConnected() ? <span className="desk-connector-action">
+                  {open === item.id ? "收起" : item.state === "available" ? "配置安装" : "管理"}
+                </span> : <span aria-hidden="true">{open === item.id ? "−" : "+"}</span>}
               </button>
               {open === item.id && <ConnectorControls item={item} busy={busy} setBusy={setBusy}
                 onChange={(next) => setItems(items.map((entry) => entry.id === item.id ? next : entry))} />}

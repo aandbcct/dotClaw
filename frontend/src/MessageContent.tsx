@@ -5,6 +5,8 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import "katex/dist/katex.min.css";
+import { Copy } from "lucide-react";
+import { desktopConnected } from "./desktop/transport";
 import { Dialog } from "./Dialog";
 
 /** 复制始终取原文，反馈不改变按钮尺寸。 */
@@ -19,8 +21,8 @@ export function CopyButton({ getText, label }: { getText: () => string; label: s
     try { await navigator.clipboard.writeText(getText()); setFeedback("已复制"); }
     catch { setFeedback("复制失败，请手动选择"); }
   }
-  return <button className="copy-button" type="button" onClick={() => void copy()} aria-label={label}>
-    <span aria-hidden="true">{label}</span><span className="copy-feedback" role="status">{feedback}</span>
+  return <button className="copy-button" type="button" onClick={() => void copy()} title={label} aria-label={label}>
+    <span aria-hidden="true">{desktopConnected() && label === "复制回答" ? <Copy /> : label}</span><span className="copy-feedback" role="status">{feedback}</span>
   </button>;
 }
 
@@ -47,6 +49,13 @@ function CodeBlock({ node: _node, children, ...props }: ComponentProps<"pre"> & 
 function ZoomImage({ src, alt, node: _node, ...props }: ComponentProps<"img"> & ExtraProps) {
   const [open, setOpen] = useState(false);
   if (!src) return null;
+  if (desktopConnected() && typeof src === "string") {
+    const url = URL.parse(src, location.href);
+    if (!url) return <span>{alt || "图片地址无效"}</span>;
+    if (url.origin !== location.origin && ["http:", "https:"].includes(url.protocol)) {
+      return <a href={url.href}>{alt || "图片"} · 在浏览器打开图片（{url.host}）</a>;
+    }
+  }
   return <>
     <button className="image-zoom" type="button" aria-label={`放大图片：${alt || "图片"}`} onClick={() => setOpen(true)}><img src={src} alt={alt || ""} {...props} loading="lazy" /></button>
     {open && <Dialog title="图片预览" className="image-dialog" onClose={() => setOpen(false)}><img src={src} alt={alt || ""} /></Dialog>}

@@ -12,6 +12,7 @@ export function useWorkPages<T extends { id: string }>(read: PageReader<T>, acti
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
   const depth = useRef(1);
+  const previousRead = useRef(read);
   const load = useCallback(async (cursor?: string) => {
     if (request.current) return;
     const controller = new AbortController();
@@ -40,7 +41,7 @@ export function useWorkPages<T extends { id: string }>(read: PageReader<T>, acti
       setError("");
     } catch (reason) {
       if (controller.signal.aborted) return;
-      if (reason instanceof ApiError && reason.status === 403) {
+      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
         setItems([]); setNext(null);
       }
       setError(reason instanceof Error ? reason.message : "读取工作记录失败");
@@ -49,6 +50,9 @@ export function useWorkPages<T extends { id: string }>(read: PageReader<T>, acti
     }
   }, [read]);
   useEffect(() => {
+    // 标签重新显示会重放副作用，只有查询发生变化才重置分页。
+    if (previousRead.current === read) return;
+    previousRead.current = read;
     depth.current = 1;
     setItems([]); setNext(null); setError("");
   }, [read]);

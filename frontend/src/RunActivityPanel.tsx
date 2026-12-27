@@ -15,6 +15,7 @@ interface RunActivityPanelProps {
   assistantPreviewFor?: (runId: string, callId: string) => AssistantPreviewState | null;
   onRetryAssistantPreview?: (runId: string) => void;
   children?: ReactNode;
+  desktopActions?: ReactNode;
 }
 const LABELS: Record<string, string> = {
   sending: "正在发送", processing: "处理中", thinking: "正在思考", responding: "正在生成", tool_running: "正在执行工具", stopping: "正在停止",
@@ -24,7 +25,7 @@ const LABELS: Record<string, string> = {
 const activeStages = new Set(["sending", "processing", "thinking", "responding", "tool_running", "stopping", "waiting_approval", "waiting_delegation", "recoverable", "unknown"]);
 
 /** 思考与步骤分别展示真实来源；正文和操作仍属于同一条助手消息。 */
-export function RunActivityPanel({ message, activities, canControl, onLoadRun, onCheckStatus, onRestoreInput, onApprove, onResumeDelegation, onResumeRun, onAbandon, abandoningRunId, assistantPreviewFor, onRetryAssistantPreview, children }: RunActivityPanelProps) {
+export function RunActivityPanel({ message, activities, canControl, onLoadRun, onCheckStatus, onRestoreInput, onApprove, onResumeDelegation, onResumeRun, onAbandon, abandoningRunId, assistantPreviewFor, onRetryAssistantPreview, desktopActions, children }: RunActivityPanelProps) {
   const execution = message.execution;
   const active = Boolean(execution && activeStages.has(execution.stage));
   const [expanded, setExpanded] = useState(active);
@@ -42,13 +43,10 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
   }
   const abandoned = execution?.stage === "abandoned" || (!execution && activities.find((activity) => activity.run_id === message.run_ids?.[0])?.status === "abandoned");
   const error = abandoned ? null : execution?.error || activities.find((activity) => activity.status !== "abandoned" && activity.error)?.error;
-  return <div className="message-execution">
-    <div className="execution-status" role="status">
-      {active && !["unknown", "recoverable", "waiting_approval", "waiting_delegation"].includes(execution!.stage) ? <span className="execution-spinner" aria-hidden="true" /> : <span aria-hidden="true">{abandoned ? "⊘" : error ? "!" : active ? "◌" : "✓"}</span>}
-      <span>{abandoned ? "已放弃" : execution ? LABELS[execution.stage] : "执行过程"}</span>
-      <button type="button" aria-expanded={expanded} onClick={toggle}>{expanded ? "收起过程" : "执行记录"}</button>
-    </div>
-    {expanded && <div className="execution-process">
+  // 已完成的回答先呈现正文。运行、异常和待确认信息仍留在正文前面。
+  const settled = desktopActions && !abandoned && !error && !execution?.statusError
+    && (!execution || execution.stage === "completed") && !canControl;
+  const process = expanded && <div className="execution-process">
       {message.reasoning && <details className="reasoning"><summary>思考过程</summary><p>{message.reasoning}</p></details>}
       {(message.run_ids || []).map((runId) => {
         const activity = activities.find((item) => item.run_id === runId);
@@ -85,8 +83,24 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
           <footer className="run-id"><span>运行 ID：{runId}</span><CopyButton label="复制运行 ID" getText={() => runId} /></footer>
         </section>;
       })}
-    </div>}
+    </div>;
+  return <div className="message-execution">
+    {!settled && <>
+      <div className="execution-status" role="status">
+      {active && !["unknown", "recoverable", "waiting_approval", "waiting_delegation"].includes(execution!.stage) ? <span className="execution-spinner" aria-hidden="true" /> : <span aria-hidden="true">{abandoned ? "⊘" : error ? "!" : active ? "◌" : "✓"}</span>}
+      <span>{abandoned ? "已放弃" : execution ? LABELS[execution.stage] : "执行过程"}</span>
+      <button type="button" aria-expanded={expanded} onClick={toggle}>{expanded ? "收起过程" : "执行记录"}</button>
+    </div>
+      {process}
+    </>}
     {children}
+    {desktopActions && <div className="message-actions">
+      {desktopActions}
+      {settled && (message.run_ids?.length || message.reasoning) ? <button type="button" aria-expanded={expanded} onClick={toggle}>
+        {expanded ? "收起详情" : "执行详情"}
+      </button> : null}
+    </div>}
+    {settled && process}
     {(error || execution?.statusError || execution?.stage === "unknown") && <div className={`execution-feedback ${execution?.stage === "unknown" ? "execution-feedback--unknown" : ""}`} role="alert">
       {error && <p>{error.message}</p>}
       {execution?.stage === "unknown" && !error && <p>结果待确认，请查询运行状态，不要重复发送。</p>}

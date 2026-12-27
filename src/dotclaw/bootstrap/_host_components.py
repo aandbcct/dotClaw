@@ -18,7 +18,8 @@ from ..tools.sandbox.tools import SandboxHandler
 
 if TYPE_CHECKING:
     from dotclaw.channel.base import Channel
-    from dotclaw.config.settings import Config
+    from dotclaw.config.settings import Config, RouterConfig
+    from dotclaw.llm.proxy import LLMProxy
     from dotclaw.context.ports import AgentDirectoryPort, SkillRegistryPort
     from dotclaw.runtime.application.ports import ContextPort
     from dotclaw.skills.registry import SkillRegistry
@@ -79,16 +80,21 @@ async def _init_async(
 def _build_llm(config: Config, project_root: Path):
     """构建 LLMProxy ← ModelRouter（内持 RateLimiter + CircuitBreaker）。"""
     from dotclaw.config import load_router_config, _build_router_config_from_legacy
-    from dotclaw.llm.model_router import ModelRouter
-    from dotclaw.llm.rate_limiter import RateLimiter, RateLimitConfig
-    from dotclaw.llm.circuit_breaker import CircuitBreaker, BreakerConfig
-    from dotclaw.llm.proxy import LLMProxy
 
     router_config_path = project_root / "model_router_config.yaml"
     if router_config_path.exists():
         router_config = load_router_config(str(router_config_path))
     else:
         router_config = _build_router_config_from_legacy(config.llm)
+    return _create_llm(router_config)
+
+
+def _create_llm(router_config: RouterConfig) -> LLMProxy:
+    """文件配置和桌面内存配置共用限流、熔断及模型路由装配。"""
+    from dotclaw.llm.model_router import ModelRouter
+    from dotclaw.llm.rate_limiter import RateLimiter, RateLimitConfig
+    from dotclaw.llm.circuit_breaker import CircuitBreaker, BreakerConfig
+    from dotclaw.llm.proxy import LLMProxy
 
     rate_limit_configs = {}
     breaker_configs = {}

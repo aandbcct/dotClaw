@@ -12,8 +12,7 @@ if TYPE_CHECKING:
     from ..shared_memory.use import MemoryUse
 
 from ..agent.identity import AgentIdentity
-from ..config.settings import Config
-from ..config.settings import load_router_config
+from ..config.settings import Config, RouterConfig, load_router_config
 from ..context.ports import KnowledgeSearchPort
 from ..context import (
     ContextDependencies,
@@ -84,6 +83,7 @@ def build_runtime_services(
     skill_registry: SkillRegistry | None,
     agent_registry: AgentRegistry,
     preferred_model: str,
+    router_config: RouterConfig | None = None,
     knowledge_base: KnowledgeSearchPort | None = None,
     memory_use: MemoryUse | None = None,
     sandbox: SandboxService | None = None,
@@ -139,7 +139,7 @@ def build_runtime_services(
             tool_executor,
             project_root,
             agent_registry,
-            load_router_config(project_root / "model_router_config.yaml"),
+            router_config if router_config is not None else load_router_config(project_root / "model_router_config.yaml"),
             run_repository=run_repository,
         ),
         approval_service=approval_service,

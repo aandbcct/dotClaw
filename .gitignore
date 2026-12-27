@@ -55,3 +55,8 @@ build/
 
 # 主子代理本地协作记录
 /.agent-work/
+
+# Windows 桌面构建产物
+/desktop/target/
+/desktop/gen/
+/desktop/runtime/

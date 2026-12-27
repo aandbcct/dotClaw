@@ -35,7 +35,9 @@ function patchMessageExecution(view: ConversationView): ConversationView {
     else if (["completed", "failed", "cancelled"].includes(view.phase)) stage = view.phase as MessageExecution["stage"];
     else if (view.submissionStage === "sending") stage = "sending";
     else if (view.submissionStage === "accepted" && !["thinking", "responding", "tool_running"].includes(stage)) stage = "processing";
-    return { ...message, run_ids: view.runId ? Array.from(new Set([...(message.run_ids || []), view.runId])) : message.run_ids,
+    // 状态流可能先于消息流确认终态，随后刷新还会把临时消息 ID 换成正式 ID。
+    return { ...message, pending: finalStages.has(stage) ? false : message.pending,
+      run_ids: view.runId ? Array.from(new Set([...(message.run_ids || []), view.runId])) : message.run_ids,
       execution: { ...execution, stage, error: stage === "abandoned" ? null : view.error ? { code: view.errorCode, message: view.error, retryable: view.retryable } : null, statusError: view.statusError } };
   }) };
 }
@@ -67,7 +69,8 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
   const viewsRef = useRef(views);
   const streams = useRef(new Map<string, AbortController>());
   const observers = useRef(new Map<string, { runId: string; controller: AbortController; timer?: number; attempt: number }>());
-  const selectedRef = useRef<string | null>(null);
+  // undefined 表示尚未选择，null 表示用户明确选择了新对话。
+  const selectedRef = useRef<string | null | undefined>(undefined);
   const terminal = useRef(new Set<string>());
   const revisions = useRef(new Map<string, number>());
   const factVersions = useRef(new Map<string, number>());
@@ -247,11 +250,13 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       try { await refresh(id); } catch (error) { patch(id, { statusError: "状态查询失败：完成记录读取失败，" + errorText(error) }); }
     }
   }
-  async function open(session: SessionSummary): Promise<void> {
+  async function open(session: SessionSummary, newlyCreated = false): Promise<void> {
     for (const id of observers.current.keys()) if (id !== session.id) stopObservation(id);
     selectedRef.current = session.id;
     setSelectedId(session.id);
     writePreference(preferenceKey, session.id);
+    // 新建会话为空，避免迟到的详情查询覆盖首条消息或下一条草稿。
+    if (newlyCreated) return;
     if (viewsRef.current[session.id]) { await readActivity(session.id); return; }
     patch(session.id, { loading: true });
     try {
@@ -261,24 +266,28 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
       if (current?.phase === "running" && !current.activity?.generation) patch(session.id, { detached: true });
     } catch (error) { patch(session.id, { loading: false, error: errorText(error) }); }
   }
+  async function loadSessions() {
+    setLoading(true);
+    try {
+      const items = await listSessions();
+      if (!alive.current) return;
+      setLoadError("");
+      // 列表返回前也可能已经建好第一条会话。
+      setSessions((current) => [...current.filter((entry) => !items.some((item) => item.id === entry.id)), ...items]);
+      if (selectedRef.current !== undefined) return;
+      const last = readPreference<string | null>(preferenceKey, null);
+      const selected = items.find((item) => item.id === last) || items.find((item) => !item.archived);
+      if (selected) await open(selected);
+    } catch (error) {
+      if (alive.current) setLoadError(errorText(error));
+    } finally {
+      if (alive.current) setLoading(false);
+    }
+  }
   useEffect(() => {
     alive.current = true;
-    void (async () => {
-      try {
-        if (autoLoad) {
-          const items = await listSessions();
-          if (!alive.current) return;
-          setSessions(items);
-          const last = readPreference<string | null>(preferenceKey, null);
-          const selected = items.find((item) => item.id === last) || items.find((item) => !item.archived);
-          if (selected) await open(selected);
-        }
-      } catch (error) {
-        if (alive.current) setLoadError(errorText(error));
-      } finally {
-        if (alive.current) setLoading(false);
-      }
-    })();
+    if (autoLoad) void loadSessions();
+    else setLoading(false);
     return () => {
       alive.current = false;
       for (const id of observers.current.keys()) stopObservation(id);
@@ -488,5 +497,5 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
   return { sessions, selectedId, selected: sessions.find((session) => session.id === selectedId) || null,
     views, view: selectedId ? views[selectedId] || emptyView() : emptyView(), loading, loadError,
     isStreaming: (id: string | null) => Boolean(id && streams.current.has(id)),
-    open, startNew, upsert, refresh, send, control, stop, checkRunStatus, loadRunActivity, abandon, patch, remove };
+    open, startNew, upsert, refresh, loadSessions, send, control, stop, checkRunStatus, loadRunActivity, abandon, patch, remove };
 }

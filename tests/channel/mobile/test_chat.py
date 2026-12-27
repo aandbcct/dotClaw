@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from dotclaw.channel.web.app import create_app
+from dotclaw.desktop.gateway import DESKTOP_ORIGIN, protect
 from dotclaw.runtime.domain.cancellation import CancellationDisposition, CancellationReceipt
 from dotclaw.runtime.domain.scope import RunScope, RunScopeKind
 
@@ -59,7 +60,8 @@ async def test_lost_first_response_reconnect_and_single_drive(mobile):
     assert "tools" not in snapshot and "steps" not in snapshot
 
 
-async def test_recover_preparation_from_computer_after_lost_phone(mobile):
+@pytest.mark.parametrize("desktop", [False, True], ids=["web", "desktop"])
+async def test_recover_preparation_from_computer_after_lost_phone(mobile, desktop):
     runtime = mobile.case.runtime
     runtime.prepare_error = True
     key = str(uuid4())
@@ -76,10 +78,16 @@ async def test_recover_preparation_from_computer_after_lost_phone(mobile):
     run, turn = receipt["run_id"], receipt["turn_id"]
     url = f"{ADMIN}/turns/{turn}/retry-prepare"
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=LOCAL,
-                                    headers={"Origin": LOCAL}) as admin:
+        target = protect(app, "fixture", 8765, local=True) if desktop else app
+        headers = {"Origin": DESKTOP_ORIGIN, "Authorization": "Bearer fixture"} if desktop else {"Origin": LOCAL}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=target), base_url=LOCAL,
+                                    headers=headers) as admin:
             state = (await admin.get("/api/v1/assistant/state")).json()
             assert state["active_turn"]["can_retry_mobile"] is True
+            if not desktop:
+                claimed = {"Origin": DESKTOP_ORIGIN, "X-DotClaw-Local-Desktop": "true"}
+                assert (await admin.post(url, json={"run_id": run}, headers=claimed)).status_code == 403
+                assert len(runtime.prepares) == 1
             assert (await admin.post(url, json={"run_id": str(uuid4())})).status_code == 404
             assert (await admin.post(url, json={"run_id": run, "content": "替换"})).status_code == 422
             assert (await admin.post(url, json={"run_id": run})).status_code == 503

@@ -43,6 +43,23 @@ function setup(initial: BackgroundExecution, control?: (body: Record<string, unk
 describe("后台执行详情契约", () => {
   const approval = { action: "approval" as const, run_id: "child", approval_id: "a/1", call_id: "c", target_version: "v1", summary: "替换原稿", target_path: "draft.txt", preview: "完整的拟写文本", expires_at: null };
 
+  it.each([["/jobs/job-1", 401], ["/executions?", 403], ["/executions/execution-1", 404]] as const)("已打开的委托或执行失去访问权后移除旧内容和控制按钮 %s", async (endpoint, status) => {
+    const api = setup({ ...base, controls: [approval] });
+    render(<BackgroundTaskDetail {...props} />);
+    await screen.findByText("完整的拟写文本");
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => String(url).includes(endpoint)
+      ? Promise.resolve(Response.json({ error: { message: "已不可访问", code: "denied" } }, { status }))
+      : api.fetch(url, init));
+    fireEvent.focus(window);
+    await screen.findByText("已不可访问");
+    expect(screen.queryByText("完整的拟写文本")).toBeNull();
+    expect(screen.queryByText("汇总资料")).toBeNull();
+    expect(screen.getByRole("button", { name: "返回后台任务" })).toBeTruthy();
+    vi.stubGlobal("fetch", api.fetch);
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByText("完整的拟写文本");
+  });
+
   it("选中执行的历史状态与详情中的子任务审批一致", async () => {
     setup({ ...base, run_state: { mode: { type: "suspended", reason: "delegation" } }, controls: [approval] });
     render(<BackgroundTaskDetail {...props} />);

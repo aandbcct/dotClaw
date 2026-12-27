@@ -1,5 +1,7 @@
 # dotClaw 开发者 Wiki
 
+> Windows 桌面入口复用 Web 业务接口和本地宿主。[使用与构建](../windows-client.md) · [进程和数据边界](../Development/windows-client/spec.md)
+
 > 本 Wiki 面向参与 dotClaw 开发、扩展和排障的开发者。  
 > 阅读顺序遵循“项目地图 → 核心链路 → 模块 → 逻辑组件 → 核心类 → 修改入口”，不要求读者先理解源码目录。
 
