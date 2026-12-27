@@ -11,7 +11,7 @@ from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_initial, verify_quote, verify_task_fields,
+    preflight, require_direct, verified_inverse, verify_initial, verify_quote, verify_task_fields,
 )
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
@@ -21,6 +21,7 @@ from .calendar_reviews import (
     require_independent, retire, save_review,
 )
 from .calendar_service import CalendarCaller, _has_conflict, _review_result
+from .calendar_text import require_coverage, spoken_window
 from .models import (
     AssistantOperationResult, AssistantRequest,
     PlanItem, RequestBatchIntent, RequestCreateIntent, RequestDetailData,

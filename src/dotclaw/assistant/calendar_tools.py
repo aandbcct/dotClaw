@@ -16,9 +16,8 @@ from ..personal_tasks.models import InvalidPersonalTaskInput, validate_planning_
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    decision_matches, matches_choice, matches_group, preflight, require_coverage, require_direct, spoken_window, tool_caller,
-    verified_inverse, verify_feedback_fields, verify_initial, verify_input, verify_preferences, verify_quote,
-    verify_task_fields,
+    preflight, require_direct, tool_caller, verified_inverse, verify_feedback_fields, verify_initial,
+    verify_input, verify_quote, verify_task_fields,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -29,6 +28,9 @@ from .calendar_groups import save_group
 from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, derive_planning, prepare
 from .calendar_reviews import CalendarFailure, allocated, display, load_review, presented_at, receipts, require_independent
 from .calendar_service import CalendarCaller
+from .calendar_text import (
+    decision_matches, matches_choice, matches_group, require_coverage, spoken_window, verify_preferences,
+)
 from .models import (
     AssistantOperationName, AssistantOperationResult, AssistantRequest, RequestCreateIntent, RequestFollowupIntent,
     RequestStatusIntent, RequestUpdateIntent, TaskPatch, TaskPlanningInput,
