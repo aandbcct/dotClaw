@@ -856,3 +856,47 @@ async def test_g19_g20_a_reference_to_a_task_is_not_authority_to_end_it(chat, wo
     assert task.version == 1 and reminders[0].status == "active"
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT status FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] != "stopped"
+
+
+@pytest.mark.asyncio
+async def test_g05_weekly_updates_require_explicit_scope_and_preserve_other_days(chat):
+    chat.turn("我的每周可排时间")
+    initial = (await chat.call("calendar.preferences.get", {}))["data"]
+    monday = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "block"}
+    tuesday = {**monday, "weekday": 2}
+    save = {"timezone": initial["timezone"], "expected_version": initial["version"], "windows": [monday]}
+    saved = (await chat.call("calendar.preferences.set", {
+        **save, "source_quote": chat.turn("把每周一19点到22点设为禁排时间")}))["data"]
+    request = {**save, "expected_version": saved["version"]}
+    addition = "新增每周二19点到22点，设为禁排时间"
+    for phrase, changes in [
+        ("我没有要求清空每周可排时间", []), ("清空每周二的禁排时间", []),
+        ("想知道怎么清空每周可排时间", []), ("这次把每周一19点到22点改为可排时间", []),
+        (addition, [tuesday]), (addition, [monday, {**tuesday, "mode": "allow"}]),
+        (addition, [monday, {**tuesday, "weekday": 3}]), (addition, [monday, {**tuesday, "start": "10:00"}]),
+    ]:
+        await chat.call("calendar.preferences.set", {**request, "source_quote": chat.turn(phrase),
+                        "windows": changes}, error="forbidden")
+        assert (await chat.call("calendar.preferences.get", {}))["data"] == saved
+    update = {**request, "windows": [monday, tuesday], "source_quote": chat.turn(addition)}
+    result = await chat.call("calendar.preferences.set", update)
+    assert result["data"]["windows"] == [monday, tuesday]
+    assert await chat.call("calendar.preferences.set", update, replay=True) == result
+    await chat.call("calendar.preferences.set", {**update, "source_quote": chat.turn(addition)}, error="version_conflict")
+    adjusted = {**tuesday, "start": "20:00"}
+    result = await chat.call("calendar.preferences.set", {**request, "windows": [monday, adjusted],
+        "expected_version": result["data"]["version"], "source_quote": chat.turn("把每周二禁排时间改为20点到22点")})
+    assert result["data"]["windows"] == [monday, adjusted]
+
+
+@pytest.mark.asyncio
+async def test_g05_cross_midnight_weekly_change_requires_both_days(chat):
+    chat.turn("每周可排时间")
+    before = (await chat.call("calendar.preferences.get", {}))["data"]
+    value = {"timezone": before["timezone"], "expected_version": before["version"],
+             "source_quote": chat.turn("把每周日23点到1点设为禁排时间")}
+    late = {"weekday": 7, "start": "23:00", "end": "24:00", "mode": "block"}
+    early = {"weekday": 1, "start": "00:00", "end": "01:00", "mode": "block"}
+    await chat.call("calendar.preferences.set", {**value, "windows": [late]}, error="forbidden")
+    saved = await chat.call("calendar.preferences.set", {**value, "windows": [late, early]})
+    assert saved["data"]["windows"] == [late, early]

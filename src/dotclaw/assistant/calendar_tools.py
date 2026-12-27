@@ -17,7 +17,7 @@ from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersio
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
     decision_matches, matches_choice, matches_group, preflight, require_direct, spoken_window, tool_caller,
-    verified_inverse, verify_initial, verify_input, verify_quote,
+    verified_inverse, verify_initial, verify_input, verify_preferences, verify_quote,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -122,17 +122,11 @@ class CalendarTools:
     async def preferences(self, value: CalendarPreferencesUpdate, context: ToolExecutionContext):
         async def run(caller):
             verify_quote(caller.text, value.source_quote)
-            text = caller.text
-            if (re.search(r"不(?:要|想|打算|保存|用|必)|没让|别|临时|这次|只限|如果|假设|[?？“”「」]|"
-                          r"查|看看|是否|能否|能不能|怎么|如何|办法|吗", text)
-                    or not re.search(r"可排|禁排|排期|排程|日程|安排时间|时间偏好", text)):
-                raise CalendarFailure("forbidden", "长期调整可排时间需要本人明确委托")
-            clearing = bool(re.search(r"清空|清除全部|重置|恢复默认", text))
-            if clearing != (not value.windows):
-                raise CalendarFailure("forbidden", "清空需要单独明确要求，不能同时设置其他窗口")
-            if not clearing and (not re.search(r"以后|每周|长期|从今|默认|始终|记住", text)
-                                 or not re.search(r"设为|设置|改为|改成|保存|记住|禁止安排|只排|只许|只允许", text)):
-                raise CalendarFailure("forbidden", "请明确要求长期设置可排时间")
+            current = await self.calendar.read(CalendarPreferencesGet())
+            if current.version != value.expected_version:
+                raise PersonalTaskVersionConflict("calendar_preferences")
+            # 提交时仓储用同一个版本做条件写，预检之后并发修改也不能被覆盖。
+            verify_preferences(caller.text, current, value)
             return await self.calendar.preferences(value, caller)
 
         return await self.invoke("calendar.preferences.set", value, context, run)

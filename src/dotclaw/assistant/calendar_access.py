@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo
 
 from ..personal_tasks.calendar import ACTIVE
-from ..personal_tasks.calendar_models import CalendarSnapshot, Constraints, Interval
+from ..personal_tasks.calendar_models import CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, Constraints, Interval
 from ..personal_tasks.models import PersonalTaskKind, TaskDeadline
 from ..runtime.domain.facts import MessageRole, RunMessageKind
 from ..runtime.domain.scope import RunScope, RunScopeKind
@@ -69,6 +69,68 @@ def _matches_time(match: re.Match, local: datetime) -> bool:
     if not match["period"] and not match["m"] and 1 <= hour <= 12:
         return hour % 12 == local.hour % 12 and minute == local.minute
     return (hour, minute) == (local.hour, local.minute)
+
+
+def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPreferencesSet) -> None:
+    """整周替换必须保留委托以外的规则。空数组只接受明确的整体重置。"""
+    if (_NO_COMMIT.search(text) or _PREVIEW.search(text) or re.search(r"临时|这次|只限|查|办法|怎么|了解|想知道", text)
+            or not re.search(r"可排|禁排|排期|排程|日程|安排时间|时间偏好", text)):
+        raise CalendarFailure("forbidden", "长期调整可排时间需要本人明确委托")
+    if before.timezone != after.timezone and after.timezone not in text:
+        raise CalendarFailure("forbidden", "未明确要求调整时间偏好的时区")
+    if not after.windows:
+        reset = re.fullmatch(r"(?:请|帮我|替我|把|将|我的?|的|每周|一周|全部|所有|整周|长期|默认|"
+                             r"可排|日程|排期|安排|时间|偏好|窗口|规则|设置|清空|清除|重置|恢复|[，,。！!\s])+", text)
+        if not reset or not re.search(r"清空|清除全部|重置|恢复默认", text):
+            raise CalendarFailure("forbidden", "清空全部可排时间需要单独明确要求")
+        return
+    if not (re.search(r"以后|每周|每天|工作日|周末|长期|从今|默认|始终|记住", text)
+            and re.search(r"设为|设置|改为|改成|改到|保存|记住|新增|增加|添加|删除|移除|禁止安排|只排|只许|只允许", text)):
+        raise CalendarFailure("forbidden", "请明确要求长期设置可排时间")
+    weekdays = "一二三四五六日"
+    days = {weekdays.index(m[2].replace("天", "日")) + 1 for m in _WEEKDAY.finditer(text)}
+    for span in re.finditer(r"周([一二三四五六日])(?:到|至|-)(?:周)?([一二三四五六日])", text.replace("周天", "周日")):
+        first, last = weekdays.index(span[1]), weekdays.index(span[2])
+        days.update((first + offset) % 7 + 1 for offset in range((last - first) % 7 + 1))
+    if "每天" in text or "工作日" in text:
+        days.update(range(1, 6))
+    if "每天" in text or "周末" in text:
+        days.update((6, 7))
+    modes = {"allow": r"可排|只排|只许|只允许", "block": r"禁排|禁止安排",
+             "prefer": r"优先|偏好", "avoid": r"尽量避开|尽量不排"}
+    clocks = ["%02d:%02d" % _clock_parts(m) for m in _TIME.finditer(_WEEKDAY.sub("", text))]
+    ranges = set(zip(clocks[::2], clocks[1::2]))
+    removed = [w for w in before.windows if w not in after.windows]
+    added = [w for w in after.windows if w not in before.windows]
+    for old in removed:
+        same_kind = [w for w in before.windows if w.weekday == old.weekday and w.mode == old.mode]
+        if (old.weekday not in days or not re.search(modes[old.mode], text)
+                or not re.search(r"改为|改成|改到|删除|移除", text)
+                or not any(w.weekday == old.weekday for w in added) and not re.search(r"删除|移除", text)
+                or len(same_kind) > 1 and (old.start, old.end) not in ranges):
+            raise CalendarFailure("forbidden", "请保留未明确修改的原有周规则，或在时间窗口编辑器逐项调整")
+    # 只在原文能唯一对应星期和起止时接收整周差异；跨夜须包含午夜两侧。
+    if added:
+        ranges -= {(w.start, w.end) for w in removed}
+        if (not days or not ranges or len(clocks) % 2 or len({w.mode for w in added}) != 1
+                or len(days) > 1 and len(ranges) > 1):
+            raise CalendarFailure("forbidden", "请逐个明确长期规则的星期、起止时间和可排或禁排方式")
+        mode = added[0].mode
+        expected = set()
+        for start, end in ranges:
+            if start == end:
+                raise CalendarFailure("forbidden", "请明确不同的窗口起止时间")
+            for day in days:
+                if start < end:
+                    expected.add((day, start, end))
+                else:
+                    expected.add((day, start, "24:00"))
+                    if end != "00:00":
+                        expected.add((day % 7 + 1, "00:00", end))
+        actual = {(w.weekday, w.start, w.end) for w in after.windows if w.mode == mode}
+        if (not re.search(modes[mode], text) or not expected <= actual
+                or any((w.weekday, w.start, w.end) not in expected for w in added)):
+            raise CalendarFailure("forbidden", "提交的整周窗口与明确指定的日期、时段或类型不一致")
 
 
 def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
