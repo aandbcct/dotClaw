@@ -17,7 +17,8 @@ from zoneinfo import ZoneInfo
 @pytest.mark.asyncio
 async def test_http_rejects_non_contract_dates_and_maps_version_conflict():
     task = PersonalTask("t1", "x", "", PersonalTaskStatus.PENDING, None, datetime(2026, 11, 18, tzinfo=UTC), datetime(2026, 11, 18, tzinfo=UTC), None, 1)
-    service = SimpleNamespace(create=AsyncMock(return_value=PersonalTaskView(task, False)), update=AsyncMock(side_effect=PersonalTaskVersionConflict("t1")))
+    service = SimpleNamespace(timezone=ZoneInfo("UTC"), create=AsyncMock(return_value=PersonalTaskView(task, False)),
+                              update=AsyncMock(side_effect=PersonalTaskVersionConflict("t1")))
     host = SimpleNamespace(personal_task_service=service, project_root=None, shutdown=AsyncMock())
 
     async def host_factory():

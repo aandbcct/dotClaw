@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addDaysToDateInput, dateTimeInputValue, dateTimeToRfc3339 } from "./reminderTime";
+import { addDaysToDateInput, dateTimeInputValue, dateTimeToRfc3339, possibleTimes } from "./reminderTime";
 
 describe("提醒时区输入", () => {
   it("按应用时区转换为 RFC3339 UTC，并读取既有带偏移值", () => {
@@ -7,8 +7,9 @@ describe("提醒时区输入", () => {
     expect(dateTimeInputValue("2026-12-02T02:30:00Z", "Asia/Shanghai")).toEqual({ date: "2026-12-02", time: "10:30" });
   });
 
-  it("夏令时重复时刻取较早实例，跳过不存在的时刻", () => {
-    expect(dateTimeToRfc3339("2026-11-01", "01:30", "America/New_York")).toBe("2026-11-01T05:30:00.000Z");
+  it("回拨列出实际偏移，不猜时刻，跳时拒绝", () => {
+    expect(() => dateTimeToRfc3339("2026-11-01", "01:30", "America/New_York")).toThrow(/偏移/);
+    expect(possibleTimes("2026-11-01", "01:30", "America/New_York").map((date) => date.toFormat("ZZ"))).toEqual(["-04:00", "-05:00"]);
     expect(() => dateTimeToRfc3339("2026-03-08", "02:30", "America/New_York")).toThrow(/不存在/);
   });
 

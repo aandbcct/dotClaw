@@ -27,6 +27,7 @@ import logging
 from pathlib import Path
 from ..common.resource_errors import ResourceCleanupError
 from ..connectors.access import ConnectorAccess
+from ..trace.tool_redaction import clean_tool_value, preview_url
 
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -42,7 +43,7 @@ from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy
 from .capability import CapabilityBroker, CapabilityRequest, ResourceKind
 from .decorator import ToolPolicy
 from .discovery import DISCOVERY_TOOL_NAMES
-from .file_access_guard import is_managed_artifact
+from .file_access_guard import is_managed_artifact, prepare_file_keys
 from .handler import ToolHandler
 from .policy import (
     WORKSPACE_ESCAPE_REASON,
@@ -52,14 +53,16 @@ from .policy import (
     default_policy_scope,
 )
 from .registry import ToolRegistry
+from .result_tools import DIRECTORY_TOOLS, READ_RESULT, RESULT_TOOLS, StoredResult
 from .schema import ToolValidationError, validate_args, validate_json_schema
+from .task_grants import AUTHORIZE, covers_operation, template_version
 from .approval import ApprovalManager
 from dotclaw.journal import Journal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .browser_tools import BrowserSessions
-    from ..config.settings import ReadGrant
+    from ..config.settings import ReadGrant, TaskTemplate
     from ..mcp.tool_adapter import McpToolAdapter
     from .http_client import HttpClient, ProviderHttpResponse
     from .parser import SkillParser
@@ -85,6 +88,7 @@ class ToolExecutor:
         file_access_guard: Any | None = None,
         agent_tools_resolver: Callable[[str], tuple[str, ...]] | None = None,
         read_grants: Callable[[], list[ReadGrant]] | None = None,
+        task_templates: dict[str, TaskTemplate] | None = None,
         browser_sessions: BrowserSessions | None = None,
     ):
         self._registry = registry
@@ -111,6 +115,7 @@ class ToolExecutor:
             if agent_tools_resolver is not None else None
         )
         self._read_grants = read_grants
+        self._task_templates = task_templates or {}
         # 受控 HTTP 客户端（阶段二装配）：作为只读内部依赖注入 Tool 执行上下文，
         # 仅供网络 Tool 的固定 Provider 使用，Agent 不可见、不可覆盖。
         self._http_client = http_client
@@ -200,10 +205,10 @@ class ToolExecutor:
         if handler is None:
             return False
         definition = handler.definition()
-        explicit_approval = definition.needs_approval or definition.name in self._approval_commands
-        if definition.metadata.get("connector_write") or (
-            explicit_approval and not self._is_unattended_allow(definition.policy_profile, execution_context)
-        ):
+        if (name in self._approval_commands or name in {AUTHORIZE, "builtin.files.delete"}
+                or definition.metadata.get("connector_write")):
+            return True
+        if definition.needs_approval and not self._is_unattended_allow(definition.policy_profile, execution_context):
             return True
         profile = definition.policy_profile
         if profile is not None:
@@ -229,6 +234,85 @@ class ToolExecutor:
             global_decision is PolicyDecision.ALLOW
             and agent_decision is PolicyDecision.ALLOW
         )
+
+    def task_templates(self, context: ToolExecutionContext) -> dict[str, TaskTemplate]:
+        """模板只有在冻结和当前授权交集内才有效，委派不继承父运行的回执。"""
+        if AUTHORIZE not in context.granted_tool_descriptions:
+            return {}
+        frozen = context.frozen_policy or {}
+        versions = frozen.get("task_templates", {})
+        if versions and Path(frozen["workspace_root"]) != Path(self._policy_scope.workspace_root).expanduser().resolve():
+            # 目录模板以工作区为基准，切换工作区后不能复用原授权。
+            return {}
+        return {
+            key: item for key, item in self._task_templates.items()
+            if context.agent_id in item.agents and versions.get(key) == template_version(key, item)
+            and set(item.tools) <= context.granted_tool_descriptions.keys()
+            and all(parent.get("task_templates", {}).get(key) == versions[key]
+                    and parent["workspace_root"] == frozen["workspace_root"]
+                    and parent["agent_id"] in item.agents for parent in frozen.get("parents", []))
+        }
+
+    async def _resolve_result(
+        self, ref: str, context: ToolExecutionContext, scopes: list[PolicyScope], *, writing: bool,
+    ) -> tuple[StoredResult, bool, tuple[str, ...]]:
+        """用来源调用的真实目标重新判定读取权限，绝不执行来源工具。"""
+        if context.read_result is None or (writing and READ_RESULT not in context.granted_tool_descriptions):
+            raise ValueError("结果读取未获授权")
+        source = await context.read_result(ref)
+        ask, keys = self.check_result_access(source, context, scopes)
+        # 拒绝的是这份结果及对应资源，不能靠显式填写默认偏移或改用搜索绕过。
+        return source, ask, (json.dumps(["result.ref", ref], ensure_ascii=False, separators=(",", ":")), *keys)
+
+    def check_result_access(
+        self, source: StoredResult, context: ToolExecutionContext, scopes: list[PolicyScope],
+    ) -> tuple[bool, tuple[str, ...]]:
+        """回查和上下文重放复用同一裁定，只核对资源，不重做源操作。"""
+        handler = self._registry.get(source.name)
+        if (not handler or source.name not in context.granted_tool_descriptions
+                or not self._static_allowed(source.name, scopes)):
+            raise ValueError("来源工具已不可用")
+        definition = handler.definition()
+        args = validate_args(handler.args_model, source.arguments) if handler.args_model else source.arguments
+        original = self._broker.resolve(definition, args, source.workspace_root or scopes[0].workspace_root)
+        resource_keys = self._approval_operation_keys(original)
+        if source.name.startswith("builtin.files.") or source.name == "builtin.web.download":
+            # 读取时已经记住了当时的真实目标。旧记录无依据、联接点改向都不能放行。
+            saved = []
+            for key in source.operation_keys:
+                entry = json.loads(key)
+                if entry[0] == "result.ref":
+                    break
+                saved.append(entry)
+            paths = [entry[1] for entry in saved if entry[0].startswith("file.")]
+            paths.extend(entry[3] for entry in saved if entry[0] in ("file.move", "file.copy"))
+            if paths != [os.path.normcase(item.absolute_path) for item in original if item.absolute_path]:
+                raise ValueError("来源文件缺少原始目标依据或路径已变化，请重新读取")
+        if source.name.startswith("builtin.awareness."):
+            if handler.evidence_key(context.agent_id, original[0].operation_hash) not in source.operation_keys:
+                raise ValueError("关注来源的授权已变化，请使用业务入口重新查询")
+        resolved = _apply_resolved_paths(args, original)
+        binding = context.execution_binding
+        if binding and binding.workspace_root and any(
+            r.absolute_path and not Path(r.absolute_path).is_relative_to(Path(binding.workspace_root).resolve())
+            for r in original
+        ):
+            raise ValueError("来源文件超出本次工作区")
+        if source.name in DIRECTORY_TOOLS and any(
+            not source.policy_root or Path(scope.workspace_root).expanduser().resolve() != Path(source.policy_root)
+            or set(scope.denied_paths).difference(source.denied_paths)
+            for scope in scopes
+        ):
+            # 旧目录快照包含多条子路径，不解析不可信的文本片段来猜测逐项权限。
+            raise ValueError("目录访问范围已变化，请重新列举或搜索")
+        decisions = [
+            self._policy_engine.evaluate(self._broker.resolve(definition, resolved, scope.workspace_root), scope).decision
+            for scope in scopes
+        ]
+        if PolicyDecision.DENY in decisions:
+            raise ValueError("当前策略不再允许读取该来源")
+        ask = PolicyDecision.ASK in decisions and not covers_operation(context, source.name, original, scopes)
+        return ask, resource_keys
 
     def granted_mcp_handler(self, grant: ReadGrant) -> McpToolAdapter | None:
         """检查当前原名、身份、资源和审批约束；不连接、不读取。"""
@@ -329,7 +413,7 @@ class ToolExecutor:
                 separators=(",", ":"),
             )
             for request in requests
-            if request.kind in {ResourceKind.ASSISTANT_READ, ResourceKind.ASSISTANT_WRITE}
+            if request.kind in {ResourceKind.ASSISTANT_READ, ResourceKind.ASSISTANT_WRITE, ResourceKind.WEB_READ}
         )
         return tuple(sorted(keys))
 
@@ -446,6 +530,34 @@ class ToolExecutor:
             ), name, journal, handler)
         scopes = self._resource_scopes(execution_context)
         scope = scopes[0]
+        source_approval = False
+        source_keys = ()
+        provided_keys = execution_context.approval_operation_keys if execution_context else None
+        approval_names = {name}
+        writing = name == "builtin.files.write_text"
+        if writing and (validated.content is None) == (validated.content_ref is None):
+            return self._finish(ToolResult.from_error(
+                code=ToolErrorCode.INVALID_ARGUMENTS, message="content 和 content_ref 必须且只能提供一个",
+                error_type=ToolErrorType.VALIDATION, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+            ), name, journal, handler)
+        if name in RESULT_TOOLS or (writing and validated.content_ref is not None):
+            try:
+                if execution_context is None:
+                    raise ValueError("读取结果缺少运行上下文")
+                ref = validated.content_ref if writing else validated.ref
+                source, source_approval, source_keys = await self._resolve_result(
+                    ref, execution_context, scopes, writing=writing,
+                )
+                approval_names.add(source.name)
+                if writing:
+                    approval_names.add(READ_RESULT)
+                    validated = validated.model_copy(update={"content": source.text_for_write(), "content_ref": None})
+                execution_context = dataclasses.replace(execution_context, stored_result=source)
+            except (ValueError, ToolValidationError) as error:
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message=str(error),
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
         if binding is not None and binding.workspace_root is not None:
             binding_root = Path(binding.workspace_root).expanduser().resolve()
             global_root = Path(self._policy_scope.workspace_root).expanduser().resolve()
@@ -454,6 +566,7 @@ class ToolExecutor:
                     code=ToolErrorCode.POLICY_DENIED, message="冻结工作区超出全局工作区范围",
                     error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
+        bound_requests = None
         if name == "builtin.background.save_artifact":
             from .background_artifact_tool import _SaveArtifactHandler
 
@@ -472,36 +585,67 @@ class ToolExecutor:
                     execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
             validated = validated.model_copy(update={"relative_path": str(resolved)})
-        elif binding is not None and binding.workspace_root is not None and definition.policy_profile in {
-            ToolPolicy.WORKSPACE_READ.value, ToolPolicy.WORKSPACE_WRITE.value,
-        }:
-            field = definition.path_param or "path"
-            requested = validated.get(field) if isinstance(validated, dict) else getattr(validated, field)
-            binding_root = Path(binding.workspace_root).expanduser().resolve()
-            supplied = Path(requested).expanduser()
-            resolved = (supplied if supplied.is_absolute() else binding_root / supplied).resolve()
-            if not resolved.is_relative_to(binding_root):
+        elif binding and binding.workspace_root:
+            bound_requests = self._broker.resolve(definition, validated, binding.workspace_root)
+            if any(request.escaped for request in bound_requests):
                 return self._finish(ToolResult.from_error(
                     code=ToolErrorCode.POLICY_DENIED, message="文件路径超出冻结工作区",
                     error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
-            if isinstance(validated, dict):
-                validated = {**validated, field: str(resolved)}
-            else:
-                validated = validated.model_copy(update={field: str(resolved)})
+            validated = _apply_resolved_paths(validated, bound_requests)
         # 相对路径以冻结根为准，再以同一个绝对目标分别匹配当时和当前的禁令。
         root = frozen["workspace_root"] if frozen and "workspace_root" in frozen else scope.workspace_root
         requests = self._broker.resolve(definition, validated, root)
+        # 比较回填前的原始路径，避免用户批准的是链接名，实际却删除、移动或覆盖链接目标。
+        if any(item.kind is ResourceKind.FILE_WRITE for item in requests):
+            submitted_root = binding_root if bound_requests is not None else Path(root).expanduser().resolve()
+            if any(
+                item.absolute_path and Path(os.path.abspath(submitted_root / Path(item.requested_path).expanduser()))
+                != Path(item.absolute_path)
+                for item in (bound_requests if bound_requests is not None else requests)
+            ):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="文件变更路径经链接重定向，请使用实际目标",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
         validated = _apply_resolved_paths(validated, requests)
         summary = _summarize_requests(requests)
         approval_operation_keys = self._approval_operation_keys(requests)
-        if definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value:
-            target = Path(requests[0].absolute_path)
-            artifacts = self._file_access_guard.artifacts if self._file_access_guard else None
-            if ((binding and binding.workspace_root and is_managed_artifact(Path(binding.workspace_root).resolve(), target))
-                    or (artifacts and is_managed_artifact(artifacts.workspace_root, target))):
+        if name.startswith("builtin.awareness.") and execution_context:
+            approval_operation_keys += (handler.evidence_key(execution_context.agent_id, requests[0].operation_hash),)
+        template_approval = False
+        if name == AUTHORIZE:
+            if not execution_context or not execution_context.agentrun_id:
                 return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.POLICY_DENIED, message="普通写工具不能修改托管产物目录",
+                    code=ToolErrorCode.POLICY_DENIED, message="任务授权仅限有运行账本的调用",
+                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+            if validated.template is not None:
+                template = execution_context.task_templates.get(validated.template)
+                if template is None:
+                    return self._finish(ToolResult.from_error(
+                        code=ToolErrorCode.POLICY_DENIED, message="模板已变化或超出本次任务权限",
+                        execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                    ), name, journal, handler)
+                template_approval = not template.preapproved
+                summary = json.dumps(
+                    ["task.grant", execution_context.agentrun_id, validated.template,
+                     template.model_dump(mode="json", exclude={"agents"}), template_version(validated.template, template)],
+                    ensure_ascii=False, separators=(",", ":"),
+                )
+                approval_operation_keys = (summary,)
+        for request in requests:
+            if request.profile != ToolPolicy.WORKSPACE_WRITE.value:
+                continue
+            target = Path(request.absolute_path)
+            roots = {Path(s.workspace_root).expanduser().resolve() for s in scopes}
+            if binding and binding.workspace_root:
+                roots.add(binding_root)
+            if self._file_access_guard and self._file_access_guard.artifacts:
+                roots.add(self._file_access_guard.artifacts.workspace_root)
+            if target in roots or any(is_managed_artifact(base, target) for base in roots):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="普通写工具不能修改托管产物目录或工作区根",
                     error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
 
@@ -550,40 +694,83 @@ class ToolExecutor:
                     execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
 
-        if background and name == "builtin.files.write_text":
-            if self._file_access_guard is None:
+        if name.startswith("builtin.files.") and definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value:
+            if self._file_access_guard is None and (background or (binding and binding.file_guard_required)):
                 return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.CONFIGURATION_ERROR, message="后台文件保护器未装配",
+                    code=ToolErrorCode.CONFIGURATION_ERROR, message="文件保护器未装配",
                     execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 ), name, journal, handler)
-            original = execution_context.approval_operation_keys
-            try:
-                approval_operation_keys = await asyncio.to_thread(
-                    self._file_access_guard.write_keys, execution_context.agentrun_id, Path(validated.path),
-                    validated.content.encode("utf-8"), () if pre_approved and original is None else original,
-                )
-            except (OSError, ValueError) as error:
-                return self._finish(ToolResult.from_error(
-                    code=ToolErrorCode.POLICY_DENIED, message=str(error),
-                    execution_evidence=ToolExecutionEvidence.NOT_STARTED,
-                ), name, journal, handler)
+            if self._file_access_guard and execution_context and execution_context.agentrun_id:
+                original = provided_keys[:1] if source_keys and provided_keys else provided_keys
+                try:
+                    approval_operation_keys = await asyncio.to_thread(
+                        prepare_file_keys, name, validated.model_dump(), self._file_access_guard, execution_context.agentrun_id,
+                        () if pre_approved and original is None and runtime_approval else original,
+                    )
+                except (OSError, ValueError) as error:
+                    return self._finish(ToolResult.from_error(
+                        code=ToolErrorCode.POLICY_DENIED, message=str(error),
+                        execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                    ), name, journal, handler)
+                execution_context = dataclasses.replace(execution_context, approval_operation_keys=approval_operation_keys)
 
         snapshots = [item for item in [frozen, *parents] if item and "global_rules" in item]
-        explicit = name in self._approval_commands or any(name in item["approval_commands"] for item in snapshots)
+        if name == "builtin.tools.discover" and validated.load:
+            approval_names.add("builtin.tools.load")
+            load_name = "builtin.tools.load"
+            if (
+                load_name not in execution_context.available_tool_names
+                or (binding and load_name not in binding.allowed_tool_names)
+                or not self._static_allowed(load_name, scopes)
+                or (self._agent_tools_resolver and any(
+                    not self._tool_granted(agent, load_name)
+                    for agent in (execution_context.agent_id, *(item["agent_id"] for item in parents))
+                ))
+            ):
+                return self._finish(ToolResult.from_error(
+                    code=ToolErrorCode.POLICY_DENIED, message="当前响应无加载工具权限",
+                    error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+                ), name, journal, handler)
+        explicit = not approval_names.isdisjoint(self._approval_commands) or any(
+            not approval_names.isdisjoint(item["approval_commands"]) for item in snapshots
+        )
         unattended = self._is_unattended_allow(definition.policy_profile, execution_context) and all(
             definition.policy_profile in item["unattended_allow_profiles"] for item in snapshots
         )
+        approval_operation_keys += source_keys
+        if name == "builtin.sandbox.import" and provided_keys:
+            from .sandbox.tools import SandboxHandler
+
+            # 通用层只比较自己生成的键。原上下文保留末尾的沙箱键，供预检和执行各自复核。
+            if isinstance(handler, SandboxHandler):
+                provided_keys = provided_keys[:-1]
+        if (runtime_approval and (pre_approved or provided_keys is not None)
+                and (approval_operation_keys or provided_keys) and provided_keys != approval_operation_keys):
+            return self._finish(ToolResult.from_error(
+                code=ToolErrorCode.POLICY_DENIED, message="审批操作或资源已变化，请重新提出调用",
+                error_type=ToolErrorType.POLICY, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
+            ), name, journal, handler)
+        granted = bool(execution_context and execution_context.active_task_grants
+                       and covers_operation(execution_context, name, requests, scopes))
+        ordinary = (outcome.decision is PolicyDecision.ASK
+                    or (background and any(r.profile == ToolPolicy.WORKSPACE_WRITE.value for r in requests))
+                    or (definition.needs_approval and not unattended))
         needs_approval = not pre_approved and (
-            outcome.decision is PolicyDecision.ASK
-            or bool(definition.metadata.get("connector_write"))
-            or (background and definition.policy_profile == ToolPolicy.WORKSPACE_WRITE.value)
-            or (explicit and definition.policy_profile == ToolPolicy.ARTIFACT_CREATE.value)
-            or ((definition.needs_approval or explicit) and not unattended)
+            explicit or name == "builtin.files.delete" or bool(definition.metadata.get("connector_write"))
+            or template_approval or source_approval or (ordinary and not granted)
         )
         if preflight_only or (needs_approval and runtime_approval):
+            preview = _approval_preview(
+                name, arguments, validated, approval_operation_keys,
+                execution_context.stored_result if execution_context else None,
+            )
+            # 操作键含真实路径。展示会隐藏其中任一部分时，不把残缺依据交给审批端。
+            if preview and clean_tool_value(preview) != preview:
+                preview = ""
             return ToolResult(
                 approval_required=needs_approval, execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 approval_operation_keys=approval_operation_keys,
+                approval_preview=preview,
             )
         if needs_approval:
             approved = await self._approval.request(summary, channel)
@@ -689,6 +876,8 @@ class ToolExecutor:
         """只评估无需调用参数即可判断的禁令，保留需要审批的候选。"""
         if name == "delegate":
             return True
+        if name == AUTHORIZE and not self._task_templates:
+            return False
         handler = self._registry.get(name)
         if handler is None:
             return False
@@ -696,7 +885,12 @@ class ToolExecutor:
         profile = definition.policy_profile
         if profile == ToolPolicy.ARTIFACT_CREATE.value and name != "builtin.background.save_artifact":
             return False
-        if profile and any(scope.decision(profile) is PolicyDecision.DENY for scope in scopes):
+        profiles = [profile] if profile else []
+        if name == "builtin.files.copy":
+            profiles.append(ToolPolicy.WORKSPACE_READ.value)
+        if name == "builtin.web.download":
+            profiles.append(ToolPolicy.WORKSPACE_WRITE.value)
+        if any(scope.decision(p) is PolicyDecision.DENY for scope in scopes for p in profiles):
             return False
         if (definition.source is ToolSource.MCP or profile == ToolPolicy.NETWORK.value
                 or (name.startswith("builtin.browser.") and definition.network_service)):
@@ -716,6 +910,10 @@ class ToolExecutor:
             "allowed_mcp_servers": sorted(scope.allowed_mcp_servers),
             "network_services": {key: sorted(value) for key, value in scope.network_services.items()},
             "approval_commands": sorted(self._approval_commands),
+            "task_templates": {
+                name: template_version(name, value) for name, value in self._task_templates.items()
+                if agent_id in value.agents
+            },
             "unattended_allow_profiles": sorted(self._unattended_allow_profiles),
         }
 
@@ -730,6 +928,10 @@ class ToolExecutor:
             if decision.severity > rules.get(key, PolicyDecision.ALLOW).severity:
                 rules[key] = decision
         return dataclasses.replace(scope, agent_rules=rules)
+
+    def resource_scopes(self, context: ToolExecutionContext | None) -> tuple[PolicyScope, ...]:
+        """供沙箱等专属适配器按实际资源逐项收窄，所有作用域都须满足。"""
+        return tuple(self._resource_scopes(context))
 
     def _resource_scopes(self, context: ToolExecutionContext | None) -> list[PolicyScope]:
         scopes = [self._effective_scope(context)]
@@ -795,7 +997,7 @@ class ToolExecutor:
             context = dataclasses.replace(context, granted_tool_descriptions={
                 name: context.granted_tool_descriptions[name] for name in names if self._static_allowed(name, scopes)
             })
-        if tool_name == "builtin.files.list_directory":
+        if tool_name in DIRECTORY_TOOLS:
             scopes = self._resource_scopes(context)
             binding = context.execution_binding
 
@@ -810,7 +1012,14 @@ class ToolExecutor:
                 return True
 
             context = dataclasses.replace(context, entry_allowed=entry_allowed)
-        return dataclasses.replace(context, timeout=timeout, http_client=http_client, file_access_guard=self._file_access_guard)
+        binding = context.execution_binding
+        root = (binding.workspace_root if binding else None) or (context.frozen_policy or {}).get(
+            "workspace_root", self._policy_scope.workspace_root,
+        )
+        return dataclasses.replace(
+            context, timeout=timeout, http_client=http_client, file_access_guard=self._file_access_guard,
+            workspace_root=Path(root).expanduser().resolve(),
+        )
 
     def _finish(
         self,
@@ -936,6 +1145,45 @@ class _AuditHttpClient:
         await self._inner.close()
 
 
+def _approval_preview(
+    name: str, arguments: dict, validated: Any, keys: tuple[str, ...], source: StoredResult | None,
+) -> str:
+    """只展示已校验的范围与引用内容，审批身份仍由不可变操作键决定。"""
+    if name == AUTHORIZE:
+        if validated.template is None:
+            return "仅列出本次运行可用的任务模板，不会启用任何模板。"
+        _, run_id, template, scope, _ = json.loads(keys[0])
+        return (f"仅本次运行 {run_id}，申请模板 {template}，范围内可重复操作。\n"
+                f"工具：{', '.join(scope['tools'])}\n目录：{scope['root'] or '无'}\n"
+                f"主机：{', '.join(scope['hosts']) or '无'}\n禁止项和逐次审批仍生效。")
+    if name in ("builtin.web.read", "builtin.web.download"):
+        action = f"下载并新建文件（不覆盖） {validated.path}" if name == "builtin.web.download" else "读取静态网页正文"
+        return f"GET {preview_url(validated.url)}\n{action}，仅本次请求，不跟随重定向。"
+    if source is not None:
+        ref = arguments.get("content_ref") or arguments["ref"]
+        details = f"来源 {ref} · {source.name}"
+        if source.name in ("builtin.web.read", "builtin.web.download"):
+            details += f"\n网址 {preview_url(source.arguments['url'])}"
+        if source.name.startswith("builtin.files.") or source.name == "builtin.web.download":
+            for key in source.operation_keys:
+                item = json.loads(key)
+                if item[0] == "result.ref":
+                    break
+                if item[0].startswith("file."):
+                    details += f"\n路径 {item[1]}"
+                    if item[0] in ("file.copy", "file.move"):
+                        details += f" → {item[3]}"
+        if name in RESULT_TOOLS:
+            action = "在结果中查找片段" if name != READ_RESULT else "读取结果片段"
+            return f"{action}，不重新执行来源工具。\n{details}\n起始偏移 {validated.offset}"
+        content = validated.content
+        mode = "追加" if validated.append else "写入"
+        digest = json.loads(keys[0])[-1] if keys else ""
+        return (f"{mode} {validated.path}\n{details}\n拟写 SHA256 {digest}\n"
+                f"引用正文\n{content}")
+    return ""
+
+
 def _apply_resolved_paths(validated: Any, requests: list[CapabilityRequest]) -> Any:
     """将 Broker 校验过的绝对路径回填到对应参数，使 handler 实际操作目标与策略检查一致。
 
@@ -953,7 +1201,7 @@ def _apply_resolved_paths(validated: Any, requests: list[CapabilityRequest]) -> 
             if hasattr(validated, "model_copy"):
                 validated = validated.model_copy(update={field: req.absolute_path})
             elif isinstance(validated, dict):
-                validated[field] = req.absolute_path
+                validated = {**validated, field: req.absolute_path}
     return validated
 
 

@@ -7,6 +7,7 @@ import { AssistantHistory } from "./AssistantHistory";
 import { Dialog } from "./Dialog";
 import { SearchSources } from "./SearchSources";
 import { useDraft } from "./useDraft";
+import { useCalendarReviews } from "./useCalendarReviews";
 import { useAssistantResults } from "./useAssistantResults";
 import { useAssistantWorkspace } from "./useAssistantWorkspace";
 import type { WorkTarget, AssistantHistoryTarget, AssistantWorkRef, FollowupContactPreferences, FollowupMessage, FollowupPreferencesRequest } from "./types";
@@ -186,6 +187,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
 
   const runIds = Array.from(new Set(workspace.messages.flatMap((message) => message.run_ids || [])));
   const results = useAssistantResults(runIds, workspace.activities, onOperationsCommitted);
+  const calendar = useCalendarReviews(enabled, workspace.messages, results.results);
   useEffect(() => {
     try { localStorage.removeItem("dotclaw.last-assistant-session.v1"); } catch { /* 本地偏好不可用不影响服务端入口。 */ }
   }, []);
@@ -246,7 +248,9 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
         {workspace.pending && <div className="assistant-pending-request" role="status"><span>{workspace.streaming ? "正在发送" : "发送结果待确认"}：{workspace.pending.content}</span><button type="button" disabled={workspace.streaming} onClick={() => void retryPending()}>按原请求重试</button><button type="button" onClick={() => void workspace.refresh()}>查询当前状态</button></div>}
         {continueReference && <div className="assistant-reply-reference" role="status"><span>继续：{continueReference.title}</span><button type="button" onClick={() => setContinueReference(null)}>清除引用</button></div>}
       </>}
+      mediaModel={workspace.state?.model_id} mediaDisabled={modelBusy}
       extraHint={<>
+        {calendar.error && <span role="alert">无法读取待确认日程 · {calendar.error} <button type="button" onClick={calendar.retry}>重试读取</button></span>}
         {workspace.before && <button type="button" onClick={() => void workspace.older()}>加载本段更早原文</button>}
         {workspace.state?.focus && <button type="button" onClick={() => { setHistoryTopic(workspace.state!.focus!.topic_id); setHistoryOpen(true); }}>当前话题：{workspace.state.focus.title}</button>}
         {organizing && (organizing.pending > 0 || organizing.running_batch_id || organizing.failed > 0 || organizing.index_failed_count > 0) && <span className="history-organization-status">待整理 {organizing.pending} · 整理失败 {organizing.failed} · 原文索引失败 {organizing.index_failed_count}</span>}
@@ -256,6 +260,7 @@ export function AssistantWorkspace({ onNavigateWork, controlExecutionId, onContr
         {organizing?.blocked_reason && <span role="status">{organizing.blocked_reason}</span>}
         {organizerError && <span role="alert">{organizerError}</span>}{organizerMessage && <span role="status">{organizerMessage}</span>}
       </>}
+      calendarReviews={calendar.reviews}
       onFocusTask={onFocusTask} results={results.results} resultErrors={results.errors} resultsLoading={results.loading} onRetryResults={(runId) => void results.refreshRun(runId)} assistantPreviewFor={results.previewFor} onRetryAssistantPreview={results.retryPreview}
       renderSources={(message) => <>
         {message.background_execution_id && <button className="background-receipt-link" type="button" onClick={() => onControlExecution?.(message.background_execution_id!)}>查看并处理后台执行</button>}

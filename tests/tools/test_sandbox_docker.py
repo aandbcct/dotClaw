@@ -12,15 +12,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from dotclaw.common.resource_errors import ResourceCleanupError
-from dotclaw.tools.process_supervisor import OutputLimitExceeded, ProcessResult, ProcessSupervisor
+from dotclaw.tools.process_supervisor import OutputLimitExceeded, ArgvResult, ProcessSupervisor
 from dotclaw.tools.sandbox import docker_backend as docker
 
 NAME = "dotclaw-sbx-" + "a" * 32
 CID = "b" * 64
 IMAGE = "sha256:" + "c" * 64
-ID_RESULT = ProcessResult(0, f"{CID}\n".encode(), b"")
-OWNED = ProcessResult(0, f"{CID} /{NAME} {NAME}\n".encode(), b"")
-ERROR = ProcessResult(1, b"", b"private daemon diagnostic")
+ID_RESULT = ArgvResult(0, f"{CID}\n".encode(), b"")
+OWNED = ArgvResult(0, f"{CID} /{NAME} {NAME}\n".encode(), b"")
+ERROR = ArgvResult(1, b"", b"private daemon diagnostic")
 
 
 @pytest.fixture
@@ -65,7 +65,7 @@ async def test_local_image_and_empty_config(backend, run, tmp_path):
         assert argv[4:6] == ("image", "inspect") and ".Config.Volumes" in argv[6]
         assert argv[-2:] == ("--", "python:3.13-slim")
         assert set(env) <= {"SystemRoot"} and stdin is None
-        return ProcessResult(0, f"{IMAGE} linux 0\r\n".encode(), b"")
+        return ArgvResult(0, f"{IMAGE} linux 0\r\n".encode(), b"")
 
     run.side_effect = inspect
     assert await backend.image_id("python:3.13-slim") == IMAGE
@@ -74,7 +74,7 @@ async def test_local_image_and_empty_config(backend, run, tmp_path):
 
 @pytest.mark.parametrize("line", [f"{IMAGE} windows 0", f"{IMAGE} linux 1", "sha256:abc linux 0", ""])
 async def test_reject_image(backend, run, line):
-    run.return_value = ProcessResult(0, f"{line}\n".encode(), b"")
+    run.return_value = ArgvResult(0, f"{line}\n".encode(), b"")
     with pytest.raises(docker.DockerError):
         await backend.image_id("local")
     assert run.await_count == 1
@@ -117,7 +117,7 @@ async def test_reject_bad_snapshot(backend, run, tmp_path, kind):
     run.assert_not_awaited()
 
 
-@pytest.mark.parametrize("results", [[ERROR], [ProcessResult(0, b"abc\n", b"")], [ID_RESULT, ERROR]])
+@pytest.mark.parametrize("results", [[ERROR], [ArgvResult(0, b"abc\n", b"")], [ID_RESULT, ERROR]])
 async def test_creation_error_is_redacted_and_left_for_owner(backend, run, tmp_path, results):
     run.side_effect = results
     with pytest.raises(docker.DockerError) as exc:
@@ -129,8 +129,8 @@ async def test_creation_error_is_redacted_and_left_for_owner(backend, run, tmp_p
 async def test_script_only_via_stdin(backend, run, tmp_path, language):
     script = tmp_path / "script"
     script.write_bytes(b"secret-code")
-    result = ProcessResult(3, b"stdout", b"stderr")
-    run.side_effect = [result, ProcessResult(0, b"true\n", b"")]
+    result = ArgvResult(3, b"stdout", b"stderr")
+    run.side_effect = [result, ArgvResult(0, b"true\n", b"")]
     assert await backend.execute(CID, language, script, 3.5) == result
     called = run.await_args_list[0]
     argv, timeout = called.args
@@ -177,7 +177,7 @@ async def test_bounded_binary_reader(backend, run, tmp_path):
         compile(source, "<reader>", "exec")
         for check in (b"O_NOFOLLOW", b"O_NONBLOCK", b"fstat", b"S_ISREG", b"st_nlink", b"read(limit + 1)"):
             assert check in source
-        return ProcessResult(0, b"\0\xff\n", b"")
+        return ArgvResult(0, b"\0\xff\n", b"")
 
     run.side_effect = extract
     assert await backend.read_output(CID, "数据", 3) == b"\0\xff\n"
@@ -196,17 +196,17 @@ async def test_remove_only_verified_id(backend, run, known):
 
 @pytest.mark.parametrize("before", [True, False])
 async def test_exact_missing_is_idempotent(backend, run, before):
-    missing = ProcessResult(1, b"", f"Error response from daemon: No such container: {CID}\n".encode())
+    missing = ArgvResult(1, b"", f"Error response from daemon: No such container: {CID}\n".encode())
     run.side_effect = [missing] if before else [OWNED, missing]
     await backend.remove(NAME, CID)
 
 
 @pytest.mark.parametrize("result", [
     ERROR, OSError("private"), TimeoutError(), OutputLimitExceeded(),
-    ProcessResult(1, b"", f"Error: No such container: {NAME}\n".encode()),
-    ProcessResult(0, f"{CID} /{NAME} other\n".encode(), b""),
-    ProcessResult(0, f"{CID} /other {NAME}\n".encode(), b""),
-    ProcessResult(0, f"{'d' * 64} /{NAME} {NAME}\n".encode(), b""),
+    ArgvResult(1, b"", f"Error: No such container: {NAME}\n".encode()),
+    ArgvResult(0, f"{CID} /{NAME} other\n".encode(), b""),
+    ArgvResult(0, f"{CID} /other {NAME}\n".encode(), b""),
+    ArgvResult(0, f"{'d' * 64} /{NAME} {NAME}\n".encode(), b""),
 ])
 async def test_remove_requires_verified_ownership(backend, run, result):
     run.side_effect = [result]
@@ -252,7 +252,7 @@ def test_reader_checks_open_descriptor(monkeypatch, mode, links, size, data, suc
     assert output.getvalue() == (data if success else b"")
 
 
-@pytest.mark.parametrize("result", [ERROR, ProcessResult(0, b"1234", b"")])
+@pytest.mark.parametrize("result", [ERROR, ArgvResult(0, b"1234", b"")])
 async def test_output_rejected_and_reader_removed(backend, run, tmp_path, result):
     run.return_value = result
     with pytest.raises(docker.DockerError):

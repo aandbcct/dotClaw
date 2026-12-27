@@ -14,6 +14,7 @@ import time
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
 from .base import ChatChunk, EmptyModelResponseError, LLMClient, Message, TextDeltaKind, ToolDefinition
+from .media import MediaError, call_media, transcription_model
 from ..common.logging_setup import exception_diagnostic
 from ..common.resource_errors import ResourceCleanupError
 
@@ -89,6 +90,30 @@ class LLMProxy:
     def router_config(self) -> "RouterConfig":
         """返回只读展示所需的模型路由配置。"""
         return self._router.config
+
+    async def ask_media(
+        self, model: str, question: str, history: list[tuple[str, str]],
+        text: str, image: bytes | None, media_type: str,
+    ) -> str:
+        """只读材料问答，历史仅限当前材料。"""
+        selected = self.router_config.models.get(model)
+        if selected is None or "chat" not in selected.capabilities:
+            raise MediaError(409, "model_unavailable", "所选模型未启用对话能力。")
+        if image is not None and "vision" not in selected.capabilities:
+            raise MediaError(409, "vision_unavailable", "所选模型未启用图片识别。")
+        return await call_media(
+            self._router, "chat", model,
+            lambda client: client.ask_media(question, history, text, image, media_type),
+        )
+
+    async def transcribe_media(self, model: str, audio: bytes, media_type: str) -> str:
+        """仅向已确认的首选转写模型提交一次录音。"""
+        if model != transcription_model(self.router_config):
+            raise MediaError(409, "model_conflict", "转写模型不可用或已变更，请重新确认。")
+        return await call_media(
+            self._router, "transcription", model,
+            lambda client: client.transcribe_media(audio, media_type),
+        )
 
     # todo 目前chat方法应该是llm调用总入口，但方法内部写死了chat()，不能进行emb或其他功能，需要解耦
     async def chat(

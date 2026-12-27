@@ -23,7 +23,7 @@ class TiktokenTokenCounter:
             logger.warning("Tokenizer 不可用：encoding=%s", request.tokenizer_encoding)
             return TokenCountResult(0, TokenCountErrorCode.TOKENIZER_UNAVAILABLE, "Tokenizer 不可用")
         contents: tuple[str, ...] = _countable_contents(request)
-        input_tokens: int = sum(len(encoding.encode(content)) for content in contents)
+        input_tokens: int = sum(len(encoding.encode(content, disallowed_special=())) for content in contents)
         return TokenCountResult(input_tokens + request.protocol_overhead_tokens)
 
 
@@ -34,6 +34,11 @@ def _countable_contents(request: TokenCountRequest) -> tuple[str, ...]:
         contents.append(request.history_summary)
     contents.extend(message.content for message in request.history_messages)
     contents.append(request.current_user_message.content)
-    contents.extend(message.content for message in request.run_messages)
+    for message in request.run_messages:
+        contents.append(message.content)
+        if message.tool_call_id:
+            contents.append(message.tool_call_id)
+        for call in message.tool_calls:
+            contents.extend((call.call_id, call.name, json.dumps(call.arguments, ensure_ascii=False)))
     contents.extend(json.dumps(tool.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")) for tool in request.tools)
     return tuple(contents)

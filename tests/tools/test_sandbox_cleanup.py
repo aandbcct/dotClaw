@@ -20,7 +20,7 @@ from dotclaw.runtime.domain.events import RunEventType
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
-from dotclaw.tools.process_supervisor import ProcessResult
+from dotclaw.tools.process_supervisor import ArgvResult
 from dotclaw.tools.sandbox import files, service as sandbox_module
 from dotclaw.tools.sandbox.service import Permit, SandboxNotStarted, SandboxService
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, INSPECT
@@ -265,16 +265,16 @@ async def test_restart_rechecks_late_creation_after_client_confirmation(tmp_path
                 # 重启查询取得不存在的响应后，旧客户端才完成创建。
                 if fault != "absent":
                     containers.add(cid)
-                return ProcessResult(1, b"", f"Error: No such container: {name}\n".encode())
+                return ArgvResult(1, b"", f"Error: No such container: {name}\n".encode())
             if not containers:
-                return ProcessResult(1, b"", f"Error: No such container: {name}\n".encode())
+                return ArgvResult(1, b"", f"Error: No such container: {name}\n".encode())
             if len(checks) == 2 and fault == "handle":
                 raise ResourceCleanupError("process_tree", "process_handle_close_failed", "复查句柄未关闭")
             label = "other" if len(checks) == 2 and fault == "label" else name
-            return ProcessResult(0, f"{cid} /{name} {label}\n".encode(), b"")
+            return ArgvResult(0, f"{cid} /{name} {label}\n".encode(), b"")
         assert args == ("rm", "-f", cid)
         containers.remove(cid)
-        return ProcessResult(0, f"{cid}\n".encode(), b"")
+        return ArgvResult(0, f"{cid}\n".encode(), b"")
 
     recovery.backend._run = AsyncMock(side_effect=cli)
     await recovery.recover()

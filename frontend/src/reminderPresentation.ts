@@ -4,15 +4,11 @@ const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "�
 
 export function reminderRuleSummary(rule: ReminderRule, timezone: string): string {
   if (rule.kind === "at") return `指定时刻 · ${new Intl.DateTimeFormat("zh-CN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(rule.at))}`;
-  if (rule.kind === "before_deadline") {
-    const unit = rule.offset_minutes % 1440 === 0 ? "天" : rule.offset_minutes % 60 === 0 ? "小时" : "分钟";
+  if ("offset_minutes" in rule) {
+    const prefix = { before_deadline: "截止前", before_event: "事件前", before_scheduled: "执行前" }[rule.kind];
+    const unit = rule.offset_minutes && rule.offset_minutes % 1440 === 0 ? "天" : rule.offset_minutes && rule.offset_minutes % 60 === 0 ? "小时" : "分钟";
     const value = unit === "天" ? rule.offset_minutes / 1440 : unit === "小时" ? rule.offset_minutes / 60 : rule.offset_minutes;
-    return `截止前${value}${unit}`;
-  }
-  if (rule.kind === "before_event") {
-    const unit = rule.offset_minutes % 1440 === 0 ? "天" : rule.offset_minutes % 60 === 0 ? "小时" : "分钟";
-    const value = unit === "天" ? rule.offset_minutes / 1440 : unit === "小时" ? rule.offset_minutes / 60 : rule.offset_minutes;
-    return `事件前${value}${unit}`;
+    return `${prefix}${value}${unit}`;
   }
   if (rule.kind === "before_date") return rule.days_before === 0 ? `截止当天 ${rule.local_time}` : `截止日期前${rule.days_before}天 ${rule.local_time}`;
   if (rule.kind === "daily") return `每天 ${rule.local_time}`;
@@ -27,7 +23,7 @@ export function reminderStatusLabel(status: string): string {
 
 export function reminderReasonLabel(reason: string | null): string | null {
   if (!reason) return null;
-  return ({ deadline_moved_past: "截止改期后提醒时刻已过去，已暂停", deadline_removed_or_changed_kind: "截止已删除或类型变化，提醒已取消", invalid_local_time: "该当地时刻不存在，已暂停" } as Record<string, string>)[reason] || reason;
+  return ({ task_ended: "事务已结束", event_moved_past: "事件改期后提醒时刻已过去，已暂停", scheduled_moved_past: "执行改期后提醒时刻已过去，已暂停", event_time_removed_or_changed_kind: "事件时间已删除或类型变化，提醒已取消", scheduled_time_removed_or_changed_kind: "执行时间已删除或类型变化，提醒已取消", deadline_moved_past: "截止改期后提醒时刻已过去，已暂停", deadline_removed_or_changed_kind: "截止已删除或类型变化，提醒已取消", invalid_local_time: "该当地时刻不存在，已暂停" } as Record<string, string>)[reason] || reason;
 }
 
 export function nextReminderLabel(reminder: Reminder): string | null {

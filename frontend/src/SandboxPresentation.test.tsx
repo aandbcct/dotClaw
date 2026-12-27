@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
-import { ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
+import { approvalDetailsReady, ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import type { ToolExecution } from "./types";
 
 const href = "/api/v1/sessions/abc/runs/run-1/sandbox/" + "a".repeat(64);
@@ -18,6 +18,18 @@ it("审批明确范围和输出可见性，并保留输入文件名为纯文本"
   expect(document.querySelector("script")).toBeNull();
   rerender(<ToolApprovalSummary tool={{ ...tool, name: "builtin.sandbox.import", arguments: { ...args, return_output: false } }} />);
   expect(screen.getByText(/仅返回退出码/)).toBeTruthy();
+});
+
+it("沙箱详情隐藏时不允许批准，查看环境无需参数", () => {
+  for (const action of ["import", "execute", "export"]) {
+    const hidden = { ...tool, name: "builtin.sandbox." + action, arguments: {} };
+    expect(approvalDetailsReady(hidden)).toBe(false);
+    const { unmount } = render(<ToolApprovalSummary tool={hidden} />);
+    expect(screen.getByText(/无法批准/)).toBeTruthy();
+    unmount();
+  }
+  expect(approvalDetailsReady({ ...tool, name: "builtin.sandbox.inspect", arguments: {} })).toBe(true);
+  expect(approvalDetailsReady(tool)).toBe(true);
 });
 
 it("只把成功且属于沙箱下载路由的回执变成链接", () => {

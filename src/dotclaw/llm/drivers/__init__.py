@@ -20,7 +20,7 @@ _DRIVER_FACTORIES: dict[LLMDriver, DriverFactory] = {
 
 _DRIVER_CAPABILITIES: dict[LLMDriver, frozenset[str]] = {
     LLMDriver.OPENAI_CHAT_COMPLETIONS: frozenset(
-        {"chat", "function_calling", "embedding"}
+        {"chat", "function_calling", "embedding", "vision", "transcription"}
     ),
 }
 

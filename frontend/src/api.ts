@@ -14,7 +14,7 @@ import type {
   AssistantRunResults, AssistantProposalPreview,
   NotificationCapabilities, FollowupDetailResponse, FollowupContactPreferences, FollowupMessage, FollowupMessagesPage,
   FollowupSetRequest, FollowupFeedbackRequest, FollowupStopRequest, FollowupRetryRequest, FollowupPreferencesRequest,
-  AssistantOperationResult,
+  AssistantOperationResult, CalendarCheck, CalendarDecision, CalendarPreferences, CalendarRange, CalendarReceipt, CalendarReview, CalendarSlots,
   BackgroundCancelReceipt, BackgroundControlReceipt, BackgroundExecution, BackgroundExecutionPage, BackgroundJobDetail, BackgroundJobPage, BackgroundJobReceipt, BackgroundLifecycle,
 } from "./types";
 
@@ -63,7 +63,7 @@ export function listPersonalTasks(query: PersonalTaskQuery, signal?: AbortSignal
 export function getPersonalTask(id: string): Promise<PersonalTaskDetail> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}`); }
 export function createPersonalTask(input: PersonalTaskInput, reminders: ReminderRule[] = []): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reminders.length ? { ...input, reminders } : input) }); }
 export function updatePersonalTask(id: string, input: PersonalTaskInput, expectedVersion: number): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, expected_version: expectedVersion }) }); }
-export function changePersonalTaskStatus(id: string, status: PersonalTaskStatus, expectedVersion: number): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, expected_version: expectedVersion }) }); }
+export function changePersonalTaskStatus(id: string, status: PersonalTaskStatus, expectedVersion: number, operationId: string): Promise<PersonalTask> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, expected_version: expectedVersion, operation_id: operationId }) }); }
 export async function deletePersonalTask(id: string, expectedVersion: number): Promise<void> { const response = await fetch(`${API_ROOT}/personal-tasks/${encodeURIComponent(id)}?${new URLSearchParams({ expected_version: String(expectedVersion) })}`, { method: "DELETE" }); if (!response.ok) throw await responseError(response); }
 
 export function listTaskReminders(taskId: string): Promise<ReminderList> { return requestJson(`${API_ROOT}/personal-tasks/${encodeURIComponent(taskId)}/reminders`); }
@@ -108,12 +108,64 @@ export function listAssistantFollowupMessages(options: { after_id?: number; befo
 }
 export function getAssistantFollowupMessage(id: number): Promise<FollowupMessage> { return requestJson(`${API_ROOT}/assistant/followup-messages/${id}`); }
 
+const calendarRoot = `${API_ROOT}/calendar`;
+function calendarWrite<T>(path: string, body: unknown, method = "POST"): Promise<T> {
+  return requestJson(`${calendarRoot}/${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+export function getCalendar(from: string, until: string, includeEnded: boolean, signal: AbortSignal): Promise<CalendarRange> {
+  return requestJson(`${calendarRoot}?${new URLSearchParams({ from, until, include_ended: String(includeEnded) })}`, { signal });
+}
+export function getCalendarSlots(from: string, until: string, duration_minutes?: number): Promise<CalendarSlots> {
+  return calendarWrite("freebusy", { from, until, duration_minutes });
+}
+export function checkCalendarTask(input: Omit<PersonalTaskInput, "operation_id">, base: PersonalTask | null): Promise<CalendarCheck> {
+  const fields = { title: input.title, planning: input.planning, deadline: input.deadline?.value ?? null };
+  const change = base
+    ? { action: "update", task_id: base.id, expected_version: base.version, patch: fields }
+    : { action: "create", row: 1, ...fields };
+  return calendarWrite("check", { changes: [change], constraints: input.constraints });
+}
+export function getCalendarPreferences(): Promise<CalendarPreferences> { return requestJson(`${calendarRoot}/preferences`); }
+export function updateCalendarPreferences({ version, timezone, windows }: CalendarPreferences, operation_id: string): Promise<CalendarPreferences> {
+  return calendarWrite("preferences", { expected_version: version, timezone, windows, operation_id }, "PUT");
+}
+export function listCalendarReviews(origin: "web" | "tool"): Promise<{ items: CalendarReview[] }> {
+  return requestJson(`${calendarRoot}/reviews?origin=${origin}`);
+}
+export function getCalendarReview(id: string): Promise<CalendarReview> { return requestJson(`${calendarRoot}/reviews/${encodeURIComponent(id)}`); }
+export function presentCalendarReview({ request_id, version, display_digest }: CalendarReview, operation_id: string): Promise<{ presented: boolean }> {
+  return calendarWrite(`reviews/${encodeURIComponent(request_id)}/presented`, { version, display_digest, operation_id });
+}
+export function resolveCalendarReview({ request_id, version, display_digest }: CalendarReview, decision: CalendarDecision, operation_id: string): Promise<AssistantOperationResult> {
+  return calendarWrite("resolve", { request_id, expected_version: version, display_digest, decision, operation_id });
+}
+export function reselectCalendarTime(review: CalendarReview, start: string, key: string): Promise<AssistantOperationResult | PersonalTask> {
+  const create = review.reselect === "tasks.create", feedback = review.reselect === "followups.feedback";
+  const task_id = create ? null : review.changes[0].task_id;
+  if (!review.reselect || review.origin !== "web" || (!create && !task_id)) throw new Error("请从当前事项的原入口改选。");
+  const path = task_id ? "/" + encodeURIComponent(task_id) : "";
+  return requestJson(`${API_ROOT}/personal-tasks${path}${feedback ? "/followup/feedback" : ""}`, {
+    method: create || feedback ? "POST" : "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task_id, review_id: review.request_id, review_version: review.version,
+      display_digest: review.display_digest, start: { kind: "datetime", value: start },
+      ...(feedback ? { request_id: key } : { operation_id: key }) }),
+  });
+}
+export function listCalendarReceipts(): Promise<{ items: CalendarReceipt[] }> { return requestJson(`${calendarRoot}/receipts`); }
+export function getCalendarReceipt(id: string, origin: "web" | "tool" = "web"): Promise<CalendarReceipt> {
+  return requestJson(`${calendarRoot}/receipts/${encodeURIComponent(id)}${origin === "tool" ? "?origin=tool" : ""}`);
+}
+export function undoCalendarReceipt(id: string, operation_id: string): Promise<AssistantOperationResult> {
+  return calendarWrite(`receipts/${encodeURIComponent(id)}/undo`, { operation_id });
+}
+
 export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
   readonly retryable: boolean;
 
-  constructor(message: string, code: string, status: number, retryable = false) {
+  constructor(message: string, code: string, status: number, retryable = false, readonly details?: unknown) {
     super(message);
     this.name = "ApiError";
     this.code = code;
@@ -141,6 +193,7 @@ async function responseError(response: Response): Promise<ApiError> {
       payload.error.code,
       response.status,
       payload.error.retryable === true,
+      payload.error.details,
     );
   } catch {
     return new ApiError(`服务器返回 HTTP ${response.status}，请查看运行状态`, "http_error", response.status);
@@ -221,6 +274,7 @@ export function reconnectMcp(): Promise<RuntimeSettings> {
 export function createSession(options?: {
   agent_id?: string;
   model?: string;
+  title?: string;
 }): Promise<SessionSummary> {
   return requestJson<SessionSummary>(`${API_ROOT}/sessions`, {
     method: "POST",
@@ -426,6 +480,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 
 export function getAssistantState(): Promise<AssistantState> { return requestJson(`${API_ROOT}/assistant/state`); }
+export interface MediaItem {
+  id: string | null; name: string; revision: number; deleted: boolean;
+  turns: { question: string; answer: string }[]; notice: string;
+}
+export interface MediaOptions { model: string; vision_models: string[]; transcription_model: string | null; file_extensions: string[] }
+export interface MediaQuestion {
+  expected_model: string; question: string; temporary: boolean;
+  file?: { name: string; data: string }; history?: MediaItem["turns"];
+  id?: string; revision?: number; reread?: boolean; page?: number;
+}
+
+function mediaUrl(owner: string, path: string) {
+  return `${API_ROOT}/media/${path}?${new URLSearchParams({ owner })}`;
+}
+const mediaInit = { cache: "no-store", redirect: "error" } as const;
+export function mediaOptions(owner: string, signal: AbortSignal): Promise<MediaOptions> {
+  return requestJson(mediaUrl(owner, "options"), { ...mediaInit, signal });
+}
+export function transcribeMedia(recording: Blob, model: string, signal: AbortSignal): Promise<{ text: string }> {
+  const query = new URLSearchParams({ expected_model: model });
+  return requestJson(`${API_ROOT}/media/transcribe?${query}`, {
+    ...mediaInit, method: "POST", headers: { "Content-Type": recording.type }, body: recording, signal,
+  });
+}
+export function listMedia(owner: string, signal: AbortSignal): Promise<{ items: MediaItem[] }> {
+  return requestJson(mediaUrl(owner, "items"), { ...mediaInit, signal });
+}
+export function askMedia(owner: string, question: MediaQuestion, signal: AbortSignal): Promise<MediaItem> {
+  return requestJson(mediaUrl(owner, "ask"), {
+    ...mediaInit, signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(question),
+  });
+}
+function mediaFileUrl(owner: string, id: string) {
+  return mediaUrl(owner, `items/${encodeURIComponent(id)}/file`);
+}
+export async function downloadMedia(owner: string, id: string, signal: AbortSignal) {
+  const response = await fetch(mediaFileUrl(owner, id), { ...mediaInit, signal });
+  if (!response.ok) throw await responseError(response);
+  return response.blob();
+}
+export async function deleteMedia(owner: string, id: string, fileOnly: boolean, signal: AbortSignal) {
+  const url = fileOnly ? mediaFileUrl(owner, id) : mediaUrl(owner, `items/${encodeURIComponent(id)}`);
+  const response = await fetch(url, { ...mediaInit, signal, method: "DELETE" });
+  if (!response.ok) throw await responseError(response);
+}
 export function getAssistantEpisodes(before?: string): Promise<AssistantPage<AssistantEpisode>> { return requestJson(`${API_ROOT}/assistant/episodes?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`); }
 export function getAssistantTurns(id: string, beforeSeq?: number): Promise<AssistantTurnPage> { return requestJson(`${API_ROOT}/assistant/episodes/${encodeURIComponent(id)}/turns?${new URLSearchParams({ limit: "30", ...(beforeSeq ? { before_seq: String(beforeSeq) } : {}) })}`); }
 export function getAssistantTopics(query = "", cursor?: string): Promise<AssistantPage<AssistantTopic>> { return requestJson(`${API_ROOT}/assistant/topics?${new URLSearchParams({ query, limit: "20", ...(cursor ? { cursor } : {}) })}`); }

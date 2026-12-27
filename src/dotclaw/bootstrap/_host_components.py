@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
+import glob
 import logging
 import sqlite3
-from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 from ..common.logging_setup import exception_diagnostic
@@ -164,6 +164,9 @@ def _build_tools(
     background_artifact_service: "BackgroundArtifactService | None" = None,
     assistant_history_service: "AssistantHistoryService | None" = None,
     memory_use: MemoryUse | None = None,
+    workspace_root: Path | None = None,
+    private_directories: tuple[Path, ...] = (),
+    task_database: Path | None = None,
     sandbox: SandboxService | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
@@ -227,23 +230,26 @@ def _build_tools(
         registry.unregister(tool_name)
 
     # 阶段三：构造策略作用域（全局上限 + 资源约束），合并配置覆盖后回退设计默认值。
-    scope = default_policy_scope(workspace_root=config.tools.policy.workspace_root)
+    scope = default_policy_scope(workspace_root=str(workspace_root or config.tools.policy.workspace_root))
     if browser_sessions is not None:
         scope.global_rules.update({"browser.read": PolicyDecision.ALLOW, "browser.write": PolicyDecision.ALLOW})
     for profile, decision in config.tools.policy.rules.items():
         scope.global_rules[profile] = PolicyDecision(decision)
-    if config.tools.policy.denied_paths:
-        scope.denied_paths = config.tools.policy.denied_paths
-    # 控制目录可位于默认工作区内。所有普通文件操作和目录枚举都必须先排除它，
-    # 即使已经批准写入、关闭沙箱工具或恢复旧会话，也不能访问输入快照和控制记录。
+    scope.denied_paths = list(config.tools.policy.denied_paths or scope.denied_paths)
+    # 结果、审批、会话与助理数据库只能通过各自的受控入口访问。
+    root = Path(scope.workspace_root).expanduser().resolve()
     if sandbox is not None:
-        workspace = Path(scope.workspace_root).expanduser().resolve()
         private = sandbox.root.resolve()
-        if workspace.is_relative_to(private):
+        if root.is_relative_to(private):
             raise ValueError("工作区不能指向沙箱控制目录或其子目录")
-        if private.is_relative_to(workspace):
-            prefix = escape(private.relative_to(workspace).as_posix())
-            scope.denied_paths = [*scope.denied_paths, f"{prefix}/**"]
+        private_directories = (*private_directories, private)
+    for directory in private_directories:
+        if directory.is_relative_to(root):
+            relative = glob.escape(directory.relative_to(root).as_posix())
+            scope.denied_paths.append(f"{relative}/**" if directory != root else "**")
+    if task_database and task_database.is_relative_to(root):
+        database = glob.escape(task_database.relative_to(root).as_posix())
+        scope.denied_paths.extend(database + suffix for suffix in ("", "-wal", "-shm", "-journal"))
     scope.allowed_mcp_servers = list(config.tools.policy.allowed_mcp_servers)
 
     # 阶段一：固定网络服务约束——仅把“已启用”的服务投影为
@@ -287,6 +293,7 @@ def _build_tools(
         capability_broker=capability_broker,
         skill_parser=skill_parser,
         approval_commands=set(config.tools.approval_commands),
+        task_templates=config.tools.task_templates,
         read_grants=lambda: config.awareness.read_grants,
         unattended_allow_profiles=set(config.tools.unattended_allow_profiles),
         agent_policy_resolver=lambda agent_id: config.rbac.role_for(agent_id).rules,

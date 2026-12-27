@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import Enum
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -39,6 +40,7 @@ class ResourceKind(str, Enum):
     FILE_WRITE = "file.write"
     PROCESS_EXEC = "process.exec"
     NETWORK_HTTP = "network.http"
+    WEB_READ = "web.read"
     MCP_CONNECT = "mcp.connect"
     MCP_CALL = "mcp.call"
     ASSISTANT_READ = "assistant.read"
@@ -85,7 +87,7 @@ class CapabilityRequest:
             return f"文件{verb}: {self.normalized_path or '(未知)'}"
         if self.kind is ResourceKind.PROCESS_EXEC:
             return f"进程执行: {self.command or '(未知)'}"
-        if self.kind is ResourceKind.NETWORK_HTTP:
+        if self.kind in (ResourceKind.NETWORK_HTTP, ResourceKind.WEB_READ):
             svc = f"{self.service}@" if self.service else ""
             return f"网络请求: {svc}{self.host or '(未知)'}"
         if self.kind in (ResourceKind.MCP_CONNECT, ResourceKind.MCP_CALL):
@@ -111,8 +113,7 @@ _PROFILE_FIELD: dict[ToolPolicy, str] = {
 class CapabilityBroker:
     """将工具定义与已验证参数翻译为 CapabilityRequest 列表。
 
-    每个声明了 ToolPolicy 档案的工具会被翻译成零到一条资源请求；policy=None
-    或档案无法识别时返回空列表（passthrough）。
+    每个受保护资源单独裁定。复制、移动与下载同时涉及多个资源。
     """
 
     def resolve(
@@ -192,6 +193,19 @@ class CapabilityBroker:
         if policy is ToolPolicy.NETWORK:
             return self._network_requests(definition)
 
+        name = getattr(definition, "name", "")
+        if policy is ToolPolicy.WEB_READ:
+            url = _read_field(validated_args, "url")
+            requests = [CapabilityRequest(
+                kind=ResourceKind.WEB_READ, profile=policy.value, host=urlparse(url).hostname,
+                operation_hash=sha256(url.encode("utf-8")).hexdigest(),
+            )]
+            if name == "builtin.web.download":
+                requests.append(self._file_request(
+                    ToolPolicy.WORKSPACE_WRITE, _read_field(validated_args, "path"), workspace_root, "path",
+                ))
+            return requests
+
         field = getattr(definition, "path_param", None) or _PROFILE_FIELD.get(policy)
         if field is None:
             return []
@@ -201,6 +215,14 @@ class CapabilityBroker:
             value = ""
 
         if policy in (ToolPolicy.WORKSPACE_READ, ToolPolicy.WORKSPACE_WRITE, ToolPolicy.ARTIFACT_CREATE):
+            if name in {"builtin.files.copy", "builtin.files.move"}:
+                source = ToolPolicy.WORKSPACE_READ if name == "builtin.files.copy" else ToolPolicy.WORKSPACE_WRITE
+                return [
+                    self._file_request(source, str(value), workspace_root, field),
+                    self._file_request(
+                        ToolPolicy.WORKSPACE_WRITE, _read_field(validated_args, "destination"), workspace_root, "destination",
+                    ),
+                ]
             return [self._file_request(policy, str(value), workspace_root, field)]
         if policy is ToolPolicy.PROCESS:
             return [self._process_request(str(value))]
@@ -215,8 +237,7 @@ class CapabilityBroker:
         field 为路径参数名（path_param 或默认 "path"），absolute_path 为经 workspace_root
         解析后的绝对真实路径，供 Executor 回填给 handler，确保实际操作目标与策略检查目标一致。
         """
-        normalized, escaped = normalize_workspace_path(workspace_root, path)
-        absolute = resolve_workspace_path(workspace_root, path)
+        normalized, escaped, absolute = _workspace_target(workspace_root, path)
         kind = (
             ResourceKind.FILE_WRITE
             if policy in (ToolPolicy.WORKSPACE_WRITE, ToolPolicy.ARTIFACT_CREATE)
@@ -306,6 +327,20 @@ def _read_field(validated_args: Any, field: str) -> Any:
     return getattr(validated_args, field, None)
 
 
+def _workspace_target(workspace_root: str, path: str) -> tuple[str, bool, str]:
+    """在一次解析里确定策略路径和执行目标，防止联接点改向导致两者不一致。"""
+    root = os.path.realpath(os.path.expanduser(workspace_root))
+    requested = os.path.expanduser(path)
+    if os.name == "nt" and (requested.replace("/", "\\").startswith("\\\\") or os.path.isreserved(requested)):
+        # 远程共享、设备名和备用数据流不属于普通工作区文件。不得尝试联网解析。
+        return requested.replace("\\", "/"), True, requested
+    absolute = os.path.realpath(os.path.join(root, requested))
+    target = Path(absolute)
+    if target.is_relative_to(root):
+        return target.relative_to(root).as_posix(), False, absolute
+    return target.as_posix(), True, absolute
+
+
 def normalize_workspace_path(workspace_root: str, path: str) -> tuple[str, bool]:
     """将相对/绝对路径规范化为相对 workspace 的逻辑路径，并检测根目录逃逸。
 
@@ -320,19 +355,8 @@ def normalize_workspace_path(workspace_root: str, path: str) -> tuple[str, bool]
     目录，而 handler 实际访问真实用户目录，造成逃逸检测被绕过。realpath 进一步解析
     符号链接/联接点，防止通过软链逃逸 workspace。Windows 联接点同样被展开。
     """
-    root = os.path.realpath(os.path.expanduser(workspace_root))
-    # (root / path) 在遇到绝对 path 时，Path 的 / 运算会让绝对路径覆盖 root，
-    # 自然解析到 workspace 之外；resolve() 进一步处理 .. 与冗余分隔符。
-    target = os.path.realpath(os.path.join(root, os.path.expanduser(path)))
-    real_root = root
-    inside = target == real_root or target.startswith(real_root + os.sep)
-    if inside:
-        rel = os.path.relpath(target, real_root)
-        normalized = rel.replace(os.sep, "/")
-    else:
-        # 逃逸：展示绝对路径（已脱敏，不含内容），便于审计定位。
-        normalized = target.replace(os.sep, "/")
-    return normalized, not inside
+    normalized, escaped, _ = _workspace_target(workspace_root, path)
+    return normalized, escaped
 
 
 def resolve_workspace_path(workspace_root: str, path: str) -> str:
@@ -342,8 +366,7 @@ def resolve_workspace_path(workspace_root: str, path: str) -> str:
     Broker 的逃逸检查目标完全一致（P0 修复：自定义 workspace_root 时，Broker 检查
     的是 workspace_root 下的路径，handler 若用 CWD 解析就会落到错误位置，安全边界失效）。
     """
-    root = os.path.realpath(os.path.expanduser(workspace_root))
-    return os.path.realpath(os.path.join(root, os.path.expanduser(path)))
+    return _workspace_target(workspace_root, path)[2]
 
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")

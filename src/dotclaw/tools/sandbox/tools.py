@@ -124,7 +124,7 @@ class SandboxHandler(ToolHandler):
 
     def _policy(self, target: Path, profile: ToolPolicy, context: ToolExecutionContext) -> PolicyDecision:
         return require_file_policy(
-            target, profile, self._executor._resource_scopes(context),
+            target, profile, self._executor.resource_scopes(context),
             self._executor.capability_broker, self._executor.policy_engine,
         )
 
@@ -213,8 +213,11 @@ class SandboxHandler(ToolHandler):
         if automatic and self._matches_grant(permit, context) and not context.approved:
             permit = replace(permit, automatic=True)
         if not preflight:
-            if not permit.automatic and (not context.approved or not context.approval_operation_keys
-                                         or context.approval_operation_keys[-1] != permit.key):
+            if not permit.automatic and not context.approved:
+                raise PermissionError("沙箱授权范围与实际资源不一致")
+            if (context.approved or context.approval_operation_keys is not None) and (
+                not context.approval_operation_keys or context.approval_operation_keys[-1] != permit.key
+            ):
                 raise PermissionError("沙箱授权范围与实际资源不一致")
             for source, expected in deferred:
                 data = await self._snapshot(context, source, remaining, expected)
@@ -249,7 +252,7 @@ class SandboxHandler(ToolHandler):
             args = validate_args(ImportArgs, arguments)
             permit, _ = await self._prepare(args, context, preflight=True)
             keys = (*base.approval_operation_keys, permit.key)
-            if context.approved and context.approval_operation_keys != keys:
+            if (context.approved or context.approval_operation_keys is not None) and context.approval_operation_keys != keys:
                 raise PermissionError("沙箱环境或文件版本已变化，请重新申请")
             return replace(base, approval_operation_keys=keys,
                            approval_required=base.approval_required or not (permit.automatic or context.approved))

@@ -22,7 +22,7 @@ export function TaskReminders({ task, onClose, onChanged }: { task: PersonalTask
             {item.next_fire_at && <time>下次：{nextReminderLabel(item)} · {item.timezone}</time>}
             {reminderReasonLabel(item.reason) && <p className="reminder-note">{reminderReasonLabel(item.reason)}</p>}
             <div className="reminder-actions">
-              {item.status === "active" && <button disabled={state.pending || item.rule.kind === "at" || item.rule.kind === "before_deadline" || item.rule.kind === "before_date"} onClick={() => void state.changeStatus(item, "pause").then(onChanged).catch(() => undefined)}>暂停</button>}
+              {item.status === "active" && <button disabled={state.pending || item.rule.kind === "at" || "offset_minutes" in item.rule || item.rule.kind === "before_date"} onClick={() => void state.changeStatus(item, "pause").then(onChanged).catch(() => undefined)}>暂停</button>}
               {item.status === "paused" && <button disabled={state.pending} onClick={() => void state.changeStatus(item, "resume").then(onChanged).catch(() => undefined)}>恢复</button>}
               {(["active", "paused"].includes(item.status)) && <><button disabled={state.pending} onClick={() => setEditing(item)}>修改</button><button disabled={state.pending} onClick={() => void state.changeStatus(item, "cancel").then(onChanged).catch(() => undefined)}>取消提醒</button></>}
             </div>

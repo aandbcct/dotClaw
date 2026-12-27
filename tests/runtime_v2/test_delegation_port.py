@@ -658,7 +658,8 @@ async def test_engine_resume_delegation_with_cancelled_child_writes_result_messa
     assert result_messages[0]["tool_call_id"] == "call-delegate"
 
 
-async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bound", [True, False])
+async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_root(tmp_path: Path, bound: bool) -> None:
     """真实准备保留父及根归属，启动前没有子能力调用。"""
     notifier = RunChangeNotifier()
     parent_identity = AgentIdentity(agent_id="parent-agent", agent_name="父 Agent")
@@ -668,7 +669,13 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
     registry.register(target)
     repository = RunRepositoryAdapter(tmp_path)
     dispatcher = _dispatcher()
-    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository)
+
+    def grants(agent_id):
+        if agent_id == "parent-agent":
+            return ("builtin.files.read_text", "delegate")
+        return ("builtin.files.read_text", "delegate", "builtin.process.execute")
+
+    adapter = RuntimeDelegationAdapter(registry, dispatcher, "model", run_repository=repository, granted_tool_names=grants)
     engine = RuntimeEngine(repository, CheckpointRepositoryAdapter(tmp_path), MinimalContext(), ParentChildLLM(),
         NoToolExecution(), FixedPolicy(), ApprovalService(ApprovalRepositoryAdapter(tmp_path)), CancellationService(),
         delegation_port=adapter, token_counter=AlwaysWithinBudgetCounter(),
@@ -680,7 +687,7 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
         _request(), lease_id="lease", root_run_id="root-run", run_id="parent-run",
         profile=replace(_request().profile, context_slots=_request().profile.context_slots + ("assistant_context",)),
         execution_binding=ExecutionBinding(None, None, ("builtin.files.read_text", "delegate"), (), False,
-                                           (("workspace.write", "deny"),)),
+                                           (("workspace.write", "deny"),)) if bound else None,
     )
     await engine.prepare_run(parent_request)
     request = DelegationRequest(parent_run_id="parent-run", root_run_id="root-run", target_agent_id=target.agent_id,
@@ -692,7 +699,8 @@ async def test_runtime_delegation_adapter_creates_target_run_with_parent_and_roo
     assert child is not None
     assert child.execution_binding is not None
     assert child.execution_binding.allowed_tool_names == ("builtin.files.read_text", "delegate")
-    assert child.execution_binding.policy_ceiling == (("workspace.write", "deny"),)
+    assert child.execution_binding.policy_ceiling == ((("workspace.write", "deny"),) if bound else ())
+    assert child.execution_binding.file_guard_required is (not bound)
     assert child.origin.reference_id == "source-call"
     assert child.origin.kind.value == "delegation"
     assert "assistant_context" not in child.profile.context_slots

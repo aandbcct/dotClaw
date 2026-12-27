@@ -102,6 +102,7 @@ class RunRequest:
     delegation_task_id: str | None = None
     origin: RunOrigin = field(default_factory=RunOrigin)
     memory_input: JSONMap | None = None
+    recent_tool_run_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.memory_input is not None:
@@ -139,6 +140,7 @@ class RunRequest:
             "delegation_task_id": self.delegation_task_id,
             "origin": self.origin.to_dict(),
             **({"memory_input": deepcopy(self.memory_input)} if self.memory_input is not None else {}),
+            **({"recent_tool_run_ids": list(self.recent_tool_run_ids)} if self.recent_tool_run_ids else {}),
         }
 
 
@@ -147,8 +149,11 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
     expected = {"scope", "lease_id", "agent_id", "user_message", "input_snapshot", "profile",
                 "projection_session_id", "execution_binding", "parent_run_id", "root_run_id", "run_id",
                 "model_id", "delegation_task_id", "origin"}
-    if set(data) not in (expected, expected | {"memory_input"}):
+    if set(data) - {"memory_input", "recent_tool_run_ids"} != expected:
         raise ValueError("冻结请求字段不匹配")
+    recent = data.get("recent_tool_run_ids", [])
+    if not isinstance(recent, list) or len(recent) > 3 or not all(isinstance(item, str) and item for item in recent):
+        raise ValueError("近期工具运行必须为最多三个运行标识")
 
     def string(value: object, name: str) -> str:
         if not isinstance(value, str):
@@ -220,6 +225,7 @@ def run_request_from_dict(data: JSONMap) -> RunRequest:
         optional_string(data["delegation_task_id"], "delegation_task_id"),
         origin,
         memory_input=require_json_map(data["memory_input"]) if "memory_input" in data else None,
+        recent_tool_run_ids=tuple(recent),
     )
 
 
@@ -415,6 +421,7 @@ class ToolResult:
     tool_error_code: str | None = None
     tool_error_type: str | None = None
     approval_operation_keys: tuple[str, ...] = ()
+    approval_preview: str = ""
 
 
 @dataclass(frozen=True)

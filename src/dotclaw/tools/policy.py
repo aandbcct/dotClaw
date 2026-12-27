@@ -90,6 +90,7 @@ _DEFAULT_RULES: dict[str, PolicyDecision] = {
     "workspace.write": PolicyDecision.ASK,
     "process.exec": PolicyDecision.ASK,
     "network.http": PolicyDecision.DENY,
+    "web.read": PolicyDecision.ASK,
     "mcp.connect": PolicyDecision.ASK,
     "mcp.call": PolicyDecision.ASK,
     "assistant.read": PolicyDecision.ALLOW,
@@ -135,16 +136,14 @@ class PolicyEngine:
         if not requests:
             return PolicyOutcome(PolicyDecision.ALLOW, "none", "")
 
+        match = PolicyOutcome(PolicyDecision.ALLOW, "all-allow", "")
         for request in requests:
             outcome = self._evaluate_one(request, scope)
             if outcome.decision is PolicyDecision.DENY:
                 return outcome
-
-        outcomes = [self._evaluate_one(r, scope) for r in requests]
-        for outcome in outcomes:
-            if outcome.decision is PolicyDecision.ASK:
-                return outcome
-        return PolicyOutcome(PolicyDecision.ALLOW, "all-allow", "")
+            if outcome.decision.severity > match.decision.severity:
+                match = outcome
+        return match
 
     def allows_granted_read(
         self, request: CapabilityRequest, scope: PolicyScope, server: str, original_tool: str,

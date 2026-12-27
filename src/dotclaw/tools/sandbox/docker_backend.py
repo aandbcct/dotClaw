@@ -11,7 +11,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 from dotclaw.common.resource_errors import ResourceCleanupError
-from dotclaw.tools.process_supervisor import OutputLimitExceeded, ProcessResult, ProcessSupervisor
+from dotclaw.tools.process_supervisor import OutputLimitExceeded, ArgvResult, ProcessSupervisor
 
 _CLI = r"C:\Program Files\Docker\Docker\resources\bin\docker.exe" if os.name == "nt" else "/usr/bin/docker"
 _HOST = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
@@ -63,7 +63,7 @@ class DockerBackend:
 
     async def _run(
         self, *args: str, timeout: float = 15, stdin: Path | None = None, limit: int = 65536,
-    ) -> ProcessResult:
+    ) -> ArgvResult:
         # 不继承上下文、代理、凭据、插件搜索路径或远端端点。
         env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
         try:
@@ -122,7 +122,7 @@ class DockerBackend:
 
     async def execute(
         self, container_id: str, language: str, script: Path, timeout_seconds: float,
-    ) -> ProcessResult:
+    ) -> ArgvResult:
         if not _ID.fullmatch(container_id) or language not in ("python", "sh"):
             raise DockerError("隔离容器标识或执行语言无效")
         command = ("python", "-B", "-") if language == "python" else ("sh", "-s")
@@ -176,7 +176,7 @@ class DockerBackend:
             raise ResourceCleanupError("container", "docker_remove_failed", "隔离容器清理失败") from None
 
     @staticmethod
-    def _missing(result: ProcessResult, target: str) -> bool:
+    def _missing(result: ArgvResult, target: str) -> bool:
         return (
             result.returncode == 1 and not result.stdout.strip()
             and result.stderr.rstrip(b"\r\n") in (

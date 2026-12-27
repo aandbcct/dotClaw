@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { SessionSummary } from "./types";
+import { useSessionWorkspace } from "./useSessionWorkspace";
 
 const a: SessionSummary = { id: "a", title: "会话 A", agent_id: "default", model: "chat-model", created_at: "2026-10-22T00:00:00Z", updated_at: "2026-10-22T00:00:00Z" };
 const b = { ...a, id: "b", title: "会话 B" };
@@ -11,7 +12,143 @@ const block = (name: string, data: Record<string, unknown>) => encoder.encode(`e
 const json = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
 const emptyFollowups = { items: [], next_after_id: null, next_before_id: null };
 const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+const snapshot = (sequence: number, status: string, committing = false) => encoder.encode(
+  "id: e" + sequence + "-c0\nevent: run.snapshot\ndata: " + JSON.stringify({
+    run_id: "r1", generation: "host", event_sequence: sequence, control_revision: 0, status, committing, tools: [],
+  }) + "\n\n");
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+
+it.each(["活动流", "消息流"])("%s先确认完成时，已保存的回答可朗读、复制和引用，旧快照不解锁下一条", async (first) => {
+  const messages: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const observations: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const answer = "已保存的最终回答";
+  let saved = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/sessions")) return json([a]);
+    if (url.includes("/activity")) return json(null);
+    if (url.endsWith("/messages")) return sse(new ReadableStream<Uint8Array>({ start(controller) { messages.push(controller); } }));
+    if (url.endsWith("/events")) return sse(new ReadableStream<Uint8Array>({ start(controller) { observations.push(controller); } }));
+    if (url.endsWith("/sessions/a")) return json({ ...a, messages: saved ? [
+      { id: "q1", role: "user", content: "第一条", created_at: a.created_at },
+      { id: "q1:assistant", role: "assistant", run_ids: ["r1"], content: answer, created_at: a.created_at },
+    ] : [] });
+    if (url.endsWith("/assistant/state")) return json({ current_episode: null, active_turn: null, focus: null, model_id: a.model, organizing: { pending: 0, failed: 0, failed_batch_ids: [], index_failed_turn_ids: [] } });
+    return json({ ...emptyFollowups, unread_count: 0, watermark: 0, has_more: false });
+  }));
+  const user = userEvent.setup();
+  const speak = vi.fn();
+  vi.stubGlobal("speechSynthesis", { getVoices: () => [{ localService: true, lang: "zh-CN" }], speak, cancel: vi.fn() });
+  vi.stubGlobal("SpeechSynthesisUtterance", class { text: string; constructor(text: string) { this.text = text; } });
+  render(<App />);
+  await screen.findByRole("button", { name: "当前会话更多操作" });
+  const input = screen.getByRole("textbox", { name: "输入消息" }) as HTMLTextAreaElement;
+  await user.type(input, "第一条");
+  await user.click(screen.getByRole("button", { name: "发送消息" }));
+  await act(async () => {
+    messages[0].enqueue(block("run.accepted", { session_id: a.id, run_id: "r1" }));
+    messages[0].enqueue(block("message.delta", { run_id: "r1", content: "首轮片段", kind: "response_delta" }));
+  });
+  await act(async () => { observations[0].enqueue(snapshot(1, "running", true)); });
+  const actions = ["朗读", "复制回答", "引用到输入框"];
+  for (const name of actions) expect(screen.queryByRole("button", { name })).toBeNull();
+
+  saved = true;
+  if (first === "活动流") {
+    await act(async () => { observations[0].enqueue(snapshot(2, "completed")); });
+    // 强制让历史回填替换本地消息 ID，随后原消息流才结束。
+    await screen.findByText(answer);
+  }
+  await act(async () => {
+    messages[0].enqueue(block("run.completed", { run_id: "r1", final_message: { content: answer } }));
+    messages[0].close();
+  });
+  const completed = within((await screen.findByText(answer)).closest("article")!);
+  if (first === "消息流") await act(async () => { observations[0].enqueue(snapshot(2, "completed")); });
+  await user.click(completed.getByRole("button", { name: "朗读" }));
+  expect(speak.mock.calls[0][0].text).toBe(answer);
+  await user.click(completed.getByRole("button", { name: "停止朗读" }));
+  await user.click(completed.getByRole("button", { name: "复制回答" }));
+  expect(await navigator.clipboard.readText()).toBe(answer);
+  await user.click(completed.getByRole("button", { name: "引用到输入框" }));
+  expect(input.value).toBe(answer);
+
+  await user.click(screen.getByRole("button", { name: "发送消息" }));
+  await act(async () => {
+    messages[1].enqueue(block("run.accepted", { session_id: a.id, run_id: "r2" }));
+    messages[1].enqueue(block("message.delta", { run_id: "r2", content: "下一轮片段", kind: "response_delta" }));
+  });
+  await act(async () => { observations[0].enqueue(snapshot(3, "completed")); observations[0].close(); });
+  const current = within((await screen.findByText("下一轮片段")).closest("article")!);
+  for (const name of actions) {
+    expect(current.queryByRole("button", { name })).toBeNull();
+    expect(completed.getByRole("button", { name })).toBeTruthy();
+  }
+  await act(async () => { messages[1].enqueue(block("run.cancelled", { run_id: "r2" })); messages[1].close(); observations[1].close(); });
+});
+
+it.each(["跨轮成功", "跨轮失败", "同轮失败"])("活动流触发的历史回填迟到时只处理同轮结果：%s", async (outcome) => {
+  const first = [
+    { id: "q1", role: "user", content: "第一条", created_at: a.created_at },
+    { id: "q1:assistant", role: "assistant", run_ids: ["r1"], content: "第一轮回答", created_at: a.created_at },
+  ];
+  const both = [...first,
+    { id: "q2", role: "user", content: "第二条", created_at: a.created_at },
+    { id: "q2:assistant", role: "assistant", run_ids: ["r2"], content: "第二轮回答", created_at: a.created_at },
+  ];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let release!: () => void;
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/activity")) return json(null);
+    if (url.endsWith("/messages")) return sse(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }));
+    if (url.endsWith("/r1/events")) return sse(snapshot(2, "completed"));
+    if (url.endsWith("/r2/events")) return sse("");
+    if (!url.endsWith("/sessions/a")) throw new Error("意外请求：" + url);
+    const read = ++reads;
+    if (read === 1) return json({ ...a, messages: [] });
+    if (read === 2) {
+      // 挂起活动流的回填，让随后消息流的回填先完成并替换本地 ID。
+      await new Promise<void>((resolve) => { release = resolve; });
+      if (outcome !== "跨轮成功") throw new Error("首轮历史请求失败");
+    }
+    return read <= 3 ? json({ ...a, title: "第一轮", messages: first }) : json({ ...a, title: "第二轮", messages: both });
+  }));
+  const { result } = renderHook(() => useSessionWorkspace({ autoLoad: false }));
+  await act(async () => { await result.current.open(a); });
+  let sending!: Promise<void>;
+  await act(async () => {
+    sending = result.current.send(a.id, "第一条");
+    stream.enqueue(block("run.accepted", { session_id: a.id, run_id: "r1" }));
+  });
+  expect(reads).toBe(2);
+  await act(async () => {
+    stream.enqueue(block("run.completed", { run_id: "r1" }));
+    stream.close();
+    await sending;
+  });
+  expect(result.current.view.activeMessageId).toBe("q1:assistant");
+  if (outcome !== "同轮失败") {
+    await act(async () => {
+      const next = result.current.send(a.id, "第二条");
+      stream.enqueue(block("run.accepted", { session_id: a.id, run_id: "r2" }));
+      stream.enqueue(block("run.completed", { run_id: "r2" }));
+      stream.close();
+      await next;
+    });
+    expect(result.current.view.activeMessageId).toBe("q2:assistant");
+  }
+  await act(async () => { release(); });
+  if (outcome === "同轮失败") {
+    expect(result.current.view.statusError).toContain("完成记录读取失败，首轮历史请求失败");
+    return;
+  }
+  expect(result.current.view.messages.map((message) => message.id)).toEqual(both.map((message) => message.id));
+  expect(result.current.selected?.title).toBe("第二轮");
+  expect(result.current.view).toMatchObject({ phase: "completed", runId: "r2", activeMessageId: "q2:assistant", statusError: "" });
+  expect(result.current.view.messages.at(-1)).toMatchObject({ content: "第二轮回答", pending: false, execution: { stage: "completed", statusError: "" } });
+});
 
 it("两会话流、错误、停止和完成回填相互隔离，不抢走当前焦点", async () => {
   const controllers = new Map<string, ReadableStreamDefaultController<Uint8Array>>();

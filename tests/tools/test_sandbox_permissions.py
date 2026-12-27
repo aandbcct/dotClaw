@@ -21,7 +21,7 @@ from dotclaw.runtime.domain.scope import ExecutionBinding, RunScope, RunScopeKin
 from dotclaw.tools.base import ToolExecutionContext
 from dotclaw.tools.file_access_guard import FileAccessGuard
 from dotclaw.tools.policy import PolicyDecision
-from dotclaw.tools.process_supervisor import ProcessResult
+from dotclaw.tools.process_supervisor import ArgvResult
 from dotclaw.tools.sandbox.docker_backend import DockerBackend, DockerError
 from dotclaw.tools.sandbox.files import INPUT_LIMIT, read_regular, relative_file
 from dotclaw.tools.sandbox.service import SandboxService
@@ -50,7 +50,7 @@ async def rig(tmp_path):
     service.backend = AsyncMock()
     service.backend.image_id.return_value = IMAGE
     service.backend.create.return_value = "b" * 64
-    service.backend.execute.return_value = ProcessResult(0, b"private", b"more private")
+    service.backend.execute.return_value = ArgvResult(0, b"private", b"more private")
     service.backend.read_output.return_value = b"3\n"
     context = ToolExecutionContext(
         agentrun_id="run", agent_id="alice", scope=RunScope(RunScopeKind.SESSION, "s", "s"),
@@ -140,6 +140,32 @@ async def test_binding_required_and_host_process_and_injected_fields_denied(rig)
     assert (await invoke(rig, rig.context, EXECUTE, CODE)).is_error
     rig.service.backend.create.assert_not_awaited()
     rig.service.backend.execute.assert_not_awaited()
+
+
+async def test_import_rechecks_generic_and_sandbox_keys_independently(rig, monkeypatch):
+    # 注入非空通用键，防止校验沙箱键时意外吞掉通用资源的变更。
+    monkeypatch.setattr(rig.executor, "_approval_operation_keys", lambda requests: ("generic",))
+    approved = await approve(rig)
+    generic, sandbox = approved.approval_operation_keys
+    assert generic == "generic"
+    for keys in (None, (), (generic,), (sandbox,), ("changed", sandbox), (generic, "changed"),
+                 (generic, sandbox, sandbox)):
+        invalid = replace(approved, approval_operation_keys=keys)
+        assert (await preflight(rig, invalid)).is_error
+        assert (await invoke(rig, invalid)).is_error
+    rig.service.backend.create.assert_not_awaited()
+    assert not (await preflight(rig, approved)).is_error
+    assert not (await invoke(rig, approved)).is_error
+
+
+async def test_background_grant_cannot_override_frozen_artifact_denial(rig):
+    context = rig.background
+    assert not (await preflight(rig, context)).approval_required
+    parent = {**context.frozen_policy, "denied_paths": ["**/sum.txt"]}
+    context = replace(context, frozen_policy={**context.frozen_policy, "parents": [parent]})
+    assert (await preflight(rig, context)).is_error
+    assert (await invoke(rig, context)).is_error
+    rig.service.backend.create.assert_not_awaited()
 
 
 async def test_ask_read_never_opens_before_matching_approval(rig, monkeypatch):
@@ -320,14 +346,16 @@ async def test_other_session_cannot_list_read_or_replace_approved_snapshot(rig):
     task = rig.service._tasks["run"]
     target = task.directory / "input/data.csv"
     other = replace(rig.context, agentrun_id="other", scope=RunScope(RunScopeKind.SESSION, "other", "other"),
-                    execution_binding=None, available_tool_names=ORDINARY, approved=True)
+                    execution_binding=None, available_tool_names=ORDINARY)
     read, write, listing = ORDINARY
     first = await invoke(rig, other, read, {"path": str(target)})
     assert first.is_error and "1\n2" not in first.output
     assert (await invoke(rig, other, listing, {"path": str(rig.service.root)})).is_error
     parent = await invoke(rig, other, listing, {"path": str(rig.service.root.parent)})
     assert not parent.is_error and "sandbox" not in parent.output
-    assert (await invoke(rig, other, write, {"path": str(target), "content": "changed"})).is_error
+    change = {"path": str(target), "content": "changed"}
+    assert (await rig.executor.preflight_for_runtime(write, change, other, approved=False)).is_error
+    assert (await invoke(rig, replace(other, approved=True), write, change)).is_error
     assert target.read_bytes() == b"a\n1\n2"
     assert (await invoke(rig, other, read, {"path": "reports/data.csv"})).output == "a\n1\n2"
 

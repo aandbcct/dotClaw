@@ -54,7 +54,7 @@ def _steps():
     """每次只根据模型实际收到的上一步工具回执生成下一项调用。"""
     discover, load = DISCOVERY_TOOL_NAMES
     found = yield ToolCall("discover", discover, {"query": "browser"})
-    names = [item["name"] for item in found]
+    names = [item["name"] for item in found["tools"]]
     assert set(names) == set(_TOOLS)
     loaded = yield ToolCall("load", load, {"names": names})
     assert set(loaded["loaded"]) == set(_TOOLS)
@@ -138,10 +138,13 @@ async def test_runtime_browser_fixture_batch_approval(tmp_path, decision):
     notifier = RunChangeNotifier()
     cancellation = CancellationService()
     router = RouterConfig(models={"script": ModelConfig(model_id="script", tokenizer_encoding="cl100k_base")})
+    tool_port = ToolExecutorAdapter(executor, run_repository=runs)
     engine = RuntimeEngine(
         run_repository=runs, checkpoint_repository=checkpoints,
-        context_port=build_context_provider(ContextDependencies(granted_tool_names=executor.granted_tool_names)),
-        llm_port=_BrowserModel(), tool_port=ToolExecutorAdapter(executor),
+        context_port=build_context_provider(ContextDependencies(
+            granted_tool_names=executor.granted_tool_names, hidden_tool_calls=tool_port.hidden_tool_calls,
+        )),
+        llm_port=_BrowserModel(), tool_port=tool_port,
         policy_port=AgentPolicyResolver(identity, config, executor, tmp_path, router_config=router),
         approval_service=approvals, cancellation_service=cancellation,
         tool_recovery=ToolRecoveryService(runs, checkpoints, approvals), run_change_notifier=notifier,

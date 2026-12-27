@@ -32,9 +32,6 @@ export function SandboxResult({ tool, preview: Preview }: {
   tool: ToolExecution;
   preview: ComponentType<{ text: string; label: string }>;
 }) {
-  if (tool.status !== "completed") {
-    return <Preview text={tool.result} label={tool.status === "uncertain" ? "沙箱结果待确认" : "沙箱操作失败"} />;
-  }
   const result = parseResult(tool.result);
   if (tool.name === "builtin.sandbox.export" && typeof result?.href === "string" &&
       downloadRoute.test(result.href) && typeof result.path === "string") {

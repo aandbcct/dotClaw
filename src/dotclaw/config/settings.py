@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -230,6 +230,35 @@ class SandboxSettings(BaseModel):
     background_jobs: dict[str, SandboxJobGrant] = Field(default_factory=dict)
 
 
+class TaskTemplate(BaseModel):
+    """受信任务授权，只能满足指定身份、操作和资源范围内的普通询问。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    agents: tuple[str, ...] = Field(min_length=1)
+    tools: tuple[str, ...] = Field(min_length=1)
+    root: str | None = None
+    hosts: tuple[str, ...] = ()
+    preapproved: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_resources(self) -> "TaskTemplate":
+        file_tools = {f"builtin.files.{operation}" for operation in (
+            "read_text", "info", "find", "search", "list_directory", "make_directory",
+            "write_text", "edit", "move", "copy",
+        )}
+        web_tools = {"builtin.web.read", "builtin.web.download"}
+        if set(self.tools) - file_tools - web_tools:
+            raise ValueError("任务授权只支持指定的文件操作和公开网页工具，删除须逐次审批")
+        if set(self.tools) & (file_tools | {"builtin.web.download"}):
+            if not self.root or PureWindowsPath(self.root).anchor or ".." in PureWindowsPath(self.root).parts:
+                raise ValueError("任务授权必须指定工作区内的相对目录 root")
+        if set(self.tools) & web_tools and (
+            not self.hosts or any(not re.fullmatch(r"[a-z0-9.-]+", host) for host in self.hosts)
+        ):
+            raise ValueError("网页授权必须指定精确的小写主机名 hosts")
+        return self
+
+
 @dataclass
 class BrowserConfig:
     enabled: bool = False
@@ -256,6 +285,7 @@ class ToolsConfig:
 
     # 无人值守入口可显式预授权的策略档案；仅在最终策略为 ALLOW 时跳过声明式审批。
     unattended_allow_profiles: list[str] = field(default_factory=list)
+    task_templates: dict[str, TaskTemplate] = field(default_factory=dict)
 
     # 单工具禁用列表（向后兼容旧 config.exec.enabled=false）
     disabled_tools: list[str] = field(default_factory=list)
@@ -896,6 +926,10 @@ def _raw_to_config(raw: dict[str, Any]) -> Config:
         mcp_enabled=tools_raw.get("mcp_enabled", True),
         skill_enabled=tools_raw.get("skill_enabled", True),
         approval_commands=approval_commands,
+        task_templates={
+            name: TaskTemplate.model_validate(value)
+            for name, value in tools_raw.get("task_templates", {}).items()
+        },
         unattended_allow_profiles=[
             str(item) for item in tools_raw.get("unattended_allow_profiles", [])
         ],

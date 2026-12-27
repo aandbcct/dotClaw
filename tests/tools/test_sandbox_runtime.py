@@ -12,22 +12,26 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from dotclaw.agent.identity import AgentIdentity
+from dotclaw.background.artifacts import BackgroundArtifactService
 from dotclaw.bootstrap._host_components import _build_tools
 from dotclaw.bootstrap.session_interaction import SessionInteractionService
+from dotclaw.channel.web.activity import _run_activity
 from dotclaw.channel.web.app import create_app
 from dotclaw.config.settings import Config, ModelConfig, PermissionRole, RouterConfig
+from dotclaw.main import _resolve_pending_approvals
 from dotclaw.runtime.adapters.agent_policy_resolver import AgentPolicyResolver
 from dotclaw.runtime.adapters.tool_executor_adapter import ToolExecutorAdapter
 from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.sandbox import SANDBOX_TOOLS, sandbox_binding
 from dotclaw.runtime.domain.cancellation import CancellationEffect, CancellationPhase
-from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind, ToolCall
-from dotclaw.runtime.domain.scope import RunProfile
+from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind, RunOrigin, RunOriginKind, ToolCall
+from dotclaw.runtime.domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
 from dotclaw.runtime.domain.state import RunOutcome
-from dotclaw.tools.process_supervisor import ProcessResult
+from dotclaw.tools.process_supervisor import ArgvResult
 from dotclaw.tools.file_access_guard import FileAccessGuard
 from dotclaw.tools.sandbox.service import Permit, SandboxService
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, IMPORT
+from dotclaw.trace.tool_redaction import display_tool_arguments
 from tests.runtime_v2.test_runtime_engine import _engine, _request
 
 
@@ -44,14 +48,14 @@ def scenario(tmp_path, calls, *, docker=False):
         service.backend = AsyncMock()
         service.backend.image_id.return_value = "sha256:" + "c" * 64
         service.backend.create.return_value = "a" * 64
-        service.backend.execute.return_value = ProcessResult(0, b"ok", b"")
+        service.backend.execute.return_value = ArgvResult(0, b"ok", b"")
         service.backend.read_output.return_value = b"7"
     else:
         config.tools.sandbox.environments["python"] = os.environ["DOTCLAW_TEST_SANDBOX_IMAGE"]
     engine = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
     router = RouterConfig(models={"synthetic": ModelConfig(tokenizer_encoding="cl100k_base")})
     engine._policy_port = AgentPolicyResolver(AgentIdentity("agent-1"), config, executor, tmp_path, router_config=router)
-    engine._tool_port = ToolExecutorAdapter(executor)
+    engine._tool_port = ToolExecutorAdapter(executor, run_repository=engine._run_repository)
     engine._release_sandbox = service.release
     engine._sandbox_commit_guard = service.commit_guard
     service.run_repository = engine._run_repository
@@ -90,7 +94,7 @@ async def test_full_csv_task_one_approval_retry_export_and_cleanup(tmp_path, doc
     engine, request, service, workspace = scenario(tmp_path, calls, docker=docker)
     if not docker:
         service.backend.execute.side_effect = [
-            ProcessResult(1, b"", b"retry"), ProcessResult(0, b"", b""), ProcessResult(0, b"", b""),
+            ArgvResult(1, b"", b"retry"), ArgvResult(0, b"", b""), ArgvResult(0, b"", b""),
         ]
     try:
         waiting = await engine.execute(request)
@@ -133,6 +137,59 @@ async def test_rejected_approval_never_creates_container(tmp_path):
     assert waiting.state.is_waiting_approval()
     await engine.resolve_approval(waiting.approval_id, False)
     service.backend.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_hidden_sandbox_details_only_allow_rejection(tmp_path, background):
+    name = "token=private-demo.txt"
+    call = replace(import_call(), arguments={**import_call().arguments, "inputs": [name]})
+    engine, request, service, workspace = scenario(tmp_path, [call])
+    (workspace / name).write_bytes(b"n\n7\n")
+    if background:
+        job = SimpleNamespace(id="job", version=1)
+        execution = SimpleNamespace(id="exec", job_id=job.id, job_version=1, job_snapshot=SimpleNamespace(job=job))
+
+        async def find_execution(run_id):
+            return SimpleNamespace(**vars(execution), run_id=run_id)
+
+        artifacts = BackgroundArtifactService(SimpleNamespace(find_execution_by_run_id=find_execution), workspace)
+        service.guard.artifacts = artifacts
+        binding = ExecutionBinding(str(workspace), str(artifacts.artifact_root_for(execution)), SANDBOX_TOOLS, (), True)
+        request = replace(request, scope=RunScope(RunScopeKind.BACKGROUND, "job", "exec"),
+                          origin=RunOrigin(RunOriginKind.SCHEDULED, "exec"), projection_session_id=None,
+                          execution_binding=sandbox_binding(binding, execution_id="exec"))
+    runs = engine._run_repository
+    coordinator = RunCoordinator(engine, run_change_notifier=engine._run_change_notifier)
+    waiting = await coordinator.submit(request)
+    assert waiting.state.is_waiting_approval(), waiting
+    with pytest.raises(ValueError, match="缺少操作详情"):
+        await coordinator.resolve_approval(waiting.approval_id, True)
+    if background:
+        assert await coordinator.inspect_approval(waiting.approval_id) == (None, None, None)
+    else:
+        interaction = SessionInteractionService(SimpleNamespace(load=AsyncMock(return_value=True)), None, coordinator,
+                                                run_repository=runs, approval_repository=engine._approval_service._repository)
+        original, preview = await interaction.approval_details(waiting.approval_id)
+        assert original == call and preview == ""
+        channel = SimpleNamespace(ask_user=AsyncMock(return_value="y"))
+        assert await _resolve_pending_approvals(channel, interaction, waiting) == waiting
+        prompt = channel.ask_user.await_args.args[0]
+        assert "private-demo" not in prompt and "无法完整核对" in prompt
+        activity = _run_activity(await runs.find_run(waiting.run_id), await runs.load_events(request.scope, waiting.run_id),
+                                 await runs.load_messages(request.scope, waiting.run_id), False)
+        assert activity.tools[0].arguments == {}
+    await coordinator.resolve_approval(waiting.approval_id, False)
+    ledger = await runs.load_tool_ledger(request.scope, waiting.run_id)
+    assert ledger.calls[0].approval_decision is False
+    service.backend.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    (EXECUTE, {"language": "sh", "code": "echo token=private-demo"}),
+    (EXPORT, {"filename": "token=private-demo.txt"}),
+])
+def test_hide_entire_sandbox_operation_when_redacted(tool, args):
+    assert display_tool_arguments(tool, args) == {}
 
 
 async def test_restart_cancel_requires_matching_cleanup_evidence(tmp_path):
@@ -180,7 +237,8 @@ async def test_cli_approval_and_web_download_use_the_approved_session_and_receip
     interaction = SessionInteractionService(sessions, None, coordinator, run_repository=engine._run_repository,
                                             approval_repository=engine._approval_service._repository)
     waiting = await coordinator.submit(request)
-    preview = await interaction.sandbox_approval_preview(waiting.approval_id)
+    call, preview = await interaction.approval_details(waiting.approval_id)
+    assert call == calls[0]
     for part in ("多次", "离线", "数据.csv", "result.txt", "返回模型", "sha256:" + "c" * 64,
                  hashlib.sha256(b"n\n2\n5\n").hexdigest()):
         assert part in preview

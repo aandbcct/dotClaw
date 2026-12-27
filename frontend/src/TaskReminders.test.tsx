@@ -59,3 +59,21 @@ describe("事务提醒管理", () => {
     expect(putBodies[1]).toMatchObject({ expected_task_version: 1, rule: { kind: "at", at: "2026-12-02T02:30:00.000Z" } });
   });
 });
+it("G14/G15/G17 事件前和执行前的一次性历史不展示下次时刻或恢复动作，活动项不能手动暂停", async () => {
+  const items = [
+    { ...reminder, id: "event", status: "fired", rule: { kind: "before_event", offset_minutes: 30 }, next_fire_at: null },
+    { ...reminder, id: "task", status: "missed", rule: { kind: "before_scheduled", offset_minutes: 90 }, next_fire_at: null },
+    { ...reminder, id: "future", rule: { kind: "before_scheduled", offset_minutes: 15 } },
+  ];
+  const fetchMock = vi.fn(async (url: string) => url.endsWith("/reminders") ? json(reminderPage(items)) : json({ ...task, reminders: items }));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<TaskReminders task={task} onClose={vi.fn()} onChanged={vi.fn()} />);
+  expect(await screen.findByText("事件前30分钟")).toBeTruthy();
+  expect(screen.getByText("执行前90分钟")).toBeTruthy();
+  expect(screen.getByText("已触发").closest("li")?.querySelector("button,time")).toBeNull();
+  expect(screen.getByText("已错过").closest("li")?.querySelector("button,time")).toBeNull();
+  const pause = screen.getByRole("button", { name: "暂停" }) as HTMLButtonElement;
+  expect(pause.disabled).toBe(true);
+  fireEvent.click(pause);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});

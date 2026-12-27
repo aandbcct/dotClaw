@@ -11,7 +11,7 @@ import pytest
 
 from dotclaw.common.resource_errors import ResourceCleanupError
 from dotclaw.tools import process_supervisor as module
-from dotclaw.tools.process_supervisor import OutputLimitExceeded, ProcessResult, ProcessSupervisor
+from dotclaw.tools.process_supervisor import OutputLimitExceeded, ArgvResult, ProcessSupervisor
 from tests.tools.test_process_supervisor import TREE, _assert_stopped, _ready
 
 
@@ -87,13 +87,13 @@ async def test_argv_close_error_preserves_process_ownership(monkeypatch, failure
 @pytest.mark.parametrize("fallback", [False, True])
 async def test_close_failure_does_not_skip_other_handles(monkeypatch, fallback):
     supervisor = ProcessSupervisor()
-    owned = module._OwnedProcess(103, job_handle=-103, process_handle=-102, stdout_handle=-101)
+    owned = module._OwnedProcess(103, job_handle=-103, process_handle=-102, stdout_handle=-101, stderr_handle=-104)
     calls = []
     fail = -103 if fallback else -101
     original = module._winapi.CloseHandle
 
     def close(handle):
-        if handle not in {-101, -102, -103}:
+        if handle not in {-101, -102, -103, -104}:
             return original(handle)
         calls.append(handle)
         if handle == fail and calls.count(handle) == 1:
@@ -116,9 +116,9 @@ async def test_close_failure_does_not_skip_other_handles(monkeypatch, fallback):
         with pytest.raises(ResourceCleanupError) as raised:
             await supervisor._close_owned(owned)
     assert raised.value.resource_kind == "process_tree"
-    assert set(calls) == {-101, -102, -103}
+    assert set(calls) == {-101, -102, -103, -104}
     await supervisor._close_owned(owned)
-    assert owned.closed and calls.count(fail) == 2 and len(calls) == 4
+    assert owned.closed and calls.count(fail) == 2 and len(calls) == 5
 
 
 async def test_literal_argv_private_stdin_environment_and_exit_code(tmp_path, monkeypatch):
@@ -136,7 +136,7 @@ sys.stderr.buffer.write(json.dumps([os.environ['EXPLICIT_VAR'], *sys.argv[1:]]).
 sys.exit(17)
 """
     result = await ProcessSupervisor().run_argv((sys.executable, "-c", code, *args), 5, stdin=source, env=env)
-    assert result == ProcessResult(17, source.read_bytes(), json.dumps(["ok", *args]).encode())
+    assert result == ArgvResult(17, source.read_bytes(), json.dumps(["ok", *args]).encode())
 
 
 async def test_both_pipes_larger_than_capacity_at_exact_limit():
@@ -147,7 +147,7 @@ sys.stderr.buffer.flush()
 sys.stdout.buffer.write(b'o' * 200000)
 """
     result = await ProcessSupervisor().run_argv((sys.executable, "-c", code), 10, max_output_bytes=400000)
-    assert result == ProcessResult(0, b"o" * 200000, b"e" * 200000)
+    assert result == ArgvResult(0, b"o" * 200000, b"e" * 200000)
 
 
 @pytest.mark.parametrize("limit", [0, 9])
@@ -242,4 +242,4 @@ async def test_posix_exec_owns_session_without_shell(monkeypatch):
 
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     code = "import os;assert os.getpid()==os.getsid(0)==os.getpgrp()"
-    assert await ProcessSupervisor().run_argv((sys.executable, "-c", code), 5) == ProcessResult(0, b"", b"")
+    assert await ProcessSupervisor().run_argv((sys.executable, "-c", code), 5) == ArgvResult(0, b"", b"")

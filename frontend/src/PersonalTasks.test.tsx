@@ -20,6 +20,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByRole("button", { name: "已结束" }));
     await waitFor(() => expect(queries.at(-1)?.searchParams.get("plan_filter")).toBe("ended"));
     expect(queries.at(-1)?.searchParams.get("filter")).toBe("all");
@@ -39,6 +40,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByText("更多"));
     await user.click(screen.getByRole("button", { name: "编辑事务" }));
     await user.clear(screen.getByLabelText("说明")); await user.type(screen.getByLabelText("说明"), "已核对");
@@ -57,6 +59,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     expect(screen.queryByText("event-2")).toBeNull();
     await user.click(await screen.findByRole("button", { name: "查看关联事件" }));
     expect(await screen.findByText("真实关联事件")).toBeTruthy();
@@ -77,6 +80,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByRole("button", { name: "新建" }));
     await user.type(screen.getByLabelText("标题"), "含提醒事务");
     await user.click(screen.getByRole("button", { name: "明天 09:00" }));
@@ -106,6 +110,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByRole("button", { name: "新建" }));
     await user.type(screen.getByLabelText("标题"), "日期截止事务");
     await user.selectOptions(screen.getByLabelText("截止类型"), "date");
@@ -130,6 +135,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     expect(await screen.findByText(/下次提醒：/)).toBeTruthy();
     await user.type(screen.getByLabelText("事务关键词"), "%_");
     await user.clear(screen.getByLabelText("截止日期从")); await user.type(screen.getByLabelText("截止日期从"), "2026-11-20");
@@ -158,6 +164,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await screen.findByText("原题");
     await user.click(screen.getByRole("button", { name: "加载更多" }));
     await screen.findByText("第二页");
@@ -180,6 +187,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(screen.getByRole("button", { name: "全部" }));
     expect(await screen.findByText("最新结果")).toBeTruthy();
     finishOld?.(payload(list([{ ...current, title: "旧结果" }])));
@@ -205,6 +213,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await screen.findByRole("alert");
     await user.click(screen.getByRole("button", { name: "重试" }));
     await screen.findByText("原题");
@@ -301,6 +310,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByText("更多"));
     await user.click(screen.getByRole("button", { name: "编辑事务" }));
     const title = screen.getByLabelText("标题"); await user.clear(title); await user.type(title, "我的草稿");
@@ -325,6 +335,7 @@ describe("个人事务视图", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup(); render(<PersonalTasks onOpenNavigation={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "列表" }));
     await user.click(await screen.findByRole("button", { name: "新建" }));
     const title = screen.getByLabelText("标题"); await user.type(title, "新事务");
     fireEvent.click(screen.getByRole("button", { name: "保存事务" }));

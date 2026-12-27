@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from ...trace.tool_redaction import FULL_ARGUMENT_APPROVALS, display_tool_arguments
 from ..domain.scope import ExecutionBinding
 from ..domain.tool_recovery import ToolCallRecord
 
@@ -23,7 +24,10 @@ def requests_sandbox(text: str) -> bool:
 
 def approval_preview(record: ToolCallRecord) -> str:
     """命令行和后台确认页都从同一次待批调用及其资源依据展示范围。"""
-    args = record.call.arguments
+    args = display_tool_arguments(record.call.name, record.call.arguments)
+    if record.call.name in FULL_ARGUMENT_APPROVALS and not args:
+        # 不能再从审批键中拼回已隐藏的原始输入路径。
+        return ""
     if record.call.name != "builtin.sandbox.import":
         return f"离线沙箱单次操作 {record.call.name}\n{json.dumps(args, ensure_ascii=False)}"
     _, _, _, image_id, inputs = json.loads(record.approval_operation_keys[-1])
