@@ -1191,3 +1191,83 @@ async def test_g30_move_cannot_silently_remove_a_preparation_link(chat, closed, 
     assert not await chat.service.calendar.reviews("tool")
     saved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("解除复习的关联，改到明天16点")})
     assert saved["task_refs"][0]["planning"]["related_task_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,actual", [
+    ("记下明天的面试", {"kind": "event", "event_time": {"kind": "date", "value": "2032-04-06"}}),
+    ("登记明天10点的面试", plan("10:00", event=True)),
+])
+async def test_g06_recorded_event_cannot_gain_an_invented_start_or_end(chat, text, actual):
+    quote = chat.turn(text)
+    args = {"title": "面试", "source_quote": quote}
+    await chat.call("tasks.create", {**args, "planning": plan("10:00", "11:00", event=True)},
+                    error="needs_confirmation")
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    saved = await chat.call("tasks.create", {**args, "planning": actual})
+    assert saved["task_refs"][0]["planning"]["event_time"] == actual["event_time"]
+    assert saved["task_refs"][0]["planning"]["end_time"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,start,end,day", [
+    ("明天14点到15点安排健身", "14:00", "15:00", 6),
+    ("明天23点到后天1点安排健身", "23:00", "01:00", 7),
+])
+async def test_g06_match_both_dates_of_a_spoken_interval(chat, text, start, end, day):
+    quote = chat.turn(text)
+    args = {"title": "健身", "source_quote": quote, "planning": plan(start, end)}
+    args["planning"]["end_time"]["value"] = at(end, day + 1)
+    await chat.call("tasks.create", args, error="invalid_time")
+    assert not await chat.tasks.list(None)
+    args["planning"]["end_time"]["value"] = at(end, day)
+    saved = await chat.call("tasks.create", args)
+    assert saved["task_refs"][0]["planning"]["end_time"]["value"] == at(end, day)
+
+
+@pytest.mark.asyncio
+async def test_g09_a_reselection_keeps_the_presented_day_until_explicitly_changed(chat):
+    await chat.create("组会", "14:30", "15:30")
+    pending = await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn("明天15点安排面试一小时"),
+        "planning": plan("15:00", "16:00", event=True)}, error="calendar_conflict")
+    card = pending["calendar_review"]
+    await chat.show(card)
+    args = {"title": "面试", "review_id": card["request_id"], "review_version": card["version"],
+            "planning": plan("16:00", "17:00", day=7, event=True)}
+    await chat.call("tasks.create", {**args, "source_quote": chat.turn("面试改到16点")}, error="invalid_time")
+    assert len(await chat.tasks.list(None)) == 1
+    assert (await chat.service.calendar.reviews("tool"))[0].version == card["version"]
+    saved = await chat.call("tasks.create", {**args, "source_quote": chat.turn("面试改到后天16点")})
+    assert saved["task_refs"][0]["planning"]["event_time"]["value"] == at("16:00", 7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["对方说面试改期了", "对方说面试改到明天了", "对方把10点的面试改期了"])
+async def test_g19_report_requires_the_new_time_as_a_fact(chat, text):
+    ref = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    args = {"task_id": ref["id"], "expected_version": 1, "change_origin": "reported",
+            "patch": {"planning": plan("16:00", "17:00", event=True)}}
+    before = await chat.tasks.get_detail(ref["id"])
+    await chat.call("tasks.update", {**args, "source_quote": chat.turn(text)}, error="needs_confirmation")
+    assert await chat.tasks.get_detail(ref["id"]) == before
+    assert not await chat.service.calendar.reviews("tool")
+    saved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("对方说面试改到明天16点了")})
+    assert saved["task_refs"][0]["id"] == ref["id"] and saved["task_refs"][0]["version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_g31_a_start_without_end_still_has_a_day_to_preserve(chat):
+    saved = await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn("记下明天10点的面试"),
+                            "planning": plan("10:00", event=True)})
+    ref = saved["task_refs"][0]
+    args = {"task_id": ref["id"], "expected_version": 1, "source_quote": chat.turn("把面试改到11点"),
+            "patch": {"planning": plan("11:00", day=7, event=True)}}
+    proposal = await chat.call("tasks.update", args)
+    assert proposal["calendar_review"]["decisions"] == ["accept_change", "abandon"]
+    assert (await chat.tasks.get_detail(ref["id"]))[0].version == 1
+    await chat.show(proposal["calendar_review"])
+    chat.turn("放弃本次请求")
+    await chat.call("calendar.resolve", decision(proposal["calendar_review"], "abandon"))
+    moved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("把面试改到后天11点")})
+    assert moved["task_refs"][0]["planning"]["event_time"]["value"] == at("11:00", 7)
+    assert moved["task_refs"][0]["planning"]["end_time"] is None

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_models import (
-    CalendarChange, CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, Constraints, Interval,
+    CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, Constraints, Interval,
 )
 from ..personal_tasks.followup_models import FollowupFeedbackInput
 from ..personal_tasks.models import PersonalTaskKind, TaskDeadline
@@ -167,7 +167,8 @@ def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]
     timing = "，".join(part for index, part in enumerate(clauses)
                       if not index or not _AUXILIARY.search(part) or _CREATE.search(part) or _MOVE.search(part))
     timing = _MOVE.split(timing)[-1]
-    clocks = list(_TIME.finditer(_WEEKDAY.sub("", timing)))
+    # 保留原文位置，跨日区间的两个日期分别归属起点和终点。
+    clocks = list(_TIME.finditer(_WEEKDAY.sub(lambda m: "·" * len(m[0]), timing)))
     exact, bounds = [], []
     for index, match in enumerate(clocks):
         prefix = match.string[:match.start()].rstrip()
@@ -601,33 +602,68 @@ def _single_item_scope(text: str, name: str) -> None:
         raise CalendarFailure("needs_preview", "有分句无法归入本项，请先核对完整安排")
 
 
-def _implicit_day_change(timing: str, change: CalendarChange, zone: ZoneInfo) -> bool:
-    if not change.before or not change.after or _DATE.search(timing):
+def _implicit_day_change(timing: str, before: TaskDeadline | None, after: TaskDeadline | None, zone: ZoneInfo) -> bool:
+    if not before or not after or _DATE.search(timing):
         return False
-    return change.before.start.astimezone(zone).date() != change.after.start.astimezone(zone).date()
+    old, new = before.value, after.value
+    old_day = old.astimezone(zone).date() if isinstance(old, datetime) else old
+    new_day = new.astimezone(zone).date() if isinstance(new, datetime) else new
+    return old_day != new_day
+
+
+def _matches_span(timing: str, times: list[re.Match], start: datetime, end: datetime | None, today: date) -> bool:
+    """两个钟点之间若有日期，只约束结束。没说跨日时不允许模型多排一天。"""
+    if not times:
+        return _matches_day(timing, start.date(), today)
+    if not _matches_time(times[0], start):
+        return False
+    if len(times) == 1:
+        return _matches_day(timing, start.date(), today)
+    if len(times) != 2 or end is None or not _matches_time(times[1], end):
+        return False
+    between = timing[times[0].end():times[1].start()]
+    link = re.search(r"到|至|[-–—]", between)
+    if not link or not _matches_day(timing[:times[0].end() + link.start()], start.date(), today):
+        return False
+    finish = between[link.end():]
+    if _DATE.search(finish):
+        return _matches_day(finish, end.date(), today)
+    overnight = "次日" in finish or end.time() < start.time()
+    return end.date() == start.date() + timedelta(days=int(overnight))
 
 
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
-                   *, reported: bool = False, candidate: bool = False, reselect: bool = False) -> None:
+                   *, reported: bool = False, candidate: bool = False, reselect_from: TaskDeadline | None = None) -> None:
     text = caller.text
     target = prepared.targets[0]
+    reselect = reselect_from is not None
     fact = False
     if (len(prepared.targets) == 1 and isinstance(prepared.intent, RequestCreateIntent)
-            and target.planning.kind == PersonalTaskKind.EVENT and target.planning.start):
-        # 仅承接本人确定的事件事实。原文只给日期或开始，就不允许模型补出时段。
+            and target.planning.kind == PersonalTaskKind.EVENT and target.planning.start and not candidate and not reselect):
+        # “记下”等动词只授权记录事实，不能替代事实本身的日期、钟点和时长。
+        timing, stated, _ = _clocks(text)
+        has_end = bool(len(stated) == 2 or _DURATION.search(timing) or "全天" in timing)
+        if (not _DATE.search(timing) or (target.planning.start.kind == "datetime") != bool(stated)
+                or bool(target.planning.end_time) != has_end):
+            raise CalendarFailure("needs_confirmation", "请按原话保留事件日期和起止精度，缺失的时刻须先确认")
         statement = text.strip().rstrip("。！")
         prefix = statement.removesuffix(target.title)
-        scope, count = _TIME.subn("时", _WEEKDAY.sub("当天", prefix))
-        fact = (prefix != statement and re.fullmatch(
+        scope = _TIME.sub("时", _WEEKDAY.sub("当天", prefix))
+        fact = prefix != statement and re.fullmatch(
             r"我?(?:当天|今天|明天|后天)(?:时(?:[到至-]时)?)?我?(?:有(?:一场|一个|个)?)?", scope)
-            and (target.planning.start.kind == "datetime") == bool(count)
-            and bool(target.planning.end_time) == (count == 2))
     action = _CREATE if isinstance(prepared.intent, RequestCreateIntent) and not reselect else _DO
     if (_NO_COMMIT.search(text) or _PREVIEW.search(text) or _QUERY.search(text)
             or not (action.search(text) or reported or candidate or fact)):
         raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
-    if reported and not _REPORTED.search(text):
-        raise CalendarFailure("forbidden", "未核实对方已改期的事实，不能以报告登记")
+    if reported:
+        if not _REPORTED.search(text):
+            raise CalendarFailure("forbidden", "未核实对方已改期的事实，不能以报告登记")
+        timing, stated, _ = _clocks(text)
+        if not (stated if target.planning.start.kind == "datetime" else _DATE.search(timing)):
+            raise CalendarFailure("needs_confirmation", "对方尚未说明新的确切时间，请先核实")
+    if reselect and not candidate and _implicit_day_change(
+            _clocks(text)[0], reselect_from, target.planning.start, snapshot.timezone):
+        raise CalendarFailure("invalid_time", "改选只指定了钟点，须保留已展示的日期或明确指定新日期")
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
         verify_initial(text, prepared.intent)
     existing = {task.id: task for task in snapshot.tasks}
@@ -655,7 +691,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             releasing = not target.planning.start and _release_matches(
                 text, name, "release", before.planning.start, snapshot.timezone, today)
             timing, exact, bounds = _clocks(text)
-            if len(prepared.targets) == 1 and not candidate and _implicit_day_change(timing, change, snapshot.timezone):
+            if len(prepared.targets) == 1 and not candidate and not reselect and _implicit_day_change(
+                    timing, before.planning.start, target.planning.start, snapshot.timezone):
                 raise CalendarFailure("needs_preview", "未指定新日期，跨日改期须先核对差异")
             if not releasing and (_OPTIMIZE.search(text) or not exact and (bounds or not reported)):
                 raise CalendarFailure("needs_preview", "由助理重新选择已有时段时，须先展示差异")
@@ -703,9 +740,10 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             if bounds:
                 raise CalendarFailure("needs_preview", "多项时间窗口须先展示整组安排")
             start = task.planning.start.value.astimezone(snapshot.timezone)
-            if (prior and prior.planning.start and not stated or stated and not _matches_time(stated[0], start)
-                    or _implicit_day_change(clause, change, snapshot.timezone)
-                    or not _matches_day(clause, start.date(), today)):
+            end = task.planning.end_time.value.astimezone(snapshot.timezone) if task.planning.end_time else None
+            if (prior and prior.planning.start and not stated
+                    or prior and _implicit_day_change(clause, prior.planning.start, task.planning.start, snapshot.timezone)
+                    or not _matches_span(clause, stated, start, end, today)):
                 raise CalendarFailure("needs_preview", "指定日期或时刻与安排对象无法对应，请先展示差异")
             duration = _DURATION.search(clause)
             if duration or len(stated) == 1 and change.before:
@@ -713,9 +751,6 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                             if duration else change.before.end - change.before.start)
                 if not change.after or change.after.end - change.after.start != expected:
                     raise CalendarFailure("needs_preview", "没有保留原时长或指定时长，请先展示差异")
-            if (len(stated) > 1 and (not task.planning.end_time or
-                    not _matches_time(stated[1], task.planning.end_time.value.astimezone(snapshot.timezone)))):
-                raise CalendarFailure("needs_preview", "结束时刻与改期对象无法对应，请先展示差异")
     _time_scope(caller, prepared, snapshot.timezone)
 
 
@@ -740,18 +775,14 @@ def _time_scope(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneIn
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
             timing, times, _ = _clocks(text)
-            if times:
-                if target.planning.start.kind != "datetime" or not _matches_time(times[0], start):
-                    raise CalendarFailure("invalid_time", "安排开始与指定时刻不一致")
-                if len(times) == 2 and re.search(r"到|至|[-–—]", timing) and not _matches_time(times[1], end):
-                    raise CalendarFailure("invalid_time", "安排结束与指定时刻不一致")
+            if (times and target.planning.start.kind != "datetime"
+                    or not _matches_span(timing, times, start, end if change.after else None, today)):
+                raise CalendarFailure("invalid_time", "安排日期或起止与指定时间不一致")
             duration = _DURATION.search(timing)
             if duration and not re.search(r"提前|提醒|推迟|延后|跟进", timing):
                 minutes = _number(duration[1]) * (60 if duration[2] == "小时" else 1)
                 if not change.after or change.after.end - change.after.start != timedelta(minutes=minutes):
                     raise CalendarFailure("invalid_time", "安排与委托时长不一致")
-            if not _matches_day(timing, start.date(), today):
-                raise CalendarFailure("invalid_time", "安排不在用户指定的日期")
 
 
 def _subactions(intent, ids: list[str], *, include_original: bool,

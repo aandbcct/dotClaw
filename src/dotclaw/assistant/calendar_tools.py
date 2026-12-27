@@ -275,6 +275,7 @@ class CalendarTools:
                 limits = combine_constraints(limits, spoken_window(caller, submission, self.calendar.zone))
             command = submission.model_copy(update={"constraints": limits, "source_quote": quote})
             previous = None
+            reselect_from = None
             ids = allocated(caller.key, 1) if isinstance(value, TaskCreateInput) else []
             snapshot = await asyncio.to_thread(self.calendar.snapshot)
             with closing(self.repo._connect()) as db:
@@ -300,6 +301,7 @@ class CalendarTools:
                         command = command.model_copy(update={
                             "constraints": combine_constraints(state.constraints, limits, reselect=True)})
                         if isinstance(value, FollowupFeedbackToolInput):
+                            reselect_from = previous.payload.intent_args.feedback.scheduled_time
                             restored = self.calendar.reselect_feedback(previous.payload.intent_args, submission.intent)
                             command = command.model_copy(update={"intent": restored})
                         elif isinstance(value, TaskCreateInput):
@@ -315,6 +317,7 @@ class CalendarTools:
                             create = isinstance(value, TaskCreateInput)
                             old = previous.payload.intent_args
                             original = (old.planning if create else old.patch.planning).to_domain()
+                            reselect_from = original.start
                             supplied = submission.intent.planning if create else submission.intent.patch.planning
                             if not supplied or not (supplied.scheduled_time or supplied.event_time):
                                 raise CalendarFailure("forbidden", "改选必须指定新的安排")
@@ -355,7 +358,7 @@ class CalendarTools:
                         candidate = self.candidate(db, caller, prepared)
                     try:
                         require_direct(caller, prepared, snapshot, reported=command.change_origin == "reported",
-                                       candidate=candidate, reselect=previous is not None)
+                                       candidate=candidate, reselect_from=reselect_from)
                     except CalendarFailure as error:
                         if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput) or previous:
                             raise
