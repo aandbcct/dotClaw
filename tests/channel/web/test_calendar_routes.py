@@ -829,3 +829,18 @@ async def test_g23_reload_reselect_only_time_keeps_content_range_and_reminders(w
     assert saved.planning.end_time.value == datetime.fromisoformat(at("15:00"))
     reminder, = await repo.list_reminders(saved.id)
     assert reminder.next_fire_at == datetime.fromisoformat(at("13:50"))
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+async def test_g04_start_only_preparation_after_exam_is_not_saved(web, keyed):
+    client, repo, _ = web
+    exam = (await client.post(TASKS, json=create("exam", "考试", "14:00", "14:30",
+        planning=plan("14:00", "14:30", event=True)))).json()
+    payload = {"title": "复习", "planning": {"kind": "task", "related_task_id": exam["id"],
+               "scheduled_time": {"kind": "datetime", "value": at("15:00")}}}
+    if keyed:
+        payload["operation_id"] = "late-preparation"
+    response = await client.post(TASKS, json=payload)
+    assert response.status_code == 422 and "关联事件" in response.text
+    assert [t.id for t in await repo.list(None)] == [exam["id"]]
+    assert not (await client.get(CAL + "/reviews")).json()["items"]

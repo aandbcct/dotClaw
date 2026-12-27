@@ -333,16 +333,20 @@ def _validate_period(snapshot: CalendarSnapshot, task: PersonalTask, tasks: dict
                      period: Interval, constraints: Constraints, result: CalendarCheck) -> None:
     zone = snapshot.timezone
     violations = []
-    if constraints.duration_minutes and period.end - period.start != timedelta(minutes=constraints.duration_minutes):
-        violations.append("duration_minutes 与起止时长不一致")
-    if ((constraints.from_ and period.start < constraints.from_) or
-            (constraints.until and period.end > constraints.until)):
-        violations.append("安排超出委托范围")
-    if constraints.windows and _subtract([period], constraints.windows):
-        violations.append("安排未完整落入指定窗口")
-    if constraints.deadline and period.end > constraints.deadline:
-        violations.append("安排晚于委托截止时刻")
-    if task.deadline and period.end > deadline_sort_at(task.deadline, zone):
+    complete = task.planning.end_time is not None
+    # 待补时段的日末只用于风险投影。校验截止和关联上限时只排除已经不可能的开始。
+    if complete:
+        if constraints.duration_minutes and period.end - period.start != timedelta(minutes=constraints.duration_minutes):
+            violations.append("duration_minutes 与起止时长不一致")
+        if ((constraints.from_ and period.start < constraints.from_) or
+                (constraints.until and period.end > constraints.until)):
+            violations.append("安排超出委托范围")
+        if constraints.windows and _subtract([period], constraints.windows):
+            violations.append("安排未完整落入指定窗口")
+        if constraints.deadline and period.end > constraints.deadline:
+            violations.append("安排晚于委托截止时刻")
+    earliest_end = period.end if complete else period.start + datetime.resolution
+    if task.deadline and earliest_end > deadline_sort_at(task.deadline, zone):
         violations.append("安排晚于事务截止时间")
     target = task.planning.related_task_id
     if constraints.related_task_id and constraints.related_task_id != target:
@@ -354,11 +358,12 @@ def _validate_period(snapshot: CalendarSnapshot, task: PersonalTask, tasks: dict
             violations.append(str(error))
         else:
             result.versions[target] = tasks[target].version
-            if period.end > limit:
+            if earliest_end > limit:
                 violations.append("准备事项应在关联事件开始前完成")
-    if snapshot.preferences.windows and task.planning.busy:
-        allowed, _, _ = _preferences(snapshot, period, defaults=False)
-        if _subtract([period], allowed):
+    if snapshot.preferences.windows and task.planning.busy and (complete or task.planning.start.kind == "datetime"):
+        checked = period if complete else Interval(start=period.start, end=earliest_end)
+        allowed, _, _ = _preferences(snapshot, checked, defaults=False)
+        if _subtract([checked], allowed):
             violations.append("与长期可排窗口或禁排时段冲突")
     result.violations.extend(f"{task.title}：{message}" for message in violations)
 
@@ -466,8 +471,7 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                 continue
             # 未知结束只能用于相交风险判断，不能生成确定冲突、建议时长或正式结束值。
             period = span(plan, zone, include_unknown=True)
-        else:
-            _validate_period(snapshot, task, final, period, rule, result)
+        _validate_period(snapshot, task, final, period, rule, result)
         if not changed or not plan.busy:
             continue
         coverage, external_busy, versions = _source_data(snapshot, period, rule.sources)

@@ -222,3 +222,20 @@ def test_g05_g07_weekly_rules_follow_wall_clock_on_both_sides_of_transition(inst
     checked = check_changes(state, [task("复习", start, end)])
     assert bool(choices.candidates) is allowed
     assert bool(checked.violations) is not allowed
+
+
+def test_g04_missing_end_cannot_hide_a_known_start_outside_hard_bounds():
+    exam = task("考试", at(14), at(14, 30), event=True)
+    current = snapshot(exam, windows=[dict(weekday=2, start="10:00", end="12:00", mode="block")])
+    for item, reason in [
+        (task("复习", at(15), related=exam.id), "关联事件"),
+        (task("复习", at(14), related=exam.id), "关联事件"),
+        (task("交卷", at(13), due=at(13)), "事务截止"),
+        (task("晨读", at(10)), "禁排"),
+    ]:
+        assert any(reason in msg for msg in check_changes(current, [item]).violations)
+    # 不能用不确定的日末冒充结束时刻，误报提前量或禁排。
+    for start in (at(9), at(12)):
+        valid = check_changes(current, [task("复习", start, due=at(13), related=exam.id)])
+        assert not valid.violations and valid.changes[0].after is None
+        assert valid.risks
