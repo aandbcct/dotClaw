@@ -1,7 +1,10 @@
 """从前台原文核对日期、窗口、清单和选择。不以模型生成的参数代替用户表达。"""
 
+from __future__ import annotations
+
 from datetime import date, datetime, timedelta
 import re
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from ..personal_tasks.calendar import ACTIVE
@@ -12,10 +15,12 @@ from ..personal_tasks.models import TaskDeadline
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .calendar_reviews import CalendarFailure
-from .calendar_service import CalendarCaller
 from .models import (
     AssistantRequest, ReminderRule, RequestBatchIntent, RequestCreateIntent, RequestFollowupIntent, RequestUpdateIntent,
 )
+
+if TYPE_CHECKING:
+    from .calendar_service import CalendarCaller
 
 
 NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不安排|不保存|先不|不想|没说|仅|只(?:想|看|查|需|给|规划|推荐|讨论)|"
@@ -474,9 +479,32 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
 
 
-def verify_same_name_target(text: str, snapshot: CalendarSnapshot, caller: CalendarCaller, target_id: str, title: str) -> None:
+def creation_scope(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> str:
+    """只剥离已匹配的关联事件说明，避免拿准备任务的钟点去猜同名事件。"""
+    text = caller.text
+    for task in prepared.targets:
+        key = task.planning.related_task_id
+        if not key:
+            continue
+        event = next((t for t in snapshot.tasks if t.id == key), None)
+        if not event or event.title not in text:
+            raise CalendarFailure("needs_confirmation", "请指明这项准备工作要关联的事件")
+        hint = ""
+        if len(prepared.targets) == 1:
+            suffix = re.search(rf"[，,；;](?:关联|绑定)(?:到|至)?([^，,。；;]*?){re.escape(event.title)}[。！]?$", text)
+            if suffix:
+                hint = suffix[1].removesuffix("的")
+                if not re.fullmatch(rf"(?:(?:本|这|下)?周[一二三四五六日天]|{DATE.pattern})?(?:{TIME.pattern})?", hint):
+                    raise CalendarFailure("needs_confirmation", "请明确关联事件的日期或时刻")
+                text = text[:suffix.start()]
+        verify_same_name_target(hint, snapshot, caller, event.id, event.title, explicit=bool(hint))
+    return text
+
+
+def verify_same_name_target(text: str, snapshot: CalendarSnapshot, caller: CalendarCaller, target_id: str, title: str,
+                            *, explicit: bool = False) -> None:
     matches = [task for task in snapshot.tasks if task.status in ACTIVE and task.title == title]
-    if len(matches) <= 1:
+    if len(matches) <= 1 and not explicit:
         return
     # 只有改期指令前半句能定位原事项，目标时间不能拿来消除同名歧义。
     scope = MOVE.split(text, maxsplit=1)[0]
@@ -493,7 +521,7 @@ def verify_same_name_target(text: str, snapshot: CalendarSnapshot, caller: Calen
         if _matches_day(scope, local.date() if local else raw, today):
             selected.append(item.id)
     if selected != [target_id] or not (clock or re.search(r"今天|明天|后天|周|月|\d{4}-\d\d-", scope)):
-        raise CalendarFailure("needs_confirmation", "有同名事项，请提供原日期或时刻以明确目标")
+        raise CalendarFailure("needs_confirmation", "请核对原日期或时刻，明确对应的事项")
 
 
 def release_matches(text: str, title: str, action: str, start: TaskDeadline | None,

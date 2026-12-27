@@ -1461,7 +1461,7 @@ async def test_g30_mentioning_the_preparation_title_does_not_rebind_the_event(ch
     later = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
     linked = {**plan("10:00", "11:00"), "related_task_id": first["id"]}
     item = (await chat.call("tasks.create", {"title": "面试准备", "planning": linked,
-        "source_quote": chat.turn("请安排明天10点到11点的面试准备")}))["task_refs"][0]
+        "source_quote": chat.turn("请安排明天10点到11点的面试准备，关联到明天14点的面试")}))["task_refs"][0]
     args = {"task_id": item["id"], "expected_version": 1, "mode": mode,
             "patch": {"planning": {**plan("16:00", "17:00"), "related_task_id": later["id"]}}}
     for words, error in [("把面试准备改到明天16点", "forbidden"),
@@ -1581,15 +1581,19 @@ async def test_g32_explicit_repeating_rule_keeps_its_calendar_and_clock(chat, ph
 
 
 @pytest.mark.asyncio
-async def test_g30_relink_only_preview_shows_the_new_event_time_and_requires_confirmation(chat):
-    original = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+@pytest.mark.parametrize("first_title", ["面试", "笔试"])
+async def test_g30_relink_only_preview_shows_the_new_event_time_and_requires_confirmation(chat, first_title):
+    original = (await chat.create(first_title, "14:00", "15:00", event=True))["task_refs"][0]
     later = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
     linked = {**plan("10:00", "11:00"), "related_task_id": original["id"]}
     item = (await chat.call("tasks.create", {"title": "复习", "planning": linked,
-        "source_quote": chat.turn("安排明天10点到11点复习")}))["task_refs"][0]
+        "source_quote": chat.turn(f"安排明天10点到11点复习，关联到明天14点的{first_title}")}))["task_refs"][0]
     args = {"task_id": item["id"], "expected_version": 1, "mode": "preview",
-        "patch": {"planning": {"related_task_id": later["id"]}},
-        "source_quote": chat.turn("把复习关联到明天18点的面试")}
+            "patch": {"planning": {"related_task_id": later["id"]}}}
+    await chat.call("tasks.update", {**args, "source_quote": chat.turn("把复习关联到明天14点的面试")},
+                    error="needs_confirmation")
+    assert not await chat.service.calendar.reviews("tool")
+    args["source_quote"] = chat.turn("把复习关联到明天18点的面试")
     draft = await chat.call("tasks.update", args)
     card = draft["calendar_review"]
     assert card and card["decisions"] == ["accept_change", "abandon"]
@@ -1704,3 +1708,40 @@ async def test_g18_g32_initial_deadline_is_independent_of_the_reminder_offset(ch
     assert task.deadline.value == datetime.fromisoformat(at("15:00"))
     reminder, = reminders
     assert reminder.next_fire_at == datetime.fromisoformat(at("14:30"))
+
+
+@pytest.mark.asyncio
+async def test_g30_initial_preparation_cannot_choose_an_unmentioned_or_ambiguous_event(chat):
+    original = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    plan_for_prep = {**plan("10:00", "11:00"), "related_task_id": original["id"]}
+    args = {"title": "复习", "planning": plan_for_prep}
+    await chat.call("tasks.create", {**args, "source_quote": chat.turn("安排明天10点到11点复习")},
+                    error="needs_confirmation")
+    await chat.create("面试", "18:00", "19:00", event=True)
+    for words in ("安排明天10点到11点面试复习", "安排明天10点到11点复习，关联到明天18点的面试"):
+        denied = await chat.call("tasks.create", {**args, "source_quote": chat.turn(words)}, error="needs_confirmation")
+        assert not denied["receipt_id"] and not await chat.service.calendar.reviews("tool")
+        assert len(await chat.tasks.list(None)) == 2
+    args["source_quote"] = chat.turn("安排明天10点到11点复习，关联到明天14点的面试")
+    saved = await chat.call("tasks.create", args)
+    assert await chat.call("tasks.create", args, replay=True) == saved
+    assert saved["task_refs"][0]["planning"]["related_task_id"] == original["id"]
+    assert saved["task_refs"][0]["planning"]["scheduled_time"]["value"] == at("10:00")
+
+
+@pytest.mark.asyncio
+async def test_g10_g30_initial_link_is_checked_again_if_event_renamed_after_tool_preflight(chat, monkeypatch):
+    event = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    service = PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now)
+    submit = chat.service.calendar.submit
+
+    async def rename_before_submit(*args, **kwargs):
+        await service.update(event["id"], title="复诊", expected_version=1, description="", deadline=None)
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(chat.service.calendar, "submit", rename_before_submit)
+    refused = await chat.call("tasks.create", {"title": "复习", "source_quote": chat.turn("安排明天10点到11点面试复习"),
+        "planning": {**plan("10:00", "11:00"), "related_task_id": event["id"]}}, error="needs_confirmation")
+    assert not refused["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    original, = await chat.tasks.list(None)
+    assert original.id == event["id"] and original.version == 2 and original.title == "复诊"

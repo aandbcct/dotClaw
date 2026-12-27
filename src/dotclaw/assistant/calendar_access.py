@@ -207,7 +207,8 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
                 link = re.search(r"(?:重新)?(?:关联|改绑|绑定)(?:至|到|为)?([^，,。；;]+)", scope)
                 allowed = link and new.title in link[1] and not re.search(r"取消|解除|移除|不再|解绑", scope)
                 if allowed:
-                    spoken.verify_same_name_target(link[1], snapshot, caller, new.id, new.title)
+                    spoken.verify_same_name_target(link[1], snapshot, caller, new.id, new.title,
+                        explicit=bool(spoken.DATE.search(link[1]) or spoken.TIME.search(link[1])))
             else:
                 allowed = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", text)
             if len(prepared.targets) > 1 or before.title not in text or not allowed or spoken.NO_COMMIT.search(text):
@@ -342,9 +343,11 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
 
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
                    *, reported: bool = False, candidate: bool = False, reselect_from: TaskDeadline | None = None) -> None:
+    reselect = reselect_from is not None
+    if isinstance(prepared.intent, RequestCreateIntent) and not reselect:
+        caller = replace(caller, text=spoken.creation_scope(caller, prepared, snapshot))
     text = caller.text
     target = prepared.targets[0]
-    reselect = reselect_from is not None
     fact = False
     if (isinstance(prepared.intent, RequestCreateIntent) and len(prepared.targets) == 1
             and not prepared.unplaced and not target.planning.start):

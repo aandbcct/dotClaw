@@ -30,6 +30,7 @@ from .calendar_reviews import (
     CalendarFailure, allocated, batch_proposal, display, inverse, load_review, presented_at, receipts, record_receipt, retire,
     require_independent, same_basis, save_review,
 )
+from .calendar_text import creation_scope
 from .models import (
     AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
     AssistantSourceRef, CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
@@ -356,6 +357,9 @@ class CalendarService:
             raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
         if prepared.check.violations and not prepared.unplaced:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
+        if caller.origin == "tool" and not prior and isinstance(prepared.intent, RequestCreateIntent):
+            # 原文预检后同名事件可能已新增或改名，提交时按最新快照复核关联。
+            creation_scope(caller, prepared, snapshot)
         state = self._state(submission, prepared, snapshot, caller, ids)
         if prior and caller.origin == "web" and isinstance(prepared.intent, RequestFollowupIntent):
             state.web_id = prior.web_id
