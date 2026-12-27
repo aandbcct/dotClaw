@@ -53,6 +53,7 @@ def scenario(tmp_path, calls, *, docker=False):
     engine._policy_port = AgentPolicyResolver(AgentIdentity("agent-1"), config, executor, tmp_path, router_config=router)
     engine._tool_port = ToolExecutorAdapter(executor)
     engine._release_sandbox = service.release
+    engine._sandbox_commit_guard = service.commit_guard
     service.run_repository = engine._run_repository
     steps = iter(calls)
 

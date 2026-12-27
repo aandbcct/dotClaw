@@ -1,6 +1,7 @@
 """从运行账本和取消记录核对多宿主及清理失败的实际结果。"""
 
 import asyncio
+import errno
 import os
 import threading
 from dataclasses import replace
@@ -13,6 +14,7 @@ from dotclaw.common.resource_errors import ResourceCleanupError
 from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.sandbox import SANDBOX_TOOLS
 from dotclaw.runtime.domain.cancellation import CancellationPhase
+from dotclaw.runtime.domain.context import SuccessCommitIntent
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
@@ -28,6 +30,156 @@ _BACKENDS = pytest.mark.parametrize("docker", [False, pytest.param(True, marks=p
 
 def _calls() -> list[ToolCall]:
     return [import_call(), ToolCall("code", EXECUTE, {"language": "python", "code": "print(7)"})]
+
+
+@pytest.mark.parametrize("abandon", [True, False], ids=["abandon", "success"])
+async def test_sandbox_commit_excludes_other_host_creation(tmp_path, monkeypatch, abandon):
+    engine, request, service, workspace = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    other = SandboxService(service.root, service.settings, FileAccessGuard())
+    other.run_repository = _engine(tmp_path / "runtime")._run_repository
+    other.backend = AsyncMock()
+    other.backend.create.return_value = "b" * 64
+    permit = Permit(run_id, request.execution_binding.sandbox_id, "python", "sha256:" + "c" * 64,
+                    (), (), False, workspace, workspace, None)
+    method = "save_run" if abandon else "commit_success"
+    save = getattr(engine._run_repository, method)
+    refused = []
+
+    async def during_commit(run, *args):
+        # 模拟另一宿主已经获批、恰好在终态落盘前取得创建机会。
+        if run.state.is_ended():
+            try:
+                await other.open(permit, {})
+            except ResourceCleanupError as error:
+                refused.append(error.diagnostic_code)
+        await save(run, *args)
+
+    monkeypatch.setattr(engine._run_repository, method, during_commit)
+    try:
+        if abandon:
+            coordinator = RunCoordinator(engine, run_change_notifier=engine._run_change_notifier)
+            result = await coordinator.abandon_run(run_id)
+        else:
+            result = await engine.start_prepared(run_id)
+        assert result.state.outcome() is (RunOutcome.ABANDONED if abandon else RunOutcome.COMPLETED)
+        other.backend.create.assert_not_awaited()
+        assert refused == ["sandbox_cleanup_unverified"]
+        with pytest.raises(PermissionError, match="停止"):
+            await other.open(permit, {})
+    finally:
+        await other.shutdown()
+        await service.shutdown()
+
+
+async def test_pending_success_cannot_start_new_sandbox_client(tmp_path):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    run = await engine._run_repository.find_run(run_id)
+    intent = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, run_id, run.projection_session_id)
+    await engine._run_repository.save_success_commit_intent(run.scope, run_id, intent)
+    with pytest.raises(PermissionError, match="停止"):
+        await service.image_id(run_id, request.execution_binding.sandbox_id, "local")
+    service.backend.image_id.assert_not_awaited()
+    assert await engine._run_repository.has_pending_success_commit(run.scope, run_id)
+
+
+async def test_abandon_rechecks_client_failure_between_release_and_commit(tmp_path):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+
+    async def release(run):
+        await service.release(run)
+        service._process_marker(run).touch()
+
+    engine._release_sandbox = release
+    with pytest.raises(ResourceCleanupError, match="客户端"):
+        await engine.abandon_run(run_id)
+    assert not (await engine._run_repository.find_run(run_id)).state.is_ended()
+    assert await engine._checkpoint_repository.load(request.scope, run_id)
+    assert not engine._cancellation_service.has_driver(run_id)
+
+
+async def test_probe_requires_reserved_evidence_before_client_start(tmp_path, monkeypatch):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    identity = request.execution_binding.sandbox_id
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "touch", Mock(side_effect=OSError(errno.ENOSPC, "无法预留标记")))
+        with pytest.raises(OSError):
+            await service.image_id(run_id, identity, "local")
+    service.backend.image_id.assert_not_awaited()
+    assert await service.image_id(run_id, identity, "local") == service.backend.image_id.return_value
+    assert not service._process_marker(run_id).exists()
+
+
+async def test_preflight_client_failure_survives_full_disk_and_restart(tmp_path, monkeypatch):
+    engine, request, service, _ = scenario(tmp_path, [import_call()])
+    run_id = await engine.prepare_run(request)
+    touch = Path.touch
+    full = False
+
+    def reserve(path, *args, **kwargs):
+        if full and path.parent == service.root:
+            raise OSError(errno.ENOSPC, "模拟已无空间补写客户端故障证据")
+        return touch(path, *args, **kwargs)
+
+    async def lookup(image):
+        nonlocal full
+        full = True
+        raise ResourceCleanupError("process_tree", "process_handle_close_failed", "镜像检查句柄未关闭")
+
+    service.backend.image_id.side_effect = lookup
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "touch", reserve)
+        with pytest.raises(ResourceCleanupError):
+            await engine.start_prepared(run_id)
+    service.backend.create.assert_not_awaited()
+    assert not engine._cancellation_service.pending_operations(run_id)
+    recovered = SandboxService(service.root, service.settings, FileAccessGuard())
+    recovered.backend = AsyncMock()
+    await recovered.recover()
+    other = _engine(tmp_path / "runtime", context_tool_names=SANDBOX_TOOLS)
+    other._release_sandbox = recovered.release
+    other._confirm_sandbox = recovered.confirm_cleanup
+    await other.request_cancel(run_id, "释放空间后停止")
+    assert not (await other.complete_cancellation(run_id)).state.is_ended()
+    assert (await other.refresh_cancellation_progress(run_id)).diagnostic_code == "sandbox_process_cleanup_unverified"
+    result = await other.confirm_cancellation_cleanup(run_id, "已核实预检进程和句柄退出")
+    assert result.state.outcome() is RunOutcome.CANCELLED
+
+
+async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
+    engine, request, service, _ = scenario(tmp_path, _calls())
+    engine._tool_port._executor._approval_commands.add(EXECUTE)
+    first = await engine.execute(request)
+    waiting = await engine.resolve_approval(first.approval_id, True)
+    run_id = waiting.run_id
+    other = SandboxService(service.root, service.settings, FileAccessGuard())
+    fault = ResourceCleanupError("process_tree", "process_handle_close_failed", "移除客户端未退出")
+    service.backend.remove.side_effect = fault
+    with pytest.raises(ResourceCleanupError):
+        await service.release(run_id)
+
+    async def retry(*args):
+        # 另一宿主对上次故障的人工确认不能撤下本次回收所需的证据。
+        with pytest.raises(ResourceCleanupError, match="尚未结束"):
+            other.confirm_cleanup(run_id)
+        raise fault
+
+    try:
+        service.backend.remove.side_effect = retry
+        with pytest.raises(ResourceCleanupError):
+            await service.release(run_id)
+        service.backend.remove.side_effect = None
+        with pytest.raises(ResourceCleanupError, match="客户端"):
+            await service.release(run_id)
+        other.confirm_cleanup(run_id)
+        await service.release(run_id)
+    finally:
+        service.backend.remove.side_effect = None
+        other.confirm_cleanup(run_id)
+        await service.shutdown()
 
 
 async def test_cancel_during_first_snapshot_waits_and_stops_next_read(tmp_path: Path, monkeypatch):
@@ -204,7 +356,7 @@ async def test_process_marker_after_directory_snapshot_blocks_settlement(tmp_pat
     def entries(path):
         yield from original(path)
         if path == service.root:
-            service._mark_process_failure("run")
+            service._process_marker("run").touch()
 
     monkeypatch.setattr(Path, "iterdir", entries)
     with pytest.raises(ResourceCleanupError, match="客户端"):

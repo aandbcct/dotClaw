@@ -151,6 +151,7 @@ def build_runtime_services(
         repeat_policy=ConsecutiveFailurePolicy(),
         release_sandbox=sandbox.release if sandbox is not None else None,
         confirm_sandbox=sandbox.confirm_cleanup if sandbox is not None else None,
+        sandbox_commit_guard=sandbox.commit_guard if sandbox is not None else None,
         recovered_sandboxes=frozenset(sandbox.recovered) if sandbox is not None else frozenset(),
     )
     coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)

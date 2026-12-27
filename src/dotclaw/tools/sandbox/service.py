@@ -132,9 +132,10 @@ class SandboxService:
         self.recovered: set[tuple[str, str]] = set()
 
     @contextmanager
-    def _admission(self, run_id: str) -> Iterator[None]:
-        """容器调用、镜像查询、文件发布与取消收尾共用运行锁，不等待其他宿主放行。"""
-        path = self.root / ("admission-" + hashlib.sha256(run_id.encode()).hexdigest())
+    def _admission(self, run_id: str, *, removing: bool = False) -> Iterator[None]:
+        """按运行互斥。到期移除可与执行并行，人工确认必须同时排除两种在途客户端。"""
+        prefix = "removal-lock-" if removing else "admission-"
+        path = self.root / (prefix + hashlib.sha256(run_id.encode()).hexdigest())
         try:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             if self.root.resolve() != self.root:
@@ -152,13 +153,14 @@ class SandboxService:
                     path.unlink()
 
     async def _check_run(self, run_id: str, sandbox_id: str) -> None:
-        """在运行锁内读持久状态，拒绝在其他宿主请求取消后再启动客户端。"""
+        """在运行锁内读持久状态，取消或已进入成功提交的任务不得启动客户端。"""
         if self._process_marker(run_id).exists():
             raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
         if self.run_repository is not None:
             run = await self.run_repository.find_run(run_id)
             if (run is None or run.state.is_ended() or not run.execution_binding
                     or run.execution_binding.sandbox_id != sandbox_id
+                    or await self.run_repository.has_pending_success_commit(run.scope, run_id)
                     or await self.run_repository.load_cancellation(run.scope, run_id) is not None):
                 raise PermissionError("沙箱任务已停止或绑定失效")
 
@@ -173,7 +175,8 @@ class SandboxService:
         """预检早于工具操作登记，查询本地镜像也要保留客户端故障。"""
         async with self.operation(run_id, sandbox_id):
             try:
-                return await self.backend.image_id(image)
+                with self._client(run_id):
+                    return await self.backend.image_id(image)
             except ResourceCleanupError as error:
                 await self._abort(run_id, error)
                 raise
@@ -209,8 +212,9 @@ class SandboxService:
                 inputs.chmod(0o755)
 
         async def start() -> None:
-            task.remove_pending = True
-            task.container_id = await self.backend.create(directory.name, permit.image_id, inputs)
+            with self._client(permit.run_id):
+                task.remove_pending = True
+                task.container_id = await self.backend.create(directory.name, permit.image_id, inputs)
             (directory / "container").write_text(task.container_id, encoding="ascii")
 
         try:
@@ -261,7 +265,8 @@ class SandboxService:
                 except (OSError, ValueError) as error:
                     # 仍须经过下方的文件清理，清理失败时不得视为可以安全重试。
                     raise SandboxNotStarted(error) from error
-                result = await self.backend.execute(task.container_id, language, script, timeout)
+                with self._client(run_id, staging=True):
+                    result = await self.backend.execute(task.container_id, language, script, timeout)
             except (asyncio.CancelledError, TimeoutError, DockerError, OutputLimitExceeded, ResourceCleanupError) as error:
                 await self._abort(run_id, error)
                 raise
@@ -283,7 +288,8 @@ class SandboxService:
                 raise PermissionError("该产物未获授权")
             try:
                 await self._remaining_before_start(task)
-                data = await self.backend.read_output(task.container_id, name, OUTPUT_LIMIT)
+                with self._client(run_id, staging=True):
+                    data = await self.backend.read_output(task.container_id, name, OUTPUT_LIMIT)
                 await self._check_run(run_id, task.permit.sandbox_id)
                 if self.active(run_id) is not task.permit:
                     raise PermissionError("沙箱已结束，无法发布结果")
@@ -298,7 +304,6 @@ class SandboxService:
         if not isinstance(error, ResourceCleanupError) or error.resource_kind != "process_tree":
             await self._release_local(run_id)
             return
-        self._mark_process_failure(run_id)
         try:
             await self._release_local(run_id)
         except ResourceCleanupError as cleanup:
@@ -307,19 +312,43 @@ class SandboxService:
             ) from ExceptionGroup("沙箱操作及回收失败", [error, cleanup])
         raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, str(error)) from error
 
-    def _process_marker(self, run_id: str) -> Path:
-        # 客户端故障可能早于取消请求，证据须独立于容器和快照的生命周期。
-        return self.root / ("process-unverified-" + hashlib.sha256(run_id.encode()).hexdigest())
+    def _process_marker(self, run_id: str, *, removing: bool = False) -> Path:
+        # 到期回收可与在途操作并存，不能由一个客户端的正常退出抹掉另一个的故障。
+        prefix = "removal-unverified-" if removing else "process-unverified-"
+        return self.root / (prefix + hashlib.sha256(run_id.encode()).hexdigest())
 
-    def _mark_process_failure(self, run_id: str) -> None:
+    @contextmanager
+    def _client(self, run_id: str, *, removing: bool = False, staging: bool = False) -> Iterator[None]:
+        """启动前预留证据，磁盘耗尽或宿主异常退出时仍能识别未确认的客户端。"""
+        marker = self._process_marker(run_id, removing=removing)
+        if removing and marker.exists():
+            # 删除容器可以重试，但不能代为确认上一次客户端已退出。
+            yield
+            return
         try:
-            self._process_marker(run_id).touch(mode=0o600)
+            marker.touch(mode=0o600, exist_ok=False)
         except OSError as error:
-            raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "无法保存客户端清理失败记录") from error
+            if staging:
+                raise SandboxNotStarted(error) from error
+            raise
+        unverified = False
+        try:
+            yield
+        except ResourceCleanupError as error:
+            unverified = error.resource_kind == "process_tree"
+            raise
+        finally:
+            if not unverified:
+                try:
+                    marker.unlink()
+                except OSError as error:
+                    raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "无法撤下客户端待核记录") from error
 
     def confirm_cleanup(self, run_id: str) -> None:
         """仅在本次运行的客户端人工确认已写入审计后解除标记。"""
-        self._process_marker(run_id).unlink(missing_ok=True)
+        with self._admission(run_id), self._admission(run_id, removing=True):
+            self._process_marker(run_id).unlink(missing_ok=True)
+            self._process_marker(run_id, removing=True).unlink(missing_ok=True)
 
     async def _remove(
         self, run_id: str, directory: Path, container_id: str | None, lease: BinaryIO | None, *, local: _Task | None = None,
@@ -342,14 +371,14 @@ class SandboxService:
 
         try:
             if local is None or local.remove_pending:
-                await self.backend.remove(directory.name, container_id)
+                with self._admission(run_id, removing=True), self._client(run_id, removing=True):
+                    await self.backend.remove(directory.name, container_id)
                 # 一旦确认容器已删除，目录清理失败也不能在撤下归属后重新启动客户端。
                 if local is not None:
                     local.remove_pending = False
             await _await_io_completion(asyncio.to_thread(discard))
         except (OSError, ResourceCleanupError) as error:
             if isinstance(error, ResourceCleanupError) and error.resource_kind == "process_tree":
-                self._mark_process_failure(run_id)
                 raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, str(error)) from error
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "沙箱清理未确认") from error
 
@@ -388,6 +417,13 @@ class SandboxService:
             await _finish_owned_task(cleanup)
         await asyncio.to_thread(self._verify_absent, run_id)
 
+    @asynccontextmanager
+    async def commit_guard(self, run_id: str) -> AsyncIterator[None]:
+        """释放后到取得运行锁之间可能出现新的归属，复查后保持互斥直到终态落盘。"""
+        with self._admission(run_id):
+            await _await_io_completion(asyncio.to_thread(self._verify_absent, run_id))
+            yield
+
     def _verify_absent(self, run_id: str) -> None:
         """另一个宿主可能仍持有租约。这里只检查，不接管也不删除它的资源。"""
         try:
@@ -406,7 +442,7 @@ class SandboxService:
                 if owner_run == run_id:
                     raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "其他宿主的沙箱尚未确认释放")
             # 归属消失前可能刚写入故障标记，不能用枚举目录时的旧快照判断。
-            if self._process_marker(run_id).exists():
+            if self._process_marker(run_id).exists() or self._process_marker(run_id, removing=True).exists():
                 raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
         except (OSError, ValueError) as error:
             raise ResourceCleanupError("container", "sandbox_cleanup_unverified", "无法核实沙箱归属") from error

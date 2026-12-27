@@ -7,7 +7,7 @@ import json
 import time
 import logging
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -175,6 +175,7 @@ class RuntimeEngine:
         repeat_policy: ToolRepeatPolicy | None = None,
         release_sandbox: Callable[[str], Awaitable[None]] | None = None,
         confirm_sandbox: Callable[[str], None] | None = None,
+        sandbox_commit_guard: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         recovered_sandboxes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         """绑定执行所需 Ports；不保存任何单次运行的状态。"""
@@ -192,6 +193,7 @@ class RuntimeEngine:
         self._cancellation_service: CancellationService = cancellation_service
         self._release_sandbox = release_sandbox
         self._confirm_sandbox = confirm_sandbox
+        self._sandbox_commit_guard = sandbox_commit_guard
         self._recovered_sandboxes = recovered_sandboxes
         self._run_change_notifier = run_change_notifier or RunChangeNotifier()
         self._delegation_port: DelegationPort | None = delegation_port
@@ -1254,6 +1256,13 @@ class RuntimeEngine:
             or request.user_message.content != initial.content
         ):
             raise ValueError("完整恢复请求与 Runtime 已创建运行事实不匹配")
+
+    def _guard_sandbox_commit(self, run: AgentRun) -> AbstractAsyncContextManager[None]:
+        """成功与放弃没有持久取消记录，须防止其他宿主在终态提交前又启动沙箱。"""
+        if self._sandbox_commit_guard is not None and run.execution_binding and run.execution_binding.sandbox_id:
+            return self._sandbox_commit_guard(run.run_id)
+        return nullcontext()
+
     async def abandon_run(self, run_id: str) -> RunResult:
         """终态决定与取消受理共享同一 gate。"""
         async with AsyncExitStack() as cleanup, self._cancellation_service.gate(run_id):
@@ -1283,7 +1292,8 @@ class RuntimeEngine:
                 await _await_control(self._release_before_commit(target))
                 async with AsyncExitStack() as cleanup, self._cancellation_service.gate(run_id):
                     if await self._run_repository.load_cancellation(target.scope, run_id) is None:
-                        return await _await_control(self._abandon_run_locked(run_id, cleanup))
+                        async with self._guard_sandbox_commit(target):
+                            return await _await_control(self._abandon_run_locked(run_id, cleanup))
             finally:
                 await _await_control(self._unregister_driver(run_id))
         return await self.complete_cancellation(run_id)
@@ -2345,7 +2355,8 @@ class RuntimeEngine:
         async with self._cancellation_service.gate(run.run_id):
             record = await self._run_repository.load_cancellation(run.scope, run.run_id)
             if record is None:
-                return await _await_control(self._finalize_action_locked(execution, run, response_message, event_number))
+                async with self._guard_sandbox_commit(run):
+                    return await _await_control(self._finalize_action_locked(execution, run, response_message, event_number))
         return await self.complete_cancellation(run.run_id)
 
     async def _finalize_action_locked(self, execution: RunExecution, run: AgentRun, response_message: RunMessage, event_number: int) -> RunResult:
