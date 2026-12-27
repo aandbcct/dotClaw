@@ -63,6 +63,16 @@ class HubClient:
         self._blocked = None if token else "unauthorized"
         self._connection: asyncio.Task[None] | None = None
 
+    @property
+    def connected(self) -> bool | None:
+        """仅反映最近握手和调用证据，不为维护查询重新发起连接。"""
+        connection = self._connection
+        if self._blocked or connection is None:
+            return False
+        if not connection.done() or connection.cancelled():
+            return None
+        return connection.exception() is None
+
     async def _send(self, path: str, *, body=None, params=None, budget=5) -> bytes:
         try:
             async with asyncio.timeout(budget):

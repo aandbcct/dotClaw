@@ -9,7 +9,7 @@ from ..domain.cancellation import CancellationRequest
 from ..domain.control import AgentAction
 from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
-from ..domain.facts import AgentPolicySnapshot, HistoryCompressionSnapshot, JSONMap, RunMessage, ToolCall
+from ..domain.facts import AgentPolicySnapshot, HistoryCompressionSnapshot, JSONMap, RunMessage, RunOrigin, ToolCall
 from ..domain.scope import ExecutionBinding, RunScope
 from ..domain.tool_recovery import ToolCallLedger
 from dotclaw.runtime.domain.state import AgentRunState
@@ -149,6 +149,7 @@ class RunExecution:
             projection_session_id=self.request.projection_session_id,
             execution_binding=self.request.execution_binding,
             root_run_id=self.request.root_run_id,
+            origin=self.request.origin,
             input_message_id=self.request.user_message.message_id,
             input_created_at=self.request.user_message.created_at,
         )
@@ -235,3 +236,5 @@ class RunExecutionView:
     loaded_tool_names: tuple[str, ...] = ()
     context_tool_ledger: ToolCallLedger | None = field(default=None, repr=False)
     """只在组装上下文时复用已加载的账本，避免再次读取大正文。"""
+    origin: RunOrigin = field(default_factory=RunOrigin)
+    """保留受信来源，历史批次和后台执行不从会话标识推断。"""

@@ -21,7 +21,7 @@ END = "2026-12-08T01:01:00.000000Z"
 @pytest_asyncio.fixture
 async def history(tmp_path):
     path = tmp_path / "isolated.sqlite3"
-    await SqlitePersonalTaskRepository(path).initialize()
+    await SqlitePersonalTaskRepository(path).initialize(new_standalone=True)
     return SqliteAssistantHistoryRepository(path)
 
 

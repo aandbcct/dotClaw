@@ -58,7 +58,7 @@ async def _create_followup_notification(path, now: datetime) -> tuple[
     SqlitePersonalTaskRepository, PersonalTaskService, int
 ]:
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="整理材料", deadline=TaskDeadline("date", date(2030, 1, 10)))

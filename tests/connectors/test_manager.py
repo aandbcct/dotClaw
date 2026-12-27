@@ -40,7 +40,7 @@ async def manager(tmp_path):
     })
     executor = _build_tools(config, None)
     path = tmp_path / "sources.db"
-    await SqlitePersonalTaskRepository(path).initialize()
+    await SqlitePersonalTaskRepository(path).initialize(new_standalone=True)
     reader = AwarenessReader(config, executor)
     service = ConnectorManager(config, executor, SourceService(path, reader), Collector(path, reader))
     service.store.root = tmp_path / "private"

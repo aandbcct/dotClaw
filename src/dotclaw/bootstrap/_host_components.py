@@ -335,7 +335,9 @@ def _build_knowledge(config: Config, llm_proxy, project_root: Path):
         return KnowledgeBase(
             project_root, storage,
             TextChunker(max_tokens=settings.chunk_max_tokens, overlap_tokens=settings.chunk_overlap_tokens),
-            llm_proxy=llm_proxy, embedding_cache=EmbeddingCache(),
+            # 未开通向量检索时只走关键词，不能把主动停用计成模型故障。
+            llm_proxy=llm_proxy if llm_proxy and llm_proxy.models_for_purpose("embedding") else None,
+            embedding_cache=EmbeddingCache(),
             embedding_dimensions=settings.embedding_dimensions,
             vector_weight=settings.vector_weight, keyword_weight=settings.keyword_weight,
             max_results=settings.max_results, min_score=settings.min_score,

@@ -8,7 +8,9 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import uuid
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import yaml
@@ -18,8 +20,8 @@ from ..agent.identity import load_agent_config
 from ..orchestration.registry import AgentRegistry
 from ..context.plan_resolver import build_context_plan_from_registry
 from ..common.utils import validate_path_segment
-from .adapters._file_support import load_json_map, write_json_atomic
-from .adapters.approval_repository import _approval_from_dict
+from .adapters._file_support import load_json_map, migration_deletion, write_json_atomic
+from .adapters.approval_repository import _approval_from_dict, check_approval_identity
 from .adapters.legacy_codec import (LegacyBinding, decode_legacy_approval, decode_legacy_cancellation,
                                     decode_legacy_checkpoint, decode_legacy_event, decode_legacy_run,
                                     decode_legacy_run_request, decode_legacy_success_commit,
@@ -29,7 +31,7 @@ from .adapters.run_repository import (_agent_run_from_dict, _cancellation_intent
                                       _cancellation_record_from_dict, _run_event_from_dict,
                                       _run_message_from_dict, _success_commit_intent_from_dict)
 from .domain.context import context_version_from_dict
-from .domain.facts import JSONMap, require_json_map
+from .domain.facts import ApprovalStatus, JSONMap, get_integer, get_string, require_json_map
 from .domain.scope import ExecutionBinding, RunProfile, RunScope, RunScopeKind
 from .domain.context import ContextOwner
 from .domain.tool_recovery import ToolCallLedger
@@ -56,7 +58,8 @@ def _inside(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
-def _legacy_binding(session_id: str, run: JSONMap, run_dir: Path, project_root: Path) -> LegacyBinding:
+def _legacy_binding(session_id: str, run: JSONMap, run_dir: Path, project_root: Path,
+                    *, published: bool = False) -> LegacyBinding:
     origin = run.get("origin", {"kind": "user", "reference_id": None})
     if not isinstance(origin, dict):
         raise ValueError(f"{run_dir}: origin 必须是对象")
@@ -92,8 +95,17 @@ def _legacy_binding(session_id: str, run: JSONMap, run_dir: Path, project_root: 
             active_version = run.get("active_context_version")
             slots: tuple[str, ...]
             if active_version is None:
-                slots = _configured_context_slots(run, project_root) if needs_profile else ()
+                slots = ()
                 if needs_profile:
+                    if published:
+                        # 离线时使用迁移当时冻结的槽位，不能按现有角色卡重算或打开副本外的配置。
+                        path = project_root / "runs" / run_dir.name / "legacy_binding.json"
+                        saved = LegacyBinding.from_dict(load_json_map(path))
+                        if saved.profile is None:
+                            raise ValueError("旧运行缺少冻结的上下文槽位")
+                        slots = saved.profile.context_slots
+                    else:
+                        slots = _configured_context_slots(run, project_root)
                     profile_source = "configured_legacy_plan"
             else:
                 slots = ()
@@ -171,12 +183,16 @@ def _is_ended(run: JSONMap) -> bool:
     return isinstance(mode, dict) and mode.get("type") == "ended"
 
 
-def _scan(session_root: Path, project_root: Path) -> tuple[list[tuple[Path, str, JSONMap, LegacyBinding]], list[Path], list[Path]]:
+def _scan(session_root: Path, project_root: Path, *, published: bool = False,
+          retired_approvals: frozenset[str] = frozenset()
+          ) -> tuple[list[tuple[Path, str, JSONMap, LegacyBinding]], list[Path], list[Path]]:
     sessions: list[Path] = []
     runs: list[tuple[Path, str, JSONMap, LegacyBinding]] = []
     approvals: list[Path] = []
     run_ids: set[str] = set()
     for session_dir in sorted(path for path in session_root.iterdir() if path.is_dir()):
+        if published and not (session_dir / "agent_runs").exists():
+            continue
         session_path = session_dir / "session.json"
         if not session_path.is_file():
             if (session_dir / "agent_runs").exists():
@@ -201,7 +217,7 @@ def _scan(session_root: Path, project_root: Path) -> tuple[list[tuple[Path, str,
             if run.get("session_id") != session_id or run.get("version") != 4:
                 raise ValueError(f"{run_path}: 不是匹配的旧 v4 运行")
             run_ids.add(run_id)
-            binding = _legacy_binding(session_id, run, run_dir, project_root)
+            binding = _legacy_binding(session_id, run, run_dir, project_root, published=published)
             runs.append((run_dir, session_id, run, binding))
     known_run_ids = {str(run[2]["run_id"]) for run in runs}
     for _, _, run, _ in runs:
@@ -213,6 +229,8 @@ def _scan(session_root: Path, project_root: Path) -> tuple[list[tuple[Path, str,
         approval_ids: set[str] = set()
         bindings_by_run = {str(run[2]["run_id"]): run[3] for run in runs}
         for approval_path in sorted(approval_root.glob("*.json")):
+            if approval_path.stem in retired_approvals:
+                continue
             approval = load_json_map(approval_path)
             approval_id = approval.get("approval_id")
             if not isinstance(approval_id, str) or approval_id != approval_path.stem or approval_id in approval_ids:
@@ -287,7 +305,18 @@ def _verify_followup_bindings(database: Path, runs: list[tuple[Path, str, JSONMa
         return
     if not database.is_file():
         raise FileNotFoundError("存在跟进运行但业务 SQLite 文件缺失")
-    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    from ..operations.integrity import readonly_db, snapshot_db
+    from ..operations.inventory import group, trusted_path
+
+    # WAL 库仅指定只读仍可能在原位置创建共享内存。核对主文件和日志，只在私有副本打开 SQLite。
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+        paths = group(database)
+        before = {p: _digest(p) for p in paths if trusted_path(p).is_file()}
+        snapshot = Path(temp) / "business"
+        snapshot_db(database, snapshot)
+        if before != {p: _digest(p) for p in paths if trusted_path(p).is_file()}:
+            raise ValueError("跟进检查期间业务数据库已变化，请停写后重新核对")
+        connection = stack.enter_context(closing(readonly_db(snapshot)))
         for run_dir, _, run, binding in followups:
             check_id = run["origin"].get("reference_id")
             row = connection.execute(
@@ -332,101 +361,194 @@ def migrate(config_path: str, apply: bool) -> JSONMap:
     runtime_root = runtime_root if runtime_root.is_absolute() else project_root / runtime_root
     database = database if database.is_absolute() else project_root / database
     session_root, runtime_root, database = session_root.resolve(), runtime_root.resolve(), database.resolve()
+    if not apply:
+        return _migrate_resolved(project_root, session_root, runtime_root, database, False)
+    from ..bootstrap.storage_lock import acquire_storage
+    from ..operations.inventory import Installation, checked_database, require_idle
+    from ..operations.restore import verify_publication
+
+    install = Installation.from_config(config, project_root, config_file)
+    with acquire_storage(checked_database(database)) as owner:
+        require_idle(database)
+        install.claim_resources(owner)
+        verify_publication(install, owner, consume=True)
+        return _migrate_resolved(project_root, session_root, runtime_root, database, True)
+
+
+def _legacy_hashes(runs: list[tuple[Path, str, JSONMap, LegacyBinding]],
+                   approval_files: list[Path]) -> tuple[dict, dict]:
+    run_hashes = {run[2]["run_id"]: {p.name: _digest(p) for p in sorted(run[0].iterdir()) if p.is_file()} for run in runs}
+    approval_hashes = {path.stem: _digest(path) for path in approval_files}
+    return run_hashes, approval_hashes
+
+
+def _verify_published(runtime_root: Path, runs: list[tuple[Path, str, JSONMap, LegacyBinding]],
+                      approval_files: list[Path], approval_hashes: dict) -> None:
+    """重复迁移和离线校验共用发布规则。终态收尾可清理，仍需的归属和载荷不得丢失。"""
+    from .adapters.checkpoint_repository import CheckpointRepositoryAdapter
+    from .adapters.run_repository import RunRepositoryAdapter
+    published_runs = RunRepositoryAdapter(runtime_root)
+    published_checkpoints = CheckpointRepositoryAdapter(runtime_root)
+    bindings_by_run = {str(item[2]["run_id"]): item[3] for item in runs}
+    for run_dir, _, raw_run, binding in runs:
+        target = runtime_root / "runs" / str(raw_run["run_id"])
+        if not target.is_dir() or LegacyBinding.from_dict(load_json_map(target / "legacy_binding.json")) != binding:
+            raise ValueError(f"已发布运行缺失或归属清单不一致：{raw_run['run_id']}")
+        missing_files: list[str] = []
+        for file_path in run_dir.iterdir():
+            if not file_path.is_file():
+                continue
+            published_file = target / file_path.name
+            if not published_file.is_file():
+                missing_files.append(file_path.name)
+                continue
+            if _digest(published_file) != _digest(file_path):
+                payload = load_json_map(published_file) if published_file.suffix == ".json" else None
+                if file_path.name in {"run.json", "messages.json", "checkpoint.json"}:
+                    if payload is None or payload.get("version") != 5:
+                        raise ValueError(f"已发布文件既非原始字节也非 v5 容器：{published_file}")
+                elif file_path.name in {"cancellation.json", "cancel_commit.json", "success_commit.json"}:
+                    if payload is None or payload.get("storage_version") != 5:
+                        raise ValueError(f"已发布控制文件既非原始字节也非 v5 载荷：{published_file}")
+                elif file_path.name == "tool_calls.json":
+                    if payload is None or "scope" not in payload:
+                        raise ValueError(f"已发布工具账本既非原始字节也非新归属载荷：{published_file}")
+                elif file_path.name == "events.jsonl":
+                    old_bytes = file_path.read_bytes()
+                    published_bytes = published_file.read_bytes()
+                    suffix = published_bytes[len(old_bytes):] if published_bytes.startswith(old_bytes) else b""
+                    if (not published_bytes.startswith(old_bytes)
+                            or any(require_json_map(json.loads(line))["storage_version"] != 5
+                                   for line in suffix.decode("utf-8").splitlines() if line.strip())):
+                        raise ValueError(f"已发布事件既非原始字节也非 v5 载荷：{published_file}")
+                else:
+                    raise ValueError(f"未识别运行文件被修改：{published_file}")
+        run_value = published_runs._load_run_sync(binding.scope, str(raw_run["run_id"]))
+        if run_value is None:
+            raise ValueError(f"已发布运行无法解码：{raw_run['run_id']}")
+        terminal = isinstance(run_value.state.mode, Ended)
+        cleanable = {"checkpoint.json", "success_commit.json", "cancel_commit.json"}
+        if any(name not in cleanable or not terminal for name in missing_files):
+            raise ValueError(f"已发布运行存在不允许清理的缺失文件：{raw_run['run_id']} {missing_files}")
+        if missing_files and run_value.success_commit_intent is not None:
+            raise ValueError(f"已发布运行仍引用未决成功提交：{raw_run['run_id']}")
+        published_runs._load_messages_sync(binding.scope, run_value.run_id)
+        published_runs._load_events_sync(binding.scope, run_value.run_id)
+        published_runs._load_context_versions_sync(binding.scope, run_value.run_id)
+        published_runs._load_tool_ledger_sync(binding.scope, run_value.run_id)
+        cancellation_record = published_runs._load_cancellation_sync(binding.scope, run_value.run_id)
+        if ("cancel_commit.json" in missing_files and cancellation_record is not None
+                and cancellation_record.phase is not CancellationPhase.SETTLED):
+            raise ValueError(f"已发布运行仍有未完成的取消收尾：{run_value.run_id}")
+        published_runs._load_cancellation_intent_sync(binding.scope, run_value.run_id)
+        published_runs._load_success_commit_intent_sync(binding.scope, run_value.run_id)
+        published_checkpoints._load_sync(binding.scope, run_value.run_id)
+    for approval_path in approval_files:
+        target_approval = runtime_root / "approvals" / approval_path.name
+        if not target_approval.is_file():
+            raise ValueError(f"已发布审批缺失：{target_approval}")
+        approval_payload = load_json_map(target_approval)
+        if (_digest(target_approval) != approval_hashes[approval_path.stem]
+                and approval_payload.get("storage_version") != 5):
+            raise ValueError(f"已发布审批既非原始字节也非 v5 载荷：{target_approval}")
+        # 消费审批可以升级载荷和状态，审批归属不能迁到同一会话的另一运行。
+        original = load_json_map(approval_path)
+        binding = bindings_by_run[get_string(original, "run_id")]
+        previous = _approval_from_dict(original, binding)
+        record = _approval_from_dict(approval_payload, binding)
+        check_approval_identity(previous, record)
+        if ((previous.decision is not None and previous.decision != record.decision)
+                or (previous.status != ApprovalStatus.PENDING and previous.status != record.status)):
+            raise ValueError(f"已发布审批不能丢弃或改写原决议：{target_approval}")
+
+
+def _remaining_migration(session_root: Path, runtime_root: Path, manifest: JSONMap) -> tuple[JSONMap, frozenset[str]]:
+    """原迁移清单只读。缺少删除凭证或仅一端删除，仍按迁移损坏处理。"""
+    retired: dict[str, str] = {}
+    records = runtime_root / "migration_deletions"
+    if not records.is_dir():
+        return manifest, frozenset()
+    if any(records.glob("*.pending")):
+        raise ValueError("迁移运行删除未完成")
+    digest = _digest(runtime_root / "migration_manifest.json")
+    runs = require_json_map(manifest["run_hashes"]).copy()
+    approvals = require_json_map(manifest["approval_hashes"]).copy()
+    for path in records.glob("*.json"):
+        record = load_json_map(path)
+        session = validate_path_segment(get_string(record, "session_id"), "session_id")
+        run = validate_path_segment(path.stem, "run_id")
+        if (run not in runs or record != migration_deletion(digest, session, run)
+                or (session_root / session).exists() or (runtime_root / "runs" / run).exists()):
+            raise ValueError("迁移运行删除未完成或凭证不一致")
+        retired[run] = session
+        del runs[run]
+    # 会话删除不会移走旧版扁平审批源。只跳过原始字节未变、发布端也已删除的那一条。
+    ignored: set[str] = set()
+    for path in (session_root / "approvals").glob("*.json"):
+        original = load_json_map(path)
+        run = get_string(original, "run_id")
+        if run not in retired:
+            continue
+        if (original.get("session_id") != retired[run] or approvals.get(path.stem) != _digest(path)
+                or (runtime_root / "approvals" / path.name).exists()):
+            raise ValueError("已删除迁移运行的原审批不一致")
+        ignored.add(path.stem)
+        del approvals[path.stem]
+    return {**manifest, "run_hashes": runs, "approval_hashes": approvals,
+            "run_count": get_integer(manifest, "run_count") - len(retired),
+            "approval_count": get_integer(manifest, "approval_count") - len(ignored),
+            "session_count": get_integer(manifest, "session_count") - len(set(retired.values()))}, frozenset(ignored)
+
+
+def verify_migrated_backup(session_root: Path, runtime_root: Path, database: Path) -> None:
+    """只读核对调用方指定的旧源、迁移清单及已发布记录。绝不按清单提供的路径打开文件。"""
+    path = runtime_root / "migration_manifest.json"
+    if not path.is_file():
+        if (runtime_root / "migration_deletions").exists():
+            raise ValueError("删除凭证缺少原迁移清单")
+        if any((session_root / "approvals").glob("*.json")):
+            raise ValueError("旧审批缺少迁移清单")
+        return
+    manifest, retired = _remaining_migration(session_root, runtime_root, load_json_map(path))
+    runs, _, approvals = (_scan(session_root, runtime_root, published=True, retired_approvals=retired)
+                          if session_root.is_dir() else ([], [], []))
+    source_runs, source_approvals = _legacy_hashes(runs, approvals)
+    if (manifest.get("run_count") != len(runs) or manifest.get("approval_count") != len(approvals)
+            or manifest["run_hashes"] != source_runs or manifest["approval_hashes"] != source_approvals):
+        raise ValueError("旧运行或审批与迁移清单不一致")
+    _verify_followup_bindings(database, runs)
+    _validate_legacy_payloads(runs, approvals)
+    _verify_published(runtime_root, runs, approvals, source_approvals)
+
+
+def _migrate_resolved(project_root: Path, session_root: Path, runtime_root: Path, database: Path, apply: bool) -> JSONMap:
+    """写模式从扫描到核验或发布结束持续持锁，检查模式不触碰锁文件。"""
     if _inside(runtime_root, session_root) or _inside(session_root, runtime_root):
         raise ValueError("旧 Session 根和目标 Runtime 根不能嵌套")
     if not session_root.is_dir():
         raise FileNotFoundError(f"旧 Session 根不存在：{session_root}")
-    runs, session_dirs, approval_files = _scan(session_root, project_root)
+    manifest_path = runtime_root / "migration_manifest.json"
+    original = load_json_map(manifest_path) if manifest_path.is_file() else None
+    remaining, retired = (_remaining_migration(session_root, runtime_root, original)
+                          if original is not None else ({}, frozenset()))
+    runs, session_dirs, approval_files = _scan(session_root, project_root, retired_approvals=retired)
     _verify_followup_bindings(database, runs)
     _validate_legacy_payloads(runs, approval_files)
-    run_hashes = {run[2]["run_id"]: {p.name: _digest(p) for p in sorted(run[0].iterdir()) if p.is_file()} for run in runs}
-    approval_hashes = {path.stem: _digest(path) for path in approval_files}
+    run_hashes, approval_hashes = _legacy_hashes(runs, approval_files)
     summary: JSONMap = {"schema_version": 1, "session_count": len(session_dirs), "run_count": len(runs),
                         "approval_count": len(approval_files), "run_hashes": run_hashes,
                         "approval_hashes": approval_hashes,
                         "database_files": ({path.name: _digest(path) for path in (database, Path(str(database) + "-wal"), Path(str(database) + "-shm")) if path.is_file()}),
                         "source_root": str(session_root), "target_root": str(runtime_root)}
-    manifest_path = runtime_root / "migration_manifest.json"
     if not apply:
         return summary
     if runtime_root.exists():
-        if manifest_path.is_file():
-            manifest = load_json_map(manifest_path)
-            if (isinstance(manifest.get("database_files"), dict)
-                    and all(manifest.get(key) == value for key, value in summary.items()
+        if original is not None:
+            if (isinstance(remaining.get("database_files"), dict)
+                    and all(remaining.get(key) == value for key, value in summary.items()
                             if key != "database_files")):
-                from .adapters.checkpoint_repository import CheckpointRepositoryAdapter
-                from .adapters.run_repository import RunRepositoryAdapter
-                published_runs = RunRepositoryAdapter(runtime_root)
-                published_checkpoints = CheckpointRepositoryAdapter(runtime_root)
-                bindings_by_run = {str(item[2]["run_id"]): item[3] for item in runs}
-                for run_dir, _, raw_run, binding in runs:
-                    target = runtime_root / "runs" / str(raw_run["run_id"])
-                    if not target.is_dir() or LegacyBinding.from_dict(load_json_map(target / "legacy_binding.json")) != binding:
-                        raise ValueError(f"已发布运行缺失或归属清单不一致：{raw_run['run_id']}")
-                    missing_files: list[str] = []
-                    for file_path in run_dir.iterdir():
-                        if not file_path.is_file():
-                            continue
-                        published_file = target / file_path.name
-                        if not published_file.is_file():
-                            missing_files.append(file_path.name)
-                            continue
-                        if _digest(published_file) != _digest(file_path):
-                            payload = load_json_map(published_file) if published_file.suffix == ".json" else None
-                            if file_path.name in {"run.json", "messages.json", "checkpoint.json"}:
-                                if payload is None or payload.get("version") != 5:
-                                    raise ValueError(f"已发布文件既非原始字节也非 v5 容器：{published_file}")
-                            elif file_path.name in {"cancellation.json", "cancel_commit.json", "success_commit.json"}:
-                                if payload is None or payload.get("storage_version") != 5:
-                                    raise ValueError(f"已发布控制文件既非原始字节也非 v5 载荷：{published_file}")
-                            elif file_path.name == "tool_calls.json":
-                                if payload is None or "scope" not in payload:
-                                    raise ValueError(f"已发布工具账本既非原始字节也非新归属载荷：{published_file}")
-                            elif file_path.name == "events.jsonl":
-                                old_bytes = file_path.read_bytes()
-                                published_bytes = published_file.read_bytes()
-                                suffix = published_bytes[len(old_bytes):] if published_bytes.startswith(old_bytes) else b""
-                                if (not published_bytes.startswith(old_bytes)
-                                        or any(require_json_map(json.loads(line))["storage_version"] != 5
-                                               for line in suffix.decode("utf-8").splitlines() if line.strip())):
-                                    raise ValueError(f"已发布事件既非原始字节也非 v5 载荷：{published_file}")
-                            else:
-                                raise ValueError(f"未识别运行文件被修改：{published_file}")
-                    run_value = published_runs._load_run_sync(binding.scope, str(raw_run["run_id"]))
-                    if run_value is None:
-                        raise ValueError(f"已发布运行无法解码：{raw_run['run_id']}")
-                    terminal = isinstance(run_value.state.mode, Ended)
-                    cleanable = {"checkpoint.json", "success_commit.json", "cancel_commit.json"}
-                    if any(name not in cleanable or not terminal for name in missing_files):
-                        raise ValueError(f"已发布运行存在不允许清理的缺失文件：{raw_run['run_id']} {missing_files}")
-                    if missing_files and run_value.success_commit_intent is not None:
-                        raise ValueError(f"已发布运行仍引用未决成功提交：{raw_run['run_id']}")
-                    published_runs._load_messages_sync(binding.scope, run_value.run_id)
-                    published_runs._load_events_sync(binding.scope, run_value.run_id)
-                    published_runs._load_context_versions_sync(binding.scope, run_value.run_id)
-                    published_runs._load_tool_ledger_sync(binding.scope, run_value.run_id)
-                    cancellation_record = published_runs._load_cancellation_sync(binding.scope, run_value.run_id)
-                    if ("cancel_commit.json" in missing_files and cancellation_record is not None
-                            and cancellation_record.phase is not CancellationPhase.SETTLED):
-                        raise ValueError(f"已发布运行仍有未完成的取消收尾：{run_value.run_id}")
-                    published_runs._load_cancellation_intent_sync(binding.scope, run_value.run_id)
-                    published_runs._load_success_commit_intent_sync(binding.scope, run_value.run_id)
-                    published_checkpoints._load_sync(binding.scope, run_value.run_id)
-                for approval_path in approval_files:
-                    target_approval = runtime_root / "approvals" / approval_path.name
-                    if not target_approval.is_file():
-                        raise ValueError(f"已发布审批缺失：{target_approval}")
-                    approval_payload = load_json_map(target_approval)
-                    if (_digest(target_approval) != approval_hashes[approval_path.stem]
-                            and approval_payload.get("storage_version") != 5):
-                        raise ValueError(f"已发布审批既非原始字节也非 v5 载荷：{target_approval}")
-                    run_id = approval_payload.get("run_id")
-                    binding = bindings_by_run.get(run_id) if isinstance(run_id, str) else None
-                    if binding is None:
-                        raise ValueError(f"已发布审批没有对应运行绑定：{target_approval}")
-                    _approval_from_dict(approval_payload, binding)
-                return manifest
+                _verify_published(runtime_root, runs, approval_files, approval_hashes)
+                return original
             raise FileExistsError("目标 Runtime 已有迁移清单，但输入不一致；拒绝覆盖")
         raise FileExistsError("目标 Runtime 已存在且没有完成清单；拒绝覆盖")
     backup = runtime_root.with_name(runtime_root.name + ".backup-" + uuid.uuid4().hex)

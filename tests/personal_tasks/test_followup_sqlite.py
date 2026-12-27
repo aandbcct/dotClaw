@@ -42,7 +42,7 @@ async def test_followup_sqlite_setup_feedback_and_version_conflict(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "followup.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
 
@@ -93,7 +93,7 @@ async def test_feedback_next_contact_review_priority_and_window_independence(tmp
     now = datetime(2030, 1, 2, 10, tzinfo=timezone)
     path = tmp_path / "next-contact.sqlite3"
     repository = SqlitePersonalTaskRepository(path, timezone)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=timezone, clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=timezone, clock=lambda: now)
     task = await tasks.create(title="准备笔试", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -136,7 +136,7 @@ async def test_future_next_contact_blocks_early_review_contact_but_allows_wait(t
     now = datetime(2030, 1, 2, 10, tzinfo=timezone)
     path = tmp_path / "next-contact-review-guard.sqlite3"
     repository = SqlitePersonalTaskRepository(path, timezone)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=timezone, clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=timezone, clock=lambda: now)
     task = await tasks.create(title="等待考试结果", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -191,7 +191,7 @@ async def test_next_contact_omitted_retains_slot_null_cancels_only_its_slot(tmp_
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "next-contact-slots.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="交付材料", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -233,7 +233,7 @@ async def test_next_contact_lower_bound_conflict_rolls_back_all_feedback_writes(
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "next-contact-conflict.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="提交申请", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -269,7 +269,7 @@ async def test_progress_basis_aliases_share_review_budget(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "progress-basis-budget.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="准备面试", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -314,7 +314,7 @@ async def test_progress_contact_aliases_cannot_create_second_contact(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "progress-basis-contact.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="等待面试结果", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -363,7 +363,7 @@ async def test_followup_check_freezes_binds_applies_and_deduplicates_contacts(tm
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "check.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="写总结", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -410,7 +410,7 @@ async def test_followup_stop_reopen_and_feedback_terminal_state(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "states.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="提交申请", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -466,7 +466,7 @@ async def test_followup_event_feedback_rejection_rolls_back(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "event.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="参加会议", planning=TaskPlanning(PersonalTaskKind.EVENT,
@@ -493,7 +493,7 @@ async def test_followup_failure_manual_retry_uses_windows_safe_run_id(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "retry.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="核对材料", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -524,7 +524,7 @@ async def test_followup_stale_snapshot_v2_wait_and_preferences(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "stale.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     preference = await followups.update_preferences(FollowupContactPreferenceSnapshot("08:00", "19:00", 1), expected_version=1)
@@ -578,7 +578,7 @@ async def test_task_followup_leaves_watch_checks_and_reports_alone(tmp_path):
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "isolated.sqlite3"
     repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task_id = (await tasks.create(title="参加面试")).task.id

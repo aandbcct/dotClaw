@@ -70,7 +70,7 @@ async def test_source_visibility_and_polling_resolve_only_the_requested_tool(tmp
     config.awareness.read_grants.insert(0, other)
     path = tmp_path / "scope.sqlite"
     db = SqlitePersonalTaskRepository(path)
-    await db.initialize()
+    await db.initialize(new_standalone=True)
     with db._connection_scope(write=True) as c:
         c.execute("""INSERT INTO awareness_sources(id,owner,grant_id,scope_key,config_json,
             definition_hash,grant_fingerprint,status,interval)

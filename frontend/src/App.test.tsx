@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { health, usage } from "./test/operations";
 import type { SessionSummary } from "./types";
 
 const session: SessionSummary = { id: "session-1", title: "本地测试会话", agent_id: "default", model: "chat-model", created_at: "2026-09-01T09:00:00Z", updated_at: "2026-09-01T10:00:00Z" };
@@ -32,6 +33,24 @@ async function openMenu(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("对话工作区", () => {
+  it("维护检查提供可见来源入口时直接打开来源采集，后续普通导航仍打开全部工作", async () => {
+    const mock = setup((url) => {
+      if (url.endsWith("/operations/health")) return json({ ...health, checks: [{
+        component: "source", state: "abnormal", impact: "来源逾期", reason_code: "overdue", target: "sources",
+      }] });
+      if (url.includes("/operations/usage?")) return json(usage);
+      if (url.includes("/awareness/work?")) return json({ items: [], next_cursor: null });
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "运行维护" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看来源采集" }));
+    expect(await screen.findByRole("button", { name: "来源采集", pressed: true })).toBeTruthy();
+    expect(mock.mock.calls.some(([url]) => String(url).endsWith("/awareness/work?type=collection"))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "运行维护" }));
+    fireEvent.click(screen.getByRole("button", { name: "后台任务" }));
+    expect(await screen.findByRole("button", { name: "全部工作", pressed: true })).toBeTruthy();
+  });
+
   it("首条输入只创建一次并提交一次，自动使用默认选项", async () => {
     const calls: string[] = [];
     setup((url, init) => {

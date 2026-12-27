@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DisplayMessage, RunActivity, ToolExecution } from "./types";
+import { RunDiagnosticLink } from "./OperationsLink";
 import { CopyButton } from "./MessageContent";
 import { approvalDetailsReady, ToolApprovalSummary, ToolResultView } from "./ToolPresentation";
 import { AssistantBatchPreview } from "./AssistantBatchPreview";
@@ -42,7 +43,11 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
     if (open) for (const id of message.run_ids || []) onLoadRun(id);
   }
   const abandoned = execution?.stage === "abandoned" || (!execution && activities.find((activity) => activity.run_id === message.run_ids?.[0])?.status === "abandoned");
-  const error = abandoned ? null : execution?.error || activities.find((activity) => activity.status !== "abandoned" && activity.error)?.error;
+  const failed = activities.find((activity) => activity.status !== "abandoned" && activity.error);
+  const error = abandoned ? null : execution?.error || failed?.error;
+  // 多个运行共用消息时只定位提供本条错误的运行，无法定位时保留展开后的逐项入口。
+  const diagnosticId = message.run_ids?.length === 1 ? message.run_ids[0]
+    : error && error === failed?.error ? failed.run_id : undefined;
   // 已完成的回答先呈现正文。运行、异常和待确认信息仍留在正文前面。
   const settled = desktopActions && !abandoned && !error && !execution?.statusError
     && (!execution || execution.stage === "completed") && !canControl;
@@ -80,7 +85,7 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
             </div>}
             {activity.status === "abandoned" && <p className="muted">运行已放弃，检查点已清理；已执行的操作不会撤销。</p>}
           </>}
-          <footer className="run-id"><span>运行 ID：{runId}</span><CopyButton label="复制运行 ID" getText={() => runId} /></footer>
+          <footer className="run-id"><span>运行 ID：{runId}</span><CopyButton label="复制运行 ID" getText={() => runId} /><RunDiagnosticLink runId={runId} /></footer>
         </section>;
       })}
     </div>;
@@ -105,7 +110,9 @@ export function RunActivityPanel({ message, activities, canControl, onLoadRun, o
       {error && <p>{error.message}</p>}
       {execution?.stage === "unknown" && !error && <p>结果待确认，请查询运行状态，不要重复发送。</p>}
       {execution?.statusError && <p>{execution.statusError}</p>}
-      <div className="error-actions"><button type="button" onClick={() => { setExpanded(true); for (const id of message.run_ids || []) onLoadRun(id); }}>查看执行记录</button>{execution?.submittedText && <button type="button" onClick={onRestoreInput}>恢复原问题到输入框</button>}<button type="button" onClick={() => onCheckStatus(message.run_ids?.[0])}>查询运行状态</button></div>
+      <div className="error-actions"><button type="button" onClick={() => { setExpanded(true); for (const id of message.run_ids || []) onLoadRun(id); }}>查看执行记录</button>{execution?.submittedText && <button type="button" onClick={onRestoreInput}>恢复原问题到输入框</button>}<button type="button" onClick={() => onCheckStatus(message.run_ids?.[0])}>查询运行状态</button>
+        {!expanded && diagnosticId && <RunDiagnosticLink runId={diagnosticId} />}
+      </div>
     </div>}
   </div>;
 }

@@ -60,7 +60,7 @@ class Reader(AwarenessReader):
 async def sources(tmp_path):
     path = tmp_path / "pa8.db"
     db = SqlitePersonalTaskRepository(path)
-    await db.initialize()
+    await db.initialize(new_standalone=True)
     reader = Reader()
     return SourceService(path, reader), reader, db
 

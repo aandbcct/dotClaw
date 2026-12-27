@@ -1,0 +1,78 @@
+.ops-workspace {
+  grid-row:1/-1; min-width:0; min-height:0; overflow:auto; padding:20px clamp(16px,3vw,36px) 56px;
+  background:var(--canvas); color:var(--text); font-size:14px; line-height:1.6; overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.ops-content { margin:0 auto; max-width:1040px; }
+.ops-workspace :is(h1,h2,h3,p,dl,dd,ol) { margin:0; }
+.ops-workspace h1 { font-size:22px; line-height:1.4; }
+.ops-workspace h2 { font-size:17px; }
+.ops-workspace h3 { font-size:14px; }
+.ops-workspace button { min-height:40px; padding:8px 12px; color:var(--accent); }
+.ops-workspace button.primary-button { background:var(--accent); color:var(--accent-ink); }
+.ops-workspace button.primary-button:hover { background:var(--accent); filter:brightness(.93); }
+.ops-workspace summary { padding:10px 0; cursor:pointer; color:var(--accent); }
+.ops-workspace pre { margin:0; padding:14px 16px; max-height:40vh; overflow:auto; border-radius:8px; background:var(--surface); white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.7 "Cascadia Code",Consolas,monospace; }
+.ops-header,.ops-heading,.ops-actions,.ops-tabs { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
+.ops-heading { justify-content:space-between; }
+.ops-observation,.ops-note,.ops-attempt small { color:var(--muted); font-size:13px; }
+.ops-tabs { gap:6px; border-bottom:1px solid var(--line); margin:8px 0 16px; }
+.ops-tabs button { border-radius:0; border-bottom:2px solid transparent; color:var(--muted); }
+.ops-tabs button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); font-weight:600; }
+.ops-section,.ops-detail,.ops-offline details[open] { display:grid; min-width:0; grid-template-columns:minmax(0,1fr); gap:10px; align-items:start; }
+.ops-section + .ops-section { margin-top:22px; padding-top:20px; border-top:1px solid var(--line); }
+.ops-section > button { justify-self:start; }
+.ops-section h3:not(:first-child),.ops-offline details[open] pre { margin-top:8px; }
+.ops-workspace .ops-warning { padding:10px 12px; margin:8px 0; border-left:3px solid var(--danger); background:var(--danger-surface); color:var(--danger); }
+.ops-check { display:grid; gap:4px; padding:10px 0; border-bottom:1px solid var(--line); }
+.ops-state { display:inline-block; min-width:4.5em; color:var(--muted); font-weight:500; }
+.ops-state--abnormal { color:var(--danger); font-weight:600; }
+.ops-state--ok { color:var(--accent); }
+.ops-normal { margin-top:2px; }
+.ops-totals { display:flex; flex-wrap:wrap; column-gap:20px; align-items:baseline; row-gap:4px; }
+.ops-totals strong { color:var(--accent); font-size:20px; }
+.ops-totals .ops-note { flex-basis:100%; }
+.ops-facts { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 20px; }
+.ops-facts dt { color:var(--muted); }
+.ops-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); gap:10px 14px; align-items:end; }
+.ops-filters label { display:grid; min-width:0; gap:4px; color:var(--muted); font-size:13px; }
+.ops-filters :is(input,select) { width:100%; min-width:0; color:var(--text); font-size:14px; }
+.ops-rows { padding:0; list-style:none; }
+.ops-workspace .ops-row { display:flex; flex-wrap:wrap; align-items:center; gap:4px 20px; padding:12px 8px; width:100%; border-bottom:1px solid var(--line); border-radius:0; color:var(--text); text-align:left; }
+.ops-row > :first-child { flex:1 1 240px; min-width:0; }
+.ops-row > :last-child { color:var(--accent); }
+.ops-attempt { border-bottom:1px solid var(--line); }
+.ops-attempt summary { padding:12px 8px; color:var(--text); }
+.ops-attempt summary:hover { background:var(--surface); }
+.ops-attempt summary > span + span { color:var(--accent); font-weight:600; margin-left:16px; }
+.ops-attempt small { display:block; margin-left:16px; }
+.ops-detail { padding:12px 20px; background:var(--surface); }
+@media (max-width:660px) {
+  .ops-workspace { padding:12px 14px 32px; }
+  .ops-workspace h1 { font-size:20px; }
+  .ops-tabs { gap:0; }
+  .ops-tabs button { flex:auto; padding:10px 4px; font-size:13px; }
+  .ops-filters { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .ops-filters :is(input,select) { padding:8px; }
+  .ops-filters .ops-actions { grid-column:1/-1; }
+  .ops-workspace .ops-row { padding:12px 2px; gap:6px 12px; }
+  .ops-row > :first-child { flex-basis:100%; }
+  .ops-detail { padding:10px; }
+  .ops-attempt summary > span + span { display:block; }
+}
+
+/* 沿用桌面工作区的字号、控件密度和深浅主题，保留独立的内容滚动区。 */
+.desktop-shell .desktop-page > .ops-workspace {
+  height:100%; padding:14px clamp(14px,2vw,28px) 32px; font-size:13px; line-height:1.55;
+  container:ops-page / inline-size;
+}
+.desktop-shell .ops-workspace h1 { font-size:16px; font-weight:600; }
+.desktop-shell .ops-workspace h2 { font-size:15px; }
+.desktop-shell .ops-workspace :is(button,input,select) { min-height:30px; padding:5px 9px; font-size:13px; }
+.desktop-shell .ops-tabs button { border-radius:0; }
+.desktop-shell .ops-workspace .ops-row { padding:10px 5px; border-radius:0; }
+@container ops-page (max-width:560px) {
+  .ops-workspace .ops-row > :first-child { flex-basis:100%; }
+  .ops-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ops-filters .ops-actions { grid-column:1/-1; }
+}

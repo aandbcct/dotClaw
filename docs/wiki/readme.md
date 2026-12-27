@@ -221,6 +221,7 @@ flowchart LR
 
 | 模块 | 定位 | 主要入口 | 当前状态 | 详细文档 |
 |---|---|---|---|---|
+| 运行维护 | 本机健康、持续故障、模型费用、诊断及停写备份恢复 | `/api/v1/operations`、`dotclaw.operations` | 只读查询与离线写入分离 | [运行维护](./运行维护.md) |
 | Eval | 从 Runtime 事实构建只读 Trace，生成 / 审核 Case，以冻结 Playback 执行确定性评分与 CI Gate | `TraceService`、`EvalCaseDraftService`、`EvalRunner`、`PlaybackRunner` | 按需入口已装配；不进入普通请求主链 | [Eval](./Eval%20模块总体说明.md) |
 
 ### 3.5 Agent 能力系统

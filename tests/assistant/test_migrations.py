@@ -1,5 +1,7 @@
 import sqlite3
 
+from tests.upgrade_support import prepare_upgrade
+
 import pytest
 
 from dotclaw.personal_tasks.repository import PersonalTaskStorageError
@@ -89,10 +91,10 @@ def _add_v3_assistant_schema(connection):
 async def test_fresh_database_migrates_zero_to_eleven_and_creates_assistant_tables(tmp_path):
     path = tmp_path / "fresh.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"personal_tasks", "task_reminders", "assistant_requests", "assistant_operations",
                 "assistant_result_sets", "task_progress", "attentions", "followup_checks"} <= tables
@@ -108,6 +110,7 @@ async def test_v2_to_v8_migration_preserves_existing_task_data(tmp_path):
             "2030-01-01T00:00:00.000000Z", "2030-01-01T00:00:00.000000Z", None, 3))
 
     repository = SqlitePersonalTaskRepository(path)
+    prepare_upgrade(path)
     await repository.initialize()
     persisted = await repository.get("v2-task")
     assert persisted is not None
@@ -115,7 +118,7 @@ async def test_v2_to_v8_migration_preserves_existing_task_data(tmp_path):
     assert persisted.version == 3
     assert persisted.planning.kind.value == "task"
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         assert connection.execute("SELECT id FROM assistant_requests").fetchall() == []
 
 
@@ -139,12 +142,13 @@ async def test_v3_to_v8_migration_preserves_requests_and_operation_receipts(tmp_
         connection.execute("PRAGMA user_version=3")
 
     repository = SqlitePersonalTaskRepository(path)
+    prepare_upgrade(path)
     await repository.initialize()
     persisted = await repository.get("v3-task")
     assert persisted is not None and persisted.title == "已有回执事务"
     assert persisted.planning.kind.value == "task"
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         assert connection.execute("SELECT id,summary,payload_json,version FROM assistant_requests").fetchone() == (
             "request-1", "保留未结请求", "{}", 2)
         assert connection.execute("SELECT operation_key,result_json FROM assistant_operations").fetchone() == (
@@ -179,6 +183,7 @@ async def test_v4_migration_failure_rolls_back_every_prior_schema_change(tmp_pat
         connection.execute("INSERT INTO task_followups VALUES('legacy-task','preserve')")
         connection.execute("PRAGMA user_version=4")
 
+    prepare_upgrade(path)
     with pytest.raises(PersonalTaskStorageError, match="初始化事务数据库失败"):
         await SqlitePersonalTaskRepository(path).initialize()
 

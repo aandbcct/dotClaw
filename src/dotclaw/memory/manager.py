@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from openai import OpenAIError
 
+from ..operations.usage_context import embedding_scope
 from .storage import MemoryStorage, MemoryChunk, SearchResult
 
 if TYPE_CHECKING:
@@ -116,9 +117,10 @@ class KnowledgeBase:
         if self._llm and memory_chunks:
             try:
                 chunk_texts: list[str] = [c.text for c in memory_chunks]
-                embeddings: list[list[float]] = await self._llm.embed(
-                    chunk_texts, dimensions=self._embed_dim,
-                )
+                with embedding_scope("knowledge_index"):
+                    embeddings: list[list[float]] = await self._llm.embed(
+                        chunk_texts, dimensions=self._embed_dim,
+                    )
                 for c, emb in zip(memory_chunks, embeddings):
                     c.embedding = emb
             except (RuntimeError, OSError, OpenAIError) as e:
@@ -139,9 +141,10 @@ class KnowledgeBase:
             if cached is not None:
                 return cached
         try:
-            embeddings: list[list[float]] = await self._llm.embed(
-                [text], dimensions=self._embed_dim,
-            )
+            with embedding_scope("knowledge_search"):
+                embeddings: list[list[float]] = await self._llm.embed(
+                    [text], dimensions=self._embed_dim,
+                )
             emb: list[float] = embeddings[0]
         except (RuntimeError, OSError, OpenAIError) as exc:
             logger.debug("查询向量生成失败：%s", type(exc).__name__)

@@ -21,7 +21,7 @@ async def test_upgrade_maps_all_legacy_columns_and_indexes(v10_history):
     await repository.initialize()
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        assert db.execute("PRAGMA user_version").fetchone() == (12,)
+        assert db.execute("PRAGMA user_version").fetchone() == (13,)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_followups'").fetchone()
@@ -64,7 +64,8 @@ async def test_invalid_v10_history_identifies_primary_key(v10_history, corruptio
             key = "legacy-task"
     before = snapshot(path)
     with pytest.raises(PersonalTaskStorageError, match=key):
-        await SqlitePersonalTaskRepository(path).initialize()
+        # 故意损坏的样本无法通过完整备份，直接验证旧迁移对坏行的定位。
+        SqlitePersonalTaskRepository(path)._migrate_sync()
     assert snapshot(path) == before
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (10,)
@@ -107,7 +108,7 @@ async def test_failure_after_table_swap_rolls_back_and_restores_foreign_keys(v10
 async def test_v11_reopen_rejects_missing_index_without_repair(tmp_path):
     path = tmp_path / "bad-index.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX idx_checks_successor")
     with pytest.raises(PersonalTaskStorageError, match="idx_checks_successor"):

@@ -23,14 +23,14 @@ class NotificationService:
     def capabilities(self) -> NotificationCapabilities:
         return NotificationCapabilities("windows" if self._native_enabled else "browser", self._native_enabled, self._native_error)
 
-    async def list(self, *, unread_only: bool = False, before_id: int | None = None, limit: int = 50) -> NotificationPage:
-        return await self._repository.list_notifications(unread_only=unread_only, before_id=before_id, limit=limit)
+    async def list(self, *, unread_only: bool = False, before_id: int | None = None, limit: int = 50, operations: bool = False) -> NotificationPage:
+        return await self._repository.list_notifications(unread_only=unread_only, before_id=before_id, limit=limit, operations=operations)
 
-    async def get(self, notification_id: int) -> Notification:
-        return await self._repository.get_notification(notification_id)
+    async def get(self, notification_id: int, *, operations: bool = False) -> Notification:
+        return await self._repository.get_notification(notification_id, operations=operations)
 
-    async def changes(self, *, after_id: int, limit: int = 100) -> NotificationChanges:
-        return await self._repository.notification_changes(after_id=after_id, limit=limit)
+    async def changes(self, *, after_id: int, limit: int = 100, operations: bool = False) -> NotificationChanges:
+        return await self._repository.notification_changes(after_id=after_id, limit=limit, operations=operations)
 
     async def list_background_pending(self, *, limit: int = 100) -> tuple[Notification, ...]:
         if self._native_enabled:
@@ -53,8 +53,8 @@ class NotificationService:
             notification_id, channel=channel, claim_id=claim_id, now=self._clock().astimezone(UTC),
         )
 
-    async def mark_read(self, notification_id: int) -> Notification:
-        return await self._repository.mark_notification_read(notification_id, now=self._clock().astimezone(UTC))
+    async def mark_read(self, notification_id: int, *, operations: bool = False) -> Notification:
+        return await self._repository.mark_notification_read(notification_id, now=self._clock().astimezone(UTC), operations=operations)
 
     async def claim_delivery(self, notification_id: int, *, channel: str) -> NotificationDelivery | None:
         if channel != "browser":

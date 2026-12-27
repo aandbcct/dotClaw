@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..operations.usage_context import suspend_usage
 from ..runtime.application.approval_service import ApprovalService
 from ..runtime.application.cancellation_service import CancellationService
 from ..runtime.application.context_budget import TokenCountRequest, TokenCountResult
@@ -206,7 +207,8 @@ class _LLMComposite:
         if self._real is None:
             raise FixtureConfigurationError("未配置 LLM fixture 或真实 LLM 端口")
         self.real_served += 1
-        return await self._real.complete(context, execution, output_port)
+        with suspend_usage():
+            return await self._real.complete(context, execution, output_port)
 
 
 
@@ -284,7 +286,8 @@ class _ContextComposite:
         if self._real is None:
             raise FixtureConfigurationError("未配置上下文 fixture 或真实上下文端口")
         self.real_served += 1
-        return await self._real.build(request, execution)
+        with suspend_usage():
+            return await self._real.build(request, execution)
 
     async def release_scope(self, owner: Any, owner_key: str) -> None:
         """释放请求仅转发到真实端口（若有）。"""
@@ -333,7 +336,8 @@ class _PolicyComposite:
         if self._real is None:
             raise FixtureConfigurationError("未配置策略 fixture 或真实策略端口")
         self.real_served += 1
-        return await self._real.resolve(request)
+        with suspend_usage():
+            return await self._real.resolve(request)
 
 
 class _DelegationComposite:

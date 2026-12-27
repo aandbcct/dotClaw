@@ -31,10 +31,18 @@ def _enable_workers(live):
         }), encoding="utf-8")
 
 
-async def test_background_uses_only_goal_and_relevant_context(live, hub_examples):
+async def _claim_background(live):
     copyfile(ROOT / ".dotclaw/agentConfig/background-default.yaml",
              live.root / ".dotclaw/agentConfig/background-default.yaml")
-    _, _, execution = await _claim_immediate(live.root)
+    # 模型和代理配置已写入临时根目录。独立建库后，宿主仍需打开刚认领任务的同一个库。
+    directory = live.root / "background-data"
+    live.config.personal_tasks.database_path = str(directory / "tasks.sqlite3")
+    _, _, execution = await _claim_immediate(directory)
+    return execution
+
+
+async def test_background_uses_only_goal_and_relevant_context(live, hub_examples):
+    execution = await _claim_background(live)
     live.responses.extend((hub_examples["recall"], hub_examples["hops"]))
     extra = (LOOKUP, {"query": "新错误：库存服务不可用"})
     live.model.steps.extend((extra, extra, "已核查"))
@@ -68,9 +76,7 @@ async def test_background_uses_only_goal_and_relevant_context(live, hub_examples
 
 async def test_background_lookup_waits_for_approval_before_first_recall(live, hub_examples):
     live.config.tools.approval_commands = [LOOKUP]
-    copyfile(ROOT / ".dotclaw/agentConfig/background-default.yaml",
-             live.root / ".dotclaw/agentConfig/background-default.yaml")
-    _, _, execution = await _claim_immediate(live.root)
+    execution = await _claim_background(live)
     live.responses.append(hub_examples["recall"])
     live.model.steps.extend([(LOOKUP, {"query": "补查另一项"}), "任务结束"])
     async with live.open() as host:

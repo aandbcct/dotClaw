@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+
+from tests.upgrade_support import prepare_upgrade
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -48,6 +50,7 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
         assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         raise sqlite3.OperationalError("校验失败")
 
+    prepare_upgrade(path)
     with monkeypatch.context() as patch:
         patch.setattr(schema, "validate_history_schema", fail)
         with pytest.raises(PersonalTaskStorageError):
@@ -58,7 +61,7 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 

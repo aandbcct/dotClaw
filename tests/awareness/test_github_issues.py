@@ -54,7 +54,7 @@ async def source(tmp_path):
     executor.registry.register(McpToolAdapter(client, "list_issues", "读取议题", INPUT, global_approval=True))
     path = tmp_path / "issues.db"
     db = SqlitePersonalTaskRepository(path)
-    await db.initialize()
+    await db.initialize(new_standalone=True)
     service = SourceService(path, AwarenessReader(config, executor))
     return config, executor, call, db, service, preview, create
 

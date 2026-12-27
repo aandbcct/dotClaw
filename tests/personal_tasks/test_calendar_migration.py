@@ -4,6 +4,8 @@ import asyncio
 from contextlib import closing
 from dataclasses import replace
 import sqlite3
+
+from tests.upgrade_support import prepare_upgrade
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -27,6 +29,7 @@ def legacy_calendar(tmp_path):
             '{"kind":"event","event_time":{"kind":"date","value":"2030-01-05"},"scheduled_time":null,"time_text":"周六","related_task_id":null}')""")
         with closing(sqlite3.connect(tmp_path / "backup.sqlite3")) as backup:
             db.backup(backup)
+    prepare_upgrade(path)
     return repository
 
 
@@ -35,7 +38,7 @@ async def test_v12_reopen_preserves_rows_and_can_restore(legacy_calendar, tmp_pa
     await asyncio.gather(repo.initialize(), repo.initialize())
     await repo.initialize()
     with closing(repo._connect()) as db, closing(sqlite3.connect(tmp_path / "backup.sqlite3")) as backup:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
         assert tuple(db.execute("SELECT * FROM calendar_preferences").fetchone()) == (1, 1, "Asia/Shanghai", "[]")
         assert tuple(db.execute("SELECT * FROM personal_tasks").fetchone()) == backup.execute("SELECT * FROM personal_tasks").fetchone()
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -77,6 +80,7 @@ async def test_g04_g22_legacy_preparation_after_event_is_preserved_but_cannot_be
             '2030-01-01T10:00:00Z','2030-01-01T10:00:00Z',NULL,1,
             '{"kind":"task","event_time":null,"scheduled_time":{"kind":"date","value":"2030-01-06"},"time_text":"周日","related_task_id":"old"}')""")
         before = db.execute("SELECT * FROM personal_tasks WHERE id='prep'").fetchone()
+    prepare_upgrade(repo._db_path)
     await repo.initialize()
     with closing(repo._connect()) as db:
         assert tuple(db.execute("SELECT * FROM personal_tasks WHERE id='prep'").fetchone()) == tuple(before)

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BackgroundTaskDetail } from "./BackgroundTaskDetail";
 import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
+import { OpenRunDiagnostic } from "./OperationsLink";
 import type { BackgroundExecution, BackgroundJobDetail } from "./types";
 
 const timestamp = "2026-12-08T01:00:00Z";
@@ -41,6 +42,15 @@ function setup(initial: BackgroundExecution, control?: (body: Record<string, unk
 }
 
 describe("后台执行详情契约", () => {
+  it("从执行详情定位本次运行，查看诊断不触发控制操作", async () => {
+    const api = setup({ ...base, state: "settled", outcome: "failed" });
+    const open = vi.fn();
+    render(<OpenRunDiagnostic.Provider value={open}><BackgroundTaskDetail {...props} /></OpenRunDiagnostic.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "查看运行诊断" }));
+    expect(open).toHaveBeenCalledWith("run-1");
+    expect(api.fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
   const approval = { action: "approval" as const, run_id: "child", approval_id: "a/1", call_id: "c", target_version: "v1", summary: "替换原稿", target_path: "draft.txt", preview: "完整的拟写文本", expires_at: null };
 
   it.each([["/jobs/job-1", 401], ["/executions?", 403], ["/executions/execution-1", 404]] as const)("已打开的委托或执行失去访问权后移除旧内容和控制按钮 %s", async (endpoint, status) => {

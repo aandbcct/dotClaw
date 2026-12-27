@@ -70,6 +70,9 @@ class ModelRouter:
         """返回指定用途按优先级排序的全部静态 active 模型。"""
         purpose_cfg = self._config.purposes.get(purpose)
         if purpose_cfg is None:
+            # 旧版仅配置对话。向量是可选能力，缺省与显式空队列行为一致。
+            if purpose == "embedding":
+                return ()
             raise ValueError(f"未配置用途: {purpose}")
         models: list[str] = []
         for item in sorted(purpose_cfg.priority, key=lambda value: value.priority):
@@ -147,6 +150,26 @@ class ModelRouter:
         """获取 model 对应的 provider 名称。"""
         model_cfg = self._config.models.get(model_name)
         return model_cfg.provider if model_cfg else "unknown"
+
+    def is_model_disabled(self, model_name: str) -> bool:
+        """只认配置中的明确停用，不把缺失、限流或熔断当成停用。"""
+        model = self._config.models.get(model_name)
+        return model is not None and model.status == "disabled"
+
+    def is_purpose_disabled(self, purpose: str, preferred: str | None) -> bool:
+        """仅当非空队列及实际可扩展的首选范围均明确停用，才算主动关闭。"""
+        rule = self._config.purposes.get(purpose)
+        if not rule or not rule.priority or not all(self.is_model_disabled(p.model) for p in rule.priority):
+            return False
+        if not preferred:
+            return True
+        # 与 _prioritize_forced 一致，首选模型或供应商可以位于用途队列之外。
+        if preferred in self._config.providers:
+            candidates = [name for name, model in self._config.models.items() if model.provider == preferred]
+            if preferred in self._config.models:
+                candidates.append(preferred)
+            return bool(candidates) and all(self.is_model_disabled(name) for name in candidates)
+        return self.is_model_disabled(preferred)
 
     def report_success(self, model_name: str) -> None:
         """上报一次成功调用 → 推进熔断器状态。"""

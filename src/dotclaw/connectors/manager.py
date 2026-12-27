@@ -2,15 +2,18 @@
 
 import asyncio
 from dataclasses import asdict, replace
+from enum import StrEnum
 import json
 from pathlib import Path
 import re
 
 from ..awareness.collector import Collector
+from ..awareness.reader import read_allowed
 from ..awareness.sources import SourceService
 from ..common.resource_errors import ResourceCleanupError
 from ..config.settings import Config
 from ..mcp.client import McpClientState
+from ..mcp.tool_adapter import mcp_tool_name
 from ..tools.capability import CapabilityRequest, ResourceKind
 from ..tools.executor import ToolExecutor
 from ..tools.policy import PolicyDecision
@@ -33,6 +36,15 @@ def _alias(spec: Spec, item: Installation) -> str:
     return f"dc_{spec.id}_{item.binding}"
 
 
+class BindingHealth(StrEnum):
+    """不涉及凭据、授权正文或远端访问的本机连接状态。"""
+
+    CONNECTED = "connected"
+    INTERRUPTED = "interrupted"
+    DISABLED = "disabled"
+    UNKNOWN = "unknown"
+
+
 class ConnectorManager:
     def __init__(self, config: Config, executor: ToolExecutor, sources: SourceService, collector: Collector):
         self.config = config
@@ -44,6 +56,7 @@ class ConnectorManager:
         self.records: dict[str, Installation] = {}
         self.clients: dict[str, ManagedClient] = {}
         self.errors: dict[str, str] = {}
+        self._interrupted: set[str] = set()
         self.locks = {key: asyncio.Lock() for key in DIRECTORY}
         self.closing = False
         self.confirmations = GoogleConfirmations()
@@ -140,6 +153,7 @@ class ConnectorManager:
 
     async def _open(self, spec: Spec, item: Installation, action: str) -> None:
         key, alias = spec.id, _alias(spec, item)
+        self._interrupted.discard(alias)
         global_approval = self._policy(alias)
         self._validate(spec, item)
         client, server = await build_client(spec, item, alias, self.config.tools.mcp_global,
@@ -157,6 +171,8 @@ class ConnectorManager:
             server.tool_timeout = max(130, client.get_tool_timeout())
         try:
             if not await client.connect():
+                if client.transport_interrupted:
+                    self._interrupted.add(alias)
                 raise ConnectorError("无法连接，请核对服务状态、授权和运行环境后重连")
             handlers = [ConnectorTool(client, info, global_approval) for info in client.tools if info.name in client.allowed]
             handlers = [h for h in handlers if h.name not in self.config.tools.disabled_tools
@@ -202,6 +218,32 @@ class ConnectorManager:
             await client.shutdown()
         except ResourceCleanupError:
             self.errors[key] = "已撤销访问，服务退出异常，请检查本机进程"
+
+    def binding_health(self, source_id: str, grant_id: str) -> BindingHealth:
+        """只承认原来源与当前绑定同时匹配，不把历史可见性当作当前内容授权。"""
+        for key, item in tuple(self.records.items()):
+            spec = DIRECTORY[key]
+            if _alias(spec, item) != grant_id:
+                continue
+            if self.closing or not item.enabled or item.source_id != source_id or not spec.watch:
+                return BindingHealth.DISABLED
+            tool = mcp_tool_name(grant_id, spec.watch)
+            if tool in item.disabled_tools or tool in self.config.tools.disabled_tools or not self.config.tools.mcp_enabled:
+                return BindingHealth.DISABLED
+            client = self.clients.get(key)
+            if client and client.active and client.state == McpClientState.CONNECTED:
+                return BindingHealth.CONNECTED
+            if grant_id in self._interrupted or (client and client.transport_interrupted):
+                return BindingHealth.INTERRUPTED
+            return BindingHealth.UNKNOWN
+        # 静态授权来自已成功解析的本机配置。配置仍在不证明连接健康，移除则是明确撤权。
+        for grant in self.config.awareness.read_grants:
+            if grant.id == grant_id:
+                allowed = read_allowed(self.config, grant, managed=grant.server in self.executor.connectors.servers)
+                return BindingHealth.UNKNOWN if allowed else BindingHealth.DISABLED
+        if grant_id.startswith("dc_") and self.errors:
+            return BindingHealth.UNKNOWN
+        return BindingHealth.DISABLED
 
     async def list_items(self) -> list[dict]:
         return [await self._describe(spec) for spec in DIRECTORY.values()]

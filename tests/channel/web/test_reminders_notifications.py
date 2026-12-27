@@ -51,7 +51,7 @@ async def test_notification_http_roundtrip_with_real_sqlite(tmp_path):
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     clock = Clock(now)
     repository = SqlitePersonalTaskRepository(tmp_path / "notifications.sqlite3", ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
 
     async with _client(repository, clock) as client:
         background_pending = await client.get("/api/v1/notifications/background-pending")
@@ -110,7 +110,7 @@ async def test_http_create_all_seven_reminder_rules(tmp_path):
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     clock = Clock(now)
     repository = SqlitePersonalTaskRepository(tmp_path / "rules.sqlite3", ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
 
     async with _client(repository, clock) as client:
         general = (await client.post("/api/v1/personal-tasks", json={"title": "周期事务"})).json()
@@ -139,7 +139,7 @@ async def test_deadline_changes_and_task_completion_update_reminders_atomically(
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     clock = Clock(now)
     repository = SqlitePersonalTaskRepository(tmp_path / "links.sqlite3", ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=clock)
     reminders = ReminderService(repository, timezone=ZoneInfo("UTC"), clock=clock)
 
@@ -173,7 +173,7 @@ async def test_recovery_summary_union_counts_and_notification_pagination(tmp_pat
     clock = Clock(previous)
     zone = ZoneInfo("UTC")
     repository = SqlitePersonalTaskRepository(tmp_path / "recovery.sqlite3", zone)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(repository, timezone=zone, clock=clock)
     reminders = ReminderService(repository, timezone=zone, clock=clock)
 

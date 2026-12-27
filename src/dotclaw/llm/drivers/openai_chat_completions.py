@@ -36,6 +36,7 @@ from ..base import (
     ToolCall,
     ToolDefinition,
 )
+from ..metering import begin_attempt, embedding_attempt
 from ..reasoning import ReasoningMode, ReasoningPolicy, ReasoningStreamParser
 
 
@@ -148,13 +149,26 @@ class OpenAIChatCompletionsClient(LLMClient):
     async def _post_media(self, path: str, **kwargs: Any) -> dict:
         """媒体请求不经 SDK，避免记录原文、隐式重试和重定向。"""
         async with httpx.AsyncClient(timeout=self._DEFAULT_TIMEOUT_SECONDS, follow_redirects=False) as client:
+            attempt = begin_attempt(self._model)
             response = await client.post(
                 self._base_url.rstrip("/") + path,
                 headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else {},
                 **kwargs,
             )
+            if attempt:
+                attempt.http_status = response.status_code
+            else:
+                response.raise_for_status()
+            try:
+                payload = response.json()
+            except (ValueError, RecursionError):
+                # 错误页没有可核实的用量，仍按 HTTP 状态区分拒绝和服务故障。
+                response.raise_for_status()
+                raise
+        if attempt:
+            # 失败的出站也可能有真实消耗。只采集固定字段，不保留错误正文。
+            attempt.observe(payload)
             response.raise_for_status()
-        payload = response.json()
         return payload if isinstance(payload, dict) and not payload.get("error") else {}
 
     async def transcribe_media(self, audio: bytes, media_type: str) -> str | None:
@@ -217,13 +231,16 @@ class OpenAIChatCompletionsClient(LLMClient):
 
         for i in range(0, len(texts), self._EMBED_BATCH_SIZE):
             batch: list[str] = texts[i : i + self._EMBED_BATCH_SIZE]
-            resp = await client.embeddings.create(
-                model=model_id,
-                input=batch,
-                dimensions=dimensions,
-            )
-            for d in resp.data:
-                results.append(list(d.embedding))
+            with embedding_attempt(model_id, i // self._EMBED_BATCH_SIZE) as observation:
+                resp = await client.embeddings.create(
+                    model=model_id,
+                    input=batch,
+                    dimensions=dimensions,
+                )
+                if observation is not None:
+                    observation.observe(resp)
+                for d in resp.data:
+                    results.append(list(d.embedding))
 
         return results
 
@@ -274,6 +291,7 @@ class OpenAIChatCompletionsClient(LLMClient):
         if openai_tools:
             params["tools"] = openai_tools
 
+        observation = begin_attempt(params["model"])
         creation = asyncio.create_task(client.chat.completions.create(**params))
         try:
             response = await asyncio.wait_for(asyncio.shield(creation), timeout=request_timeout)
@@ -317,6 +335,8 @@ class OpenAIChatCompletionsClient(LLMClient):
                         except StopAsyncIteration:
                             stream_exhausted = True
                             break
+                        if observation is not None:
+                            observation.observe(chunk)
                         emitted = False
                         for sub in self._parse_response_chunk(
                             chunk,
@@ -336,6 +356,8 @@ class OpenAIChatCompletionsClient(LLMClient):
                         )
                     except StopAsyncIteration:
                         break
+                    if observation is not None:
+                        observation.observe(chunk)
                     for sub in self._parse_response_chunk(
                         chunk,
                         state,
@@ -353,6 +375,8 @@ class OpenAIChatCompletionsClient(LLMClient):
             finally:
                 await self._close_stream(stream_response)
         else:
+            if observation is not None:
+                observation.observe(response)
             choice = response.choices[0]
             message = choice.message
             reasoning_content = getattr(message, "reasoning_content", None) or ""
@@ -374,7 +398,8 @@ class OpenAIChatCompletionsClient(LLMClient):
                 text_deltas=tuple(deltas),
                 tool_calls=tool_calls,
                 finish_reason=getattr(choice, "finish_reason", None),
-                usage=TokenUsage(usage.prompt_tokens or 0, usage.completion_tokens or 0) if usage is not None else None,
+                usage=TokenUsage(getattr(usage, "prompt_tokens", None) or 0,
+                                 getattr(usage, "completion_tokens", None) or 0) if usage is not None else None,
             )
 
     def _resolve_timeout_seconds(self, timeout_seconds: float | None) -> float:
@@ -394,8 +419,8 @@ class OpenAIChatCompletionsClient(LLMClient):
     ) -> Iterator[ChatChunk]:
         """先记录 usage，再将原始 SDK chunk 转换为业务流包。"""
         if getattr(chunk, "usage", None):
-            state.input_tokens = chunk.usage.prompt_tokens or 0
-            state.output_tokens = chunk.usage.completion_tokens or 0
+            state.input_tokens = getattr(chunk.usage, "prompt_tokens", None) or 0
+            state.output_tokens = getattr(chunk.usage, "completion_tokens", None) or 0
             state.usage = TokenUsage(state.input_tokens, state.output_tokens)
         yield from self._parse_stream_chunk(
             chunk,

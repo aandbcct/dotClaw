@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bell, Inbox, ListFilter, RefreshCw, Settings2 } from "lucide-react";
-import { desktopConnected } from "./desktop/transport";
+import { desktopConnected, desktopLocal } from "./desktop/transport";
 import { ApiError, getNotification, listNotifications, markNotificationRead, retryNativeNotification } from "./api";
 import { FollowupEvidence } from "./FollowupEvidence";
+import { localOperations } from "./operationsApi";
 import "./notification-workspace.css";
 import type { NotificationCapabilities, NotificationItem, WorkTarget } from "./types";
 
 type Permission = "unsupported" | "default" | "denied" | "granted";
-const kindLabels = { reminder: "事务提醒", recovery_summary: "提醒汇总", followup: "助理跟进", background: "后台任务" };
+const kindLabels = { reminder: "事务提醒", recovery_summary: "提醒汇总", followup: "助理跟进", background: "后台任务", operations: "运行维护" };
 
 function timeLabel(value: string) {
   return new Date(value).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -41,10 +42,11 @@ function taskStatus(status: string | null) {
   return "事务已删除";
 }
 
-export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWork, onHandleBackground, onOpenTask, onOpenBackground = () => undefined, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
+export function NotificationCenter({ onOpenIncident, desktopMode, onOpenConnection, onNavigateWork, onHandleBackground, onOpenTask, onOpenBackground = () => undefined, onOpenSummary, onReplyToFollowup = () => undefined, onRefresh, onOpenNavigation, revision, unreadCount, connectionError, permission, permissionPending, permissionError, capabilities, onEnableSystemNotifications }: {
   desktopMode?: "local" | "external";
   onOpenConnection?: () => void;
   onOpenNavigation: () => void;
+  onOpenIncident?: (notificationId: number) => void;
   onOpenTask: (taskId: string) => void;
   onNavigateWork?: (ref: WorkTarget) => void;
   onHandleBackground?: (executionId: string) => void;
@@ -62,8 +64,12 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   onEnableSystemNotifications: () => void;
 }) {
   const desktop = Boolean(desktopMode) || desktopConnected();
+  const local = desktop ? desktopMode !== "external" && desktopLocal() : localOperations();
+  const openIncident = local ? onOpenIncident : undefined;
   const [items, setItems] = useState<NotificationItem[]>([]);
-  const [selected, setSelected] = useState<NotificationItem | null>(null);
+  const [selectedItem, setSelected] = useState<NotificationItem | null>(null);
+  const selected = selectedItem?.kind === "operations" && !openIncident ? null : selectedItem;
+  const visibleItems = openIncident ? items : items.filter((item) => item.kind !== "operations");
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [next, setNext] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
@@ -71,6 +77,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState("");
   const [actionPending, setActionPending] = useState<number | null>(null);
+  const requests = useRef<AbortController | null>(null);
   const requestId = useRef(0);
   const selectedRequestId = useRef(0);
   const pages = useRef(1);
@@ -102,14 +109,14 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
     let readingDetail = false;
     if (showLoading) setLoading(true);
     try {
-      let page = await listNotifications({ unread_only: filterRef.current });
+      let page = await listNotifications({ unread_only: filterRef.current }, requests.current?.signal);
       if (id !== requestId.current || filterRef.current !== unreadOnly) return;
       const rows = [...page.items];
       // 标签恢复时重读已经浏览的范围，保留滚动位置，剔除已撤权的旧消息。
       const revalidate = desktop && showLoading;
       if (revalidate) {
         for (let index = 1; index < pages.current && page.next_before_id !== null; index++) {
-          page = await listNotifications({ unread_only: unreadOnly, before_id: page.next_before_id });
+          page = await listNotifications({ unread_only: unreadOnly, before_id: page.next_before_id }, requests.current?.signal);
           if (id !== requestId.current) return;
           rows.push(...page.items);
         }
@@ -117,14 +124,19 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
       setItems((current) => {
         const merged = new Map<number, NotificationItem>();
         for (const item of rows) if (!unreadOnly || !item.read_at) merged.set(item.id, item);
-        if (!revalidate) for (const item of current) if (!merged.has(item.id)) merged.set(item.id, item);
+        if (!revalidate) for (const item of current) {
+          // 保留更早页，已从当前可见范围移除的维护通知不得重新合并。
+          if (item.kind === "operations" && (page.next_before_id === null || item.id >= page.next_before_id)) continue;
+          if (!merged.has(item.id)) merged.set(item.id, item);
+        }
         return [...merged.values()].sort((a, b) => b.id - a.id);
       });
       setNext((current) => revalidate ? page.next_before_id : current ?? page.next_before_id);
-      if (detail && selection === selectedRequestId.current && (revalidate || detail.kind === "background" || detail.kind === "followup")) {
+      if (detail && selection === selectedRequestId.current && (revalidate || detail.kind === "background" || detail.kind === "followup" || detail.kind === "operations")) {
         readingDetail = true;
-        const updated = revalidate ? await getNotification(detail.id) : rows.find((item) => item.id === detail.id)
-          ?? (detail.kind === "followup" ? await getNotification(detail.id) : detail);
+        const updated = revalidate ? await getNotification(detail.id, requests.current?.signal)
+          : rows.find((item) => item.id === detail.id)
+            ?? (detail.kind === "background" ? detail : await getNotification(detail.id, requests.current?.signal));
         if (id !== requestId.current) return;
         if (selection === selectedRequestId.current) {
           setSelected((current) => current?.id === updated.id ? updated : current);
@@ -143,6 +155,8 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   }, [desktop, discardDenied, unreadOnly]);
 
   useLayoutEffect(() => {
+    const controller = new AbortController();
+    requests.current = controller;
     if (!desktop || previousFilter.current !== unreadOnly) {
       previousFilter.current = unreadOnly;
       pages.current = 1;
@@ -151,12 +165,24 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
       setNext(null);
       setSelected(null);
       if (desktop && listPane.current) listPane.current.scrollTop = 0;
-    } else if (selectedRef.current || items.length) setRestoring(true);
+    } else if (selectedRef.current || items.length) {
+      // 恢复桌面标签时，故障详情必须重新取得可见性后才能显示。
+      if (selectedRef.current?.kind === "operations") {
+        selectedRef.current = null;
+        setSelected(null);
+      }
+      setItems((current) => current.filter((item) => item.kind !== "operations"));
+      setRestoring(true);
+    }
     setActionPending(null);
     setError("");
     lastRevision.current = revision;
     void loadLatest(true);
-    return () => { requestId.current += 1; selectedRequestId.current += 1; };
+    return () => {
+      controller.abort();
+      requestId.current += 1;
+      selectedRequestId.current += 1;
+    };
   }, [desktop, unreadOnly, loadLatest]);
 
   useEffect(() => {
@@ -172,7 +198,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
     const id = requestId.current;
     setLoadingOlder(true);
     try {
-      const page = await listNotifications({ unread_only: filter, before_id: cursor });
+      const page = await listNotifications({ unread_only: filter, before_id: cursor }, requests.current?.signal);
       if (id !== requestId.current || filter !== filterRef.current) return;
       pages.current++;
       setItems((current) => {
@@ -194,12 +220,13 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   async function open(notificationId: number) {
     const id = ++selectedRequestId.current;
     const preview = items.find((item) => item.id === notificationId);
-    if (preview && !desktop) setSelected(preview);
+    if (preview && !desktop) setSelected(preview.kind === "operations" ? null : preview);
     setActionPending(notificationId);
     setError("");
     try {
-      const detail = await getNotification(notificationId);
+      const detail = await getNotification(notificationId, requests.current?.signal);
       if (id !== selectedRequestId.current) return;
+      if (detail.kind === "operations" && !openIncident) return;
       setSelected(detail);
       if (desktop) requestAnimationFrame(() => {
         if (id !== selectedRequestId.current || !detailPane.current) return;
@@ -207,7 +234,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
         detailPane.current.focus({ preventScroll: true });
       });
       if (!detail.read_at) {
-        const read = await markNotificationRead(notificationId);
+        const read = await markNotificationRead(notificationId, requests.current?.signal);
         if (id !== selectedRequestId.current) return;
         setSelected(read);
         setItems((current) => unreadOnly ? current.filter((entry) => entry.id !== read.id) : current.map((entry) => entry.id === read.id ? read : entry));
@@ -290,10 +317,10 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
     <div className="notification-workspace__body" aria-busy={restoring || undefined}>
       <div className="notification-workspace__list-pane" aria-label="通知列表" ref={listPane} tabIndex={desktop ? -1 : undefined}>
         {!desktop && error && <p className="notification-workspace__error" role="alert">{error}<button type="button" onClick={() => void loadLatest(true)}>重试</button></p>}
-        {loading && !items.length && <p role="status">正在读取通知…</p>}
-        {!loading && !items.length && !error && <p className="notification-workspace__empty">{desktop && <Inbox size={17} aria-hidden />}{unreadOnly ? "没有未读通知" : "暂无通知"}</p>}
+        {loading && !visibleItems.length && <p role="status">正在读取通知…</p>}
+        {!loading && !visibleItems.length && !error && <p className="notification-workspace__empty">{desktop && <Inbox size={17} aria-hidden />}{unreadOnly ? "没有未读通知" : "暂无通知"}</p>}
         <ul className="notification-workspace__list">
-          {items.map((item) => <li key={item.id} className={!item.read_at ? "is-unread" : ""}>
+          {visibleItems.map((item) => <li key={item.id} className={!item.read_at ? "is-unread" : ""}>
             <button type="button" data-notification-id={desktop ? item.id : undefined} aria-current={selected?.id === item.id ? "true" : undefined} onClick={() => void open(item.id)} disabled={actionPending === item.id}>
               <span className="notification-workspace__item-heading"><strong>{item.title}</strong><span>{item.read_at ? "已读" : "未读"}</span></span>
               <time dateTime={item.created_at}>{desktop && `${kindLabels[item.kind]} · `}{timeLabel(item.created_at)}</time>
@@ -312,6 +339,8 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
           <h2>{selected.title}</h2><time dateTime={selected.created_at}>{desktop && `${kindLabels[selected.kind]} · `}{timeLabel(selected.created_at)}</time><p className="notification-workspace__body-copy">{formatNotificationBody(selected.kind, selected.body, desktop)}</p>
           {actionPending === selected.id && <p role="status">正在读取详情…</p>}
           {selected.read_at && <p className="notification-workspace__read-status" role="status">已标记为已读</p>}
+          {selected.kind === "operations" && openIncident && <button className="notification-workspace__primary-action"
+            type="button" disabled={actionPending !== null} onClick={() => openIncident(selected.id)}>查看故障详情</button>}
           {selected.kind === "recovery_summary" && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenSummary(selected.id)}>查看摘要事务</button>}
           {selected.kind === "followup" && <>
             <FollowupEvidence onNavigateWork={onNavigateWork} key={selected.id} message={selected} onOpen={(id) => void open(id)}
@@ -326,9 +355,9 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
           {selected.kind === "background" && selected.background_job_id && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenBackground(selected.background_job_id!, selected.background_execution_id || null)}>查看后台执行</button>}
           {selected.kind === "background" && selected.background_execution_id && onHandleBackground && <button className={desktop && selected.background_job_id ? undefined : "notification-workspace__primary-action"} type="button" onClick={() => onHandleBackground(selected.background_execution_id!)}>在助理中处理</button>}
           {selected.kind === "reminder" && selected.members.length === 1 && <button className="notification-workspace__primary-action" type="button" onClick={() => onOpenTask(selected.members[0].task_id)}>查看事务：{selected.members[0].title_snapshot}</button>}
-          {selected.kind !== "followup" && selected.members.length === 1 && <section className="notification-workspace__related"><h3>提醒事项</h3><p>{selected.members[0].missed ? "错过提醒" : "提醒"}{selected.members[0].overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(selected.members[0].current_status)}</p></section>}
-          {selected.kind !== "followup" && selected.members.length > 1 && <details className="notification-workspace__more-members"><summary>查看相关事务（{selected.members.length}）</summary><ul>{selected.members.map((member) => <li key={member.task_id}><button type="button" onClick={() => onOpenTask(member.task_id)}>{member.title_snapshot}</button><span>{member.missed ? "错过提醒" : "提醒"}{member.overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(member.current_status)}</span></li>)}</ul></details>}
-          {selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}><span>{entry.channel === "windows" ? "Windows 原生通知" : "浏览器通知"}</span><span>{entry.status === "accepted" ? "系统已接受" : entry.status === "failed" ? `投递失败：${entry.error}` : entry.status === "attempted" ? "结果未确认" : "已跳过"}</span>{entry.status === "attempted" && <small>不会自动重发。</small>}{entry.channel === "windows" && entry.status === "failed" && (selected.kind !== "followup" || (selected.basis_status === "available" && !selected.superseded_at && selected.can_reply)) && <button type="button" disabled={actionPending === selected.id} onClick={() => void retryNative(selected.id)}>手动重试</button>}</li>)}</ul></details>}
+          {selected.kind !== "operations" && selected.kind !== "followup" && selected.members.length === 1 && <section className="notification-workspace__related"><h3>提醒事项</h3><p>{selected.members[0].missed ? "错过提醒" : "提醒"}{selected.members[0].overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(selected.members[0].current_status)}</p></section>}
+          {selected.kind !== "operations" && selected.kind !== "followup" && selected.members.length > 1 && <details className="notification-workspace__more-members"><summary>查看相关事务（{selected.members.length}）</summary><ul>{selected.members.map((member) => <li key={member.task_id}><button type="button" onClick={() => onOpenTask(member.task_id)}>{member.title_snapshot}</button><span>{member.missed ? "错过提醒" : "提醒"}{member.overdue ? " · 当时逾期" : ""} · 当前状态：{taskStatus(member.current_status)}</span></li>)}</ul></details>}
+          {selected.kind !== "operations" && selected.deliveries.length > 0 && <details className="notification-workspace__deliveries"><summary>投递状态（{selected.deliveries.length}）</summary><ul>{selected.deliveries.map((entry) => <li key={entry.claim_id}><span>{entry.channel === "windows" ? "Windows 原生通知" : "浏览器通知"}</span><span>{entry.status === "accepted" ? "系统已接受" : entry.status === "failed" ? `投递失败：${entry.error}` : entry.status === "attempted" ? "结果未确认" : "已跳过"}</span>{entry.status === "attempted" && <small>不会自动重发。</small>}{entry.channel === "windows" && entry.status === "failed" && (selected.kind !== "followup" || (selected.basis_status === "available" && !selected.superseded_at && selected.can_reply)) && <button type="button" disabled={actionPending === selected.id} onClick={() => void retryNative(selected.id)}>手动重试</button>}</li>)}</ul></details>}
         </> : <p className="notification-workspace__placeholder">{desktop && <Bell size={17} aria-hidden />}选择一条通知查看详情</p>}
       </article>
     </div>

@@ -13,7 +13,7 @@ from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepositor
 async def test_create_replay_returns_original_receipt_and_v11_schema(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     service = BackgroundService(SqliteBackgroundRepository(tasks), workspace_root=tmp_path)
     command = CreateJobInput.model_validate({
         "title": "整理材料", "objective": "整理指定文件", "instructions": "读取并总结",
@@ -24,7 +24,7 @@ async def test_create_replay_returns_original_receipt_and_v11_schema(tmp_path):
     replay = await service.create_job(command, source, "run-1:call-1")
     assert first == replay
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         assert connection.execute("SELECT version,context_epoch,lifecycle FROM background_jobs WHERE id=?", (first.id,)).fetchone() == (1, 1, "active")
         assert {row[1] for row in connection.execute("PRAGMA table_info(notifications)")} >= {
             "background_execution_id", "deliver_after", "background_event_key",
@@ -41,7 +41,7 @@ async def test_create_replay_returns_original_receipt_and_v11_schema(tmp_path):
 @pytest.mark.asyncio
 async def test_same_operation_key_with_different_payload_conflicts(tmp_path):
     tasks = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     service = BackgroundService(SqliteBackgroundRepository(tasks), workspace_root=tmp_path)
     source = SourceRef(SourceEntry.ASSISTANT, "assistant-chat", "run-1", "call-1")
     first = CreateJobInput.model_validate({"title": "A", "objective": "A", "instructions": "A", "schedule": {"kind": "immediate"}})
@@ -55,7 +55,7 @@ async def test_same_operation_key_with_different_payload_conflicts(tmp_path):
 async def test_database_limits_job_to_one_queued_execution(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     service = BackgroundService(SqliteBackgroundRepository(tasks), workspace_root=tmp_path)
     command = CreateJobInput.model_validate({"title": "A", "objective": "A", "instructions": "A", "schedule": {"kind": "immediate"}})
     receipt = await service.create_job(command, SourceRef(SourceEntry.WORKBENCH, "session-1", "run-1", "call-1"), "run-1:call-1")
@@ -73,7 +73,7 @@ async def test_database_limits_job_to_one_queued_execution(tmp_path):
 async def test_definition_updates_keep_or_rebind_queued_execution(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     service = BackgroundService(SqliteBackgroundRepository(tasks), workspace_root=tmp_path)
     command = CreateJobInput.model_validate({"title": "A", "objective": "A", "instructions": "A", "schedule": {"kind": "immediate"}})
     receipt = await service.create_job(command, SourceRef(SourceEntry.WORKBENCH, None, "run-1", "call-1"), "run-1:call-1")
@@ -98,7 +98,7 @@ async def test_definition_updates_keep_or_rebind_queued_execution(tmp_path):
 async def test_deleting_linked_personal_task_preserves_background_job(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     with sqlite3.connect(path) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("INSERT INTO personal_tasks(id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (

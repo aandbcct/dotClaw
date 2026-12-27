@@ -18,7 +18,7 @@ from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind
 from dotclaw.runtime.application.dto import ContextBundle
 from dotclaw.runtime.application.execution import RunExecutionView
 from dotclaw.runtime.application.ports import LLMOutputPort
-from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind, ToolCall
+from dotclaw.runtime.domain.facts import MessageRole, RunMessage, RunMessageKind, RunOrigin, ToolCall
 
 
 class _ExtLLM:
@@ -158,6 +158,8 @@ def test_ext_cli_transmits_timeout_and_retry_to_runtime_adapter_and_judge(monkey
             SimpleNamespace(messages=(), tools=()),
             SimpleNamespace(
                 run_id="candidate-run",
+                origin=RunOrigin(),
+                root_run_id=None,
                 scope=SimpleNamespace(kind=SimpleNamespace(value="assistant"), owner_id="candidate-agent", context_id="candidate-run"),
                 projection_session_id=None,
                 policy=SimpleNamespace(model_id="candidate-model", policy_data={}),

@@ -1,10 +1,14 @@
 import { Activity, useCallback, useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
 import type { DesktopControls } from "./desktop/DesktopRoot";
+import { desktopLocal } from "./desktop/transport";
 import { deleteSession, getRuntimeSettings, getSession, reconnectMcp, toggleSkill, toggleTool, updateSession } from "./api";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { BackgroundTasks } from "./BackgroundTasks";
 import { ChatWorkspace } from "./ChatWorkspace";
 import { Dialog } from "./Dialog";
+import { OperationsWorkspace } from "./OperationsWorkspace";
+import { OpenRunDiagnostic } from "./OperationsLink";
+import { localOperations, type OperationsPage, type OperationsTarget } from "./operationsApi";
 import { NotificationCenter } from "./NotificationCenter";
 import { PersonalTasks } from "./PersonalTasks";
 import { SearchDialog } from "./SearchDialog";
@@ -18,9 +22,9 @@ import { useSessionWorkspace } from "./useSessionWorkspace";
 import { exportMarkdown, readPreference, writePreference } from "./preferences";
 import type { NotificationItem, RuntimeSettings, SearchHit, SessionSummary, WorkTarget } from "./types";
 
-type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications" | "background";
+type ActiveWorkspace = "chat" | "assistant" | "tasks" | "notifications" | "background" | "operations";
 
-const backLabels = { assistant: "返回助理", chat: "返回对话", notifications: "返回通知", tasks: "返回事务", background: "返回上一级" };
+const backLabels = { assistant: "返回助理", chat: "返回对话", notifications: "返回通知", tasks: "返回事务", background: "返回上一级", operations: "返回运行维护" };
 
 function backgroundLocation(url = new URL(window.location.href)) {
   const kind = url.searchParams.get("work");
@@ -35,7 +39,14 @@ function backgroundLocation(url = new URL(window.location.href)) {
   };
 }
 
-export function App({ desktop }: { desktop?: DesktopControls } = {}) {
+export function App({ desktop, connectionKey = window.location.origin }: { desktop?: DesktopControls; connectionKey?: string } = {}) {
+  // 新连接重新装配工作区，旧连接的水位、导航和预览都不能复用。
+  return <ConnectedApp key={`${desktop?.mode ?? "web"}:${connectionKey}`} desktop={desktop} />;
+}
+
+function ConnectedApp({ desktop }: { desktop?: DesktopControls }) {
+  const local = desktop ? desktop.mode === "local" && desktopLocal() : localOperations();
+  const [operationsPage, setOperationsPage] = useState<OperationsPage>({ kind: "health" });
   const workspace = useSessionWorkspace();
   const { selected, selectedId } = workspace;
   const { draft, setDraft, storageFailed } = useDraft(selectedId || undefined);
@@ -49,6 +60,7 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>(() => backgroundLocation().active ? "background" : desktop ? "assistant" : "chat");
   const [backgroundJobId, setBackgroundJobId] = useState<string | null>(() => backgroundLocation().jobId);
   const [backgroundExecutionId, setBackgroundExecutionId] = useState<string | null>(() => backgroundLocation().executionId);
+  const [sourceEntry, setSourceEntry] = useState(0);
   const [workTarget, setWorkTarget] = useState<WorkTarget | null>(() => backgroundLocation().target);
   const [trail, setTrail] = useState<Array<{ page: ActiveWorkspace; jobId: string | null; executionId: string | null; target: WorkTarget | null }>>([]);
   const [assistantWake, setAssistantWake] = useState(0);
@@ -65,6 +77,7 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
   const handleHighlighted = useCallback((id: string) => setHighlight(id || null), []);
   const delivery = useMemo(() => new BrowserNotificationDelivery(), []);
   function openNotification(item: NotificationItem) {
+    if (item.kind === "operations") return;
     if (item.kind === "followup") { setActiveWorkspace("assistant");
       if (desktop) setLocateId(item.id); else setFollowupTargetId(item.id);
       return; }
@@ -108,6 +121,27 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
     const fromWork = push ? activeWorkspace === "background" : window.history.state?.fromWork;
     window.history[push ? "pushState" : "replaceState"]({ ...window.history.state, fromWork }, "", `${url.pathname}${url.search}${url.hash}`);
   }
+  function openOperations(page: OperationsPage) {
+    if (!local) return;
+    setOperationsPage(page);
+    setActiveWorkspace("operations");
+    setMobileNav(false);
+  }
+  function openOriginal(target: OperationsTarget) {
+    if (target === "sources") {
+      // 桌面标签会保留筛选，只在明确从维护页定位来源时重新选中采集列表。
+      setSourceEntry((n) => n + 1);
+      selectBackground(null, null);
+      return;
+    }
+    switch (target.kind) {
+      case "session": void openSourceSession(target.id); break;
+      case "execution": selectBackground(null, target.id); break;
+      case "task": openTask(target.id); break;
+      case "source": case "attention": case "job": case "check": case "event": case "collection": case "report":
+        openWork(target); break;
+    }
+  }
   function openWork(target: WorkTarget) {
     selectBackground(null, null, true, target);
   }
@@ -140,6 +174,7 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
   }
   useEffect(() => {
     if (desktop || activeWorkspace === "background") return;
+    setSourceEntry(0);
     const url = new URL(window.location.href);
     if (url.searchParams.get("workspace") !== "background" && !url.searchParams.has("job") && !url.searchParams.has("execution")) return;
     url.searchParams.delete("workspace"); url.searchParams.delete("job"); url.searchParams.delete("execution");
@@ -259,6 +294,7 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
     return <Activity mode={activeWorkspace === id ? "visible" : "hidden"}><div className="desktop-page">{children}</div></Activity>;
   }
   const content = <>
+    <OpenRunDiagnostic.Provider value={local ? (runId) => openOperations({ kind: "runs", runId }) : undefined}>
     <main onClick={desktop ? (event) => {
       if (event.defaultPrevented || !(event.target instanceof Element)) return;
       const link = event.target.closest<HTMLAnchorElement>("a[href]");
@@ -268,9 +304,12 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
       const next = backgroundLocation(url);
       if (next.active) { event.preventDefault(); selectBackground(next.jobId, next.executionId, true, next.target); }
     } : undefined} className={`workspace ${activeWorkspace === "chat" && !selected && !workspace.view.messages.length ? "workspace--new" : ""}`}>
+      {/* 维护页只在选中时挂载，离开标签即销毁预览和未完成请求。 */}
+      {local && activeWorkspace === "operations" && page("operations", <OperationsWorkspace initialPage={operationsPage}
+        onOpenNavigation={() => setMobileNav(true)} onOpenTarget={openOriginal} />)}
       {page("tasks", <PersonalTasks onNavigateWork={openWork} onOpenNavigation={() => setMobileNav(true)} focusTaskId={focusTaskId} focusNotificationId={focusNotificationId} refreshRevision={taskRefreshRevision} onFocusHandled={() => { setFocusTaskId(null); setFocusNotificationId(null); }} onOpenBackground={(id) => selectBackground(id, null)} />)}
-      {page("background", <BackgroundTasks backLabel={origin ? backLabels[origin.page] : undefined} target={workTarget} onWork={openWork} onBack={backToWork} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || (jobId !== backgroundJobId && !(backgroundExecutionId && !backgroundJobId)))} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />)}
-      {page("notifications", <NotificationCenter desktopMode={desktop?.mode} onOpenConnection={() => void loadSettings()} onNavigateWork={openWork} onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />)}
+      {page("background", <BackgroundTasks key={sourceEntry} initialType={sourceEntry ? "collection" : undefined} backLabel={origin ? backLabels[origin.page] : undefined} target={workTarget} onWork={openWork} onBack={backToWork} jobId={backgroundJobId} executionId={backgroundExecutionId} onSelect={(jobId, executionId) => selectBackground(jobId, executionId, !jobId || (jobId !== backgroundJobId && !(backgroundExecutionId && !backgroundJobId)))} onOpenTask={openTask} onOpenNavigation={() => setMobileNav(true)} onOpenSourceSession={openSourceSession} />)}
+      {page("notifications", <NotificationCenter onOpenIncident={local ? (id) => openOperations({ kind: "incident", id }) : undefined} desktopMode={desktop?.mode} onOpenConnection={() => void loadSettings()} onNavigateWork={openWork} onHandleBackground={(id) => { setActiveWorkspace("assistant"); setControlExecutionId(id); }} onOpenNavigation={() => setMobileNav(true)} revision={notifications.revision} unreadCount={notifications.unreadCount} connectionError={notifications.connectionError} permission={notifications.permission} permissionPending={notifications.permissionPending} permissionError={notifications.permissionError} capabilities={notifications.capabilities} onEnableSystemNotifications={() => void notifications.enableSystemNotifications()} onReplyToFollowup={(id) => { setActiveWorkspace("assistant"); setFollowupTargetId(id); }} onRefresh={notifications.refresh} onOpenTask={openTask} onOpenBackground={(jobId, executionId) => selectBackground(jobId, executionId)} onOpenSummary={(id) => { setFocusNotificationId(id); setActiveWorkspace("tasks"); }} />)}
       <div className={desktop ? "desktop-conversation" : "workspace-panel"} hidden={activeWorkspace !== "chat"}>
         <ChatWorkspace workspace={workspace} active={activeWorkspace === "chat"} resetErrorKey={chatResetKey} draft={draft} setDraft={setDraft} storageFailed={storageFailed} theme={theme} onToggleTheme={() => setTheme(theme === "light" ? "dark" : "light")}
           onOpenNavigation={() => setMobileNav(true)} onOpenSessionMenu={(session) => { setActionError(""); setMenu(session); }} externalError={searchError} targetMessage={targetMessage} highlight={highlight}
@@ -283,6 +322,7 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
           onOperationsCommitted={() => setTaskRefreshRevision((value) => value + 1)} notificationRevision={notifications.revision} targetNotificationId={followupTargetId} onTargetNotificationHandled={() => setFollowupTargetId(null)} />
       </div>
     </main>
+    </OpenRunDiagnostic.Provider>
     {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} onSelect={(hit) => void selectSearch(hit)} />}
     {menu && <SessionMenu session={menu} pinned={pinned.includes(menu.id)} busy={actionBusy} error={actionError} onClose={() => setMenu(null)} onUpdate={changeSession}
       onPin={() => { setPinned((current) => current.includes(menu.id) ? current.filter((id) => id !== menu.id) : [...current, menu.id]); setMenu(null); }}
@@ -296,13 +336,12 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
     {activeWorkspace === "assistant" && desktop?.mode !== "external" && <GoogleConfirmation />}
   </>;
   if (desktop) return desktop.layout({
-    children: content, active: activeWorkspace, selectedId, theme, sessions: workspace.sessions, pinned, activeIds,
+    children: content, operationsEnabled: local, active: activeWorkspace, selectedId, theme, sessions: workspace.sessions, pinned, activeIds,
     preview: (id) => workspace.views[id]?.messages.find((item) => item.role === "user")?.content,
     unread: notifications.unreadCount, syncError: notifications.connectionError, loading: workspace.loading,
     sessionError: workspace.loadError, onRetrySessions: workspace.loadSessions,
     onNew: startNew, onOpen: (session) => void open(session), onMenu: (session) => { setActionError(""); setMenu(session); },
-    onNavigate: setActiveWorkspace, onSettings: () => void loadSettings(), onSelectHit: (hit) => void selectSearch(hit),
-
+    onNavigate: (id) => id === "operations" ? openOperations({ kind: "health" }) : setActiveWorkspace(id), onSettings: () => void loadSettings(), onSelectHit: (hit) => void selectSearch(hit),
   });
 
   const navigation = <>
@@ -312,6 +351,8 @@ export function App({ desktop }: { desktop?: DesktopControls } = {}) {
     <button className="nav-action" type="button" aria-label="个人助理" aria-pressed={activeWorkspace === "assistant"} onClick={() => { setActiveWorkspace("assistant"); setMobileNav(false); }}><span aria-hidden="true">✦</span><span>个人助理</span></button>
     <button className="nav-action" type="button" aria-label="事务" aria-pressed={activeWorkspace === "tasks"} onClick={() => { setActiveWorkspace("tasks"); setMobileNav(false); }}><span aria-hidden="true">✓</span><span>事务</span></button>
     <button className="nav-action" type="button" aria-label="后台任务" aria-pressed={activeWorkspace === "background"} onClick={() => { selectBackground(null, null); setMobileNav(false); }}><span aria-hidden="true">◷</span><span>后台任务</span></button>
+    {local && <button className="nav-action" type="button" aria-label="运行维护" aria-pressed={activeWorkspace === "operations"}
+      onClick={() => openOperations({ kind: "health" })}><span aria-hidden="true">⚙</span><span>运行维护</span></button>}
     <button className="nav-action" type="button" aria-pressed={activeWorkspace === "notifications"} aria-label={`通知${notifications.unreadCount ? `，${notifications.unreadCount} 条未读` : ""}`} onClick={() => { setActiveWorkspace("notifications"); setMobileNav(false); }}><span aria-hidden="true">♢</span><span>通知 {notifications.unreadCount > 0 ? `(${notifications.unreadCount})` : ""}</span></button>
     <SessionList sessions={workspace.sessions} selectedId={selectedId || undefined} pinned={pinned}
       activeIds={activeIds}

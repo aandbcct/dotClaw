@@ -71,7 +71,7 @@ async def test_failed_dirty_rebuild_does_not_block_other_topic_or_reprocess_defe
 async def test_process_exit_after_model_success_rebuilds_host_and_only_commits_saved_output(tmp_path, make_turn):
     root = tmp_path / "process-host"
     root.mkdir()
-    await SqlitePersonalTaskRepository(root / "assistant.sqlite3").initialize()
+    await SqlitePersonalTaskRepository(root / "assistant.sqlite3").initialize(new_standalone=True)
     history = SqliteAssistantHistoryRepository(root / "assistant.sqlite3")
     turn, episode = make_turn(content="旅行预算三千元")
     await history.accept_turn(turn, episode)

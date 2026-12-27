@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from ...llm.proxy import LLMProxy
 from ...memory.embedding import EmbeddingCache
+from ...operations.usage_context import UsageScope, current_usage, embedding_scope, usage_scope
 from ...runtime.application.ports import RunRepository
 from ...runtime.domain.facts import MessageRole, RunMessageKind
 from ...tools.base import ToolExecutionContext
@@ -85,15 +86,15 @@ class AssistantHistoryService:
     def _tokens(self, value: HistoryModel) -> int:
         return count_tokens(value.model_dump_json(), self._encoding.get())
 
-    async def _request_encoding(self, context: ToolExecutionContext | None) -> str:
+    async def _request_settings(self, context: ToolExecutionContext | None) -> tuple[str, UsageScope]:
         if context is None:
-            return self._encoding.get()
+            return self._encoding.get(), current_usage.get()
         if self._runs is None or self._llm is None:
             raise HistoryValidationError("历史工具的运行和模型配置未绑定")
         run = await self._runs.find_run(context.agentrun_id)
         if run is None:
             raise HistoryValidationError("历史工具运行不存在")
-        return self._llm.router_config.models[run.policy.model_id].tokenizer_encoding
+        return self._llm.router_config.models[run.policy.model_id].tokenizer_encoding, UsageScope.from_run(run)
 
     @staticmethod
     def _like(query: str) -> str:
@@ -234,7 +235,8 @@ class AssistantHistoryService:
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        values = await self._llm.embed([text], model=model, purpose="embedding", dimensions=self._dimensions)
+        with embedding_scope("history_search"):
+            values = await self._llm.embed([text], model=model, purpose="embedding", dimensions=self._dimensions)
         if len(values) != 1:
             raise ValueError("嵌入返回条数不一致")
         self.vector(values[0], self._dimensions)
@@ -263,7 +265,9 @@ class AssistantHistoryService:
         if not current:
             return {"ready": 0, "failed": 0, "obsolete": 0}
         try:
-            vectors = await self._llm.embed(texts, model=model, purpose="embedding", dimensions=self._dimensions)
+            refs = json.dumps([(item.topic_id, item.summary_version) for item in current], separators=(",", ":"))
+            with usage_scope(UsageScope("assistant", "assistant_history", business_ref=refs, embedding_kind="history_index")):
+                vectors = await self._llm.embed(texts, model=model, purpose="embedding", dimensions=self._dimensions)
             if len(vectors) != len(current):
                 raise ValueError("概要嵌入返回条数不一致")
             blobs = [self.vector(vector, self._dimensions).tobytes() for vector in vectors]
@@ -301,9 +305,11 @@ class AssistantHistoryService:
             return result, seen > 20
 
     async def search(self, query: HistorySearchQuery, context: ToolExecutionContext | None = None) -> HistorySearchResult:
-        token = self._encoding.set(await self._request_encoding(context))
+        encoding, scope = await self._request_settings(context)
+        token = self._encoding.set(encoding)
         try:
-            return await self._search(query)
+            with usage_scope(scope):
+                return await self._search(query)
         finally:
             self._encoding.reset(token)
 
@@ -530,7 +536,8 @@ class AssistantHistoryService:
         return low == end
 
     async def read(self, query: HistoryReadQuery, context: ToolExecutionContext | None = None) -> HistoryReadResult:
-        token = self._encoding.set(await self._request_encoding(context))
+        encoding, _ = await self._request_settings(context)
+        token = self._encoding.set(encoding)
         try:
             return await self.repository._run(self._read, query)
         finally:

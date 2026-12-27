@@ -81,8 +81,8 @@ async def test_foreground_freezes_restricted_tools_and_next_message_returns_to_r
 
 async def test_background_build_pins_execution_and_persists_without_host_grants(tmp_path, setup):
     services, executor, identity, registry, *_, sandbox = setup
-    tasks = SqlitePersonalTaskRepository(tmp_path / "job.sqlite3")
-    await tasks.initialize()
+    tasks = SqlitePersonalTaskRepository(tmp_path / "business" / "job.sqlite3")
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     jobs = BackgroundService(repository, workspace_root=tmp_path)
     command = CreateJobInput.model_validate({

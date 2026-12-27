@@ -87,10 +87,14 @@ def validate_followup_schema(connection: sqlite3.Connection, *, schema_version: 
         "task_followups": followup_columns,
         "followup_checks": "id,task_id,node_id,due_node_ids_json,scheduled_at,task_version,followup_version,progress_sequence,state,attempt,run_id,input_json,request_json,attempts_json,decision_json,notification_id,retry_at,error_code,error_message,created_at,updated_at",
         "assistant_contact_preferences": "id,window_start,window_end,version,updated_at",
-        "assistant_input_links": "input_message_id,session_id,notification_id,created_at",
+        "assistant_input_links": ("input_message_id,assistant_id,notification_id,created_at" if schema_version >= 8
+                                  else "input_message_id,session_id,notification_id,created_at"),
         "notifications": "followup_check_id,contact_keys_json,superseded_at",
         "notification_deliveries": "attempt_count",
     }.items():
+        if schema_version >= 11 and table in {"task_followups", "followup_checks"}:
+            # v11 将安排移到 attentions，并由关注模块核验新的检查表。
+            continue
         connection.execute(f"SELECT {columns} FROM {table} LIMIT 0")
 
 

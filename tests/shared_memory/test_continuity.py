@@ -3,11 +3,9 @@
 import asyncio
 from dataclasses import replace
 import json
-from shutil import copyfile
 
-from tests.background.test_execution_contract import _claim_immediate
-from tests.shared_memory.live import LOOKUP, ROOT
-from tests.shared_memory.test_task_context import _enable_workers
+from tests.shared_memory.live import LOOKUP
+from tests.shared_memory.test_task_context import _claim_background, _enable_workers
 
 
 async def _record(live, host, texts, *, last_raw=False):
@@ -111,9 +109,7 @@ async def test_unanchored_statement_stays_raw_between_two_deployments(live):
 
 async def test_background_and_delegate_receive_same_progress_without_internal_uploads(live):
     _enable_workers(live)
-    copyfile(ROOT / ".dotclaw/agentConfig/background-default.yaml",
-             live.root / ".dotclaw/agentConfig/background-default.yaml")
-    _, _, execution = await _claim_immediate(live.root)
+    execution = await _claim_background(live)
     snapshot = execution.job_snapshot
     goal = "核对青禾部署是否需要继续观察"
     execution = replace(execution, job_snapshot=replace(snapshot, job=replace(snapshot.job, objective=goal)))

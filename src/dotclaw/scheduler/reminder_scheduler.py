@@ -10,6 +10,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from ..personal_tasks.reminder_service import ReminderService
 from ..personal_tasks.native_notification_dispatcher import NativeNotificationDispatcher
+from ..operations.signals import Phase, Signals
 
 if TYPE_CHECKING:
     from ..assistant.followup_coordinator import FollowupCoordinator
@@ -23,7 +24,8 @@ class ReminderScheduler:
     def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None,
                  background_coordinator: BackgroundCoordinator | None = None,
                  native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True,
-                 collector: Collector | None = None) -> None:
+                 collector: Collector | None = None, signals: Signals | None = None) -> None:
+        self.signals = signals or Signals()
         self._collector = collector
         self._service = service
         self._followup_coordinator = followup_coordinator
@@ -39,13 +41,17 @@ class ReminderScheduler:
     async def start(self) -> None:
         if self._started:
             return
-        await self._service.scan(startup=True)
+        with self.signals.observe(Phase.REMINDERS):
+            await self._service.scan(startup=True)
         if self._background_coordinator is not None:
-            await self._background_coordinator.startup()
+            with self.signals.observe(Phase.BACKGROUND):
+                await self._background_coordinator.startup()
         if self._collector is not None:
-            await self._collector.start()
+            with self.signals.observe(Phase.COLLECTOR):
+                await self._collector.start()
         if self._followup_enabled and self._followup_coordinator is not None:
-            await self._followup_coordinator.start()
+            with self.signals.observe(Phase.FOLLOWUP):
+                await self._followup_coordinator.start()
         if self._native_dispatcher is not None:
             await self._native_dispatcher.start()
         self._scheduler.add_job(self._tick, "interval", seconds=1, id="personal-reminders", max_instances=1, coalesce=True, misfire_grace_time=None)
@@ -58,18 +64,27 @@ class ReminderScheduler:
         async with self._tick_lock:
             if self._stopping:
                 return
+            pending = (Phase.REMINDERS, Phase.BACKGROUND, Phase.FOLLOWUP)
             try:
                 if self._collector is not None:
-                    await self._collector.wake()
-                await self._service.scan()
+                    with self.signals.observe(Phase.COLLECTOR):
+                        await self._collector.wake()
+                pending = (Phase.BACKGROUND, Phase.FOLLOWUP)
+                with self.signals.observe(Phase.REMINDERS):
+                    await self._service.scan()
+                pending = (Phase.FOLLOWUP,)
                 if self._background_coordinator is not None:
-                    await self._background_coordinator.tick()
+                    with self.signals.observe(Phase.BACKGROUND):
+                        await self._background_coordinator.tick()
+                pending = ()
                 self._followup_ticks += 1
                 if self._followup_ticks >= 5:
                     self._followup_ticks = 0
                     if self._followup_enabled and self._followup_coordinator is not None:
-                        await self._followup_coordinator.wake()
+                        with self.signals.observe(Phase.FOLLOWUP):
+                            await self._followup_coordinator.wake()
             except Exception:
+                self.signals.skipped(pending)
                 logger.exception("提醒扫描失败；下次 tick 将继续重试")
 
     async def _wake_native(self) -> None:

@@ -25,6 +25,13 @@ env/
 
 # dotClaw runtime data
 data/
+/operations-prices.json
+/operations-backups/
+*.sqlite3.maintenance/
+*.sqlite3.host.lock
+*.dotclaw-owner
+*.operations.sqlite3
+*.operations.sqlite3-*
 /workspace/
 src/dotclaw/data/
 

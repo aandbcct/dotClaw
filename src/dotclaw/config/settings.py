@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -749,8 +750,11 @@ def load_router_config(path: str | Path | None = None) -> RouterConfig:
     if not raw:
         return RouterConfig()
 
-    raw = expand_env_vars(raw)
+    return _parse_router_config(expand_env_vars(raw))
 
+
+def _parse_router_config(raw: dict) -> RouterConfig:
+    """解析结构，离线检查可直接传入未展开环境变量的映射。"""
     # defaults
     defaults_raw = raw.get("defaults", {})
     defaults = DefaultsConfig(
@@ -761,6 +765,17 @@ def load_router_config(path: str | Path | None = None) -> RouterConfig:
     # providers
     providers = {}
     for name, cfg in raw.get("providers", {}).items():
+        for key, counts in (("rate_limit", ("requests_per_minute",)),
+                            ("circuit_breaker", ("failure_threshold", "half_open_max"))):
+            settings = cfg.get(key, {})
+            if not isinstance(settings, dict):
+                raise ValueError(f"providers.{name}.{key} 必须是映射")
+            for field_name in counts:
+                if field_name in settings and type(settings[field_name]) is not int:
+                    raise ValueError(f"providers.{name}.{key}.{field_name} 必须是整数")
+        cooldown = cfg.get("circuit_breaker", {}).get("cooldown_seconds", 30)
+        if type(cooldown) not in (int, float) or not math.isfinite(cooldown):
+            raise ValueError(f"providers.{name}.circuit_breaker.cooldown_seconds 必须是有限数值")
         retry_raw = cfg.get("retry", {})
         provider_driver = _parse_driver(
             cfg.get("driver"), path=f"providers.{name}", required=True

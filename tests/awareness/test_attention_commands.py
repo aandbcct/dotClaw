@@ -38,7 +38,7 @@ CONTEXT = AttentionContext(assistant_id="owner", run_id="run", call_id="call", i
 async def store(tmp_path):
     path = tmp_path / "attention.sqlite"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     with tasks._connection_scope(write=True) as c:
         c.execute("""INSERT INTO assistant_episodes(id,assistant_id,title,title_kind,started_at,revision)
             VALUES('e','owner','录用','fallback',?,1)""", (stamp(NOW),))

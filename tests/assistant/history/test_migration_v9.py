@@ -2,6 +2,8 @@
 
 import sqlite3
 
+from tests.upgrade_support import prepare_upgrade
+
 import pytest
 
 from dotclaw.assistant.history import schema
@@ -33,10 +35,11 @@ async def test_v8_upgrade_preserves_batches_and_unknown_start_time(tmp_path, has
         columns = [row[1] for row in connection.execute("PRAGMA table_info(assistant_history_batches)")]
         original = connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall()
     # 再次初始化同时验证迁移完成后的正常重入。
+    prepare_upgrade(path)
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         schema.validate_history_schema(connection)
         assert connection.execute(f"SELECT {','.join(columns)} FROM assistant_history_batches ORDER BY id").fetchall() == original
         starts = dict(connection.execute("SELECT id,attempt_started_at FROM assistant_history_batches"))
@@ -62,6 +65,7 @@ async def test_v9_validation_failure_rolls_back_column_and_version(tmp_path, mon
         assert "attempt_started_at" in schema_columns
         raise sqlite3.OperationalError("迁移校验失败")
 
+    prepare_upgrade(path)
     monkeypatch.setattr(schema, "validate_history_schema", fail)
     with pytest.raises(PersonalTaskStorageError):
         await repository.initialize()

@@ -39,7 +39,7 @@ async def web(tmp_path, request):
     zone = getattr(request, 'param', ZONE)
     path = tmp_path / "calendar.sqlite3"
     repo = SqlitePersonalTaskRepository(path, zone)
-    await repo.initialize()
+    await repo.initialize(new_standalone=True)
     host = SimpleNamespace(
         personal_task_service=PersonalTaskService(repo, timezone=zone, clock=clock),
         followup_service=FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=clock),

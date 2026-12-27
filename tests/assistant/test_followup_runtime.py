@@ -220,7 +220,7 @@ async def test_followup_runtime_runs_system_snapshot_without_projecting_dialogue
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     database = tmp_path / "assistant.sqlite3"
     task_repository = SqlitePersonalTaskRepository(database, ZoneInfo("UTC"))
-    await task_repository.initialize()
+    await task_repository.initialize(new_standalone=True)
     task_service = PersonalTaskService(task_repository, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followup_repository = SqliteFollowupRepository(database)
     followup_service = FollowupService(

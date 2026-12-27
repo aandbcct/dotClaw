@@ -56,6 +56,7 @@ from ._file_support import (
     SessionStorageFileName,
     StorageFormatVersion,
     load_json_map,
+    migration_deletion,
     validate_path_segment,
     write_json_atomic,
     write_text_atomic,
@@ -98,7 +99,44 @@ class RunRepositoryAdapter:
                 or await self.has_pending_cancellation_commit(run.scope, run_id)):
             raise ValueError("运行尚未完成，不能删除")
         path = self._run_path(run.scope, run_id).parent
-        await asyncio.to_thread(shutil.rmtree, path)
+        await asyncio.to_thread(self._remove_projection, path, session_id, run_id)
+
+    def _remove_projection(self, path: Path, session_id: str, run_id: str) -> None:
+        # 先记下已通过删除协调的迁移项。只有两端都删除后，离线校验才采信这条记录。
+        manifest = self._root_directory / "migration_manifest.json"
+        if manifest.is_file() and run_id in require_json_map(load_json_map(manifest)["run_hashes"]):
+            binding = self._legacy_binding(path)
+            if binding.session_id != session_id or binding.projection_session_id != session_id:
+                raise ValueError("旧运行与删除会话不一致")
+            receipt = migration_deletion(sha256(manifest.read_bytes()).hexdigest(), session_id, run_id)
+            records = self._root_directory / "migration_deletions"
+            write_json_atomic(records / f"{run_id}.json", receipt)
+            # 先整目录移出运行列表。中断时即使 run.json 先消失，也能按会话和凭证续删。
+            pending = records / (validate_path_segment(session_id, "session_id") + ".pending")
+            pending.mkdir(exist_ok=True)
+            path = path.rename(pending / run_id)
+        shutil.rmtree(path)
+
+    async def finish_migrated_deletions(self, session_id: str) -> None:
+        """在原删除租约下只续清当前会话已核准的旧运行，完成前保留旧源。"""
+        await asyncio.to_thread(self._finish_migrated_deletions, session_id)
+
+    def _finish_migrated_deletions(self, session_id: str) -> None:
+        records = self._root_directory / "migration_deletions"
+        pending = records / (validate_path_segment(session_id, "session_id") + ".pending")
+        if not pending.exists():
+            return
+        manifest = self._root_directory / "migration_manifest.json"
+        hashes = require_json_map(load_json_map(manifest)["run_hashes"])
+        digest = sha256(manifest.read_bytes()).hexdigest()
+        for path in pending.iterdir():
+            run_id = validate_path_segment(path.name, "run_id")
+            receipt = load_json_map(records / f"{run_id}.json")
+            if (run_id not in hashes or receipt != migration_deletion(digest, session_id, run_id)
+                    or (self._root_directory / "runs" / run_id).exists()):
+                raise ValueError("迁移删除凭证与待清理运行不一致")
+            shutil.rmtree(path)
+        pending.rmdir()
 
     def __init__(
         self,

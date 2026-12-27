@@ -1,6 +1,6 @@
 """通知历史与浏览器投递 HTTP 路由。"""
 
-from fastapi import APIRouter, Path, Query, Request
+from fastapi import APIRouter, Path, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
@@ -8,6 +8,7 @@ from .notification_schemas import (ClaimDeliveryRequest, NotificationChangesResp
     NotificationListResponse, NotificationMemberResponse, NotificationResponse, ReportDeliveryRequest)
 from .notification_schemas import NotificationCapabilitiesResponse, VerifyDeliveryRequest
 from ...personal_tasks.repository import NotificationNotFound, NotificationDeliveryConflict, InvalidReminderInput
+from .operations_access import maintenance_access
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
 
@@ -39,14 +40,16 @@ def _response(notification) -> NotificationResponse:
 
 
 @router.get("", response_model=NotificationListResponse)
-async def list_notifications(request: Request, unread_only: bool = False, before_id: int | None = Query(default=None, ge=1), limit: int = Query(default=50, ge=1, le=100)):
-    page = await request.app.state.host.notification_service.list(unread_only=unread_only, before_id=before_id, limit=limit)
+async def list_notifications(request: Request, response: Response, unread_only: bool = False, before_id: int | None = Query(default=None, ge=1), limit: int = Query(default=50, ge=1, le=100)):
+    response.headers["Cache-Control"] = "no-store"
+    page = await request.app.state.host.notification_service.list(unread_only=unread_only, before_id=before_id, limit=limit, operations=maintenance_access(request))
     return NotificationListResponse(items=[_response(item) for item in page.items], next_before_id=page.next_before_id, unread_count=page.unread_count, watermark=page.watermark)
 
 
 @router.get("/changes", response_model=NotificationChangesResponse)
-async def notification_changes(request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100)):
-    page = await request.app.state.host.notification_service.changes(after_id=after_id, limit=limit)
+async def notification_changes(request: Request, response: Response, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100)):
+    response.headers["Cache-Control"] = "no-store"
+    page = await request.app.state.host.notification_service.changes(after_id=after_id, limit=limit, operations=maintenance_access(request))
     return NotificationChangesResponse(items=[_response(item) for item in page.items], next_after_id=page.next_after_id, has_more=page.has_more, unread_count=page.unread_count, watermark=page.watermark)
 
 
@@ -68,16 +71,18 @@ async def list_followup_pending(request: Request, limit: int = Query(default=100
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)
-async def get_notification(request: Request, notification_id: int = Path(ge=1)):
-    item = await request.app.state.host.notification_service.get(notification_id)
+async def get_notification(request: Request, response: Response, notification_id: int = Path(ge=1)):
+    response.headers["Cache-Control"] = "no-store"
+    item = await request.app.state.host.notification_service.get(notification_id, operations=maintenance_access(request))
     if item.kind == "followup" and not item.can_reply:
         return JSONResponse(status_code=403, content={"error": {"code": "forbidden", "message": "无权查看该主动消息"}})
     return _response(item)
 
 
 @router.post("/{notification_id}/read", response_model=NotificationResponse)
-async def mark_notification_read(request: Request, notification_id: int):
-    return _response(await request.app.state.host.notification_service.mark_read(notification_id))
+async def mark_notification_read(request: Request, response: Response, notification_id: int):
+    response.headers["Cache-Control"] = "no-store"
+    return _response(await request.app.state.host.notification_service.mark_read(notification_id, operations=maintenance_access(request)))
 
 
 @router.post("/{notification_id}/deliveries/claim")
