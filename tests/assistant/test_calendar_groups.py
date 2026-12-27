@@ -782,3 +782,16 @@ async def test_g33_undo_cannot_be_split_into_an_ordinary_cancel_batch(chat):
     await chat.call("batch.apply", apply_args(proposal), error="forbidden")
     assert [(t.version, t.status.value) for t in await chat.tasks.list(None)] == [(1, "pending"), (1, "pending")]
     assert (await chat.tasks.get_detail(second["id"]))[1][0].status == "active"
+
+
+@pytest.mark.asyncio
+async def test_g26_an_hour_is_not_an_acceptance_of_every_change_in_the_group(chat):
+    draft = await chat.call("plans.save", plan_args(chat.turn("给我复习和写作的计划")))
+    await chat.show(draft["calendar_review"])
+    for words in ("确认10点", "我确认11点", "确认明天10点的方案", "确认复习和写作10点"):
+        chat.turn(words)
+        await chat.call("plans.apply", apply_args(draft), error="forbidden")
+        assert not await chat.tasks.list(None)
+    chat.turn("确认复习和写作")
+    all_items = await chat.call("plans.apply", apply_args(draft))
+    assert [ref["title"] for ref in all_items["task_refs"]] == ["复习", "写作"]

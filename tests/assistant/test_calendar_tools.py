@@ -189,7 +189,8 @@ async def test_g28_original_feedback_mask_and_source_survive_new_decision(chat, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", ["那就四点半去", "那就五点去", "那就上午四点去", "那就去看看再说"])
+@pytest.mark.parametrize("answer", ["那就四点半去", "那就五点去", "那就上午四点去", "那就去看看再说",
+                                    "那就四点去开会", "好的，四点去游泳", "选第一个给开会", "那就四点到五点去"])
 async def test_g02_a_sole_candidate_does_not_override_a_different_time_or_intent(chat, answer):
     chat.turn("明天下午健身有90分钟吗")
     query = {"from": at("16:00"), "until": at("18:00"), "duration_minutes": 90, "subject": "健身"}
@@ -900,3 +901,33 @@ async def test_g05_cross_midnight_weekly_change_requires_both_days(chat):
     await chat.call("calendar.preferences.set", {**value, "windows": [late]}, error="forbidden")
     saved = await chat.call("calendar.preferences.set", {**value, "windows": [late, early]})
     assert saved["data"]["windows"] == [late, early]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["那就四点去健身", "选第一个", "就这个时间吧"])
+async def test_g02_displayed_candidate_accepts_only_its_own_subject_or_an_unambiguous_reference(chat, answer):
+    chat.turn("明天下午健身有90分钟吗")
+    result = await chat.call("calendar.freebusy", {"from": at("16:00"), "until": at("18:00"),
+        "duration_minutes": 90, "subject": "健身"})
+    await chat.show(result["calendar_suggestion"])
+    choice = chat.turn(answer)
+    saved = await chat.call("tasks.create", {"title": "健身", "planning": plan("16:00", "17:30"),
+                                              "source_quote": choice})
+    assert saved["calendar_receipt"]["changes"][0]["after"] == {"start": at("16:00"), "end": at("17:30")}
+
+
+@pytest.mark.asyncio
+async def test_g02_g09_another_activity_cannot_take_a_displayed_conflict_alternative(chat):
+    await chat.create("会议", "14:30", "15:30")
+    quote = chat.turn("明天15点安排面试一小时")
+    response = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("15:00", "16:00", event=True)}, error="calendar_conflict")
+    card = response["calendar_review"]
+    await chat.show(card)
+    alternative = {"title": "面试", "planning": plan("15:30", "16:30", event=True),
+        "review_id": card["request_id"], "review_version": card["version"]}
+    await chat.call("tasks.create", {**alternative, "source_quote": chat.turn("那就三点半去吃饭")},
+                    error="needs_confirmation")
+    assert len(await chat.tasks.list(None)) == 1
+    await chat.call("tasks.create", {**alternative, "source_quote": chat.turn("那就改到三点半")})
+    assert len(await chat.tasks.list(None)) == 2

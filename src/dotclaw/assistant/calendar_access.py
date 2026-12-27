@@ -33,7 +33,7 @@ _NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不�
                         r"没(?:有)?(?:让|要求|叫|打算|准备|取消)|不(?:打算|准备|同意|允许|去|应该|取消|撤销|撤掉)|未取消|不再|怎么|如何|为什么|能否|可否|吗|"
                         r"假如|如果|假设|举例|比如|是否|能不能|有空吗|何时|什么时候|哪(?:段|天)|先看|先给|[?？]|[“”「」\"]")
 _PREVIEW = re.compile(r"规划|建议|推荐|方案|草案|预览|看看|可不可以")
-_DO = re.compile(r"安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增|改到|改成|改为|挪到|调整到|改期|提前到|推迟到|延长到|取消|清除|清空|撤销|撤掉|完成|做完|办完|保留|就.*去")
+_DO = re.compile(r"安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增|改到|改成|改为|挪到|调整到|改期|提前到|推迟到|延长到|取消|清除|清空|撤销|撤掉|完成|做完|办完|保留")
 _REPORTED = re.compile(r"(?:对方|通知|刚刚|已经|已|临时).*(?:改|调整|提前|推迟|挪|延)")
 _OPTIMIZE = re.compile(r"重排|重新(?:帮我)?(?:安)?排|优化|帮我选|找(?:个|一段|时间|空档)|另找|挪一挪")
 _NUMBER = r"(?:\d{1,3}|[零一二两三四五六七八九十]{1,3})"
@@ -210,18 +210,28 @@ def _matches_day(text: str, day: date, today: date) -> bool:
     return not iso or iso[0] == day.isoformat()
 
 
-def matches_choice(text: str, choice: Interval | None, alternatives: list[Interval], zone: ZoneInfo) -> bool:
+def matches_choice(text: str, choice: Interval | None, alternatives: list[Interval],
+                   zone: ZoneInfo, title: str) -> bool:
+    """只有完整指代候选的答复才能省略事项名。相同时刻不代表同一件事。"""
     if choice is None or choice not in alternatives:
         return False
-    ordinal = re.search(r"第([一二三123])", text)
-    if ordinal and alternatives.index(choice) + 1 != _number(ordinal[1]):
+    words = _WEEKDAY.sub("", text.replace(title, "", 1))
+    ordinals = re.findall(r"第([一二三123])", words)
+    if ordinals and (len(ordinals) != 1 or alternatives.index(choice) + 1 != _number(ordinals[0])):
         return False
-    specified = _TIME.search(_WEEKDAY.sub("", text))
-    if specified:
-        matching = [item for item in alternatives if _matches_time(specified, item.start.astimezone(zone))]
-        return choice in matching and (ordinal is not None or len(matching) == 1)
-    return ordinal is not None or len(alternatives) == 1 and bool(
-        re.fullmatch(r"(?:那|好|行|可以|就|按|选|这个|这段|时间|安排|去|吧|了|[，。！\s])+", text))
+    stamps = list(_TIME.finditer(words))
+    if stamps:
+        matching = [slot for slot in alternatives if _matches_time(stamps[0], slot.start.astimezone(zone))]
+        if choice not in matching or not ordinals and len(matching) != 1:
+            return False
+        if len(stamps) > 1 and (len(stamps) != 2 or not _matches_time(stamps[1], choice.end.astimezone(zone))):
+            return False
+    elif not ordinals and len(alternatives) != 1:
+        return False
+    rest = re.sub(r"第[一二三123](?:项|个|段)?|今天|明天|后天", "", _TIME.sub("", words))
+    return bool((ordinals or stamps or re.search(r"好|可以|这个|这段|安排|就去", words)) and re.fullmatch(
+        r"(?:那|好|行|我|可以|就|请|帮我|把|按|选|选择|这个|这段|时间|时段|空档|改到|改成|安排|到|至|去|吧|了|的|[，,。！!\s])*", rest))
+
 
 _DECISIONS = {
     "accept_overlap": r"保留所列重叠及风险|保留(?:原时间|原安排|重叠|冲突|两[项个])|允许重叠|接受(?:重叠|冲突)|就按原时间(?:办|安排)?|确认重叠|照常安排",
@@ -291,8 +301,17 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
         return
 
     # 标题和时间只能限定本版的对象，不能把与安排无关的“同意/确认”当作接受。
-    stated = _TIME.search(_WEEKDAY.sub("", choice))
-    if len(pending) > 1 or stated or re.search(r"今天|明天|后天|周[一二三四五六日天]", choice):
+    dates = re.search(r"今天|明天|后天|周[一二三四五六日天]", choice)
+    clocks = list(_TIME.finditer(_WEEKDAY.sub("", choice)))
+    stated = clocks[0] if clocks else None
+    if len(changes) > 1 and (dates or stated):
+        # 仅点出同组中的一个时刻，不是对整个提案的确认。
+        for change in changes:
+            slot = change.after or change.before
+            if not slot or len(clocks) > 1 or not _matches_day(choice, slot.start.astimezone(zone).date(), today) or (
+                    stated and not _matches_time(stated, slot.start.astimezone(zone))):
+                raise CalendarFailure("forbidden", "所指时间只涉及部分事项，请明确确认整组或先修订范围")
+    if len(pending) > 1 or stated or dates:
         matches = set()
         for item in pending:
             for change in item.payload.calendar_review.check.changes:

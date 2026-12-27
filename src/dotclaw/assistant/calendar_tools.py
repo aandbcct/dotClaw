@@ -159,7 +159,7 @@ class CalendarTools:
             original = (change.task_id if change.before_version else None, change.before_version)
             if original != (result.data.subject_task_id, result.data.subject_version):
                 return False
-            if not matches_choice(caller.text, change.after, suggestion.alternatives, self.calendar.zone):
+            if not matches_choice(caller.text, change.after, suggestion.alternatives, self.calendar.zone, change.title):
                 return False
         return caller.current.created_at > presented_at(db, suggestion)
 
@@ -339,7 +339,7 @@ class CalendarTools:
                             AND json_extract(payload_json,'$.calendar_review.origin')='tool'""").fetchone()[0]
                         choice = prepared.check.changes[0].after
                         candidate = pending == 1 and matches_choice(caller.text, choice,
-                            previous.payload.calendar_review.check.alternatives, self.calendar.zone)
+                            previous.payload.calendar_review.check.alternatives, self.calendar.zone, prepared.targets[0].title)
                     else:
                         candidate = self.candidate(db, caller, prepared)
                     try:
