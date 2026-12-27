@@ -149,7 +149,7 @@ from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
 from .calendar_service import CalendarCaller, CalendarService
-from .calendar_text import verify_unscheduled
+from .calendar_text import verify_single_item, verify_unscheduled
 from .calendar_tools import CalendarTools
 from .calendar_reviews import require_independent
 from .calendar_inputs import CalendarSubmission
@@ -734,6 +734,7 @@ class AssistantService:
             if context.scope == FOREGROUND:
                 ref, text = await foreground_input(self, context)
                 verify_unscheduled(text)
+                verify_single_item(text, input.title.strip())
                 verify_initial(text, self.calendar_tools._command(input).intent, ref.created_at.astimezone(self.calendar.zone))
             view = await task_service.create(
                 title=input.title,

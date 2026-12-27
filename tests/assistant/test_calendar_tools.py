@@ -1828,3 +1828,60 @@ async def test_g18_g28_contact_bound_is_not_a_time_limit_on_the_rescheduled_task
     assert result["data"]["detail"]["arrangement"]["contact_after"] == at("09:00")
     task = (await chat.tasks.get_detail(task_id))[0]
     assert task.version == 2 and task.planning.start.value == datetime.fromisoformat(at("15:00"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "请直接安排复习或写作", "请直接安排复习和写作", "请把复习、写作都排好", "请直接安排复习，写作完成了",
+])
+async def test_g12_g26_title_only_creates_cannot_split_a_scheduling_choice(chat, words):
+    chat.turn(words)
+    for title in ("复习", "写作"):
+        result = await chat.call("tasks.create", {"title": title}, error="needs_preview")
+        assert not result["receipt_id"] and not result["task_refs"]
+        assert await chat.call("tasks.create", {"title": title}, error="needs_preview", replay=True) == result
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    chat.turn("记下复习")
+    saved = await chat.call("tasks.create", {"title": "复习"})
+    assert await chat.call("tasks.create", {"title": "复习"}, replay=True) == saved
+    task, = await chat.tasks.list(None)
+    assert task.title == "复习" and task.version == 1 and not task.planning.start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rename", "move"])
+async def test_g10_g30_relink_checks_the_event_inside_the_write_lock(chat, monkeypatch, change):
+    first = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    later = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
+    item = (await chat.call("tasks.create", {"title": "面试准备",
+        "planning": {**plan("10:00", "11:00"), "related_task_id": first["id"]},
+        "source_quote": chat.turn("请安排明天10点到11点的面试准备，关联到明天14点的面试")}))["task_refs"][0]
+    service = PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now)
+    submit = chat.service.calendar.submit
+    title = "复诊" if change == "rename" else "面试"
+
+    async def change_before_submit(*args, **kwargs):
+        original = (await chat.tasks.get_detail(later["id"]))[0].planning
+        shifted = replace(original, event_time=replace(original.start, value=datetime.fromisoformat(at("19:00"))),
+                          end_time=replace(original.end_time, value=datetime.fromisoformat(at("20:00"))))
+        await service.update(later["id"], expected_version=1, title=title, description="", deadline=None,
+                             planning=shifted if change == "move" else original)
+        return await submit(*args, **kwargs)
+
+    args = {"task_id": item["id"], "expected_version": 1, "mode": "direct",
+            "patch": {"planning": {**plan("16:00", "17:00"), "related_task_id": later["id"]}},
+            "source_quote": chat.turn("把面试准备关联到明天18点的面试，改到明天16点")}
+    with monkeypatch.context() as patch:
+        patch.setattr(chat.service.calendar, "submit", change_before_submit)
+        refused = await chat.call("tasks.update", args, error="forbidden" if change == "rename" else "needs_confirmation")
+    assert not refused["receipt_id"] and not refused["task_refs"] and not await chat.service.calendar.reviews("tool")
+    row = (await chat.tasks.get_detail(item["id"]))[0]
+    assert row.version == 1 and row.planning.related_task_id == first["id"]
+    assert row.planning.start.value == datetime.fromisoformat(at("10:00"))
+    start = "19点" if change == "move" else "18点"
+    args["source_quote"] = chat.turn(f"把面试准备关联到明天{start}的{title}，改到明天16点")
+    saved = await chat.call("tasks.update", args)
+    assert await chat.call("tasks.update", args, replay=True) == saved
+    row = (await chat.tasks.get_detail(item["id"]))[0]
+    assert row.version == 2 and row.planning.related_task_id == later["id"]
+    assert row.planning.start.value == datetime.fromisoformat(at("16:00"))

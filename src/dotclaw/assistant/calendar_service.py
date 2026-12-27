@@ -2,12 +2,12 @@
 
 import asyncio
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from hashlib import sha256
 from datetime import UTC, datetime
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
@@ -20,7 +20,7 @@ from ..personal_tasks.calendar_store import collect_writes, get_preferences, rea
 from ..personal_tasks.followup_models import FollowupSetInput, FollowupSource, FollowupSourceKind
 from ..personal_tasks.models import PersonalTaskKind, TaskDeadline, validate_planning_time
 from ..personal_tasks.service import PersonalTaskService
-from ..tools.base import ToolExecutionContext
+from .calendar_access import CalendarCaller, verify_task_fields
 from .calendar_inputs import (
     CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarReselection, CalendarResolveInput,
     CalendarSubmission,
@@ -32,7 +32,7 @@ from .calendar_reviews import (
 )
 from .calendar_text import creation_scope
 from .models import (
-    AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
+    AssistantError, AssistantOperationName, AssistantOperationResult, AssistantRequest,
     AssistantSourceRef, CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
     RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
 )
@@ -40,21 +40,6 @@ from .sqlite_repository import AssistantRequestConflict
 
 if TYPE_CHECKING:
     from .service import AssistantService
-
-
-@dataclass(frozen=True)
-class CalendarCaller:
-    key: str
-    origin: Literal["web", "tool"]
-    web_id: str | None = None
-    context: ToolExecutionContext | None = None
-    current: AssistantInputRef | None = None
-    text: str | None = None
-
-    @classmethod
-    def web(cls, operation_id: str, *, feedback: bool = False) -> "CalendarCaller":
-        namespace = "web-followup" if feedback else "web-calendar"
-        return cls(f"{namespace}:{operation_id}", "web", web_id=operation_id)
 
 
 def _submission(request: AssistantRequest) -> CalendarSubmission:
@@ -357,9 +342,12 @@ class CalendarService:
             raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
         if prepared.check.violations and not prepared.unplaced:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
-        if caller.origin == "tool" and not prior and isinstance(prepared.intent, RequestCreateIntent):
-            # 原文预检后同名事件可能已新增或改名，提交时按最新快照复核关联。
-            creation_scope(caller, prepared, snapshot)
+        if caller.origin == "tool" and not prior and not submission.undo_of:
+            # 预检后关联目标可能改名、改期，或出现同名事件。新建和换绑都用锁内快照复核原话。
+            if isinstance(prepared.intent, RequestCreateIntent):
+                creation_scope(caller, prepared, snapshot)
+            elif isinstance(prepared.intent, RequestUpdateIntent):
+                verify_task_fields(caller, prepared, snapshot)
         state = self._state(submission, prepared, snapshot, caller, ids)
         if prior and caller.origin == "web" and isinstance(prepared.intent, RequestFollowupIntent):
             state.web_id = prior.web_id

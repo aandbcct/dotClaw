@@ -1,11 +1,11 @@
 """日程操作的前台来源、明示范围和下层工具许可。模型标签不授予权限。"""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Iterable, Literal
 
 from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_models import CalendarSnapshot
@@ -18,7 +18,6 @@ from . import calendar_text as spoken
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar, _deadline
 from .calendar_reviews import CalendarFailure, inverse, receipts
-from .calendar_service import CalendarCaller
 from .models import (
     AssistantInputRef, AssistantRequest, AssistantTaskRef, RequestBatchIntent, RequestCreateIntent,
     RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction, TaskUpdateAction,
@@ -30,6 +29,21 @@ if TYPE_CHECKING:
 
 
 FOREGROUND = RunScope(RunScopeKind.ASSISTANT, "personal", "foreground")
+
+
+@dataclass(frozen=True)
+class CalendarCaller:
+    key: str
+    origin: Literal["web", "tool"]
+    web_id: str | None = None
+    context: ToolExecutionContext | None = None
+    current: AssistantInputRef | None = None
+    text: str | None = None
+
+    @classmethod
+    def web(cls, operation_id: str, *, feedback: bool = False) -> "CalendarCaller":
+        namespace = "web-followup" if feedback else "web-calendar"
+        return cls(f"{namespace}:{operation_id}", "web", web_id=operation_id)
 
 
 def _turn(assistant: "AssistantService", run_id: str):
