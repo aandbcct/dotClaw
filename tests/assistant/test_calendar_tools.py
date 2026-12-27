@@ -888,6 +888,16 @@ async def test_g05_weekly_updates_require_explicit_scope_and_preserve_other_days
     result = await chat.call("calendar.preferences.set", {**request, "windows": [monday, adjusted],
         "expected_version": result["data"]["version"], "source_quote": chat.turn("把每周二禁排时间改为20点到22点")})
     assert result["data"]["windows"] == [monday, adjusted]
+    for phrase, windows in [
+        ("删除每周二19点到22点的禁排时间", [monday]),
+        ("删除每周三19点到22点的禁排时间", [monday, adjusted, {**tuesday, "weekday": 3}]),
+    ]:
+        await chat.call("calendar.preferences.set", {**request, "expected_version": result["data"]["version"],
+            "source_quote": chat.turn(phrase), "windows": windows}, error="forbidden")
+        assert (await chat.call("calendar.preferences.get", {}))["data"] == result["data"]
+    removed = await chat.call("calendar.preferences.set", {**request, "expected_version": result["data"]["version"],
+        "source_quote": chat.turn("删除每周二20点到22点的禁排时间"), "windows": [monday]})
+    assert removed["data"]["windows"] == [monday]
 
 
 @pytest.mark.asyncio
@@ -1003,3 +1013,65 @@ async def test_g32_declined_addons_are_not_authorized_by_words_in_the_negative_c
     assert not result["reminder_refs"] and result["data"] is None
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT count(*) FROM attentions").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["提醒", "跟进时间", "截止时间"])
+async def test_g20_only_changing_a_related_time_must_not_move_the_meeting(chat, field):
+    item = (await chat.create("组会", "10:00", "11:00", event=True))["task_refs"][0]
+    quote = chat.turn(f"把组会的{field}改到明天11点")
+    args = {"task_id": item["id"], "expected_version": 1,
+            "patch": {"planning": plan("11:00", "12:00", event=True)}}
+    await chat.call("tasks.update", {**args, "source_quote": quote}, error="needs_confirmation")
+    await chat.call("tasks.update", {**args, "source_quote": chat.turn("取消明天11点的组会")}, error="needs_confirmation")
+    assert (await chat.tasks.get_detail(item["id"]))[0].version == 1
+    moved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("把组会改到明天11点")})
+    assert moved["task_refs"][0]["version"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["把明天10点的面试改到11点", "把面试改到11点"])
+async def test_g31_a_clock_only_move_cannot_pick_another_day_without_review(chat, text):
+    item = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    args = {"task_id": item["id"], "expected_version": 1, "source_quote": chat.turn(text),
+            "patch": {"planning": plan("11:00", "12:00", day=7, event=True)}}
+    proposal = await chat.call("tasks.update", args)
+    assert proposal["calendar_review"]["decisions"] == ["accept_change", "abandon"]
+    assert (await chat.tasks.get_detail(item["id"]))[0].version == 1
+    await chat.show(proposal["calendar_review"])
+    chat.turn("算了")
+    await chat.call("calendar.resolve", decision(proposal["calendar_review"], "abandon"))
+    moved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("把面试改到后天11点")})
+    assert moved["task_refs"][0]["planning"]["event_time"]["value"] == at("11:00", 7)
+
+
+@pytest.mark.asyncio
+async def test_g09_cancellation_cannot_be_reinterpreted_as_reselection(chat):
+    await chat.create("会议", "14:30", "15:30")
+    item = await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn("明天15点安排面试一小时"),
+        "planning": plan("15:00", "16:00", event=True)}, error="calendar_conflict")
+    card = item["calendar_review"]
+    await chat.show(card)
+    args = {"title": "面试", "review_id": card["request_id"], "review_version": card["version"],
+            "planning": plan("16:00", "17:00", event=True)}
+    for text in ("取消明天16点的面试", "把面试的提醒改到明天16点"):
+        await chat.call("tasks.create", {**args, "source_quote": chat.turn(text)}, error="needs_confirmation")
+        assert len(await chat.tasks.list(None)) == 1
+    await chat.call("tasks.create", {**args, "source_quote": chat.turn("把面试改到明天16点")})
+    assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+async def test_g06_g09_spoken_deadline_survives_the_pending_request(chat):
+    await chat.create("会议", "14:30", "15:30")
+    item = await chat.call("tasks.create", {"title": "健身", "source_quote": chat.turn("周五前安排健身一小时"),
+        "planning": plan("15:00", "16:00")}, error="calendar_conflict")
+    card = item["calendar_review"]
+    await chat.show(card)
+    args = {"title": "健身", "review_id": card["request_id"], "review_version": card["version"], "constraints": {}}
+    await chat.call("tasks.create", {**args, "source_quote": chat.turn("把健身改到16点"),
+        "planning": plan("16:00", "17:00", day=10)}, error="invalid_time")
+    assert len(await chat.tasks.list(None)) == 1
+    await chat.call("tasks.create", {**args, "source_quote": chat.turn("把健身改到周四16点"),
+        "planning": plan("16:00", "17:00", day=8)})
+    assert len(await chat.tasks.list(None)) == 2
