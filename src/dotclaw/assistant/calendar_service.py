@@ -32,7 +32,7 @@ from .calendar_reviews import (
 from .models import (
     AssistantError, AssistantInputRef, AssistantOperationName, AssistantOperationResult, AssistantRequest,
     AssistantSourceRef, CalendarPresented, CalendarReviewState, FollowupDetailData, RequestBatchIntent, RequestCreateIntent,
-    RequestFollowupIntent, RequestStatusIntent, TaskStatusAction,
+    RequestFollowupIntent, RequestStatusIntent, RequestUpdateIntent, TaskStatusAction,
 )
 from .sqlite_repository import AssistantRequestConflict
 
@@ -240,10 +240,16 @@ class CalendarService:
             if old.action != new.action or getattr(old, "task_id", None) not in (None, getattr(new, "task_id", None)):
                 raise AssistantRequestConflict("请接续同一事务的原始请求")
             return previous
-        if caller.origin == "web":
-            presented_at(db, display(previous))
         if state.operation != submission.operation or getattr(old, "task_id", None) != getattr(new, "task_id", None):
             raise CalendarFailure("forbidden", "改选须保留原动作和同一目标")
+        if caller.origin == "web":
+            review = display(previous)
+            presented_at(db, review)
+            if review.reselect in ("tasks.create", "tasks.update") and state.constraints.duration_minutes:
+                planning = (new.planning if isinstance(new, RequestCreateIntent) else
+                            new.patch.planning if isinstance(new, RequestUpdateIntent) else None)
+                if not planning or not (planning.event_time or planning.scheduled_time):
+                    raise CalendarFailure("invalid_time", "改选需要新的开始时刻。如需保留为未安排，请先放弃本次请求")
         if isinstance(new, RequestCreateIntent) and new.title != old.title:
             raise CalendarFailure("forbidden", "改选不能替换为其他事项")
         if state.undo_of or state.reason in ("plan", "batch", "rejected"):

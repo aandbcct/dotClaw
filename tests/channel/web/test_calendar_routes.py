@@ -689,7 +689,7 @@ async def test_g23_confirmation_clock_is_sampled_after_obtaining_the_write_lock(
 
 
 @pytest.mark.parametrize("changed", [{}, {"constraints": {}}, {"constraints": {"until": at("19:00")}},
-                                    {"constraints": {"duration_minutes": 30}}])
+                                    {"constraints": {"duration_minutes": 30}}, {"planning": {"kind": "task"}}])
 async def test_g09_reselection_cannot_broaden_original_window_or_change_duration(web, changed):
     client, repo, restart = web
     await client.post(TASKS, json=create("busy", "组会", "14:30", "15:30"))
