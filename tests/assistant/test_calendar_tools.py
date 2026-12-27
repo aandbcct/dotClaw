@@ -1308,3 +1308,26 @@ async def test_g19_g20_move_keeps_the_existing_kind_and_unstated_event_precision
     result = await chat.call("tasks.update", {**args, "patch": {"planning": plan("16:00", event=True)}})
     assert result["task_refs"][0]["planning"]["end_time"] is None
     assert (await chat.tasks.get_detail(task_id))[1][0].next_fire_at.isoformat() == at("15:30").replace("Z", "+00:00")
+
+
+@pytest.mark.asyncio
+async def test_g19_report_preview_keeps_new_time_uncertain_until_resolved(chat):
+    task = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    await chat.create("组会", "14:30", "15:30")
+    args = {"task_id": task["id"], "expected_version": 1, "mode": "preview", "change_origin": "reported",
+            "patch": {"planning": plan("15:00", "16:00", event=True)}}
+    await chat.call("tasks.update", {**args, "source_quote": chat.turn("对方通知面试改期了")},
+                    error="needs_confirmation")
+    assert not await chat.service.calendar.reviews("tool")
+    result = await chat.call("tasks.update", {**args,
+        "source_quote": chat.turn("对方通知面试改到明天15点到16点")}, error="calendar_conflict")
+    review = result["calendar_review"]
+    assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
+    query = {"from": at("15:30"), "until": at("16:00"), "duration_minutes": 30}
+    before = (await chat.call("calendar.freebusy", query))["data"]
+    assert not before["free"] and not before["candidates"]
+    await chat.show(review)
+    chat.turn("放弃本次请求")
+    await chat.call("calendar.resolve", decision(review, "abandon"))
+    assert (await chat.call("calendar.freebusy", query))["data"]["free"]
+    assert (await chat.tasks.get_detail(task["id"]))[0].version == 1

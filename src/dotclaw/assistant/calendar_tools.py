@@ -255,7 +255,9 @@ class CalendarTools:
 
     async def single(self, value: TaskCreateInput | TaskUpdateInput | TaskStatusInput | FollowupFeedbackToolInput,
                      context: ToolExecutionContext) -> AssistantOperationResult:
-        if isinstance(value, TaskUpdateInput) and value.mode == "preview" and not value.undo_of:
+        # 对方通知的事实即使先预览也要核原文，并在确认前投影为待核实风险。
+        if (isinstance(value, TaskUpdateInput) and value.mode == "preview"
+                and value.change_origin != "reported" and not value.undo_of):
             return await save_group(self, value, context)
         submission = self._command(value)
 
@@ -348,7 +350,7 @@ class CalendarTools:
                     elif isinstance(command.intent, RequestUpdateIntent):
                         verify_task_fields(caller.text, prepared, snapshot)
                 candidate = False
-                if not submission.undo_of and command.mode == "direct":
+                if not submission.undo_of and (command.mode == "direct" or command.change_origin == "reported"):
                     if previous:
                         pending = db.execute("""SELECT count(*) FROM assistant_requests WHERE assistant_id='personal'
                             AND status IN ('awaiting_input','awaiting_confirmation')

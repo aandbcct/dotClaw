@@ -98,7 +98,9 @@ async def submit_task(request: Request, task_id: str | None,
                 patch = TaskPatch(title=body.title, description=body.description, deadline=deadline, planning=planning)
                 intent = RequestUpdateIntent(action="update_task", task_id=task_id,
                                              expected_version=body.expected_version, patch=patch)
+        # 选用网页空档时编辑器带回查询窗口，手工补录历史不带窗口。
         command = CalendarSubmission(intent=intent, constraints=body.constraints or Constraints(),
+            from_suggestion=body.constraints is not None,
             review_id=body.review_id, review_version=body.review_version,
             change_origin=body.change_origin if isinstance(body, UpdatePersonalTaskRequest) else "requested")
     except ValidationError as exc:

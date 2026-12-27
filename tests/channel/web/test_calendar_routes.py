@@ -937,3 +937,27 @@ async def test_g18_feedback_receipt_reports_paused_and_cancelled_reminder(web):
     result = (await client.post(url + "/feedback", json=done)).json()
     assert result["changes"] == [{"id": reminder.id, "action": "cancelled", "reason": "task_ended",
                                    "next_fire_at": None, "version": reminder.version + 1}]
+
+
+@pytest.mark.parametrize("save_time", ["16:00", "16:10"])
+async def test_g02_g23_web_first_save_rechecks_chosen_slot_without_blocking_backfill(web, monkeypatch, save_time):
+    client, repo, restart = web
+    service = (await restart()).assistant_service
+    current = datetime.fromisoformat(at("15:50"))
+    monkeypatch.setattr(service, "_clock", lambda: current)
+    window = {"from": at("16:00"), "until": at("18:00"), "duration_minutes": 90}
+    result = await client.post(CAL + "/freebusy", json=window)
+    assert result.json()["candidates"][0]["start"] == "2026-12-29T08:00:00Z"
+    body = create("slot", "健身", "16:00", "17:30", constraints=window,
+                  reminders=[{"kind": "before_scheduled", "offset_minutes": 10}])
+    current = datetime.fromisoformat(at(save_time))
+    stale = await client.post(TASKS, json=body)
+    assert stale.status_code == 422 and stale.json()["error"]["code"] == "invalid_time", stale.text
+    await restart()
+    assert (await client.post(TASKS, json=body)).json() == stale.json()
+    with closing(repo._connect()) as db:
+        for table in ("personal_tasks", "assistant_requests", "task_reminders"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+    assert (await client.post(TASKS, json=create("history", "补记", "10:00", "11:00"))).status_code == 201
+    fresh = await client.post(TASKS, json=create("fresh", "健身", "16:30", "18:00", constraints=window))
+    assert fresh.status_code == 201, fresh.text
