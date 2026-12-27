@@ -689,3 +689,27 @@ async def test_g20_terminal_action_must_belong_to_the_named_target_clause(chat, 
     chat.turn(words)
     await chat.call("tasks.status", {"task_id": task_id, "expected_version": 1, "status": status}, error="forbidden")
     assert (await chat.tasks.get_detail(task_id))[0].version == 1
+
+
+@pytest.mark.asyncio
+async def test_g18_deadline_only_feedback_retains_update_permission_without_moving_time(chat):
+    quote = chat.turn("帮我安排明天10点到11点的材料，跟进完成进度")
+    saved = await chat.call("tasks.create", {"title": "材料", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进完成进度", "source_quote": "跟进完成进度"}})
+    task_id = saved["task_refs"][0]["id"]
+    feedback = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+        "report": "updated", "update_fields": ["deadline"], "deadline": {"kind": "date", "value": "2032-04-10"},
+        "scheduled_time": None, "source_quote": "材料截止改到4月10日"}
+    chat.turn(feedback["source_quote"])
+    chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith("tasks.update"))
+    await chat.call("followups.feedback", feedback, error="forbidden")
+    chat.turn(feedback["source_quote"])
+    chat.context.scope = None
+    await chat.call("followups.feedback", feedback, error="forbidden")
+    before = (await chat.tasks.get_detail(task_id))[0]
+    assert before.version == 1
+    chat.turn(feedback["source_quote"])
+    await chat.call("followups.feedback", feedback)
+    after = (await chat.tasks.get_detail(task_id))[0]
+    assert after.deadline.value.isoformat() == "2032-04-10"
+    assert after.planning == before.planning

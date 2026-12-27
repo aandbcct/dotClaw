@@ -138,7 +138,7 @@ from .sqlite_repository import (
     SqliteAssistantTransaction,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
-from .calendar_access import FOREGROUND, foreground_input, preflight_calls, require_release_batch
+from .calendar_access import FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
@@ -973,8 +973,16 @@ class AssistantService:
         return await self._save_followup("set", value, context)
 
     async def record_followup_feedback(self, value: FollowupFeedbackToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
-        if value.report.value in ("completed", "cancelled") or {"scheduled_time", "deadline"} & set(value.update_fields):
+        if value.report.value in ("completed", "cancelled") or "scheduled_time" in value.update_fields:
             return await self.calendar_tools.single(value, context)
+        # 截止本身不占时间，沿用原反馈的掩码和来源。运行时仍须单独核对事务更新权限。
+        if "deadline" in value.update_fields and (context.scope is not None or self.calendar_tools.executor is not None):
+            try:
+                caller = await tool_caller(self, context)
+                intent = self.calendar_tools._command(value).intent
+                await preflight(self.calendar_tools.executor, caller, intent, [], include_original=False)
+            except CalendarFailure as error:
+                return self._domain_error_result("builtin.assistant.followups.feedback", error)
         return await self._save_followup("feedback", value, context)
 
     async def stop_followup(self, value: FollowupStopToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
