@@ -113,9 +113,15 @@ def files(install: Installation) -> Iterator[tuple[str, Path]]:
                 if (key == "sessions" and relative.name in {"media.sqlite3" + ext for ext in SIDECARS}
                         and not item.with_name("media.sqlite3").is_file()):
                     raise MaintenanceError("media_missing")
-                name = _backup_member(key + "/" + relative.as_posix())
+                # 强停可能只留下锁或尚未发布的归属临时文件。宿主不回收这些文件，
+                # 逐件跳过，仍检查同目录里的 owner、输入和未确认清理记录。
+                if key == "runtime" and re.fullmatch(
+                    r"sandbox/(?:dotclaw-sbx-[0-9a-f]{32}/(?:lease|owner\.tmp)|(?:admission|removal-lock)-[0-9a-f]{64}|client/.+)",
+                    relative.as_posix(),
+                ):
+                    continue
                 if item != install.log_file and not _excluded(relative):
-                    yield str(name), item
+                    yield str(_backup_member(key + "/" + relative.as_posix())), item
 
 
 def usage_expected(install: Installation) -> bool:

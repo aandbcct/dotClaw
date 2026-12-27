@@ -31,11 +31,30 @@ def _stage(install: Installation, tmp_path: Path) -> Path:
     return staged
 
 
+@pytest.mark.parametrize("interrupted_prepare", [False, True])
+def test_unowned_sandbox_lease_is_not_replayed_or_backed_up(current, installation, tmp_path, interrupted_prepare):
+    sandbox = installation.runtime / "sandbox" / ("dotclaw-sbx-" + "a" * 32)
+    sandbox.mkdir(parents=True)
+    lease = sandbox / "lease"
+    lease.touch()
+    if interrupted_prepare:
+        (sandbox / "owner.tmp").write_bytes(b'["run"')
+        (sandbox.parent / ("admission-" + "a" * 64)).touch()
+        (sandbox.parent / "client").mkdir()
+        (sandbox.parent / "client" / "tmp-output").write_bytes(b"temporary")
+    staged = _stage(installation, tmp_path)
+    assert not (staged / "data" / "runtime" / "sandbox").exists()
+    with acquire_storage(installation.database) as owner:
+        assert restore.review(installation, owner, staged=staged)["status"] == "ready"
+    assert lease.exists()
+
+
 def test_sandbox_cleanup_precedes_backup_and_switch(current, installation, tmp_path):
     staged = _stage(installation, tmp_path)
     sandbox = installation.runtime / "sandbox" / ("dotclaw-sbx-" + "a" * 32)
     (sandbox / "input").mkdir(parents=True)
-    (sandbox / "owner").write_text('["run","box"]', encoding="utf-8")
+    (sandbox / "lease").touch()
+    (sandbox / "owner").write_text(json.dumps(["run", "b" * 32]), encoding="utf-8")
     secret = sandbox / "input" / "test.txt"
     secret.write_bytes(b"synthetic-private-input")
     with pytest.raises(MaintenanceError, match="sandbox_cleanup_required"):
