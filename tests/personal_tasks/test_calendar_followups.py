@@ -7,7 +7,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from dotclaw.personal_tasks.followup_models import FollowupCheckpointInput, FollowupNodeKind, FollowupSetInput
+from dotclaw.personal_tasks.followup_models import (
+    FollowupAction, FollowupCheckpointInput, FollowupDecisionV2, FollowupNodeDecisionV2,
+    FollowupNodeKind, FollowupNodeOutcomeV2, FollowupSetInput,
+)
 from dotclaw.personal_tasks.models import PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
 from dotclaw.personal_tasks.service import InvalidPersonalTaskInput
 from tests.personal_tasks.test_proactive_attention_discovery import _past_contact, _setup, _source
@@ -104,3 +107,51 @@ async def test_g16_extended_event_replaces_observation_inherited_by_explicit_fol
         FollowupNodeKind.PLANNED_RESULT: instant(18, 2).value, FollowupNodeKind.USER_TIME: first.at}
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT superseded_at FROM notifications WHERE id=?", (pending,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("prior,minimum", [("pending", None), ("pending", 120), ("read", None), ("delivered", None)])
+async def test_g16_new_end_can_contact_once_unless_user_already_received_question(tmp_path, prior, minimum):
+    path, tasks, repo, followups = await _setup(tmp_path, NOW, ZONE)
+    plan = TaskPlanning(PersonalTaskKind.EVENT, event_time=instant(14), end_time=instant(17))
+    task = (await tasks.create(title="面试", planning=plan)).task
+    await followups.set(FollowupSetInput(task_id=task.id, expected_task_version=1,
+        expected_followup_version=None, agreement="结束后跟进", source_quote="请持续跟进",
+        min_contact_interval_minutes=minimum), _source(NOW), "follow")
+
+    async def ask(check, now):
+        node, = check.input.due_checkpoints
+        assert node.kind == FollowupNodeKind.PLANNED_RESULT and node.at == now
+        await repo.bind_request(check.id, check.attempt, {"run_id": check.run_id, "prompt": "跟进面试"}, now)
+        await repo.mark_run_completed(check.id, check.attempt, now)
+        return await repo.apply_check(check.id, FollowupDecisionV2(
+            action=FollowupAction.CONTACT, reason="面试已结束", evidence_refs=(task.id,), message="面试怎么样？",
+            node_results=(FollowupNodeDecisionV2(node_id=node.id, outcome=FollowupNodeOutcomeV2.CONTACT,
+                                                reason="核对面试结果"),), next_plan=None, waiting_reason="等待答复"), now)
+
+    first_time = instant(17).value
+    first = await ask(await repo.prepare_check(task.id, first_time, ZONE.key), first_time)
+    assert first.notification_id is not None
+    with sqlite3.connect(path) as db:
+        if prior == "read":
+            db.execute("UPDATE notifications SET read_at=? WHERE id=?", (first_time.isoformat(), first.notification_id))
+        if prior == "delivered":
+            db.execute("""INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at)
+                VALUES(?,'browser','first','accepted',?,?)""",
+                (first.notification_id, first_time.isoformat(), first_time.isoformat()))
+    tasks._clock = lambda: first_time + timedelta(minutes=1)
+    await tasks.update(task.id, title=task.title, description="", deadline=None, expected_version=1,
+                       planning=replace(plan, end_time=instant(18)))
+    second_time = instant(18).value
+    check = await repo.prepare_check(task.id, second_time, ZONE.key)
+    if prior == "pending":
+        second = await ask(check, second_time)
+        assert not check.input.already_contacted and not check.input.recent_contacts
+        assert second.notification_id and second.notification_id != first.notification_id
+        assert (await repo.prepare_check(task.id, second_time, ZONE.key)).reason == "not_due"
+    else:
+        assert check.reason == "covered"
+    with sqlite3.connect(path) as db:
+        history = db.execute("SELECT id, superseded_at FROM notifications WHERE kind='followup' ORDER BY id").fetchall()
+        assert len(history) == (2 if prior == "pending" else 1)
+        assert [key for key, retired in history if not retired] == [
+            second.notification_id if prior == "pending" else first.notification_id]

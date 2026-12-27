@@ -16,8 +16,8 @@ from .followup_models import (ExternalFact, FollowupCheckContextV3, AppliedFollo
     FollowupCheckAttempt, FollowupCheckContext, FollowupCheckState, FollowupContactPreferenceSnapshot,
     FollowupContactSnapshot, FollowupDecision, FollowupDecisionV2, FollowupDetail, FollowupProgress, FollowupReportKind, FollowupSource, FollowupSourceKind,
     FollowupSkip, FollowupTaskSnapshot, FollowupStatus, FollowupStopReason, FollowupWaiting, FollowupReminderCoverage, FollowupNodeKind, FollowupMode, FollowupNextContact, JSONValue)
-from .notification_access import Visibility, followup_visible
-from .models import PersonalTask, PersonalTaskStatus, TaskDeadline
+from .notification_access import EFFECTIVE_CONTACT_SQL, Visibility, followup_visible
+from .models import PersonalTask, PersonalTaskStatus, ReminderChange, TaskDeadline
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
 from .followup_rules import earliest_contact_at, event_basis_ref, last_event_day, make_checkpoint, normalize_event_contact_key, task_checkpoints
@@ -25,6 +25,11 @@ from .followup_rules import earliest_contact_at, event_basis_ref, last_event_day
 
 if TYPE_CHECKING:
     from ..awareness.review_store import ReviewStore
+
+
+# 准备、重试和提交共用同一联系历史，避免已替代的未送达询问占用联系依据或间隔。
+_TASK_CONTACTS_SQL = f"""FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id
+    WHERE fc.strategy='task' AND fc.task_id=? AND n.kind='followup' AND {EFFECTIVE_CONTACT_SQL}"""
 
 
 def migrate_followup_schema(connection: sqlite3.Connection) -> None:
@@ -541,7 +546,7 @@ class SqliteFollowupRepository:
             # v10 人工重试可能只写入了检查号，恢复时原地补齐尚未冻结的输入。
             if active and (active["state"] != "pending" or active["input_json"] is not None):
                 return FollowupSkip("already_running")
-            contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (task_id,)).fetchone()[0]
+            contact = c.execute("SELECT max(n.created_at) " + _TASK_CONTACTS_SQL, (task_id,)).fetchone()[0]
             eligible_at = self._dt(f["contact_after"])
             if f["min_contact_interval_minutes"] and contact:
                 interval_at = self._dt(contact) + timedelta(minutes=f["min_contact_interval_minutes"])
@@ -569,7 +574,7 @@ class SqliteFollowupRepository:
                 due = [n for n in due if self._dt(n["at"]) <= now]
                 if not due:
                     return FollowupSkip("not_due")
-            contact_rows = c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.contact_keys_json IS NOT NULL AND (n.superseded_at IS NULL OR n.read_at IS NOT NULL OR EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.status='accepted'))", (task_id,)).fetchall()
+            contact_rows = c.execute("SELECT n.contact_keys_json " + _TASK_CONTACTS_SQL, (task_id,)).fetchall()
             covered = {
                 normalize_event_contact_key(item["kind"], item["basis_ref"], task_id)
                 for row in contact_rows for item in json.loads(row[0])
@@ -594,7 +599,7 @@ class SqliteFollowupRepository:
             due.sort(key=lambda n: (n["at"], n["id"]))
             progress = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             recent_progress_rows = c.execute("SELECT * FROM task_progress WHERE task_id=? ORDER BY sequence DESC LIMIT 5", (task_id,)).fetchall()
-            recent_contact_rows = c.execute("SELECT n.* FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.kind='followup' ORDER BY n.id DESC LIMIT 10", (task_id,)).fetchall()
+            recent_contact_rows = c.execute("SELECT n.* " + _TASK_CONTACTS_SQL + " ORDER BY n.id DESC LIMIT 10", (task_id,)).fetchall()
             reminder_rows = c.execute("SELECT n.id AS notification_id,ro.id AS occurrence_id,ro.task_id,r.id AS reminder_id,r.rule_json,ro.scheduled_at FROM notifications n JOIN reminder_occurrences ro ON ro.id=n.occurrence_id JOIN task_reminders r ON r.id=ro.reminder_id JOIN notification_members m ON m.notification_id=n.id WHERE m.task_id=? AND n.kind='reminder'", (task_id,)).fetchall()
             reminder_coverage=[]
             for node in tuple(due):
@@ -721,7 +726,7 @@ class SqliteFollowupRepository:
                 raise ValueError("evidence_refs 引用了冻结快照之外的标识")
             context_nodes={node.id:node for node in context.due_checkpoints}
             contact_after=self._dt(f["contact_after"])
-            last_contact=c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchone()[0]
+            last_contact=c.execute("SELECT max(n.created_at) " + _TASK_CONTACTS_SQL,(row["task_id"],)).fetchone()[0]
             if f["min_contact_interval_minutes"] and last_contact:
                 interval=self._dt(last_contact)+timedelta(minutes=f["min_contact_interval_minutes"])
                 contact_after=max(contact_after,interval) if contact_after else interval
@@ -729,7 +734,7 @@ class SqliteFollowupRepository:
                 return self._stale_check(c,row,now,"contact_limit_changed")
             new_keys={
                 normalize_event_contact_key(item["kind"],item["basis_ref"],row["task_id"])
-                for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchall()
+                for record in c.execute("SELECT n.contact_keys_json " + _TASK_CONTACTS_SQL,(row["task_id"],)).fetchall()
                 for item in json.loads(record[0])
             }
             requested={
@@ -788,7 +793,7 @@ class SqliteFollowupRepository:
         except ValueError as exc:
             raise InvalidFollowupDecision(str(exc)) from exc
         has_contact = any(result.outcome.value == "contact" for result in decision.node_results)
-        last_contact_raw = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (row["task_id"],)).fetchone()[0]
+        last_contact_raw = c.execute("SELECT max(n.created_at) " + _TASK_CONTACTS_SQL, (row["task_id"],)).fetchone()[0]
         current_allowed = earliest_contact_at(
             now,
             timezone=ZoneInfo(context.timezone),
@@ -822,7 +827,7 @@ class SqliteFollowupRepository:
         }
         historical = {
             normalize_followup_contact_key(item["kind"], item["basis_ref"], row["task_id"], progress_ids)
-            for record in c.execute("SELECT n.contact_keys_json FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE fc.task_id=? AND n.kind='followup'", (row["task_id"],)).fetchall()
+            for record in c.execute("SELECT n.contact_keys_json " + _TASK_CONTACTS_SQL, (row["task_id"],)).fetchall()
             for item in json.loads(record[0])
         }
         if contacted & historical:
@@ -921,7 +926,7 @@ class SqliteFollowupRepository:
             due=set(json.loads(row["due_node_ids_json"]))
             replacements={node["id"]:str(uuid4()) for node in nodes if node["id"] in due}
             eligibility=self._dt(f["contact_after"])
-            last=connection.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?",(row["task_id"],)).fetchone()[0]
+            last=connection.execute("SELECT max(n.created_at) " + _TASK_CONTACTS_SQL,(row["task_id"],)).fetchone()[0]
             if f["min_contact_interval_minutes"] and last:
                 interval=self._dt(last)+timedelta(minutes=f["min_contact_interval_minutes"])
                 eligibility=max(eligibility,interval) if eligibility else interval
@@ -990,7 +995,7 @@ class SqliteFollowupRepository:
     async def append_progress(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int | None) -> None:
         return await asyncio.to_thread(self._append_progress, task_id, progress, expected_task_version, expected_followup_version)
 
-    async def record_feedback(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int, deadline_supplied: bool, deadline: TaskDeadline | None, scheduled_time_supplied: bool, scheduled_time: TaskDeadline | None, contact_after_supplied: bool, contact_after: datetime | None, next_contact_supplied: bool, next_contact: FollowupNextContact | None, now: datetime, timezone: ZoneInfo):
+    async def record_feedback(self, task_id: str, progress: FollowupProgress, *, expected_task_version: int, expected_followup_version: int, deadline_supplied: bool, deadline: TaskDeadline | None, scheduled_time_supplied: bool, scheduled_time: TaskDeadline | None, contact_after_supplied: bool, contact_after: datetime | None, next_contact_supplied: bool, next_contact: FollowupNextContact | None, now: datetime, timezone: ZoneInfo) -> tuple[ReminderChange, ...]:
         return await asyncio.to_thread(self._record_feedback, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, next_contact_supplied, next_contact, now, timezone)
 
     def _record_feedback(self, task_id, progress, expected_task_version, expected_followup_version, deadline_supplied, deadline, scheduled_time_supplied, scheduled_time, contact_after_supplied, contact_after, next_contact_supplied, next_contact, now, timezone):
@@ -1051,7 +1056,7 @@ class SqliteFollowupRepository:
             if progress.report in (FollowupReportKind.COMPLETED, FollowupReportKind.CANCELLED):
                 return reminder_changes
             new_contact_after = contact_after if contact_after_supplied else self._dt(f["contact_after"])
-            last_contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (task_id,)).fetchone()[0]
+            last_contact = c.execute("SELECT max(n.created_at) " + _TASK_CONTACTS_SQL, (task_id,)).fetchone()[0]
             lower_bound = new_contact_after
             if f["min_contact_interval_minutes"] is not None and last_contact:
                 interval_at = self._dt(last_contact) + timedelta(minutes=f["min_contact_interval_minutes"])
