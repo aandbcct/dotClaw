@@ -367,7 +367,7 @@ class OpenAIChatCompletionsClient(LLMClient):
                 deltas = self._extract_text_deltas(content, reasoning_content, None)
             usage = getattr(response, "usage", None)
             tool_calls = tuple(
-                ToolCall(call.id, wire_to_tool_name.get(call.function.name, call.function.name), call.function.arguments)
+                ToolCall(call.id, self._from_wire_tool_name(call.function.name, wire_to_tool_name), call.function.arguments)
                 for call in (getattr(message, "tool_calls", None) or ())
             )
             yield ChatChunk(
@@ -512,7 +512,7 @@ class OpenAIChatCompletionsClient(LLMClient):
             completed = [
                 ToolCall(
                     id=p["id"],
-                    name=wire_to_tool_name.get(p["name"], p["name"]),
+                    name=self._from_wire_tool_name(p["name"], wire_to_tool_name),
                     arguments=p["arguments"],
                 )
                 for p in state.pending_tool_calls.values()
@@ -520,6 +520,15 @@ class OpenAIChatCompletionsClient(LLMClient):
             ]
             if completed:
                 yield ChatChunk(tool_calls=tuple(completed))
+
+    @staticmethod
+    def _from_wire_tool_name(name: str, mapping: dict[str, str]) -> str:
+        """只反查本轮协议名。陌生名称交给运行时整批拒绝，不能碰巧命中内部名。"""
+        if name in mapping:
+            return mapping[name]
+        if name in mapping.values():
+            raise ValueError("模型返回了未绑定的工具协议名")
+        return name
 
     def _build_tool_name_maps(
         self,
@@ -555,6 +564,11 @@ class OpenAIChatCompletionsClient(LLMClient):
         """将内部工具名转换为满足 OpenAI 函数名约束的稳定名称。"""
         if _OPENAI_TOOL_NAME_PATTERN.fullmatch(canonical_name):
             return canonical_name
+        # 内置名称使用稳定分隔符，避免模型复制长摘要时漏掉后缀。返回值仍只作精确反查。
+        if re.fullmatch(r"builtin(?:\.[a-z][a-z0-9]*(?:_[a-z0-9]+)*)+", canonical_name):
+            short_name = canonical_name.replace(".", "__")
+            if len(short_name) <= 64:
+                return short_name
         readable = re.sub(r"[^a-zA-Z0-9_-]", "_", canonical_name)[:44]
         digest = hashlib.sha256(canonical_name.encode("utf-8")).hexdigest()[:16]
         return f"dc_{readable}_{digest}"

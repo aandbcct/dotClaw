@@ -143,7 +143,9 @@ async def test_discovery_load_and_frozen_deny(executor):
         ("翻页", {PREFIX + "act", PREFIX + "extract"}),
     ):
         found = await executor.execute_for_runtime("builtin.tools.discover", {"query": query}, context, approved=False)
-        assert {row["name"] for row in json.loads(found.output)} == expected, query
+        page = json.loads(found.output)
+        assert page["total"] == len(expected) and not page["has_more"], query
+        assert {row["name"] for row in page["tools"]} == expected, query
     loaded = await executor.execute_for_runtime("builtin.tools.load", {"names": list(NAMES)}, context, approved=False)
     assert set(json.loads(loaded.output)["loaded"]) == set(NAMES)
     assert (await _call(executor, "observe", {}, context)).error_code == "POLICY_DENIED"
@@ -151,7 +153,7 @@ async def test_discovery_load_and_frozen_deny(executor):
     frozen["global_rules"]["browser.write"] = "deny"
     restricted = replace(context, frozen_policy=frozen)
     found = await executor.execute_for_runtime("builtin.tools.discover", {"query": "收藏"}, restricted, approved=False)
-    assert json.loads(found.output) == []
+    assert json.loads(found.output)["tools"] == []
     result = await _call(executor, "authorize", BATCH, _context(frozen_policy=frozen), preflight=True)
     assert result.error_code == "POLICY_DENIED" and not result.approval_required
 

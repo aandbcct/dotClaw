@@ -42,6 +42,7 @@ from ..assistant.history.organizer import AssistantHistoryOrganizer
 from ..assistant.history.repository import SqliteAssistantHistoryRepository
 from ..assistant.history.service import AssistantHistoryService
 from ..tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
+from ..tools.discovery import DISCOVERY_TOOL_NAMES
 from ..assistant.history.work_refs import AssistantHistoryWorkRefs
 from ..assistant.history.release import preflight_history_upgrade
 from .session_interaction import SessionInteractionService
@@ -298,6 +299,9 @@ class ApplicationHost:
                 memory_use=memory_use,
                 background_service=background_service,
                 background_artifact_service=self._background_artifact_service,
+                workspace_root=policy_root,
+                private_directories=(runtime_root, session_root),
+                task_database=task_path.resolve(),
             ),
             on_fail=CRITICAL,
         )
@@ -409,6 +413,12 @@ class ApplicationHost:
             excluded = set(identity.default_tools) - granted
             if excluded:
                 logger.warning("身份 %s 的未授权或不可用常驻工具已排除: %s", identity.agent_id, sorted(excluded))
+            if excluded.intersection(DISCOVERY_TOOL_NAMES) and granted.difference(identity.default_tools):
+                logger.warning(
+                    "身份 %s 缺少按需加载入口，部分已授权工具将不可见。请为该角色显式授权 "
+                    "builtin.tools.discover 和 builtin.tools.load，或将需要的原工具保留为常驻项。",
+                    identity.agent_id,
+                )
         background_grants = self._tool_executor.granted_tool_names(background_identity.agent_id)
         for name in background_grants:
             if name == "delegate":
@@ -419,7 +429,9 @@ class ApplicationHost:
             if name.startswith(("builtin.assistant.", "builtin.awareness.", "builtin.process.", "builtin.system.", "builtin.background.jobs.", "builtin.background.executions.")):
                 raise RuntimeError(f"后台默认 Identity 不允许该工具: {name}")
             if handler.definition().side_effect.value != "none" and name not in {
-                "builtin.files.write_text", "builtin.background.save_artifact",
+                "builtin.files.write_text", "builtin.background.save_artifact", "builtin.files.edit",
+                "builtin.files.make_directory", "builtin.files.copy", "builtin.files.move",
+                "builtin.files.delete", "builtin.web.download",
             }:
                 raise RuntimeError(f"后台默认 Identity 只能附加允许的写工具或只读工具: {name}")
 

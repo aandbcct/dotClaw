@@ -107,21 +107,24 @@ class McpToolResult:
     is_error: bool = False
     error_message: str = ""
     structured_content: dict[str, Any] | None = field(default=None, repr=False)
+    content_types: tuple[str, ...] = ()
+    content_count: int = 0
 
     @classmethod
     def from_mcp(cls, mcp_result: "CallToolResult") -> "McpToolResult":
-        """从 tools/call 结果构建"""
+        """只提取文本和有界类型摘要，二进制及资源正文不进入工具上下文。"""
         text_parts = []
+        types = []
         for item in mcp_result.content:
-            if hasattr(item, 'text'):
+            kind = getattr(item, "type", "text" if hasattr(item, "text") else "unknown")
+            if len(types) < 32 and kind[:64] not in types:
+                types.append(kind[:64])
+            if kind == "text":
                 text_parts.append(item.text)
-            elif hasattr(item, 'data') and hasattr(item, 'mimeType'):
-                mime = getattr(item, 'mimeType', 'unknown')
-                text_parts.append(f"[{mime} content, {len(item.data)} bytes]")
-            else:
-                text_parts.append(f"[unsupported content type: {type(item).__name__}]")
         return cls(
             content="\n".join(text_parts),
+            content_types=tuple(types),
+            content_count=len(mcp_result.content),
             is_error=bool(getattr(mcp_result, "is_error", getattr(mcp_result, "isError", False))),
             structured_content=getattr(mcp_result, "structured_content", getattr(mcp_result, "structuredContent", None)),
         )

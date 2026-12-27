@@ -178,7 +178,8 @@ async def test_cancel_during_creation_retains_resource_then_cleans_once(tmp_path
 
 
 async def test_natural_exit_and_context_timeout_are_respected() -> None:
-    assert "natural-success" in await ProcessSupervisor().run("echo natural-success", 3)
+    result = await ProcessSupervisor().run(f'"{sys.executable}" -c "print(123)"', 3)
+    assert result.exit_code == 0 and result.stdout.strip() == "123" and not result.stderr
     with pytest.raises(TimeoutError):
         await execute(f'"{sys.executable}" -c "import time;time.sleep(5)"', context=ToolContext(timeout=.1))
 
@@ -208,7 +209,7 @@ async def test_cleanup_failure_is_explicit_even_after_resources_are_killed(tmp_p
         raise ResourceCleanupError("process_tree", "cleanup_verification_failed", "清理校验失败")
     monkeypatch.setattr(supervisor, "_terminate_owned", failed)
     with pytest.raises(ResourceCleanupError, match="清理校验失败"):
-        await supervisor.run("echo done", 3)
+        await supervisor.run(f'"{sys.executable}" -c "print(123)"', 3)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="真实 Runtime 安全审批链集成在 Windows 环境执行；Linux 本文件其余测试验证同一监管器")
@@ -280,7 +281,7 @@ async def test_windows_ownership_failure_cannot_run_user_command(tmp_path, monke
     marker = tmp_path / "must-not-exist"
     monkeypatch.setattr(module._kernel, "AssignProcessToJobObject", lambda *args: False)
     with pytest.raises(OSError):
-        await ProcessSupervisor().run(f'echo bad > "{marker}"', 3)
+        await ProcessSupervisor().run(f'"{sys.executable}" -c "print(123)" > "{marker}"', 3)
     assert not marker.exists()
 
 
@@ -348,3 +349,20 @@ while True: time.sleep(.01)
     assert [sig for sig, _ in calls] == [signal.SIGTERM, signal.SIGKILL]
     assert calls[1][1] - calls[0][1] >= max(0, grace - .02)
     assert not any(_alive(pid) for pid in pids)
+
+
+@pytest.mark.parametrize("code,size", [(0, 0), (7, 65536), (9, 1048576)])
+async def test_command_reports_separate_bounded_streams_and_exit(tmp_path, code, size):
+    script = tmp_path / "streams.py"
+    script.write_text(
+        f"import sys\nsys.stderr.buffer.write(b'e' * {size})\n"
+        f"sys.stdout.buffer.write(b'o' * {size})\nsys.exit({code})\n", encoding="utf-8",
+    )
+    result = await execute(_command(script, 0, tmp_path), context=ToolContext(timeout=5))
+    assert result.is_error == (code != 0)
+    assert result.error_code == ("EXECUTION_ERROR" if code else None)
+    assert result.execution_evidence == "returned"
+    assert json.loads(result.output) == {
+        "exit_code": code, "stdout": "o" * min(size, 65536), "stderr": "e" * min(size, 65536),
+        "stdout_truncated": size > 65536, "stderr_truncated": size > 65536,
+    }

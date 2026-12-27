@@ -64,10 +64,11 @@ class _BackgroundToolHandler(ToolHandler):
         )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext | None = None) -> ToolResult:
+        evidence = ToolExecutionEvidence.NOT_STARTED
         if context is None or context.scope is None or not context.agentrun_id or not context.tool_call_id:
-            return ToolResult.from_error(code=ToolErrorCode.CONFIGURATION_ERROR, message="后台任务工具需要完整运行来源上下文")
+            return ToolResult.from_error(execution_evidence=evidence, code=ToolErrorCode.CONFIGURATION_ERROR, message="后台任务工具需要完整运行来源上下文")
         if context.scope.kind is RunScopeKind.BACKGROUND or context.agent_id == "background-default":
-            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="后台任务及子运行不能创建或管理后台任务")
+            return ToolResult.from_error(execution_evidence=evidence, code=ToolErrorCode.POLICY_DENIED, message="后台任务及子运行不能创建或管理后台任务")
         try:
             args = arguments if isinstance(arguments, self._args_model) else validate_args(self._args_model, arguments)
             if isinstance(args, LinkExecutionInput) or (
@@ -81,13 +82,18 @@ class _BackgroundToolHandler(ToolHandler):
                 context.session_id, context.agentrun_id, context.tool_call_id,
             )
             operation_key = f"{context.agentrun_id}:{context.tool_call_id}"
+            if self._operation == "update":
+                command = UpdateJobInput.model_validate(args.model_dump(mode="python", exclude={"job_id", "expected_version"}, exclude_unset=True))
+            elif self._operation == "list":
+                lifecycle = JobLifecycle(args.lifecycle) if args.lifecycle else None
+            # 服务调用后若存储或回执转换异常，无法断言写入尚未发生。
+            evidence = ToolExecutionEvidence.UNKNOWN
             if isinstance(args, CreateJobInput):
                 result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ControlReceipt | ExecutionPage | ExecutionDetail | dict = await self._service.create_job(args, source, operation_key, actor=context.agent_id)
             elif isinstance(args, LinkExecutionInput):
                 receipt = await self._service.link_execution(args, operation_key, actor=context.agent_id)
                 result = receipt.model_dump(mode="json")
             elif self._operation == "update":
-                command = UpdateJobInput.model_validate(args.model_dump(mode="python", exclude={"job_id", "expected_version"}, exclude_unset=True))
                 result = await self._service.update_job(args.job_id, command, args.expected_version, operation_key)
             elif self._operation == "stop":
                 result = await self._service.stop_schedule(args.job_id, args.expected_version, operation_key)
@@ -96,7 +102,6 @@ class _BackgroundToolHandler(ToolHandler):
             elif self._operation == "cancel":
                 result = await self._service.cancel_execution(args.execution_id, operation_key)
             elif self._operation == "list":
-                lifecycle = JobLifecycle(args.lifecycle) if args.lifecycle else None
                 result = await self._service.list_jobs(JobQuery(lifecycle, args.task_id, args.before_id, args.limit))
             elif self._operation == "get":
                 result = await self._service.get_job(args.job_id)
@@ -109,21 +114,25 @@ class _BackgroundToolHandler(ToolHandler):
             else:
                 raise ValueError(f"未知后台工具操作：{self._operation}")
             output = json.dumps(_json_value(result), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            if isinstance(result, ControlReceipt) and result.status in {"failed", "stale"}:
+                return ToolResult.from_error(
+                    code=ToolErrorCode.EXECUTION_ERROR, message=output, execution_evidence=ToolExecutionEvidence.RETURNED,
+                )
             return ToolResult(output=output, execution_evidence=ToolExecutionEvidence.RETURNED)
         except ToolValidationError as error:
-            return ToolResult.from_error(code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
+            return ToolResult.from_error(execution_evidence=ToolExecutionEvidence.NOT_STARTED, code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
         except BackgroundAccessDenied as error:
-            return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message=str(error))
+            return ToolResult.from_error(execution_evidence=ToolExecutionEvidence.NOT_STARTED, code=ToolErrorCode.POLICY_DENIED, message=str(error))
         except BackgroundConflict as error:
-            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=f"后台任务发生版本、状态或幂等冲突：{error}。请重新读取当前任务后再决定是否重试。")
+            return ToolResult.from_error(execution_evidence=ToolExecutionEvidence.NOT_STARTED, code=ToolErrorCode.EXECUTION_ERROR, message=f"后台任务发生版本、状态或幂等冲突：{error}。请重新读取当前任务后再决定是否重试。")
         except ValueError as error:
-            return ToolResult.from_error(code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
+            return ToolResult.from_error(execution_evidence=evidence, code=ToolErrorCode.INVALID_ARGUMENTS, message=str(error))
         except BackgroundInvalidTransition as error:
-            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
+            return ToolResult.from_error(execution_evidence=ToolExecutionEvidence.NOT_STARTED, code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
         except BackgroundNotFound as error:
-            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, error_type=ToolErrorType.NOT_FOUND, message=str(error))
+            return ToolResult.from_error(execution_evidence=ToolExecutionEvidence.NOT_STARTED, code=ToolErrorCode.EXECUTION_ERROR, error_type=ToolErrorType.NOT_FOUND, message=str(error))
         except PersonalTaskStorageError as error:
-            return ToolResult.from_error(code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
+            return ToolResult.from_error(execution_evidence=evidence, code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
 
 
 class ResumeExecutionArgs(ExecutionIdInput):

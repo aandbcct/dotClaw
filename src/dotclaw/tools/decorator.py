@@ -28,6 +28,7 @@ class ToolPolicy(str, Enum):
     ARTIFACT_CREATE = "background.artifact.create"
     PROCESS = "process.exec"
     NETWORK = "network.http"
+    WEB_READ = "web.read"
     MCP = "mcp.call"
     ASSISTANT_READ = "assistant.read"
     ASSISTANT_WRITE = "assistant.write"

@@ -1,21 +1,27 @@
-"""内置网络搜索工具（builtin 子包 — Tool v1 阶段三）。
-
-工具名：builtin.web.search。固定调用 Tavily 固定 Provider；经 Tool v1 安全链路
-（参数校验 → Broker → Policy → 审批 → Handler → Journal）执行。网络 Tool 不存在
-Agent 可控 URL/host/endpoint 参数（开发计划 §2.2）。所有新增注释使用中文。
-"""
+"""固定服务搜索、公开网页读取及工作区排他下载。"""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
+import os
+import tempfile
+from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
+import httpx
 from pydantic import AfterValidator
 
+from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolSideEffect
+from dotclaw.tools import public_web
 from dotclaw.tools.base import ToolContext, ToolErrorCode, ToolResult
 from dotclaw.tools.decorator import ToolPolicy, tool
-from dotclaw.common.tool_replay import ToolSideEffect
+from dotclaw.tools.file_access_guard import check_path
+from dotclaw.tools.file_operations import check_resource, workspace_root
+from dotclaw.tools.function_handler import _await_io_completion
 from dotclaw.tools.network import KNOWN_NETWORK_HOSTS
 from dotclaw.tools.providers import ProviderError, TavilyProvider
 
@@ -93,3 +99,124 @@ async def web_search(
     return ToolResult(
         output=json.dumps({"query": query, "results": items}, ensure_ascii=False)
     )
+
+
+PublicURL = Annotated[str, AfterValidator(public_web.validate_url)]
+
+
+def _failure(code: ToolErrorCode, message: str, evidence: ToolExecutionEvidence) -> ToolResult:
+    return ToolResult.from_error(code=code, message=message, execution_evidence=evidence)
+
+
+async def _request(url: str, *, download: bool) -> tuple[bytes, str, str] | ToolResult:
+    try:
+        return await public_web.fetch(url, download=download)
+    except PermissionError as error:
+        return _failure(ToolErrorCode.POLICY_DENIED, str(error), ToolExecutionEvidence.NOT_STARTED)
+    except (TimeoutError, httpx.TimeoutException):
+        return _failure(ToolErrorCode.TIMEOUT, "公开网页请求超时", ToolExecutionEvidence.UNKNOWN)
+    except OverflowError as error:
+        return _failure(ToolErrorCode.RESPONSE_TOO_LARGE, str(error), ToolExecutionEvidence.RETURNED)
+    except (httpx.HTTPError, httpx.InvalidURL, OSError) as error:
+        return _failure(ToolErrorCode.NETWORK_ERROR, f"公开网页请求失败（{type(error).__name__}）",
+                        ToolExecutionEvidence.UNKNOWN)
+    except ValueError as error:
+        return _failure(ToolErrorCode.EXECUTION_ERROR, str(error), ToolExecutionEvidence.RETURNED)
+
+
+def _result(url: str, **fields) -> ToolResult:
+    source = urlsplit(url)._replace(query="").geturl()
+    output = json.dumps(dict(url=source, warning=public_web.NOTICE, **fields), ensure_ascii=False)
+    return ToolResult(output=output, execution_evidence=ToolExecutionEvidence.RETURNED)
+
+
+@tool(name="builtin.web.read", description="读取公开 HTTPS 静态网页正文或纯文本，不执行脚本或网页指令。",
+      policy=ToolPolicy.WEB_READ, timeout=20.0, side_effect=ToolSideEffect.NONE)
+async def read(url: PublicURL) -> ToolResult:
+    response = await _request(url, download=False)
+    if isinstance(response, ToolResult):
+        return response
+    try:
+        fields = await asyncio.to_thread(public_web.extract, *response)
+    except ValueError as error:
+        return _failure(ToolErrorCode.EXECUTION_ERROR, str(error), ToolExecutionEvidence.RETURNED)
+    return _result(url, **fields)
+
+
+def _check_target(path: Path, root: Path, context: ToolContext) -> None:
+    check_path(path.parent)
+    check_resource(path, root, context, change=True)
+    if path.exists():
+        raise FileExistsError("目标已存在，禁止覆盖")
+
+
+@tool(name="builtin.web.download", description="下载公开 HTTPS 文件到工作区已有目录，只能新建文件，需审批。",
+      policy=ToolPolicy.WEB_READ, needs_approval=True, timeout=25.0, side_effect=ToolSideEffect.PRESENT)
+async def download(url: PublicURL, path: str, *, context: ToolContext) -> ToolResult:
+    target = Path(path)
+    root = workspace_root(context)
+    guard = context.file_access_guard
+    if root is None or guard is None:
+        return _failure(ToolErrorCode.CONFIGURATION_ERROR, "下载需要工作区和文件保护器",
+                        ToolExecutionEvidence.NOT_STARTED)
+    evidence = ToolExecutionEvidence.NOT_STARTED
+    try:
+        _check_target(target, root, context)
+        parent = target.parent.stat()
+        response = await _request(url, download=True)
+        if isinstance(response, ToolResult):
+            return response
+        evidence = ToolExecutionEvidence.RETURNED
+        raw, kind, _ = response
+        # 写临时文件的线程不负责发布。取消时等待线程退出，再由上下文删除临时文件。
+        _check_target(target, root, context)
+        if not os.path.samestat(parent, target.parent.stat()):
+            raise PermissionError("下载期间目标目录发生变化")
+        descriptor, name = tempfile.mkstemp(dir=target.parent)
+        temporary = Path(name)
+        original = os.fstat(descriptor)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                await _await_io_completion(asyncio.to_thread(stream.write, raw))
+            with guard.lock(target):
+                _check_target(target, root, context)
+                check_path(temporary)
+                if not os.path.samestat(parent, target.parent.stat()):
+                    raise PermissionError("下载期间目标目录发生变化")
+                with temporary.open("rb") as staged:
+                    if not os.path.samestat(original, os.fstat(staged.fileno())):
+                        raise PermissionError("下载临时文件被替换")
+                    if os.name == "nt":
+                        import msvcrt
+
+                        # 覆盖正文和末尾一字节，保持到发布完成，关闭句柄自动解锁。
+                        msvcrt.locking(staged.fileno(), msvcrt.LK_NBLCK, len(raw) + 1)
+                    if staged.read(len(raw) + 1) != raw:
+                        raise ValueError("下载临时文件内容变化")
+                    if (not os.path.samestat(parent, target.parent.stat())
+                            or not os.path.samestat(original, temporary.lstat())):
+                        raise PermissionError("下载目录或临时文件被替换")
+                    # 排他发布时只有明确的目标冲突能确认未发布。
+                    evidence = ToolExecutionEvidence.UNKNOWN
+                    try:
+                        os.link(temporary, target)
+                    except FileExistsError:
+                        evidence = ToolExecutionEvidence.RETURNED
+                        raise
+        finally:
+            # 只清理本次创建的文件，不删除同名替换物。
+            before_cleanup = evidence
+            evidence = ToolExecutionEvidence.UNKNOWN
+            if (os.path.samestat(parent, target.parent.stat())
+                    and temporary.exists() and os.path.samestat(original, temporary.lstat())):
+                temporary.unlink()
+            evidence = before_cleanup
+        return _result(url, path=path, bytes=len(raw), content_type=kind, sha256=hashlib.sha256(raw).hexdigest())
+    except (ValueError, OSError) as error:
+        code = ToolErrorCode.POLICY_DENIED if isinstance(error, PermissionError) else ToolErrorCode.EXECUTION_ERROR
+        prefix = {
+            ToolExecutionEvidence.NOT_STARTED: "",
+            ToolExecutionEvidence.RETURNED: "网络请求已返回，目标文件未发布。",
+            ToolExecutionEvidence.UNKNOWN: "网络请求已返回，发布或清理结果无法确认。",
+        }[evidence]
+        return _failure(code, prefix + str(error), evidence)

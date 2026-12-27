@@ -71,7 +71,8 @@ async def test_receipts_are_isolated_per_run_and_take_effect_after_the_response(
     ledger = await engine._run_repository.load_tool_ledger(result.scope, result.run_id)
     assert [item.state for item in ledger.calls] == [ToolCallState.SUCCEEDED] * 5
     receipts = {item.call.call_id: json.loads(item.result.output) for item in ledger.calls if item.call.name != "lookup"}
-    assert receipts["search"] == receipts["same"] == [
+    assert receipts["search"] == receipts["same"]
+    assert receipts["search"]["tools"] == [
         {"name": "lookup", "description": "冻结的查询说明", "loaded": False}
     ]
     assert receipts["load"] == {"loaded": ["lookup"], "already_loaded": [LOAD], "unavailable": ["unknown"]}
@@ -179,3 +180,17 @@ async def test_compaction_counts_the_loaded_schema_again_before_sending(tmp_path
     assert counted == [DISCOVERY_TOOL_NAMES, TOOLS, TOOLS]
     assert _names(llm.contexts[-1]) == TOOLS
     assert any("已压缩的历史事实" in message.content for message in llm.contexts[-1].messages)
+
+
+async def test_discover_and_load_takes_effect_in_next_request(tmp_path):
+    calls = []
+    llm = ScriptedLLM([
+        (ToolCall("find", DISCOVER, {"query": "冻结", "load": True}),),
+        (ToolCall("use", "lookup", {}),),
+        None,
+    ])
+    engine = _stack(tmp_path, llm, calls)
+    result = await engine.execute(_tool_request("combined"))
+    assert result.state.outcome() is RunOutcome.COMPLETED, result.error
+    assert [_names(context) for context in llm.contexts] == [DISCOVERY_TOOL_NAMES, TOOLS, TOOLS]
+    assert calls == ["lookup"]

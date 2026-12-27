@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import asyncio
 from ..common.resource_errors import ResourceCleanupError
+import json
 import logging
 import re
 from typing import Any
 
+from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.tools.base import (
+    ToolErrorCode,
     ToolDefinition,
     ToolExecutionContext,
     ToolResult,
@@ -163,11 +166,24 @@ class McpToolAdapter(ToolHandler):
             result = await self._client.call_tool(
                 self._mcp_tool_name, arguments, timeout=timeout
             )
-            return ToolResult(
-                output=result.content,
-                is_error=result.is_error,
-                error_code="EXECUTION_ERROR" if result.is_error else None,
-            )
+            output = result.content
+            if (result.structured_content is not None
+                    or any(kind != "text" for kind in result.content_types)):
+                summary = {
+                    "text": result.content,
+                    "content_types": result.content_types,
+                    "content_count": result.content_count,
+                }
+                if result.structured_content is not None:
+                    # 账本回查需要完整结果，展示和送模时再限制长度。
+                    summary["structuredContent"] = result.structured_content
+                output = json.dumps(summary, ensure_ascii=False)
+            if result.is_error:
+                return ToolResult.from_error(
+                    code=ToolErrorCode.EXECUTION_ERROR, message=output or result.error_message or "MCP 工具返回失败",
+                    execution_evidence=ToolExecutionEvidence.RETURNED,
+                )
+            return ToolResult(output=output, execution_evidence=ToolExecutionEvidence.RETURNED)
         except asyncio.CancelledError:
             raise
         except ResourceCleanupError:
@@ -177,6 +193,7 @@ class McpToolAdapter(ToolHandler):
                 output=f"MCP 工具执行超时（{timeout}s）",
                 is_error=True,
                 error_code="TIMEOUT",
+                execution_evidence=ToolExecutionEvidence.UNKNOWN,
                 error_type="timeout",
             )
         except McpUnavailableError as e:
@@ -184,6 +201,7 @@ class McpToolAdapter(ToolHandler):
                 output=f"MCP server 不可用: {e}",
                 is_error=True,
                 error_code="MCP_UNAVAILABLE",
+                execution_evidence=ToolExecutionEvidence.NOT_STARTED,
                 error_type="mcp_unavailable",
             )
         except Exception as e:
@@ -191,6 +209,7 @@ class McpToolAdapter(ToolHandler):
                 output=f"MCP 工具执行错误: {e}",
                 is_error=True,
                 error_code="EXECUTION_ERROR",
+                execution_evidence=ToolExecutionEvidence.UNKNOWN,
                 error_type="execution",
             )
 

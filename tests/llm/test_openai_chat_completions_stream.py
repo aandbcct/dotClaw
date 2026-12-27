@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -437,6 +438,39 @@ async def test_protocol_tool_name_is_reversible() -> None:
     assert len(sent_name) <= 64
     assert "." not in sent_name
     assert returned_calls[0].name == canonical_name
+
+
+async def test_builtin_wire_names_are_short_and_collisions_fail_closed() -> None:
+    client = _FakeClient([])
+    names = ("builtin.tools.load", "builtin.awareness.sources.list", "builtin.files.read_text")
+    definitions = [ToolDefinition(name, "", {}) for name in names]
+    encoded, decoded = client._build_tool_name_maps([], definitions)
+    assert encoded["builtin.tools.load"] == "builtin__tools__load"
+    assert all(decoded[encoded[name]] == name for name in names)
+    assert encoded["builtin.files.read_text"].endswith("files__read_text")
+    assert client._to_wire_tool_name("mcp.server.read").startswith("dc_")
+    assert client._to_wire_tool_name("builtin." + "x" * 64).startswith("dc_")
+    with pytest.raises(ValueError, match="映射冲突"):
+        client._build_tool_name_maps([], [*definitions, ToolDefinition("builtin__tools__load", "", {})])
+    with pytest.raises(ValueError, match="映射冲突"):
+        client._build_tool_name_maps([Message(role="tool", name="builtin__tools__load", content="旧结果")], definitions)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_model_must_return_the_requested_protocol_name(stream: bool) -> None:
+    """不能把碰巧等于内部名的未绑定字符串当作本轮协议名。"""
+    name = "builtin.tools.load"
+    if stream:
+        client = _FakeClient([_chunk(_delta(tc=[{"i": 0, "id": "c", "n": name, "a": "{}"}]), finish="tool_calls")])
+    else:
+        client = _FakeNonStreamClient("")
+        client._response.choices[0].message.tool_calls = [
+            SimpleNamespace(id="c", function=SimpleNamespace(name=name, arguments="{}")),
+        ]
+    with pytest.raises(ValueError, match="未绑定的工具协议名"):
+        _ = [chunk async for chunk in client.chat(
+            [Message(role="user", content="加载工具")], tools=[ToolDefinition(name, "", {})], stream=stream,
+        )]
 
 
 async def test_historical_tool_call_uses_same_wire_name() -> None:

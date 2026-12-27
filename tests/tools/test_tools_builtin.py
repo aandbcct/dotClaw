@@ -18,10 +18,23 @@ EXPECTED_NAMES = {
     "builtin.files.read_text",
     "builtin.files.write_text",
     "builtin.files.list_directory",
+    "builtin.files.find",
+    "builtin.files.search",
+    "builtin.files.info",
+    "builtin.files.edit",
+    "builtin.files.make_directory",
+    "builtin.files.move",
+    "builtin.files.copy",
+    "builtin.files.delete",
     "builtin.process.execute",
     "builtin.system.get_info",
     "builtin.system.get_time",
     "builtin.web.search",
+    "builtin.web.read",
+    "builtin.web.download",
+    "builtin.tools.authorize",
+    "builtin.results.read",
+    "builtin.results.search",
     "builtin.weather.get_forecast",
     "builtin.math.calculate",
 }
@@ -78,7 +91,9 @@ def test_schemas_required_and_defaults(handlers) -> None:
     assert "out/result.json" in rt.parameters["properties"]["path"]["description"]
 
     wt = handlers["builtin.files.write_text"].definition()
-    assert set(wt.parameters["required"]) == {"path", "content"}
+    assert wt.parameters["required"] == ["path"]
+    assert wt.parameters["properties"]["append"]["default"] is False
+    assert {"content", "content_ref"} <= wt.parameters["properties"].keys()
     assert "不要重复拼接 workspace" in wt.parameters["properties"]["path"]["description"]
 
     ld = handlers["builtin.files.list_directory"].definition()
