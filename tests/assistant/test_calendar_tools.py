@@ -911,6 +911,11 @@ async def test_g05_cross_midnight_weekly_change_requires_both_days(chat):
     await chat.call("calendar.preferences.set", {**value, "windows": [late]}, error="forbidden")
     saved = await chat.call("calendar.preferences.set", {**value, "windows": [late, early]})
     assert saved["data"]["windows"] == [late, early]
+    remove = {**value, "expected_version": saved["data"]["version"],
+              "source_quote": chat.turn("删除每周日23点到1点的禁排时间")}
+    await chat.call("calendar.preferences.set", {**remove, "windows": [early]}, error="forbidden")
+    removed = await chat.call("calendar.preferences.set", {**remove, "windows": []})
+    assert removed["data"]["windows"] == []
 
 
 @pytest.mark.asyncio
@@ -1106,3 +1111,31 @@ async def test_g21_transparent_event_requires_requested_calendar_coverage(chat):
     args["source_quote"] = chat.turn("只按本地安排明天14点到15点不占用时间的纪念日")
     saved = await chat.call("tasks.create", args)
     assert not saved["task_refs"][0]["planning"]["busy"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["不可排", "不能排", "不允许安排"])
+async def test_g05_negative_window_never_becomes_the_only_allowed_time(chat, word):
+    quote = chat.turn(f"把每周一19点到22点设为{word}时间")
+    current = (await chat.call("calendar.preferences.get", {}))["data"]
+    args = {"timezone": current["timezone"], "expected_version": current["version"], "source_quote": quote}
+    rule = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "block"}
+    await chat.call("calendar.preferences.set", {**args, "windows": [{**rule, "mode": "allow"}]}, error="forbidden")
+    assert (await chat.call("calendar.preferences.get", {}))["data"] == current
+    saved = await chat.call("calendar.preferences.set", {**args, "windows": [rule]})
+    assert saved["data"]["windows"] == [rule]
+
+
+@pytest.mark.asyncio
+async def test_g05_delete_last_window_by_its_actual_day_mode_and_hours(chat):
+    quote = chat.turn("把每周一19点到22点设为禁排时间")
+    current = (await chat.call("calendar.preferences.get", {}))["data"]
+    rule = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "block"}
+    first = (await chat.call("calendar.preferences.set", {"source_quote": quote, "timezone": current["timezone"],
+        "expected_version": current["version"], "windows": [rule]}))["data"]
+    remove = {"timezone": first["timezone"], "expected_version": first["version"], "windows": []}
+    for phrase in ("删除每周一可排时间19点到22点", "删除每周一19点到21点的禁排时间", "删除每周二19点到22点的禁排时间"):
+        await chat.call("calendar.preferences.set", {**remove, "source_quote": chat.turn(phrase)}, error="forbidden")
+        assert (await chat.call("calendar.preferences.get", {}))["data"] == first
+    saved = await chat.call("calendar.preferences.set", {**remove, "source_quote": chat.turn("删除每周一19点到22点的禁排时间")})
+    assert saved["data"]["windows"] == [] and saved["data"]["version"] == first["version"] + 1
