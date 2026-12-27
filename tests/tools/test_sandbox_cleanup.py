@@ -15,6 +15,7 @@ from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.sandbox import SANDBOX_TOOLS
 from dotclaw.runtime.domain.cancellation import CancellationPhase
 from dotclaw.runtime.domain.context import SuccessCommitIntent
+from dotclaw.runtime.domain.events import RunEventType
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
@@ -84,6 +85,66 @@ async def test_pending_success_cannot_start_new_sandbox_client(tmp_path):
     assert await engine._run_repository.has_pending_success_commit(run.scope, run_id)
 
 
+async def test_abandon_rechecks_success_intent_after_release(tmp_path):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    run = await engine._run_repository.find_run(run_id)
+    other = _engine(tmp_path / "runtime")._run_repository
+
+    async def release(key):
+        await service.release(key)
+        intent = SuccessCommitIntent("conversation", None, RunOutcome.COMPLETED, key, run.projection_session_id)
+        await other.save_success_commit_intent(run.scope, key, intent)
+
+    engine._release_sandbox = release
+    result = await engine.abandon_run(run_id)
+    assert not result.state.is_ended()
+    assert not (await other.find_run(run_id)).state.is_ended()
+    assert await other.has_pending_success_commit(run.scope, run_id)
+    assert await engine._checkpoint_repository.load(run.scope, run_id)
+    assert not engine._cancellation_service.has_driver(run_id)
+
+
+async def test_preflight_rechecks_run_after_interrupted_success_recovers(tmp_path, monkeypatch):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    repository = engine._run_repository
+    other = _engine(tmp_path / "runtime")._run_repository
+    # 事务文件已写，运行摘要还没来得及标明成功意图。
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "save_success_commit_intent", AsyncMock(side_effect=OSError("中断提交")))
+        with pytest.raises(OSError, match="中断提交"):
+            await engine.start_prepared(run_id)
+    assert await other.has_pending_success_commit(request.scope, run_id)
+    pending = repository.has_pending_success_commit
+
+    async def after_recovery(scope, key):
+        assert (await other.load_run(scope, key)).state.outcome() is RunOutcome.COMPLETED
+        return await pending(scope, key)
+
+    monkeypatch.setattr(repository, "has_pending_success_commit", after_recovery)
+    with pytest.raises(PermissionError, match="停止"):
+        await service.image_id(run_id, request.execution_binding.sandbox_id, "local")
+    service.backend.image_id.assert_not_awaited()
+    assert not await other.has_pending_success_commit(request.scope, run_id)
+
+
+async def test_abandon_after_final_release_failure_appends_to_actual_events(tmp_path):
+    engine, request, service, _ = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    engine._release_sandbox = AsyncMock(side_effect=ResourceCleanupError(
+        "container", "sandbox_cleanup_unverified", "首次回收失败"))
+    with pytest.raises(ResourceCleanupError):
+        await engine.start_prepared(run_id)
+    engine._release_sandbox = service.release
+    result = await engine.abandon_run(run_id)
+    assert result.state.outcome() is RunOutcome.ABANDONED
+    events = await engine._run_repository.load_events(request.scope, run_id)
+    assert [event.sequence for event in events] == list(range(1, len(events) + 1))
+    assert events[-1].event_type is RunEventType.RUN_ABANDONED
+    assert await engine._checkpoint_repository.load(request.scope, run_id) is None
+
+
 async def test_abandon_rechecks_client_failure_between_release_and_commit(tmp_path):
     engine, request, service, _ = scenario(tmp_path, [])
     run_id = await engine.prepare_run(request)
@@ -149,6 +210,49 @@ async def test_preflight_client_failure_survives_full_disk_and_restart(tmp_path,
     assert result.state.outcome() is RunOutcome.CANCELLED
 
 
+async def test_confirmation_audit_excludes_new_removal_failure(tmp_path, monkeypatch):
+    engine, request, service, _ = scenario(tmp_path, _calls())
+    engine._tool_port._executor._approval_commands.add(EXECUTE)
+    engine._confirm_sandbox = service.confirm_cleanup
+    first = await engine.execute(request)
+    waiting = await engine.resolve_approval(first.approval_id, True)
+    run_id = waiting.run_id
+    service.backend.remove.side_effect = ResourceCleanupError(
+        "process_tree", "process_handle_close_failed", "移除客户端未退出")
+    await engine.request_cancel(run_id, "停止")
+    assert not (await engine.complete_cancellation(run_id)).state.is_ended()
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_event", AsyncMock(side_effect=OSError("审计写入失败")))
+        with pytest.raises(OSError, match="审计写入失败"):
+            await engine.confirm_cancellation_cleanup(run_id, "写入确认依据")
+    assert service._process_marker(run_id, removing=True).exists()
+    assert (await engine.refresh_cancellation_progress(run_id)).phase is CancellationPhase.BLOCKED
+    event = engine._event
+    attempts = []
+
+    async def during_audit(run, sequence, event_type, *args):
+        result = await event(run, sequence, event_type, *args)
+        if event_type is RunEventType.CANCELLATION_CLEANUP_CONFIRMED:
+            # 人工核实的是旧故障，不能顺便确认宿主关闭重试产生的新故障。
+            with pytest.raises(ResourceCleanupError):
+                await service.release(run_id)
+            attempts.append(service.backend.remove.await_count)
+            service.backend.remove.side_effect = None
+        return result
+
+    monkeypatch.setattr(engine, "_event", during_audit)
+    try:
+        result = await engine.confirm_cancellation_cleanup(run_id, "已核实旧客户端退出")
+        assert attempts == [1]
+        assert result.state.outcome() is RunOutcome.CANCELLED
+        assert service.backend.remove.await_count == 2
+    finally:
+        service.backend.remove.side_effect = None
+        with service.confirm_cleanup(run_id):
+            pass
+        await service.shutdown()
+
+
 async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
     engine, request, service, _ = scenario(tmp_path, _calls())
     engine._tool_port._executor._approval_commands.add(EXECUTE)
@@ -163,8 +267,8 @@ async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
 
     async def retry(*args):
         # 另一宿主对上次故障的人工确认不能撤下本次回收所需的证据。
-        with pytest.raises(ResourceCleanupError, match="尚未结束"):
-            other.confirm_cleanup(run_id)
+        with pytest.raises(ResourceCleanupError, match="尚未结束"), other.confirm_cleanup(run_id):
+            pytest.fail("仍在移除时不能写入确认审计")
         raise fault
 
     try:
@@ -174,11 +278,13 @@ async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
         service.backend.remove.side_effect = None
         with pytest.raises(ResourceCleanupError, match="客户端"):
             await service.release(run_id)
-        other.confirm_cleanup(run_id)
+        with other.confirm_cleanup(run_id):
+            assert other._process_marker(run_id, removing=True).exists()
         await service.release(run_id)
     finally:
         service.backend.remove.side_effect = None
-        other.confirm_cleanup(run_id)
+        with other.confirm_cleanup(run_id):
+            pass
         await service.shutdown()
 
 
@@ -293,7 +399,8 @@ async def test_directory_retry_does_not_start_an_unowned_client(tmp_path: Path, 
         service.backend.remove.assert_awaited_once()
     finally:
         service.backend.remove.side_effect = None
-        service.confirm_cleanup(run_id)
+        with service.confirm_cleanup(run_id):
+            pass
         await service.shutdown()
 
 
@@ -617,7 +724,8 @@ async def test_client_failure_before_cancel_still_requires_confirmation(tmp_path
             engine._confirm_sandbox = restarted.confirm_cleanup
             engine._recovered_sandboxes = frozenset(restarted.recovered)
         await service.release("unrelated")
-        service.confirm_cleanup("unrelated")
+        with service.confirm_cleanup("unrelated"):
+            assert service._process_marker(run_id, removing=True).exists()
         await engine.request_cancel(run_id, "稍后停止")
         assert not (await engine.complete_cancellation(run_id)).state.is_ended()
         blocked = await engine.refresh_cancellation_progress(run_id)

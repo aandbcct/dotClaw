@@ -158,9 +158,12 @@ class SandboxService:
             raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "沙箱客户端进程或句柄尚未确认释放")
         if self.run_repository is not None:
             run = await self.run_repository.find_run(run_id)
+            if run is None or await self.run_repository.has_pending_success_commit(run.scope, run_id):
+                raise PermissionError("沙箱任务已停止或正在提交结果")
+            # 既有成功事务可由其他宿主补偿，意图消失后须读取已落盘的终态。
+            run = await self.run_repository.load_run_snapshot(run.scope, run_id)
             if (run is None or run.state.is_ended() or not run.execution_binding
                     or run.execution_binding.sandbox_id != sandbox_id
-                    or await self.run_repository.has_pending_success_commit(run.scope, run_id)
                     or await self.run_repository.load_cancellation(run.scope, run_id) is not None):
                 raise PermissionError("沙箱任务已停止或绑定失效")
 
@@ -344,9 +347,11 @@ class SandboxService:
                 except OSError as error:
                     raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "无法撤下客户端待核记录") from error
 
-    def confirm_cleanup(self, run_id: str) -> None:
-        """仅在本次运行的客户端人工确认已写入审计后解除标记。"""
+    @contextmanager
+    def confirm_cleanup(self, run_id: str) -> Iterator[None]:
+        """审计期间锁住普通与移除客户端，仅在审计成功后撤下本次标记。"""
         with self._admission(run_id), self._admission(run_id, removing=True):
+            yield
             self._process_marker(run_id).unlink(missing_ok=True)
             self._process_marker(run_id, removing=True).unlink(missing_ok=True)
 

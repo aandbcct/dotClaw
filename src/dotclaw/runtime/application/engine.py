@@ -7,7 +7,7 @@ import json
 import time
 import logging
 import uuid
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -174,7 +174,7 @@ class RuntimeEngine:
         confirm_run_tools: Callable[[str], None] | None = None,
         repeat_policy: ToolRepeatPolicy | None = None,
         release_sandbox: Callable[[str], Awaitable[None]] | None = None,
-        confirm_sandbox: Callable[[str], None] | None = None,
+        confirm_sandbox: Callable[[str], AbstractContextManager[None]] | None = None,
         sandbox_commit_guard: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         recovered_sandboxes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
@@ -994,12 +994,13 @@ class RuntimeEngine:
                     raise ValueError("只有已请求取消且BLOCKED的非终态运行可人工确认")
                 if self._cancellation_service.has_driver(run_id) or any(not handle.task.done() for handle in self._cancellation_service.pending_operations(run_id)):
                     raise ValueError("运行仍有驱动或在途能力，拒绝人工确认")
-                events = await self._run_repository.load_events(run.scope, run_id)
-                await self._event(run, len(events), RunEventType.CANCELLATION_CLEANUP_CONFIRMED, (),
-                    "人工确认资源已经停止", {"request_id": record.request.request_id, "manual": True, "reason": reason})
-                if (record.diagnostic_code in {_SANDBOX_PROCESS_CLEANUP, _JOINT_PROCESS_CLEANUP}
-                        and self._confirm_sandbox is not None):
-                    self._confirm_sandbox(run_id)
+                # 先排除新的沙箱客户端，再写审计。写入失败时仍保留待核标记。
+                sandbox_fault = record.diagnostic_code in {_SANDBOX_PROCESS_CLEANUP, _JOINT_PROCESS_CLEANUP}
+                guard = self._confirm_sandbox(run_id) if sandbox_fault and self._confirm_sandbox is not None else nullcontext()
+                with guard:
+                    events = await self._run_repository.load_events(run.scope, run_id)
+                    await self._event(run, len(events), RunEventType.CANCELLATION_CLEANUP_CONFIRMED, (),
+                        "人工确认资源已经停止", {"request_id": record.request.request_id, "manual": True, "reason": reason})
                 self._cancellation_service.confirm_cleanup(run_id)
                 await self._run_repository.save_cancellation(run.scope, replace(record, revision=record.revision + 1,
                     phase=CancellationPhase.DRAINING, diagnostic_code=None, pending_operation_ids=(), updated_at=utc_now_iso()), expected_revision=record.revision)
@@ -1293,6 +1294,10 @@ class RuntimeEngine:
                 async with AsyncExitStack() as cleanup, self._cancellation_service.gate(run_id):
                     if await self._run_repository.load_cancellation(target.scope, run_id) is None:
                         async with self._guard_sandbox_commit(target):
+                            # 锁外回收期间，另一宿主可能已取得成功提交权。
+                            committing_result = await self._pending_success_result_locked(target)
+                            if committing_result is not None:
+                                return committing_result
                             return await _await_control(self._abandon_run_locked(run_id, cleanup))
             finally:
                 await _await_control(self._unregister_driver(run_id))
@@ -1303,8 +1308,12 @@ class RuntimeEngine:
         run: AgentRun | None = await self._run_repository.find_run(run_id)
         if run is None or run.state.is_ended():
             raise LookupError("Run 不存在或已结束，无法放弃")
-        checkpoint: RunCheckpoint | None = await self._checkpoint_repository.load(run.scope, run.run_id)
-        event_sequence: int = checkpoint.event_sequence if checkpoint is not None else 0
+        if run.execution_binding and run.execution_binding.sandbox_id:
+            # 模型已回复但沙箱回收失败时，事件账本已领先于模型调用前的检查点。
+            event_sequence = len(await self._run_repository.load_events(run.scope, run_id))
+        else:
+            checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
+            event_sequence = checkpoint.event_sequence if checkpoint is not None else 0
         if run.profile is None:
             raise RunPersistenceError("运行缺少冻结 RunProfile，不能放弃")
         input_message = next(
