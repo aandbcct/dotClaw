@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import { ApiError, getTaskFollowup, recordTaskFollowupFeedback, retryTaskFollowup, setTaskFollowup, stopTaskFollowup } from "./api";
-import { dateTimeInputValue, dateTimeToRfc3339 } from "./reminderTime";
-import type { AssistantOperationResult, FollowupDetail, FollowupFeedbackRequest, FollowupRetryRequest, FollowupSetRequest, FollowupStopRequest, PersonalTaskStatus } from "./types";
+import { CalendarReviewCard, webReviewFromError } from "./CalendarReviewCard";
+import { CalendarTimeFields } from "./CalendarTimeFields";
+import { draftTime, timeDraft } from "./calendarTime";
+import type { CalendarReview, PersonalTaskKind, AssistantOperationResult, FollowupDetail, FollowupFeedbackRequest, FollowupRetryRequest, FollowupSetRequest, FollowupStopRequest, PersonalTaskStatus } from "./types";
 
 interface PendingAction { requestId: string; label: string; send: () => Promise<AssistantOperationResult>; }
 
-export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, schedulerEnabled, onChanged }: {
+export function FollowupDetails({ taskKind, taskId, taskVersion, taskStatus, timezone, schedulerEnabled, onChanged }: {
   taskId: string;
+  taskKind?: PersonalTaskKind;
   taskVersion: number;
   taskStatus: PersonalTaskStatus;
   timezone: string;
   schedulerEnabled: boolean | null;
-  onChanged: () => void;
+  onChanged: (result: AssistantOperationResult) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -26,11 +29,14 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
   const [report, setReport] = useState<FollowupFeedbackRequest["report"]>("updated");
   const [summary, setSummary] = useState("");
   const [blocker, setBlocker] = useState("");
-  const [nextContactDate, setNextContactDate] = useState("");
-  const [nextContactTime, setNextContactTime] = useState("09:00");
+  const [contact, setContact] = useState(() => timeDraft(null, timezone));
+  const [schedule, setSchedule] = useState(() => timeDraft(null, timezone));
+  const [adjustTime, setAdjustTime] = useState(false);
+  const [adjustContact, setAdjustContact] = useState(false);
+  const [review, setReview] = useState<CalendarReview | null>(null);
+  const [revising, setRevising] = useState(false);
   const [nextContactPurpose, setNextContactPurpose] = useState("");
-  const [contactAfterDate, setContactAfterDate] = useState("");
-  const [contactAfterTime, setContactAfterTime] = useState("");
+  const [contactAfterDraft, setContactAfterDraft] = useState({ date: "", time: "", instant: "" });
   const [contactAfterChanged, setContactAfterChanged] = useState(false);
   const [clearContactAfter, setClearContactAfter] = useState(false);
 
@@ -43,14 +49,10 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
       if (updateDrafts) {
         setAgreement(response.followup?.arrangement?.agreement || "");
         const nextContact = response.followup?.arrangement?.next_contact;
-        const local = nextContact ? dateTimeInputValue(nextContact.at, timezone) : { date: "", time: "09:00" };
-        setNextContactDate(local.date);
-        setNextContactTime(local.time);
+        setContact(timeDraft(nextContact ? { kind: "datetime", value: nextContact.at } : null, timezone));
         setNextContactPurpose(nextContact?.purpose || "");
         const contactAfter = response.followup?.arrangement?.contact_after;
-        const contactAfterLocal = contactAfter ? dateTimeInputValue(contactAfter, timezone) : { date: "", time: "" };
-        setContactAfterDate(contactAfterLocal.date);
-        setContactAfterTime(contactAfterLocal.time);
+        setContactAfterDraft(contactAfter ? timeDraft({ kind: "datetime", value: contactAfter }, timezone) : { date: "", time: "", instant: "" });
         setContactAfterChanged(false);
         setClearContactAfter(false);
       }
@@ -84,12 +86,15 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
       setRetryAction(null);
       setEditingAgreement(false);
       if (action.label === "记录进展") {
-        setSummary("");
-        setBlocker("");
+        setSummary(""); setBlocker(""); setReview(null); setRevising(false); setAdjustTime(false); setAdjustContact(false);
       }
       await reload(false, true);
-      onChanged();
+      onChanged(result);
     } catch (reason) {
+      const nextReview = webReviewFromError(reason);
+      if (nextReview) {
+        setReview(nextReview); setRevising(false); setRetryAction(null); setConflict(false); return;
+      }
       const apiError = reason instanceof ApiError ? reason : null;
       setConflict(apiError?.status === 409);
       setError(reason instanceof Error ? reason.message : "跟进操作未确认");
@@ -146,6 +151,13 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
     event.preventDefault();
     const text = summary.trim();
     if (!detail?.arrangement || !text) return;
+    let updates: Pick<FollowupFeedbackRequest, "scheduled_time" | "next_contact">;
+    try {
+      updates = {
+        ...(adjustTime ? { scheduled_time: { kind: "datetime", value: draftTime(schedule, timezone) } } : {}),
+        ...(adjustContact ? { next_contact: { at: draftTime(contact, timezone), purpose: nextContactPurpose.trim() } } : {}),
+      };
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "时间无效"); return; }
     submitAction("记录进展", (requestId) => {
       const input: FollowupFeedbackRequest = {
         task_id: taskId,
@@ -156,6 +168,8 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
         summary: text,
         request_id: requestId,
         ...(blocker.trim() ? { blocker: blocker.trim() } : {}),
+        ...updates,
+        ...(review ? { review_id: review.request_id, review_version: review.version } : {}),
       };
       return recordTaskFollowupFeedback(taskId, input);
     });
@@ -169,11 +183,11 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
     let at: string;
     let lowerBound: { contact_after?: string | null } = {};
     try {
-      at = dateTimeToRfc3339(nextContactDate, nextContactTime, timezone);
+      at = draftTime(contact, timezone);
       const contactAfterExists = detail.arrangement.contact_after !== null;
       if (clearContactAfter) lowerBound = { contact_after: null };
       else if (contactAfterExists || contactAfterChanged) {
-        lowerBound = { contact_after: dateTimeToRfc3339(contactAfterDate, contactAfterTime, timezone) };
+        lowerBound = { contact_after: draftTime(contactAfterDraft, timezone) };
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "联系时间无效");
@@ -279,25 +293,46 @@ export function FollowupDetails({ taskId, taskVersion, taskStatus, timezone, sch
           <summary>调整下次联系</summary>
           <p className="followup-details__hint">这是明确约定的联系时间；联系下限和时间冲突时，系统会要求核对。</p>
           <form className="followup-details__form" onSubmit={saveNextContact}>
-            <label>联系日期与时刻 · {timezone}<span className="followup-date-fields"><input type="date" aria-label="下次联系日期" required value={nextContactDate} onChange={(event) => setNextContactDate(event.target.value)} disabled={busy || retrying} /><input type="time" aria-label="下次联系时刻" required value={nextContactTime} onChange={(event) => setNextContactTime(event.target.value)} disabled={busy || retrying} /></span></label>
+            <CalendarTimeFields label={"联系日期与时刻 · " + timezone} dateLabel="下次联系日期" timeLabel="下次联系时刻" timezone={timezone} value={contact} onChange={setContact} disabled={busy || retrying} />
             <label>联系目的<input maxLength={200} required value={nextContactPurpose} onChange={(event) => setNextContactPurpose(event.target.value)} disabled={busy || retrying} /></label>
-            <label>最早可联系 · {timezone}<span className="followup-date-fields"><input type="date" aria-label="最早可联系日期" value={contactAfterDate} onChange={(event) => { setContactAfterDate(event.target.value); setContactAfterChanged(true); setClearContactAfter(false); }} disabled={busy || retrying} /><input type="time" aria-label="最早可联系时刻" value={contactAfterTime} onChange={(event) => { setContactAfterTime(event.target.value); setContactAfterChanged(true); setClearContactAfter(false); }} disabled={busy || retrying} /></span></label>
+            <CalendarTimeFields label={"最早可联系 · " + timezone} dateLabel="最早可联系日期" timeLabel="最早可联系时刻" timezone={timezone} value={contactAfterDraft} onChange={(value) => { setContactAfterDraft(value); setContactAfterChanged(true); setClearContactAfter(false); }} disabled={busy || retrying} required={false} />
             <p className="followup-details__hint">联系下限与明确联系时间冲突时，可在本次提交中一起调整。空输入不会自动清除已有下限。</p>
-            {arrangement.contact_after && <button type="button" disabled={busy || retrying} onClick={() => { setContactAfterDate(""); setContactAfterTime(""); setContactAfterChanged(false); setClearContactAfter(true); }}>{clearContactAfter ? "本次会清除联系下限" : "清除最早可联系下限"}</button>}
+            {arrangement.contact_after && <button type="button" disabled={busy || retrying} onClick={() => { setContactAfterDraft({ date: "", time: "", instant: "" }); setContactAfterChanged(false); setClearContactAfter(true); }}>{clearContactAfter ? "本次会清除联系下限" : "清除最早可联系下限"}</button>}
             <button type="submit" disabled={busy || !nextContactPurpose.trim()}>保存联系时间</button>
             {arrangement.next_contact && <button type="button" disabled={busy || retrying} onClick={cancelNextContact}>取消这次联系</button>}
           </form>
         </details>}
         {!isEnded && arrangement?.status === "active" && <details className="followup-details__feedback">
           <summary>记录进展</summary>
-          <form className="followup-details__form" onSubmit={sendFeedback}>
+          {review && !revising ? <CalendarReviewCard origin="web" review={review} timezone={timezone} onBusy={setBusy}
+            onResolved={(result, decision) => {
+              setReview(null); setRevising(false);
+              if (decision !== "abandon") {
+                setSummary(""); setBlocker(""); setAdjustTime(false); setAdjustContact(false);
+                void reload(); onChanged(result);
+              }
+            }}
+            onEdit={(current, slot) => {
+              setReview(current); setRevising(true);
+              if (slot) { setAdjustTime(true); setSchedule(timeDraft({ kind: "datetime", value: slot.start }, timezone)); }
+            }} /> : <form className="followup-details__form" onSubmit={sendFeedback}>
+            {review && <p>正在改选「{review.summary}」 · v{review.version} <button type="button" disabled={busy || retrying} onClick={() => setRevising(false)}>返回确认</button></p>}
             <label>反馈类型<select value={report} onChange={(event) => setReport(event.target.value as FollowupFeedbackRequest["report"])} disabled={busy || retrying}>
               <option value="updated">有新进展</option><option value="not_done">尚未完成</option><option value="completed">已完成</option><option value="cancelled">已取消</option>
             </select></label>
             <label>进展<textarea required maxLength={1000} value={summary} onChange={(event) => setSummary(event.target.value)} disabled={busy || retrying} /></label>
             <label>阻碍（可选）<textarea maxLength={1000} value={blocker} onChange={(event) => setBlocker(event.target.value)} disabled={busy || retrying} /></label>
-            <button type="submit" disabled={busy || !summary.trim()}>保存进展</button>
-          </form>
+            {taskKind === "task" && <>
+              <label><input type="checkbox" checked={adjustTime} disabled={busy || retrying} onChange={(event) => setAdjustTime(event.target.checked)} />同时调整执行时间</label>
+              {adjustTime && <CalendarTimeFields label={"新执行时间 · " + timezone} dateLabel="反馈执行日期" timeLabel="反馈执行时刻" timezone={timezone} value={schedule} onChange={setSchedule} disabled={busy || retrying} />}
+            </>}
+            <label><input type="checkbox" checked={adjustContact} disabled={busy || retrying} onChange={(event) => setAdjustContact(event.target.checked)} />同时约定下次联系</label>
+            {adjustContact && <>
+              <CalendarTimeFields label={"约定联系 · " + timezone} dateLabel="反馈联系日期" timeLabel="反馈联系时刻" timezone={timezone} value={contact} onChange={setContact} disabled={busy || retrying} />
+              <label>本次联系目的<input required maxLength={200} value={nextContactPurpose} onChange={(event) => setNextContactPurpose(event.target.value)} disabled={busy || retrying} /></label>
+            </>}
+            <button type="submit" disabled={busy || retrying || !summary.trim() || (adjustContact && !nextContactPurpose.trim())}>保存进展</button>
+          </form>}
         </details>}
       </>}
       {retryAction && <button type="button" disabled={busy} onClick={() => void runAction(retryAction)}>{busy ? "正在重试…" : `重试：${retryAction.label}`}</button>}

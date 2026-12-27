@@ -3,11 +3,19 @@ tools:
   builtin_enabled: true
   mcp_enabled: false
   skill_enabled: true
+  # 仅本次运行有效。preapproved 默认关闭，需用户先批准命名模板。
+  task_templates:
+    reports:
+      agents: [default, personal-assistant, background-default]
+      tools: [builtin.files.read_text, builtin.files.write_text, builtin.files.edit, builtin.files.make_directory]
+      root: reports
+      preapproved: false
   policy:
     workspace_root: /workspace
     rules:
       workspace.read: allow
       workspace.write: ask
+      web.read: ask
       process.exec: ask
       mcp.connect: ask
       mcp.call: ask
@@ -62,6 +70,21 @@ rbac:
   roles:
     workbench:
       tools:
+        - builtin.tools.discover
+        - builtin.tools.load
+        - builtin.tools.authorize
+        - builtin.results.read
+        - builtin.results.search
+        - builtin.files.find
+        - builtin.files.search
+        - builtin.files.info
+        - builtin.files.edit
+        - builtin.files.make_directory
+        - builtin.files.move
+        - builtin.files.copy
+        - builtin.files.delete
+        - builtin.web.read
+        - builtin.web.download
         - builtin.process.execute
         - builtin.files.read_text
         - builtin.files.write_text
@@ -86,6 +109,22 @@ rbac:
       rules: {}
     assistant:
       tools:
+        - builtin.tools.authorize
+        - builtin.results.read
+        - builtin.results.search
+        - builtin.files.read_text
+        - builtin.files.write_text
+        - builtin.files.list_directory
+        - builtin.files.find
+        - builtin.files.search
+        - builtin.files.info
+        - builtin.files.edit
+        - builtin.files.make_directory
+        - builtin.files.move
+        - builtin.files.copy
+        - builtin.files.delete
+        - builtin.web.read
+        - builtin.web.download
         - builtin.tools.discover
         - builtin.tools.load
         - builtin.web.search
@@ -126,6 +165,13 @@ rbac:
         - builtin.assistant.batch.apply
         - builtin.assistant.plans.save
         - builtin.assistant.plans.apply
+        - builtin.assistant.calendar.query
+        - builtin.assistant.calendar.freebusy
+        - builtin.assistant.calendar.check
+        - builtin.assistant.calendar.preferences.get
+        - builtin.assistant.calendar.preferences.set
+        - builtin.assistant.calendar.resolve
+        - builtin.assistant.calendar.receipt
         - builtin.assistant.followups.get
         - builtin.assistant.followups.set
         - builtin.assistant.followups.feedback
@@ -146,6 +192,19 @@ rbac:
       rules: {}
     worker:
       tools:
+        - builtin.tools.authorize
+        - builtin.results.read
+        - builtin.results.search
+        - builtin.files.find
+        - builtin.files.search
+        - builtin.files.info
+        - builtin.files.edit
+        - builtin.files.make_directory
+        - builtin.files.move
+        - builtin.files.copy
+        - builtin.files.delete
+        - builtin.web.read
+        - builtin.web.download
         - builtin.memory.lookup
         - builtin.tools.discover
         - builtin.tools.load

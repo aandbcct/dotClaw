@@ -31,7 +31,7 @@ class BeforeDeadlineRulePayload(_Rule):
 
 
 class BeforeEventRulePayload(_Rule):
-    kind: Literal["before_event"]
+    kind: Literal["before_event", "before_scheduled"]
     offset_minutes: Annotated[int, Field(ge=0)]
 
 

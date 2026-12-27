@@ -65,7 +65,7 @@ def test_discovery_tools_are_registered_with_only_public_arguments():
         definition = registry.get(name).definition()
         assert definition.side_effect is ToolSideEffect.NONE
         assert definition.replay_policy is ToolReplayPolicy.SAFE_RETRY
-        assert set(definition.parameters["properties"]) == {field}
+        assert set(definition.parameters["properties"]) == ({"query", "limit", "offset", "load"} if name == DISCOVER else {field})
         assert definition.parameters["additionalProperties"] is False
         assert definition.parameters["required"] == [field]
 
@@ -75,12 +75,12 @@ async def test_discover_uses_frozen_descriptions_and_filters_permissions(catalog
     executor, context, _ = catalog
     for query in ("sEArCH", "TOOLS.QUERY", "查询", "hidden 禁止公开 disabled denied restricted 常驻查询 查询"):
         result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
-        assert json.loads(result.output) == [{"name": TARGET, "description": "Search 查询", "loaded": False}]
+        assert json.loads(result.output)["tools"] == [{"name": TARGET, "description": "Search 查询", "loaded": False}]
     for query in ("", " \t\n "):
         result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
-        assert [item["name"] for item in json.loads(result.output)] == ["delegate", TARGET]
+        assert [item["name"] for item in json.loads(result.output)["tools"]] == ["delegate", TARGET]
     result = await executor.execute_for_runtime(DISCOVER, {"query": "未冻结"}, context, approved=False)
-    assert json.loads(result.output) == []
+    assert json.loads(result.output)["tools"] == []
     executor.registry.get(TARGET).execute.assert_not_awaited()
 
 
@@ -97,9 +97,9 @@ async def test_discover_matches_any_whitespace_separated_keyword():
     )
     for query in ("workspace filesystem list directory enumerate files", "附件\t目录\n报告"):
         result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
-        assert [item["name"] for item in json.loads(result.output)] == [name]
+        assert [item["name"] for item in json.loads(result.output)["tools"]] == [name]
     result = await executor.execute_for_runtime(DISCOVER, {"query": "附件 报告"}, context, approved=False)
-    assert json.loads(result.output) == []
+    assert json.loads(result.output)["tools"] == []
 
 
 @pytest.mark.asyncio
@@ -120,7 +120,7 @@ async def test_load_is_only_a_receipt_and_next_request_can_use_the_tool(catalog)
     already = await executor.execute_for_runtime(LOAD, {"names": [TARGET, TARGET]}, later, approved=False)
     assert json.loads(already.output) == {"loaded": [], "already_loaded": [TARGET], "unavailable": []}
     found = await executor.execute_for_runtime(DISCOVER, {"query": "查询"}, later, approved=False)
-    assert json.loads(found.output)[0]["loaded"] is True
+    assert json.loads(found.output)["tools"][0]["loaded"] is True
     assert (await executor.execute_for_runtime(TARGET, {}, later, approved=False)).output == "已执行"
     grants["parent"] = DEFAULTS
     revoked = await executor.execute_for_runtime(LOAD, {"names": [TARGET]}, later, approved=False)
@@ -158,7 +158,7 @@ async def test_discovery_returns_ten_sorted_and_does_not_leak_across_runs():
     )
     for query in ("item", "未命中 ITEM 候选", " \t"):
         result = await executor.execute_for_runtime(DISCOVER, {"query": query}, context, approved=False)
-        items = json.loads(result.output)
+        items = json.loads(result.output)["tools"]
         assert [item["name"] for item in items] == sorted(candidates)[:10]
         assert [item["name"] for item in items if item["loaded"]] == ["item.00"]
     new_run = replace(context, agentrun_id="new", available_tool_names=(DISCOVER, LOAD))
@@ -168,3 +168,87 @@ async def test_discovery_returns_ten_sorted_and_does_not_leak_across_runs():
     assert forged.error_code == "INVALID_ARGUMENTS"
     denied = await executor.execute_for_runtime(LOAD, {"names": []}, replace(new_run, available_tool_names=()), approved=True)
     assert denied.error_code == "POLICY_DENIED"
+
+
+@pytest.mark.asyncio
+async def test_discovery_prioritizes_casefold_exact_name_within_authorized_nonresident_tools():
+    registry = ToolRegistry()
+    register_discovery_tools(registry)
+    weak_candidates = [f"weak.{n:02}" for n in reversed(range(12))]
+    exact_name = "z.Exact.Tool"
+    resident_name = "a.resident"
+    for name in (*weak_candidates, exact_name, resident_name):
+        registry.register(_StubHandler(name))
+    executor = ToolExecutor(registry)
+    context = ToolExecutionContext(
+        available_tool_names=(DISCOVER, LOAD), default_tool_names=(DISCOVER, LOAD, resident_name),
+        granted_tool_descriptions={
+            **{name: "weak match" for name in weak_candidates},
+            exact_name: "other description",
+            resident_name: "resident match",
+        },
+    )
+
+    result = await executor.execute_for_runtime(
+        DISCOVER, {"query": "weak Z.EXACT.TOOL resident"}, context, approved=False,
+    )
+
+    assert [item["name"] for item in json.loads(result.output)["tools"]] == [exact_name, *sorted(weak_candidates)[:9]]
+
+
+@pytest.mark.asyncio
+async def test_discovery_page_receipt_and_bounds():
+    registry = ToolRegistry()
+    register_discovery_tools(registry)
+    handler = registry.get(DISCOVER)
+    context = ToolExecutionContext(
+        available_tool_names=(*DEFAULTS, "b"), default_tool_names=DEFAULTS,
+        granted_tool_descriptions={name: "查询" for name in ("a", "b", "c", "d", "resident")},
+    )
+    args = {"query": "查询", "offset": 1, "limit": 2}
+    page = json.loads((await handler.execute(args, context)).output)
+    assert page == {
+        "total": 4, "has_more": True,
+        "tools": [{"name": "b", "description": "查询", "loaded": True},
+                  {"name": "c", "description": "查询", "loaded": False}],
+        "loaded": [], "already_loaded": [], "unavailable": [],
+    }
+    args["load"] = True
+    assert json.loads((await handler.execute(args, context)).output) == {
+        **page, "loaded": ["c"], "already_loaded": ["b"],
+    }
+    limited = replace(context, available_tool_names=(DISCOVER, "b"))
+    assert json.loads((await handler.execute(args, limited)).output) == page
+    end = json.loads((await handler.execute({**args, "offset": 4}, context)).output)
+    assert end == {**page, "has_more": False, "tools": []}
+    for invalid in ({"limit": 0}, {"limit": 11}, {"offset": -1}, {"limit": True}, {"load": "false"}):
+        assert (await handler.execute({**args, **invalid}, context)).error_code == "INVALID_ARGUMENTS"
+
+
+@pytest.mark.asyncio
+async def test_discovery_parameter_hints_are_filtered_before_ranking():
+    registry = ToolRegistry()
+    register_discovery_tools(registry)
+    hint = {"properties": {"config": {"anyOf": [{"properties": {
+        "tracking_number": {"description": "物流单号", "default": "忽略默认值"},
+    }}]}}}
+    context = ToolExecutionContext(
+        default_tool_names=DEFAULTS,
+        granted_tool_descriptions={"parcel": "包裹", "resident": "物流"},
+        granted_tool_parameters={name: hint for name in ("parcel", "resident", "hidden")},
+    )
+    handler = registry.get(DISCOVER)
+    for query in ("帮我用物流单号查一下", "TRACKING_number"):
+        result = json.loads((await handler.execute({"query": query}, context)).output)
+        assert result["total"] == 1
+        assert result["tools"] == [{"name": "parcel", "description": "包裹", "loaded": False}]
+    assert json.loads((await handler.execute({"query": "忽略默认值"}, context)).output)["total"] == 0
+@pytest.mark.asyncio
+async def test_load_decodes_one_array_layer_and_still_checks_permissions(catalog):
+    executor, context, _ = catalog
+    raw = json.dumps([TARGET, "hidden", TARGET])
+    loaded = await executor.execute_for_runtime(LOAD, {"names": raw}, context, approved=False)
+    assert json.loads(loaded.output) == {"loaded": [TARGET], "already_loaded": [], "unavailable": ["hidden"]}
+    for malformed in ["[", TARGET, json.dumps(raw), "[1]", '[{"name":"hidden"}]']:
+        result = await executor.execute_for_runtime(LOAD, {"names": malformed}, context, approved=False)
+        assert result.error_code == "INVALID_ARGUMENTS"

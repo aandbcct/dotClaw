@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 from .cancellation_service import CancellationService
@@ -12,6 +12,7 @@ from .run_change_notifier import RunChangeNotifier
 from ..domain.cancellation import CancellationRecord
 from ..domain.events import RunEvent, RunEventType
 from ..domain.facts import AgentRun, RunMessage
+from ..domain.scope import RunScopeKind
 
 
 _TERMINAL_EVENTS = frozenset({RunEventType.RUN_COMPLETED, RunEventType.RUN_CANCELLED,
@@ -54,6 +55,7 @@ class RunObservation:
     executing: bool
     generation: str
     committing: bool = False
+    approval_preview: str = ""
 
     @property
     def terminal(self) -> bool:
@@ -65,12 +67,14 @@ class RunWatchService:
     """复用唯一通知器，以短gate读取一致控制事实，不占用Session租约。"""
 
     def __init__(self, run_repository: RunRepository, cancellation_service: CancellationService,
-                 run_change_notifier: RunChangeNotifier, generation: str) -> None:
+                 run_change_notifier: RunChangeNotifier, generation: str, *,
+                 inspect_approval: Callable[[str], Awaitable[tuple[str | None, str | None, str | None]]] | None = None) -> None:
         """绑定本次宿主装配的共享控制依赖与固定generation。"""
         self._repository: RunRepository = run_repository
         self._cancellation: CancellationService = cancellation_service
         self._notifier: RunChangeNotifier = run_change_notifier
         self._generation: str = generation
+        self._inspect_approval = inspect_approval
 
     async def snapshot(self, session_id: str, run_id: str) -> RunObservation:
         """读取旧 Session 观察入口，仅允许访问真实投影到该会话的运行。"""
@@ -90,11 +94,22 @@ class RunWatchService:
             events = await self._repository.load_events(run.scope, run_id)
             messages = await self._repository.load_messages(run.scope, run_id)
             cancellation = await self._repository.load_cancellation(run.scope, run_id)
+            preview = ""
+            if (self._inspect_approval and run.scope.kind is not RunScopeKind.BACKGROUND
+                    and run.state.is_waiting_approval() and not committing and not cancellation):
+                # 只展开当前待批的引用写入，历史事件与后台通用快照均不携带正文。
+                approval_id = run.state.mode.control_id
+                if any(event.event_type is RunEventType.WAITING_APPROVAL
+                       and event.data.get("approval_id") == approval_id
+                       and event.data.get("tool_name") == "builtin.files.write_text"
+                       and event.data.get("approval_preview_sha256") for event in events):
+                    _, live, _ = await self._inspect_approval(approval_id)
+                    preview = live or ""
             sequence = max((event.sequence for event in events
                             if not committing or event.event_type not in _TERMINAL_EVENTS), default=0)
             return RunObservation(run, events, messages, cancellation,
                 RunWatchCursor(sequence, cancellation.revision if cancellation else 0),
-                self._cancellation.has_driver(run_id), self._generation, committing)
+                self._cancellation.has_driver(run_id), self._generation, committing, preview)
 
     async def watch(self, session_id: str, run_id: str, cursor: RunWatchCursor | None = None) -> AsyncIterator[RunObservation]:
         """先取得通知版本再读快照，每次重连与15秒保底都发送完整快照。"""

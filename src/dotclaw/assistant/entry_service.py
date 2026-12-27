@@ -144,6 +144,7 @@ class AssistantEntryService:
                 ConversationMessage(message_id, MessageRole.USER, content, stamp),
                 prepared.snapshot, self._profile, None, self._binding,
                 run_id=run_id, model_id=model,
+                recent_tool_run_ids=prepared.recent_tool_run_ids,
                 memory_input=await direct_input(
                     self._memory_config, self._runs, self._scope, f"{self._assistant_id}:{episode.id}",
                     prepared.snapshot, prepared.previous_run_id, at=int(now.timestamp()),
@@ -236,7 +237,7 @@ class AssistantEntryService:
     async def reconcile(self, run_id: str | None = None) -> None:
         """补已有运行事实，不为补历史重跑用户工作。"""
         turns = [await self._require_turn(run_id)] if run_id else await self._history.list_turns(self._assistant_id, phases=("preparing", "active"), limit=100)
-        await self._assistant.reconcile_controls(self._assistant_id)
+        await self._assistant.reconcile_controls(self._assistant_id, run_id=run_id)
         for turn in turns:
             run = await self._runs.find_run(turn.run_id)
             if run is None:

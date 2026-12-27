@@ -44,7 +44,7 @@ async def test_planning_json_survives_reopen_and_old_style_update(tmp_path):
     await repository.initialize()
     now = datetime(2030, 1, 1, tzinfo=UTC)
     event = PersonalTask("event", "事件", "", PersonalTaskStatus.PENDING, None, now, now, None, 1,
-        TaskPlanning(PersonalTaskKind.EVENT, event_time=TaskDeadline("datetime", now.replace(hour=14)), time_text="下午两点"))
+        TaskPlanning(PersonalTaskKind.EVENT, event_time=TaskDeadline("datetime", now.replace(day=3, hour=14)), time_text="下午两点"))
     await repository.create(event)
     prep = PersonalTask("prep", "准备", "", PersonalTaskStatus.PENDING, None, now, now, None, 1,
         TaskPlanning(scheduled_time=TaskDeadline("date", date(2030, 1, 2)), related_task_id="event"))

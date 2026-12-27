@@ -358,6 +358,9 @@ class ToolExecutionResponse(BaseModel):
     arguments: dict[str, Any]
     result: str = ""
     error: str = ""
+    approval_preview: str = ""
+    result_ref: str = ""
+    result_truncated: bool = False
 
 
 class RunStepResponse(BaseModel):

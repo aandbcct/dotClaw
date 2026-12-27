@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 from ...background.models import BackgroundJob, CancelExecutionReceipt, ControlReceipt, ExecutionDetail, ExecutionPage, JobDetail, JobPage, JobReceipt
 from ...background.schemas import LinkExecutionReceipt
 from ...background.sqlite_repository import SqliteBackgroundRepository
+from ...personal_tasks.calendar_models import CalendarRange, CalendarSlots
 from ...runtime.application.ports import RunRepository
 from ...runtime.domain.facts import AgentRun
 from ...runtime.domain.tool_recovery import ToolOutcomeStatus
@@ -108,11 +109,14 @@ class AssistantHistoryWorkRefs:
                 return
             refs[key] = TurnWorkRef(kind=kind, entity_id=entity_id, turn_id=turn.id, run_id=turn.run_id,
                                     call_id=actual_call_id, relation=relation, source_receipt_ref=evidence)
-        operation_name = result.operation
+        operation_name = (result.calendar_receipt and result.calendar_receipt.operation) or result.operation
         task_relation: Literal["created", "updated", "read"] = "read"
         reminder_relation: Literal["created", "updated", "read"] = "read"
-        if operation_name == "tasks.create":
+        if operation_name in {"tasks.create", "plans.apply"}:
             task_relation = "created"
+            reminder_relation = "created"
+        elif operation_name == "batch.apply" and result.calendar_receipt:
+            task_relation = "updated"
         elif operation_name in {"tasks.update", "tasks.status", "followups.set", "followups.feedback", "followups.stop"}:
             task_relation = "updated"
         if operation_name == "reminders.create":
@@ -133,7 +137,13 @@ class AssistantHistoryWorkRefs:
                 for reminder in item.reminder_refs:
                     add("reminder", reminder.id, actual_call_id=f"{call_id}:{item.index}")
         data = result.data
-        if isinstance(data, TaskDetailData):
+        if isinstance(data, (CalendarRange, CalendarSlots)):
+            visible = [*data.uncertain]
+            if isinstance(data, CalendarRange):
+                visible.extend((*data.items, *data.deadlines))
+            for entry in visible:
+                add("personal_task", entry.task_id)
+        elif isinstance(data, TaskDetailData):
             add("personal_task", data.task.id)
             for reminder in data.reminders:
                 add("reminder", reminder.id)

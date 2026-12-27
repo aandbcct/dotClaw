@@ -67,7 +67,7 @@ class ScriptedModel:
             assert not any("dc_todoist_" in name for name in visible)
             name, arguments = "builtin.tools.discover", {"query": "add-tasks"}
         elif len(results) == 1:
-            matches = json.loads(results[0])
+            matches = json.loads(results[0])["tools"]
             selected, = [item["name"] for item in matches if item["name"].endswith(".add_tasks")]
             name, arguments = "builtin.tools.load", {"names": [selected]}
         elif len(results) == 2:
@@ -170,6 +170,33 @@ async def test_web_mcp_write_requires_live_approval(system, monkeypatch, decisio
         if decision == "approve":
             assert "写入回执已核实" in approved.text, approved.text[-1400:]
             await client.post("approvals/" + approval, json={"approved": True})
+            # 同一回执在连接有效时可复查，断开后不得凭旧引用读取，也不能重放写操作。
+            run_id = next(event["run_id"] for event in events if event.get("approval_id"))
+            ref = f"{run_id}:step-2"
+            receipts = []
+
+            async def recheck(self, messages, tools=None, **kwargs):
+                results = [message.content for message in messages if message.role == "tool"]
+                if not results:
+                    name, args = "builtin.tools.load", {"names": ["builtin.results.read"]}
+                elif len(results) == 1:
+                    name, args = "builtin.results.read", {"ref": ref}
+                else:
+                    receipts.append(json.loads(results[-1]))
+                    yield ChatChunk(text_deltas=(ChatTextDelta(TextDeltaKind.RESPONSE, "已检查"),), finish_reason="stop")
+                    return
+                assert name in {tool.name for tool in tools}
+                call = ToolCall(f"review-{len(results)}", name, json.dumps(args))
+                yield ChatChunk(tool_calls=(call,), finish_reason="tool_calls")
+
+            monkeypatch.setattr(ScriptedModel, "chat", recheck)
+            for state in ("connected", "disconnected"):
+                if state == "disconnected":
+                    await _post(client, "todoist/disconnect")
+                check = await client.post("assistant/messages", json={"client_request_id": state, "content": "核对上次回执"})
+                assert "已检查" in check.text, check.text[-1400:]
+            assert receipts[0]["text"] == "receipt-1234"
+            assert "error_code" in receipts[1] and "receipt-1234" not in str(receipts[1])
             assert [json.loads(s) for s in calls.read_text().splitlines()] == [["add-tasks", {"title": "offline-test"}]]
         else:
             assert approved.status_code in (200, 409) and "写入回执已核实" not in approved.text

@@ -60,6 +60,7 @@ from ._file_support import (
     write_json_atomic,
     write_text_atomic,
 )
+from .tool_payloads import encode_tool_payloads, restore_tool_payloads
 from .legacy_codec import (LegacyBinding, decode_legacy_cancellation, decode_legacy_event, decode_legacy_run,
                            decode_legacy_success_commit, decode_legacy_tool_ledger)
 
@@ -174,6 +175,7 @@ class RunRepositoryAdapter:
             run_data = load_json_map(path)
             if run_data.get("version") == 4:
                 run_data = decode_legacy_run(run_data, self._legacy_binding(path.parent))
+            restore_tool_payloads(path, run_data)
             run = _agent_run_from_dict(run_data)
             if run is not None:
                 if run.run_id != path.parent.name:
@@ -306,7 +308,7 @@ class RunRepositoryAdapter:
         prefix = path.read_bytes() if path.exists() else b""
         # 原始前缀逐字节保留；没有末尾换行的完整旧事件只补一个分隔符。
         separator = b"\n" if prefix and not prefix.endswith((b"\n", b"\r")) else b""
-        tail = "".join(json.dumps({"storage_version": int(StorageFormatVersion.CONTROL_PAYLOAD), **event.to_dict()}, ensure_ascii=False) + "\n" for event in missing_events).encode("utf-8")
+        tail = "".join(json.dumps(encode_tool_payloads(path, event.to_dict()), ensure_ascii=False) + "\n" for event in missing_events).encode("utf-8")
         descriptor, temporary_name = tempfile.mkstemp(prefix=".events.cancel.", suffix=".tmp", dir=path.parent)
         temporary_path = Path(temporary_name)
         try:
@@ -498,6 +500,7 @@ class RunRepositoryAdapter:
             event_data: JSONMap = decoded_value
             if "storage_version" in event_data:
                 _require_control_format(event_data, "events.jsonl")
+                restore_tool_payloads(path, event_data)
             else:
                 binding = self._legacy_binding(self._run_path(scope, run_id).parent)
                 if binding.scope != scope:
@@ -548,7 +551,7 @@ class RunRepositoryAdapter:
         prefix = path.read_bytes() if path.is_file() else b""
         separator = b"\n" if prefix and not prefix.endswith((b"\n", b"\r")) else b""
         tail = "".join(
-            json.dumps({"storage_version": int(StorageFormatVersion.CONTROL_PAYLOAD), **event.to_dict()}, ensure_ascii=False) + "\n"
+            json.dumps(encode_tool_payloads(path, event.to_dict()), ensure_ascii=False) + "\n"
             for event in merged[len(existing):]
         )
         write_text_atomic(path, prefix.decode("utf-8") + separator.decode("ascii") + tail)
@@ -589,7 +592,7 @@ class RunRepositoryAdapter:
         path: Path = self._run_path(run.scope, run.run_id)
         if path.exists():
             raise FileExistsError(f"运行 {run.run_id} 已存在")
-        write_json_atomic(path, _run_payload(run))
+        write_json_atomic(path, encode_tool_payloads(path, _run_payload(run)))
 
     def _load_run_sync(self, scope: RunScope, run_id: str) -> AgentRun | None:
         path: Path = self._run_path(scope, run_id)
@@ -599,6 +602,7 @@ class RunRepositoryAdapter:
         if payload.get("version") == 4:
             payload = decode_legacy_run(payload, self._legacy_binding(path.parent))
         _require_v5_format(payload, "run.json")
+        restore_tool_payloads(path, payload)
         run = _agent_run_from_dict(payload)
         if run.scope != scope or run.run_id != run_id:
             raise PermissionError(RUN_SCOPE_MISMATCH_REASON)
@@ -618,6 +622,7 @@ class RunRepositoryAdapter:
         if payload.get("version") == 4:
             payload = decode_legacy_run(payload, self._legacy_binding(run_paths[0].parent))
         _require_v5_format(payload, "run.json")
+        restore_tool_payloads(run_paths[0], payload)
         return _agent_run_from_dict(payload)
 
     def _save_run_sync(self, run: AgentRun) -> bool:
@@ -625,7 +630,7 @@ class RunRepositoryAdapter:
         previous = self._load_run_sync(run.scope, run.run_id)
         if previous is None:
             raise FileNotFoundError(f"运行 {run.run_id} 尚未创建")
-        write_json_atomic(path, _run_payload(run))
+        write_json_atomic(path, encode_tool_payloads(path, _run_payload(run)))
         return run.state.is_ended() and not previous.state.is_ended()
 
     def _ensure_tool_run_sync(self, base_run: AgentRun, target_run: AgentRun) -> None:
@@ -653,6 +658,7 @@ class RunRepositoryAdapter:
         if "storage_version" in ledger_payload:
             if ledger_payload.pop("storage_version") != int(StorageFormatVersion.CONTROL_PAYLOAD):
                 raise ValueError("工具账本仅支持 storage_version=5")
+            restore_tool_payloads(path, ledger_payload)
         else:
             ledger_payload = decode_legacy_tool_ledger(ledger_payload, self._legacy_binding(path.parent))
         ledger = ToolCallLedger.from_dict(ledger_payload)
@@ -674,7 +680,7 @@ class RunRepositoryAdapter:
         path = self._run_path(ledger.scope, ledger.run_id).with_name(RunStorageFileName.TOOL_CALLS.value)
         payload = ledger.to_dict()
         payload["storage_version"] = int(StorageFormatVersion.CONTROL_PAYLOAD)
-        write_json_atomic(path, payload)
+        write_json_atomic(path, encode_tool_payloads(path, payload))
 
     def _save_messages_sync(self, scope: RunScope, run_id: str, messages: tuple[RunMessage, ...]) -> None:
         if self._load_run_sync(scope, run_id) is None:
@@ -987,6 +993,7 @@ class RunRepositoryAdapter:
             _require_v5_format(payload, "messages.json")
             if RunScope.from_dict(require_json_map(payload.get("scope"))) != expected_scope:
                 raise ValueError("messages.json scope 与所属运行不一致")
+            restore_tool_payloads(path, payload)
             if set(payload) != {"version", "run_id", "scope", "context_versions", "messages"}:
                 raise ValueError("messages.json 字段不匹配")
         raw_messages: JSONValue | None = payload.get("messages")
@@ -1028,6 +1035,7 @@ class RunRepositoryAdapter:
             _require_v5_format(payload, "messages.json")
             if RunScope.from_dict(require_json_map(payload.get("scope"))) != expected_scope:
                 raise ValueError("messages.json scope 与所属运行不一致")
+            restore_tool_payloads(path, payload)
             if set(payload) != {"version", "run_id", "scope", "context_versions", "messages"}:
                 raise ValueError("messages.json 字段不匹配")
         raw_context_versions: JSONValue | None = payload.get("context_versions")
@@ -1059,7 +1067,7 @@ class RunRepositoryAdapter:
             "context_versions": [context_version.to_dict() for context_version in context_versions],
             "messages": [message.to_dict() for message in messages],
         }
-        write_json_atomic(path, payload)
+        write_json_atomic(path, encode_tool_payloads(path, payload))
 
     def _append_event_sync(self, scope: RunScope, event: RunEvent) -> None:
         if event.scope != scope:
@@ -1080,7 +1088,7 @@ class RunRepositoryAdapter:
         if event.sequence != expected_sequence:
             raise ValueError(f"事件序号必须为 {expected_sequence}，实际为 {event.sequence}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        serialized_event: str = json.dumps({"storage_version": int(StorageFormatVersion.CONTROL_PAYLOAD), **event.to_dict()}, ensure_ascii=False)
+        serialized_event: str = json.dumps(encode_tool_payloads(path, event.to_dict()), ensure_ascii=False)
         with path.open("a", encoding="utf-8", newline="\n") as event_file:
             event_file.write(f"{serialized_event}\n")
             event_file.flush()
@@ -1138,6 +1146,7 @@ class RunRepositoryAdapter:
                 existing_event: JSONMap = require_json_map(decoded_value)
                 if "storage_version" in existing_event:
                     _require_control_format(existing_event, "events.jsonl")
+                    restore_tool_payloads(path, existing_event)
                 else:
                     binding = self._legacy_binding(path.parent)
                     if binding.scope != scope:

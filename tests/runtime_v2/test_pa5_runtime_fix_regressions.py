@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,10 @@ async def test_delegated_policy_ceiling_cannot_be_relaxed(ceiling, child, approv
     )
     preflight = await executor.preflight_for_runtime("regression.write", {"path": "report.txt"}, context)
     assert preflight.approval_required is approval_required
+    if approved and approval_required:
+        missing = await executor.execute_for_runtime("regression.write", {"path": "report.txt"}, context, approved=True)
+        assert missing.is_error and not _calls
+        context = replace(context, approval_operation_keys=preflight.approval_operation_keys)
     result = await executor.execute_for_runtime("regression.write", {"path": "report.txt"}, context, approved=approved)
     assert result.is_error is denied
     assert _calls == ([] if denied or (approval_required and not approved) else [str(Path.cwd() / "report.txt")])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ class _HostModel:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("omit_default", [False, True])
-async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, monkeypatch, omit_default: bool) -> None:
+async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, monkeypatch, caplog, omit_default: bool) -> None:
     project_root = Path(__file__).parents[2]
     identity_dir = tmp_path / ".dotclaw" / "agentConfig"
     identity_dir.mkdir(parents=True)
@@ -41,7 +42,15 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
     assistant_path.write_text(content, encoding="utf-8")
 
     config = Config()
-    config.rbac = load_config(Path(__file__).parents[2] / "config.example.yaml").rbac
+    sample = load_config(project_root / "config.example.yaml")
+    config.rbac = sample.rbac
+    if omit_default:
+        # 模拟仍使用旧工作台权限，但已换为新版默认角色卡。
+        old = config.rbac.role_for("default")
+        config.rbac.roles["workbench"] = replace(old, tools=tuple(t for t in old.tools if t not in {
+            "builtin.tools.discover", "builtin.tools.load",
+        }))
+    config.tools.task_templates = sample.tools.task_templates
     config.session.directory = str(tmp_path / "sessions")
     config.runtime.directory = str(tmp_path / "runtime")
     config.personal_tasks.database_path = str(tmp_path / "tasks.sqlite3")
@@ -58,6 +67,10 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
 
     await host.initialize()
     try:
+        assert ("身份 default 缺少按需加载入口" in caplog.text) is omit_default
+        granted = host.tool_executor.granted_tool_names("default")
+        assert ("builtin.tools.load" in granted) is not omit_default
+        assert "builtin.files.read_text" in granted
         identity = host._agent_registry.get("background-default")
         assert set(identity.default_tools) == {
             "builtin.tools.discover", "builtin.tools.load", "builtin.files.read_text", "builtin.background.save_artifact",
@@ -76,8 +89,10 @@ async def test_host_separates_default_tools_from_role_grants(tmp_path: Path, mon
         assert "builtin.assistant.tasks.query" in names
         assert ("builtin.assistant.tasks.query" in assistant.default_tools) is not omit_default
         assert not {"builtin.web.search", "builtin.math.calculate"} & names
-        assert not {"builtin.files.read_text", "builtin.process.execute"} & names
+        assert "builtin.process.execute" not in names
         budget = {item.name for item in host.assistant_entry_service._default_tools()}
+        assert {"builtin.files.read_text", "builtin.files.write_text", "builtin.results.read",
+                "builtin.tools.authorize", "builtin.web.read"} <= names - budget
         assert budget == names.intersection(assistant.default_tools)
         assert "builtin.assistant.reminders.create" in names - budget
         assert {"builtin.tools.discover", "builtin.tools.load"} <= budget

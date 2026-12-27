@@ -16,7 +16,7 @@ interface PreviewRequest {
 }
 interface RunResultState { result: AssistantRunResults | null; error: string; loading: boolean; }
 const WRITING_OPERATIONS = new Set([
-  "tasks.create", "tasks.update", "tasks.status", "reminders.create", "reminders.update", "reminders.status", "batch.apply", "plans.apply",
+  "calendar.resolve", "calendar.undo", "calendar.preferences.set", "followups.feedback", "tasks.create", "tasks.update", "tasks.status", "reminders.create", "reminders.update", "reminders.status", "batch.apply", "plans.apply",
 ]);
 
 function proposalRequest(runId: string, tool: ToolExecution | undefined): PreviewRequest | null {
@@ -63,7 +63,7 @@ export function useAssistantResults(
       if (runSequence.current.get(runId) !== sequence) return;
       setRuns((current) => ({ ...current, [runId]: { result, error: "", loading: false } }));
       for (const operation of result.operations) {
-        const hasCommittedItems = operation.result.outcome === "succeeded"
+        const hasCommittedItems = (operation.result.outcome === "succeeded" && !operation.result.calendar_review)
           || (operation.result.operation === "batch.apply" && operation.result.items.some((item) => item.outcome === "succeeded"));
         const key = `${runId}:${operation.operation_key}`;
         if (hasCommittedItems && WRITING_OPERATIONS.has(operation.result.operation) && !committed.current.has(key)) {
@@ -73,7 +73,8 @@ export function useAssistantResults(
       }
     } catch (error) {
       if (runSequence.current.get(runId) !== sequence) return;
-      setRuns((current) => ({ ...current, [runId]: { result: current[runId]?.result || null, error: error instanceof Error ? error.message : "读取助理结果失败", loading: false } }));
+      const denied = error instanceof Error && "status" in error && (error.status === 403 || error.status === 404);
+      setRuns((current) => ({ ...current, [runId]: { result: denied ? null : current[runId]?.result || null, error: error instanceof Error ? error.message : "读取助理结果失败", loading: false } }));
     }
   }, []);
 

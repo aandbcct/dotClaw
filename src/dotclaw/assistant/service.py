@@ -23,6 +23,8 @@ from ..personal_tasks.models import (
     TaskPlanning,
     PersonalTaskKind,
     PersonalTaskView,
+    ReminderChange,
+    validate_planning_time,
 )
 from ..personal_tasks.reminder_models import Reminder, ReminderRule, ReminderStatus
 from ..personal_tasks.reminder_service import ReminderService
@@ -57,6 +59,7 @@ from ..runtime.domain.tool_recovery import ToolCallLedger, ToolCallRecord, ToolC
 from ..tools.base import ToolExecutionContext
 from ..tools.function_handler import _await_io_completion
 from .models import (
+    PlanningDeadline,
     AssistantBatchCommand,
     AssistantBatchItemResult,
     AssistantChange,
@@ -78,6 +81,7 @@ from .models import (
     AssistantRequestIntent,
     AssistantRequestPayload,
     RequestCreateIntent,
+    RequestFollowupIntent,
     AssistantResultItem,
     AssistantResultSet,
     AssistantRunResults,
@@ -136,7 +140,20 @@ from .sqlite_repository import (
     SqliteAssistantRepository,
     SqliteAssistantTransaction,
 )
+from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
+from .calendar_access import (
+    FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller, verify_feedback_fields,
+    verify_feedback_target, verify_initial,
+)
+from .calendar_approvals import reconcile as reconcile_calendar
+from .calendar_groups import apply_group, save_group
+from .calendar_reviews import CalendarFailure
+from .calendar_service import CalendarCaller, CalendarService
+from .calendar_text import verify_single_item, verify_unscheduled
+from .calendar_tools import CalendarTools
+from .calendar_reviews import require_independent
+from .calendar_inputs import CalendarSubmission
 
 
 ASSISTANT_AGENT_ID = "personal-assistant"
@@ -144,6 +161,13 @@ ASSISTANT_ID = "personal"
 # 仅用于旧事实解码、升级预检和拒绝保留的旧入口，不作为新运行的身份或归属。
 ASSISTANT_SESSION_ID = "personal-assistant"
 ASSISTANT_TOOL_OPERATIONS: dict[str, AssistantOperationName] = {
+    "builtin.assistant.calendar.query": "calendar.query",
+    "builtin.assistant.calendar.freebusy": "calendar.freebusy",
+    "builtin.assistant.calendar.check": "calendar.check",
+    "builtin.assistant.calendar.preferences.get": "calendar.preferences.get",
+    "builtin.assistant.calendar.preferences.set": "calendar.preferences.set",
+    "builtin.assistant.calendar.resolve": "calendar.resolve",
+    "builtin.assistant.calendar.receipt": "calendar.receipt",
     "builtin.assistant.tasks.query": "tasks.query",
     "builtin.assistant.tasks.get": "tasks.get",
     "builtin.assistant.tasks.create": "tasks.create",
@@ -187,6 +211,7 @@ class AssistantRequestNotFound(RuntimeError):
 
 
 _DOMAIN_ERRORS = (
+    CalendarFailure,
     PersonalTaskNotFound,
     PersonalTaskVersionConflict,
     InvalidPersonalTaskInput,
@@ -216,6 +241,8 @@ class AssistantService:
         self._db_path = db_path
         self._timezone = timezone
         self._repository = repository
+        self.calendar = CalendarService(self)
+        self.calendar_tools = CalendarTools(self)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._run_repository: RunRepository | None = None
         self._review_store: "ReviewStore | None" = None
@@ -322,7 +349,9 @@ class AssistantService:
         *,
         operation: AssistantOperationName | None = None,
     ) -> AssistantOperationResult:
-        if isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
+        if isinstance(error, CalendarFailure):
+            code = error.code
+        elif isinstance(error, (PersonalTaskNotFound, ReminderNotFound)):
             code = "not_found"
         elif isinstance(error, (PersonalTaskVersionConflict, ReminderVersionConflict)):
             code = "version_conflict"
@@ -383,16 +412,19 @@ class AssistantService:
         )
 
     async def _in_transaction(self, action: _TransactionAction[_T]) -> _T:
-        now = self._utc(self._clock())
-
         async def operation() -> _T:
             async with SqliteAssistantTransaction(self._db_path) as connection:
+                # 等待写锁可能跨过开始或提醒时刻。整个写入以取得锁后的同一时刻为准。
+                now = self._utc(self._clock())
                 task_repository = SqlitePersonalTaskRepository(self._db_path, self._timezone, connection=connection)
                 task_service = PersonalTaskService(task_repository, timezone=self._timezone, clock=lambda: now)
                 reminder_service = ReminderService(task_repository, timezone=self._timezone, clock=lambda: now)
                 return await action(connection, task_service, reminder_service, now)
 
-        return await _await_io_completion(operation())
+        try:
+            return await _await_io_completion(operation())
+        except sqlite3.Error as error:
+            raise AssistantStorageError("助理事务未能完整提交或读取") from error
 
     async def _execute_once(
         self,
@@ -404,6 +436,7 @@ class AssistantService:
         *,
         web_request_id: str | None = None,
         error_operation: AssistantOperationName | None = None,
+        bind_caller: bool = False,
     ) -> AssistantOperationResult:
         if context is not None:
             self._assert_context(context)
@@ -425,8 +458,9 @@ class AssistantService:
         async def execute(connection, task_service, reminder_service, now):
             existing = await self._repository.get_operation(operation_key, connection=connection)
             if existing is not None:
-                if existing.arguments_hash != arguments_hash:
-                    return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数", operation=error_operation)
+                if existing.arguments_hash != arguments_hash or bind_caller and (
+                        existing.origin, existing.run_id, existing.call_id) != (origin, run_id, call_id):
+                    return self._error_result(tool_name, "key_conflict", "同一幂等键已用于不同参数或来源", operation=error_operation)
                 visible = self._visibility(context.agent_id if context else ASSISTANT_AGENT_ID)
                 return await asyncio.to_thread(project_operation_result, connection, existing.result, visible)
 
@@ -495,21 +529,16 @@ class AssistantService:
             "kind": value.kind.value,
             "event_time": deadline(value.event_time),
             "scheduled_time": deadline(value.scheduled_time),
+            "end_time": deadline(value.end_time),
+            "busy": value.busy,
+            "estimated": value.estimated,
             "time_text": value.time_text,
             "related_task_id": value.related_task_id,
         }
 
     @staticmethod
-    def _planning_value(value: TaskPlanningInput | None) -> TaskPlanning | None:
-        if value is None:
-            return None
-        def deadline(item):
-            return TaskDeadline(item.kind, item.value) if item is not None else None
-        return TaskPlanning(
-            kind=PersonalTaskKind(value.kind), event_time=deadline(value.event_time),
-            scheduled_time=deadline(value.scheduled_time), time_text=value.time_text,
-            related_task_id=value.related_task_id,
-        )
+    def _planning_value(value: TaskPlanningInput | None, previous: TaskPlanning | None = None) -> TaskPlanning | None:
+        return value.to_domain(previous) if value is not None else None
 
     @staticmethod
     def _reminder_ref(reminder: Reminder) -> AssistantReminderRef:
@@ -521,8 +550,8 @@ class AssistantService:
             next_fire_at=reminder.next_fire_at,
         )
 
-    @classmethod
-    def _changes(cls, task_view: PersonalTaskView) -> list[AssistantChange]:
+    @staticmethod
+    def _changes(changes: tuple[ReminderChange, ...]) -> list[AssistantChange]:
         return [
             AssistantChange(
                 id=change.reminder_id,
@@ -531,7 +560,7 @@ class AssistantService:
                 next_fire_at=change.next_fire_at,
                 version=change.version,
             )
-            for change in task_view.reminder_changes
+            for change in changes
         ]
 
     @staticmethod
@@ -601,6 +630,8 @@ class AssistantService:
         request = await self._repository.get_request(assistant_id, request_id, connection=connection)
         if request is None:
             raise AssistantRequestConflict(request_id)
+        if request.payload.calendar_review is not None:
+            raise AssistantRequestConflict("日程待决必须按原入口和版本办理")
         if request.payload.planning_stage is not None:
             raise InvalidPersonalTaskInput(
                 "这是计划草案请求，不能关联单项事务操作；请单独更新事件，不要传规划 request_id，"
@@ -692,48 +723,40 @@ class AssistantService:
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def create_task(self, input: TaskCreateInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        if input.source_quote or input.constraints or input.review_id or input.planning or input.reminders or input.followup:
+            return await self.calendar_tools.single(input, context)
         tool_name = "builtin.assistant.tasks.create"
 
         async def action(connection, task_service, reminder_service, now):
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             if request is not None and request.kind != "create_task":
                 raise InvalidPersonalTaskInput("只能通过 create_task 类型的未结请求创建事务")
+            require_independent(connection, title=input.title.strip())
+            if context.scope == FOREGROUND:
+                ref, text = await foreground_input(self, context)
+                verify_unscheduled(text)
+                verify_single_item(text, input.title.strip())
+                verify_initial(text, self.calendar_tools._command(input).intent, ref.created_at.astimezone(self.calendar.zone))
             view = await task_service.create(
                 title=input.title,
                 description=input.description,
                 deadline=self._deadline(input.deadline),
-                reminders=tuple(self._rule_dict(rule) for rule in input.reminders),
-                planning=self._planning_value(input.planning),
             )
-            saved_view, reminders = await task_service.get_detail(view.task.id)
-            followup_detail = None
-            if input.followup is not None:
-                followup = input.followup
-                source = await self._followup_source(context, followup.source_quote, now, input.request_id)
-                followup_input = FollowupSetInput(
-                    task_id=saved_view.task.id,
-                    expected_task_version=saved_view.task.version,
-                    expected_followup_version=None,
-                    agreement=followup.agreement,
-                    first_checkpoint=followup.first_checkpoint,
-                    min_contact_interval_minutes=followup.min_contact_interval_minutes,
-                    source_quote=followup.source_quote,
-                )
-                followup_service = self._followup_service(connection, now, context.agent_id)
-                followup_detail = await followup_service.set(followup_input, source, context.idempotency_key)
             request_id = await self._resolve_request(connection, request, (view.task.id,), now)
             return self._result(
                 "tasks.create",
-                data=FollowupDetailData(kind="followup_detail", detail=followup_detail) if followup_detail is not None else None,
-                task_refs=[self._task_ref(saved_view)],
-                reminder_refs=[self._reminder_ref(item) for item in reminders],
-                changes=self._changes(view),
+                task_refs=[self._task_ref(view)],
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def update_task(self, input: TaskUpdateInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        if (input.source_quote or input.constraints or input.review_id or input.mode == "preview"
+                or input.change_origin == "reported" or input.undo_of or input.locked_task_ids
+                or input.patch.planning):
+            return await self.calendar_tools.single(input, context)
         tool_name = "builtin.assistant.tasks.update"
 
         async def action(connection, task_service, reminder_service, now):
@@ -745,14 +768,15 @@ class AssistantService:
             if title is None or description is None:
                 raise InvalidPersonalTaskInput("事务标题和描述不能设为 null")
             deadline = current.task.deadline if "deadline" not in patch_fields else self._deadline(input.patch.deadline)
-            planning = current.task.planning if "planning" not in patch_fields else self._planning_value(input.patch.planning)
+            if current.task.planning.start and deadline != current.task.deadline:
+                raise CalendarFailure("forbidden", "修改已排事项的截止时间请引用本轮明确委托的原文")
             view = await task_service.update(
                 input.task_id,
                 title=title,
                 description=description,
                 deadline=deadline,
                 expected_version=input.expected_version,
-                planning=planning,
+                planning=current.task.planning,
             )
             _, reminders = await task_service.get_detail(input.task_id)
             request_id = await self._resolve_request(connection, request, (input.task_id,), now)
@@ -760,17 +784,23 @@ class AssistantService:
                 "tasks.update",
                 task_refs=[self._task_ref(view)],
                 reminder_refs=[self._reminder_ref(item) for item in reminders],
-                changes=self._changes(view),
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def change_task_status(self, input: TaskStatusInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        if input.undo_of or input.source_quote or context.scope == FOREGROUND:
+            return await self.calendar_tools.single(input, context)
         tool_name = "builtin.assistant.tasks.status"
 
         async def action(connection, task_service, reminder_service, now):
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
+            if (await task_service.get(input.task_id)).task.planning.start:
+                raise CalendarFailure("forbidden", "结束已排事项需要本人前台的明确指令")
+            if input.status == "cancelled":
+                require_independent(connection, task_id=input.task_id)
             view = await task_service.change_status(
                 input.task_id,
                 status=PersonalTaskStatus(input.status),
@@ -782,7 +812,7 @@ class AssistantService:
                 "tasks.status",
                 task_refs=[self._task_ref(view)],
                 reminder_refs=[self._reminder_ref(item) for item in reminders],
-                changes=self._changes(view),
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
@@ -857,8 +887,16 @@ class AssistantService:
 
     async def list_requests(self, input: RequestListInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
+        origin = ""
+        if context.scope == FOREGROUND:
+            try:
+                await foreground_input(self, context)
+            except CalendarFailure as error:
+                return self._domain_error_result("builtin.assistant.requests.list", error)
+            origin = "tool"
         requests, total = await self._repository.list_requests(
             ASSISTANT_ID,
+            calendar_origin=origin,
             keyword=input.keyword,
             offset=input.offset,
             limit=input.limit,
@@ -872,6 +910,14 @@ class AssistantService:
     async def get_request(self, input: RequestGetInput, context: ToolExecutionContext) -> AssistantOperationResult:
         self._assert_context(context)
         request = await self._repository.get_request(ASSISTANT_ID, input.id)
+        if request and request.payload.calendar_review:
+            if request.payload.calendar_review.origin != "tool":
+                request = None
+            else:
+                try:
+                    await foreground_input(self, context)
+                except CalendarFailure as error:
+                    return self._domain_error_result("builtin.assistant.requests.get", error)
         if request is None:
             return self._error_result("builtin.assistant.requests.get", "not_found", "助理请求不存在")
         return self._result("requests.get", data=RequestDetailData(kind="request_detail", request=request))
@@ -898,6 +944,7 @@ class AssistantService:
         operation: Literal["set", "feedback", "stop"],
         value: FollowupSetToolInput | FollowupFeedbackToolInput | FollowupStopToolInput,
         context: ToolExecutionContext,
+        *, caller: CalendarCaller | None = None,
     ) -> AssistantOperationResult:
         tool_name = f"builtin.assistant.followups.{operation}"
 
@@ -907,6 +954,7 @@ class AssistantService:
                 raise InvalidPersonalTaskInput("只能关联 followup 类型的未结请求")
             source = await self._followup_source(context, value.source_quote, now, value.request_id)
             service = self._followup_service(connection, now, context.agent_id)
+            changes = ()
             if operation == "set":
                 payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
                 for field in ("first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"):
@@ -920,7 +968,10 @@ class AssistantService:
                     if field not in value.update_fields:
                         payload.pop(field, None)
                 plain = FollowupFeedbackInput.model_validate_json(json.dumps(payload, ensure_ascii=False))
-                detail = await service.record_feedback(plain, source, context.idempotency_key)
+                if caller:
+                    snapshot = await asyncio.to_thread(read_snapshot, connection, self.calendar.zone, now)
+                    verify_feedback_target(caller, plain, snapshot, request)
+                detail, changes = await service.record_feedback_with_changes(plain, source, context.idempotency_key)
             else:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
                 detail = await service.stop(plain, source, context.idempotency_key)
@@ -933,7 +984,7 @@ class AssistantService:
             return self._result(
                 ASSISTANT_TOOL_OPERATIONS[tool_name],
                 data=FollowupDetailData(kind="followup_detail", detail=detail),
-                request_id=resolved_id,
+                changes=self._changes(changes), request_id=resolved_id,
             )
 
         return await self._execute_once(self._operation_key(context), tool_name, value, context, action)
@@ -942,7 +993,19 @@ class AssistantService:
         return await self._save_followup("set", value, context)
 
     async def record_followup_feedback(self, value: FollowupFeedbackToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
-        return await self._save_followup("feedback", value, context)
+        if value.report.value in ("completed", "cancelled") or "scheduled_time" in value.update_fields:
+            return await self.calendar_tools.single(value, context)
+        # 未改期的反馈也按本人原话核对，不能因工具漏传联系字段而只写进展。
+        caller = None
+        if context.scope is not None or self.calendar_tools.executor is not None:
+            try:
+                caller = await tool_caller(self, context)
+                intent = self.calendar_tools._command(value).intent
+                verify_feedback_fields(caller.text, intent.feedback, caller.current.created_at.astimezone(self.calendar.zone))
+                await preflight(self.calendar_tools.executor, caller, intent, [], include_original=False)
+            except CalendarFailure as error:
+                return self._domain_error_result("builtin.assistant.followups.feedback", error)
+        return await self._save_followup("feedback", value, context, caller=caller)
 
     async def stop_followup(self, value: FollowupStopToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
         return await self._save_followup("stop", value, context)
@@ -974,6 +1037,15 @@ class AssistantService:
             FollowupWebOperation.RETRY: FollowupRetryInput,
             FollowupWebOperation.PREFERENCES_UPDATE: FollowupPreferencesUpdateInput,
         }
+        if operation is FollowupWebOperation.FEEDBACK and ("scheduled_time" in payload or "review_id" in payload):
+            facts = {k: v for k, v in payload.items() if k not in ("review_id", "review_version")}
+            if facts.get("scheduled_time") is not None:
+                # 反馈的领域模型会立即转 UTC，须先核对用户提交的当地时刻。
+                validate_planning_time(PlanningDeadline.model_validate(facts["scheduled_time"]).value, self._timezone)
+            feedback = FollowupFeedbackInput.model_validate_json(json.dumps(facts, ensure_ascii=False))
+            command = CalendarSubmission(intent=RequestFollowupIntent(action="followup", task_id=feedback.task_id,
+                feedback=feedback), review_id=payload.get("review_id"), review_version=payload.get("review_version"))
+            return await self.calendar.submit(command, CalendarCaller.web(request_id, feedback=True))
         value = input_types[operation].model_validate_json(json.dumps(payload, ensure_ascii=False))
         tool_name = {
             FollowupWebOperation.SET: "builtin.assistant.followups.set",
@@ -995,16 +1067,18 @@ class AssistantService:
             service = self._followup_service(connection, now, ASSISTANT_AGENT_ID)
             source = FollowupSource(FollowupSourceKind.WEB_INPUT, now, session_id=None, request_id=request_id)
             if operation in (FollowupWebOperation.SET, FollowupWebOperation.FEEDBACK, FollowupWebOperation.STOP):
+                changes = ()
                 if operation is FollowupWebOperation.SET:
                     plain = value
                     detail = await service.set(plain, source, f"web-followup:{request_id}")
                 elif operation is FollowupWebOperation.FEEDBACK:
                     plain = value
-                    detail = await service.record_feedback(plain, source, f"web-followup:{request_id}")
+                    detail, changes = await service.record_feedback_with_changes(plain, source, f"web-followup:{request_id}")
                 else:
                     plain = value
                     detail = await service.stop(plain, source, f"web-followup:{request_id}")
-                return self._result(error_operation, data=FollowupDetailData(kind="followup_detail", detail=detail))
+                return self._result(error_operation, data=FollowupDetailData(kind="followup_detail", detail=detail),
+                                    changes=self._changes(changes))
             if operation is FollowupWebOperation.RETRY:
                 check = await service.retry_latest(value.task_id, value.expected_task_version, value.expected_followup_version, now)
                 return self._result("followups.retry", data=FollowupCheckData(kind="followup_check", check=check))
@@ -1105,6 +1179,8 @@ class AssistantService:
                 existing = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
                 if existing is None:
                     raise AssistantRequestConflict(input.id)
+                if existing.payload.calendar_review is not None:
+                    raise AssistantRequestConflict("不能用普通草案覆盖日程待决，计划请用 plans.save 修订")
                 if existing.payload.planning_stage is not None:
                     raise InvalidPersonalTaskInput(
                         "不能通过 requests.save 覆盖计划草案；请使用 plans.save，"
@@ -1158,6 +1234,8 @@ class AssistantService:
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def save_plan(self, input: PlanSaveInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        if input.stage == "proposed":
+            return await save_group(self.calendar_tools, input, context)
         tool_name = "builtin.assistant.plans.save"
 
         async def action(connection, task_service, reminder_service, now):
@@ -1166,6 +1244,8 @@ class AssistantService:
                 existing = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
                 if existing is None:
                     raise AssistantRequestConflict(input.request_id)
+                if existing.payload.calendar_review is not None:
+                    raise AssistantRequestConflict("请在原日程草案上修订完整安排或明确放弃")
                 if existing.payload.planning_stage is None:
                     raise InvalidPersonalTaskInput(
                         "该请求不是计划草案，不能由 plans.save 更新；请使用 requests.save。"
@@ -1212,53 +1292,7 @@ class AssistantService:
         return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
 
     async def apply_plan(self, input: PlanApplyInput, context: ToolExecutionContext) -> AssistantOperationResult:
-        tool_name = "builtin.assistant.plans.apply"
-
-        async def action(connection, task_service, reminder_service, now):
-            request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
-            if request is None or request.status != "awaiting_input" or request.version != input.expected_version or request.kind != "create_task":
-                raise AssistantRequestConflict(input.request_id)
-            if request.payload.planning_stage != "proposed" or request.payload.missing_fields:
-                raise AssistantRequestConflict("计划尚未形成可执行版本")
-            refs = await self._resolve_source_refs(context, tuple(request.source_refs))
-            for event_id in request.payload.selected_task_ids:
-                event = await task_service.get(event_id)
-                if event.task.planning.kind is not PersonalTaskKind.EVENT:
-                    raise InvalidPersonalTaskInput(f"关联事务不是事件：{event_id}")
-            intent = request.payload.intent_args
-            if not isinstance(intent, RequestCreateIntent) or not intent.plan_items:
-                raise AssistantRequestConflict("保存的计划没有任务")
-            event_ids = set(request.payload.selected_task_ids)
-            for item in intent.plan_items:
-                related_id = item.planning.related_task_id if item.planning is not None else None
-                if event_ids and related_id not in event_ids:
-                    raise AssistantRequestConflict("计划任务没有关联已保存的事件")
-                if related_id is not None and related_id not in event_ids:
-                    raise AssistantRequestConflict("计划任务关联不属于已保存事件")
-            task_refs: list[AssistantTaskRef] = []
-            reminder_refs: list[AssistantReminderRef] = []
-            for item in intent.plan_items:
-                create = TaskCreateInput(
-                    title=item.title, description=item.description, deadline=item.deadline,
-                    reminders=item.reminders,
-                    planning=TaskPlanningInput.model_validate(item.planning) if item.planning else None,
-                )
-                view = await task_service.create(
-                    title=create.title, description=create.description, deadline=self._deadline(create.deadline),
-                    reminders=tuple(self._rule_dict(rule) for rule in create.reminders),
-                    planning=self._planning_value(create.planning),
-                )
-                saved, reminders = await task_service.get_detail(view.task.id)
-                task_refs.append(self._task_ref(saved))
-                reminder_refs.extend(self._reminder_ref(reminder) for reminder in reminders)
-            resolved = request.model_copy(update={
-                "status": "resolved", "result_refs": list(dict.fromkeys((*request.result_refs, *(ref.id for ref in task_refs)))),
-                "version": request.version + 1, "updated_at": now, "source_refs": refs,
-            })
-            await self._repository.save_request(resolved, expected_version=request.version, connection=connection)
-            return self._result("plans.apply", task_refs=task_refs, reminder_refs=reminder_refs, request_id=request.id)
-
-        return await self._execute_once(self._operation_key(context), tool_name, input, context, action)
+        return await apply_group(self.calendar_tools, input, context)
 
     async def abandon_request(self, input: RequestAbandonInput, context: ToolExecutionContext) -> AssistantOperationResult:
         tool_name = "builtin.assistant.requests.abandon"
@@ -1267,6 +1301,8 @@ class AssistantService:
             request = await self._repository.get_request(ASSISTANT_ID, input.id, connection=connection)
             if request is None or request.version != input.expected_version or request.status not in ("awaiting_input", "awaiting_confirmation"):
                 raise AssistantRequestConflict(input.id)
+            if request.payload.calendar_review is not None:
+                raise AssistantRequestConflict("请通过 calendar.resolve 放弃当前日程版本")
             if request.status == "awaiting_confirmation" and await self._has_active_apply(request):
                 raise AssistantRequestConflict("先处理当前批量审批，再放弃请求")
             abandoned = AssistantRequest(
@@ -1411,7 +1447,23 @@ class AssistantService:
             return AssistantProposalItem(target=target, before=before, after=after, command=command), command
         raise TypeError(f"未知助理批量输入：{type(item).__name__}")
 
+    @staticmethod
+    def _requires_calendar_batch(item: AssistantProposalItem) -> bool:
+        if not isinstance(item.command, TaskUpdateAction):
+            return False
+        before = item.before.planning.to_domain()
+        if not item.command.patch.planning:
+            return False
+        after = item.command.patch.planning.to_domain(before)
+        if before.related_task_id != after.related_task_id:
+            return True
+        # 只释放时间可沿用普通批量。即使同时改为透明，移动或改变时长仍属于改期。
+        return bool(after.start and (after.start != before.start or after.end_time != before.end_time
+                                     or after.kind != before.kind or after.busy and after != before))
+
     async def prepare_batch(self, input: BatchPrepareInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        if input.mode == "calendar":
+            return await save_group(self.calendar_tools, input, context)
         tool_name = "builtin.assistant.batch.prepare"
 
         async def action(connection, task_service, reminder_service, now):
@@ -1421,6 +1473,8 @@ class AssistantService:
                 raise InvalidPersonalTaskInput("同一事务在一个批量提案中只能出现一次")
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             prepared = [await self._prepare_item(item, task_service) for item in input.items]
+            if any(self._requires_calendar_batch(item) for item, _ in prepared):
+                raise InvalidPersonalTaskInput("新增、移动占用或更改关联请使用 mode=calendar，整组尚未执行")
             proposal = AssistantProposal(summary=input.summary, items=[item for item, _ in prepared])
             proposal_hash = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
             commands = [command for _, command in prepared]
@@ -1503,14 +1557,14 @@ class AssistantService:
                     raise InvalidPersonalTaskInput("批量提案中的截止日期格式无效") from error
             planning = current.task.planning
             if "planning" in fields:
-                planning = self._planning_value(TaskPlanningInput.model_validate(command.patch.planning))
+                planning = self._planning_value(TaskPlanningInput.model_validate(command.patch.planning), current.task.planning)
             view = await task_service.update(command.task_id, title=title, description=description, deadline=deadline, expected_version=command.expected_version, planning=planning)
             _, reminders = await task_service.get_detail(command.task_id)
-            return self._result("tasks.update", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view))
+            return self._result("tasks.update", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view.reminder_changes))
         if isinstance(command, TaskStatusAction):
             view = await task_service.change_status(command.task_id, status=PersonalTaskStatus(command.status), expected_version=command.expected_version)
             _, reminders = await task_service.get_detail(command.task_id)
-            return self._result("tasks.status", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view))
+            return self._result("tasks.status", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view.reminder_changes))
         if isinstance(command, ReminderUpdateAction):
             reminder = await reminder_service.update(command.task_id, command.reminder_id, rule=command.rule.model_dump(mode="python", exclude_unset=True), expected_version=command.expected_version, expected_task_version=command.expected_task_version)
             task = await task_service.get(command.task_id)
@@ -1540,6 +1594,9 @@ class AssistantService:
         return f"batch-summary:{request_id}:{proposal_hash}"
 
     async def apply_batch(self, input: BatchApplyInput, context: ToolExecutionContext) -> AssistantOperationResult:
+        saved = await self._repository.get_request(ASSISTANT_ID, input.request_id)
+        if saved and saved.payload.calendar_review:
+            return await apply_group(self.calendar_tools, input, context)
         tool_name = "builtin.assistant.batch.apply"
         operation_key = self._operation_key(context)
         arguments_hash = self._arguments_hash(tool_name, ASSISTANT_ID, input)
@@ -1624,8 +1681,17 @@ class AssistantService:
                 )
                 return summary.result
             request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
-            if request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version or request.proposal_hash != input.proposal_hash or request.proposal is None:
+            conflict = None
+            if (request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version
+                    or request.proposal_hash != input.proposal_hash or request.proposal is None):
                 conflict = AssistantRequestConflict(input.request_id)
+            elif any(self._requires_calendar_batch(item) for item in request.proposal.items):
+                # v11 的普通提案可能含移动占用。首项未执行时整组拦住，已有子回执则按原键续办并逐项复查。
+                first = await self._repository.get_operation(self._batch_child_key(request.id, input.proposal_hash, 0),
+                                                             connection=connection)
+                if first is None:
+                    conflict = AssistantRequestConflict("旧提案含新增或移动占用，请用 mode=calendar 重新准备")
+            if conflict is not None:
                 failure = self._domain_error_result(tool_name, conflict)
                 await self._repository.insert_operation(
                     AssistantOperation(
@@ -1648,6 +1714,26 @@ class AssistantService:
         if isinstance(request_or_failure, AssistantOperationResult):
             return request_or_failure
         request = request_or_failure
+        # 运行时的每个未执行子动作均须独立核权，提醒引用本身没有事务的时间字段。
+        # 旧内部调用没有执行器，只允许沿用不涉及提醒或日程的普通事务提案。
+        if self.calendar_tools.executor is not None or context.scope is not None or any(
+                not isinstance(item.target, AssistantTaskRef) or item.target.planning.event_time
+                or item.target.planning.scheduled_time for item in request.proposal.items):
+            try:
+                await require_release_batch(self, context, request)
+                pending = []
+                for index, item in enumerate(request.proposal.items):
+                    key = self._batch_child_key(request.id, input.proposal_hash, index)
+                    if await self._repository.get_operation(key) is not None:
+                        continue
+                    command = item.command
+                    args = command.model_dump(mode="json", exclude_unset=True, exclude={"action", "priority"})
+                    if isinstance(command, ReminderStatusAction):
+                        args["action"] = args.pop("status")
+                    pending.append((self._batch_item_tool_name(command), args))
+                await preflight_calls(self.calendar_tools.executor, context, pending)
+            except CalendarFailure as error:
+                return self._domain_error_result(tool_name, error)
         child_results: list[AssistantBatchItemResult] = []
         final_result: AssistantOperationResult | None = None
 
@@ -1778,26 +1864,28 @@ class AssistantService:
             return "builtin.assistant.reminders.status"
         raise TypeError(f"未知助理批量命令：{type(command).__name__}")
 
-    async def reconcile_controls(self, assistant_id: str) -> None:
+    async def reconcile_controls(self, assistant_id: str, *, run_id: str | None = None) -> None:
         if assistant_id != ASSISTANT_ID:
             raise AssistantConfigurationError("请求状态同步只能针对个人助理归属")
         repository = self._run_repo()
         offset = 0
-        awaiting_confirmation: list[AssistantRequest] = []
+        pending: list[AssistantRequest] = []
         while True:
             requests, total = await self._repository.list_requests(
                 assistant_id,
                 keyword="",
                 offset=offset,
                 limit=50,
-                statuses=("awaiting_confirmation",),
+                statuses=("awaiting_confirmation", "awaiting_input"),
             )
-            awaiting_confirmation.extend(requests)
+            pending.extend(requests)
             offset += len(requests)
             if offset >= total or not requests:
                 break
-        for request in awaiting_confirmation:
-            await self._reconcile_request(request, repository)
+        await reconcile_calendar(self, pending, run_id=run_id)
+        for request in pending:
+            if request.payload.calendar_review is None:
+                await self._reconcile_request(request, repository)
 
     async def _reconcile_request(self, request: AssistantRequest, repository: RunRepository) -> None:
         if request.status != "awaiting_confirmation" or request.proposal_run_id is None or request.proposal_hash is None:

@@ -17,14 +17,14 @@ from dotclaw.assistant.service import AssistantService
 from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
 from dotclaw.bootstrap.session_interaction import SessionInteractionService
-from dotclaw.common.tool_replay import ToolExecutionEvidence
 from dotclaw.personal_tasks.service import PersonalTaskService
-from dotclaw.runtime.application.dto import ToolResult, ToolResultStatus
+from dotclaw.runtime.adapters import ToolExecutorAdapter
 from dotclaw.runtime.application.run_coordinator import RunCoordinator
 from dotclaw.runtime.application.run_watch_service import RunWatchService
 from dotclaw.runtime.domain.facts import ApprovalStatus
 from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.tools.assistant_tools import register_assistant_tools
+from dotclaw.tools.executor import ToolExecutor
 from dotclaw.tools.registry import ToolRegistry
 from tests.assistant.test_runtime_integration import BatchApprovalModel, _runtime_engine
 
@@ -61,15 +61,12 @@ async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply",
     engine = _runtime_engine(tmp_path, registry, model)
     runs = engine._run_repository
     service.bind_run_repository(runs)
-    preflight = engine._tool_port.preflight
-
-    async def enforce(invocation, execution):
-        if invocation.call.name == gate and not invocation.approved:
-            return ToolResult(invocation.call.call_id, ToolResultStatus.APPROVAL_REQUIRED,
-                              approval_id="mobile-check", execution_evidence=ToolExecutionEvidence.NOT_STARTED)
-        return await preflight(invocation, execution)
-
-    engine._tool_port.preflight = enforce
+    # 批量审批只决定外层调用，提醒和事务子动作仍按当前运行可见的工具逐项核权。
+    grants = set(registry.all_names())
+    executor = ToolExecutor(registry, approval_commands={gate} if gate else set(),
+                            agent_tools_resolver=lambda _: tuple(grants))
+    service.calendar_tools.executor = executor
+    engine._tool_port = ToolExecutorAdapter(executor, run_repository=runs)
     notifier = engine._run_change_notifier
     coordinator = RunCoordinator(engine, run_change_notifier=notifier)
     entry = mobile.entry
@@ -92,7 +89,7 @@ async def start_batch(mobile, tmp_path, *, gate="builtin.assistant.batch.apply",
     await asyncio.wait_for(asyncio.gather(*mobile.tasks), 20)
     run = initial["run_id"]
     path = f"runs/{run}"
-    return SimpleNamespace(first=first, second=second, tasks=tasks, model=model, engine=engine,
+    return SimpleNamespace(first=first, second=second, tasks=tasks, model=model, engine=engine, grants=grants,
                            approvals=approvals, path=path, run=run, repo=repo, body=body, episode=initial["episode_id"])
 
 
@@ -229,18 +226,43 @@ async def test_other_tools_and_default_policy(mobile, tmp_path):
     activity = (await mobile.phone.get(case.path + "/activity")).json()
     assert activity["approval_kind"] == "desktop"
     assert (await mobile.phone.get(case.path + "/approval")).status_code == 403
-    body = {"approval_id": "mobile-check", "call_id": "prepare-call", "request_id": "unknown",
+    approval_id = (await case.engine._run_repository.find_run(case.run)).state.mode.control_id
+    body = {"approval_id": approval_id, "call_id": "prepare-call", "request_id": "unknown",
             "expected_version": 1, "proposal_hash": "3" * 64, "approved": True}
-    assert (await mobile.phone.post(case.path + "/approvals/mobile-check", json=body)).status_code == 403
+    assert (await mobile.phone.post(case.path + "/approvals/" + approval_id, json=body)).status_code == 403
     assert (await mobile.phone.post("messages", json={"content": "同意", "client_request_id": str(uuid4())})).status_code == 409
-    assert (await case.approvals.load("mobile-check")).status == ApprovalStatus.PENDING
+    assert (await case.approvals.load(approval_id)).status == ApprovalStatus.PENDING
 
 
 async def test_no_additional_approval_when_default_policy_allows(mobile, tmp_path):
     case = await start_batch(mobile, tmp_path, gate=None)
     assert (await case.tasks.get(case.first.id)).task.title == "新标题1"
     assert (await mobile.phone.get(case.path + "/approval")).status_code == 409
-    assert (await case.approvals.load("mobile-check")) is None
+    runs = case.engine._run_repository
+    run = await runs.find_run(case.run)
+    ledger = await runs.load_tool_ledger(run.scope, case.run)
+    assert not any(record.approval_id for record in ledger.calls)
+
+
+async def test_mobile_approval_cannot_restore_revoked_child_permission(mobile, tmp_path):
+    case = await start_batch(mobile, tmp_path, with_reminder=True)
+    card = (await mobile.phone.get(case.path + "/approval")).json()
+    case.grants.remove("builtin.assistant.reminders.status")
+    url = case.path + "/approvals/" + card["approval_id"]
+    assert (await mobile.phone.post(url, json=decision(card))).status_code == 202
+    await asyncio.wait_for(asyncio.gather(*mobile.tasks), 20)
+    assert (await case.approvals.load(card["approval_id"])).decision is True
+    runs = case.engine._run_repository
+    run = await runs.find_run(case.run)
+    messages = await runs.load_messages(run.scope, case.run)
+    result, = [json.loads(message.content) for message in messages if message.tool_call_id == "apply-call"]
+    error = json.loads(result["message"])["error"]
+    assert error["code"] == "forbidden" and "builtin.assistant.reminders.status" in error["message"]
+    view, (reminder,) = await case.tasks.get_detail(case.first.id)
+    assert view.task.version == reminder.version == 1 and reminder.status.value == "active"
+    assert (await case.tasks.get(case.second.id)).task.version == 1
+    operations = (await mobile.phone.get(case.path + "/results")).json()["operations"]
+    assert not any(item["changes"] for item in operations)
 
 
 async def test_desktop_and_mobile_race_after_response_loss(mobile, tmp_path, monkeypatch):

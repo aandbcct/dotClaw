@@ -2,12 +2,13 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import shutil
 from unittest.mock import AsyncMock
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -19,6 +20,8 @@ from dotclaw.llm.base import ChatChunk, ChatTextDelta, TextDeltaKind, ToolCall
 from tests.background.test_controls import _awaiting, _dispatched
 
 from .test_pairing import ADMIN, BEARER, CREDENTIAL, LOCAL, ROOT, _enable, _pinned
+
+REGISTER_MESSAGE = "请登记提交材料，明天上午9点提醒我。"
 
 
 class LocalAssistant:
@@ -32,8 +35,9 @@ class LocalAssistant:
         self.entered = asyncio.Event()
         self.resume = asyncio.Event()
         self.operation = "builtin.assistant.tasks.create"
-        self.arguments = {"title": "提交材料", "reminders": [
-            {"kind": "at", "at": (datetime.now(UTC) + timedelta(days=1)).isoformat()}]}
+        tomorrow = datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(days=1)
+        self.arguments = {"title": "提交材料", "source_quote": REGISTER_MESSAGE, "reminders": [
+            {"kind": "at", "at": tomorrow.replace(hour=9, minute=0, second=0, microsecond=0).isoformat()}]}
 
     def models_for_purpose(self, purpose="chat"):
         return ("local",) if purpose == "chat" else ()
@@ -45,8 +49,11 @@ class LocalAssistant:
         self.entered.set()
         await self.resume.wait()
         visible = {tool.name for tool in tools or ()}
-        if not self.calls and self.operation not in visible:
-            name, args = "builtin.tools.load", {"names": [self.operation]}
+        required = {self.operation}
+        if self.arguments.get("reminders"):
+            required.add("builtin.assistant.reminders.create")
+        if not self.calls and required - visible:
+            name, args = "builtin.tools.load", {"names": sorted(required - visible)}
         elif self.operation not in self.calls:
             name, args = self.operation, self.arguments
         else:
@@ -107,7 +114,7 @@ async def test_encrypted_client_and_web_one_host_one_effect_after_lost_receipt(t
         qr = json.loads(invitation["payload"])
         context = await _pinned(qr)
         url = qr["url"] + ROOT + "/"
-        body = {"content": "请登记提交材料，明天提醒我。", "client_request_id": str(uuid4())}
+        body = {"content": REGISTER_MESSAGE, "client_request_id": str(uuid4())}
         async with httpx.AsyncClient(base_url=url, verify=context, trust_env=False) as client:
             application = (await client.post("pair", json={"invite": qr["invite"], "label": "隔离手机",
                                                            "credential": CREDENTIAL})).json()
@@ -151,7 +158,7 @@ async def test_encrypted_client_and_web_one_host_one_effect_after_lost_receipt(t
 
 
 async def test_lost_phone_preparation_recovery_after_new_host_and_new_binding(mobile, tmp_path, monkeypatch):
-    original = {"client_request_id": str(uuid4()), "content": "登记提交材料并提醒我"}
+    original = {"client_request_id": str(uuid4()), "content": REGISTER_MESSAGE}
     path = "receipts/" + original["client_request_id"]
     app = isolated_host(tmp_path, monkeypatch, LocalAssistant())
     async with app.router.lifespan_context(app):

@@ -405,7 +405,7 @@ resume_delegation(child_run_id)
 | Journal | 未接入主链 | 代码和配置存在，不作为 Runtime 恢复事实源 |
 | Scheduler | 已接入 Web 宿主 | APScheduler 扫描提醒，驱动来源采集、到期判断和后台任务。启动与长间隔恢复时生成汇总 |
 | 主动感知与持续关注 | 助理、通知与后台任务 | 可委托等待结果、按条件复查或约定汇报，回查当时依据和更正。默认没有外部持续读取授权 |
-| 个人事务与提醒 | 已接入 Web 工作区 | 独立 SQLite 持久化；事务操作不依赖会话或模型 |
+| 个人事务、日程与提醒 | 已接入 Web 工作区 | 列表和日、周视图共用本地事务。网页编辑及查空闲无需模型 |
 | 后台任务 | 已接入助理、工作台和 Web 工作区 | 支持立即、指定时刻和周期安排；详见[后台任务使用指南](docs/background-tasks.md) |
 | 通知 | 已接入 Web 工作区 | 站内历史、已读与可选 Windows 原生投递；后台结果按联系时段投递。本分支只做静态核对，未动态验证浏览器或系统弹窗 |
 
@@ -551,9 +551,17 @@ npm run dev
 
 每轮执行过程采用紧凑事件列表：模型或工具名称、状态和时间同行，参数、结果及思考正文默认折叠，按需展开；执行记录仍跟随对应回复，不汇总到事务侧栏。
 
-Web 工作区提供固定的“个人助理”入口，用于通过对话查询和管理个人事务、提醒。待澄清请求保存在助理请求记录中，不等于正式事务；请求记录没有独立管理页面或业务写入 REST API，通过助理对话继续补充或放弃。执行记录、来源和运行控制跟随对应轮次的回复，执行详情默认折叠。事务查询快照与操作回执在默认关闭的右侧“事务结果”中按需查看，不随查询自动展开；侧栏不汇总执行记录或复制对话正文。查询与操作结果仍读取服务端保存的数据，保留事务定位。助理会话不能重命名、归档或删除，但可以切换模型、停止和恢复运行。
+Web 工作区提供固定的“个人助理”入口。助理会话不能重命名、归档或删除，可以切换模型、停止和恢复运行。事务查询快照与操作回执可在右侧“事务结果”中按需查看。待澄清请求独立保存在助理记录中，通过对话继续补充或放弃。日程待决在对应回复下展示，侧栏查阅不会代替确认。
 
-助理会记录明确属于用户的事件，分别保存事件发生时间、任务安排时间和截止时间；时间不完整时保留原文并追问，不默认创建提醒。备考等规划先保存为草案，通过对话接受后再生成关联任务，无需确认按钮。现有事务列表支持待安排、已安排及已结束筛选。内部助理工具默认自动执行，用户显式配置的 `ask`、`deny` 策略仍生效；事件和计划的具体契约见 [计划增量规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/planning-extension.md)。
+助理会记录明确属于用户的事件，分别保存事件发生时间、任务安排时间和截止时间。时间不完整时保留原文并追问，不默认创建提醒。内部工具仍受已配置的权限和审批策略约束。旧版身份若缺少日历工具权限，请对照 `config.example.yaml` 和个人助理角色卡核对，只授予需要的能力。此前的规划流程见[计划增量规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/planning-extension.md)。
+
+### 查空闲、安排和改期
+
+- 在“事务”切到“周视图”或“日视图”查看本地安排，按应用时区查空闲。在“可排窗口”保存每周允许、禁止、偏好和避让时段。截止和提醒不占时间，只有日期或缺少结束的忙碌项会标为待补，明确不占用的事项仍会显示。
+- “明天下午有哪段能健身 90 分钟”只查候选。明确要求“把健身排进明天下午，留 90 分钟”时，助理可在可用范围内直接安排。仅要计划或让助理重新分配已排时段时，先看差异再接受。逐项指定时间的无冲突改期可直接办理。
+- 遇到时间重叠或待补风险，请核对原安排、受影响的提醒和跟进，再改选、放弃或明确接受。请在原入口处理。用对话确认时，要等对应回复下的完整内容出现后再发出决定。已报告的改期在解决前保留原安排和提醒，新时间标为待核实。
+- 事务页的“日程回执与撤销”可核对网页操作。助理操作可在原对话追问回执或要求撤销。事务、提醒或跟进已变化时不会覆盖后续修改。已触发的提醒和已发送的消息无法撤回。
+- 当前默认只核对本地事务。未连接的外部日历不计为已核对，保存成功也不等于通知已送达。详见[日程规格](docs/Development/personal-assistant/calendar/spec.md)和[验证记录](docs/Development/personal-assistant/calendar/verification.md)。
 
 上述 #64 能力的设计及验证边界见 [PA-03 计划](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/plan.md)、[规格](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/spec.md) 与 [验证记录](docs/Development/personal-assistant/pa3-NaturalLanguageAssistant/verification.md)。自然语言解释仍需用户核对关键对象和时间。
 
@@ -577,7 +585,7 @@ Web 工作区提供固定的“个人助理”入口，用于通过对话查询�
 
 从通知或助理“事务跟进”栏查看原话、当时依据和最新进展，也可以直接追问“你上次说报销有什么进展，依据是什么？”旧消息被更正后仍保留原文，当前授权决定可见范围。“后台任务”页面可查来源采集、持续关注和后台委托，分别停止采集、停止某项关注或停止任务安排。
 
-自动采集和判断依赖 `scheduler.enabled`。关闭 `personal_tasks.followup_enabled` 只关闭事务进度判断。升级前请先[离线备份并确认 v11 回退条件](docs/background-tasks.md#个人助理数据库升级和回退)。以下旧阶段的验证记录不覆盖此次升级。
+自动采集和判断依赖 `scheduler.enabled`。关闭 `personal_tasks.followup_enabled` 只关闭事务进度判断。升级前请先[离线备份并确认 v12 回退条件](docs/background-tasks.md#个人助理数据库升级和回退)。以下旧阶段的验证记录不覆盖此次升级。
 
 已在独立数据中动态验证真实模型的授权跟进、主动联系、引用反馈、延后联系、改期与完成停止；Windows 通知的实际显示与点击由用户确认。第一阶段收尾重新核对了此前 31 项 Runtime 失败，维护当前接口测试并修复委派未知结果恢复，相关 Runtime 回归已通过；不据此宣称全仓库测试全绿。详细范围见 [第一阶段收尾验收](docs/Development/personal-assistant/phase-one-closing-verification.md)、[PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [原验收记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
 
@@ -785,7 +793,7 @@ data/
 - `events.jsonl` 保存追加式 RunEvent 审计事实；
 - `checkpoint.json` 保存当前 `AgentAction`、事件/消息游标、活动 ContextVersion，以及 Tool、审批或 Delegation 的 pending 恢复引用。
 - Dataset 中的 Draft 是待人工审核资产；只有确认后的 Case 会被 Playback / CI 加载。
-- 个人事务、提醒、关注、采集和后台任务共用 `personal-assistant.sqlite3`，当前 SQLite `user_version` 为 11。
+- 个人事务、提醒、关注、采集和后台任务共用 `personal-assistant.sqlite3`，当前 SQLite `user_version` 为 12。
 - 后台任务的配置、权限、文件产物和旧数据迁移说明见[后台任务使用指南](docs/background-tasks.md)。
 
 状态与 Checkpoint 的关系是：

@@ -30,10 +30,13 @@ vi.mock("./ConversationPanel", () => ({
   </div>,
 }));
 vi.mock("./useAssistantWorkspace", () => ({ useAssistantWorkspace: () => ({ state: null, messages: [], activities: {}, activeMessageId: null, activity: null, phase: "idle", loading: false, error: "", busy: false, streaming: false, detached: false, pending: null, abandoningRunId: null, before: null, refresh: vi.fn(), send: vi.fn(), loadRun: vi.fn(), stop: vi.fn(), abandon: vi.fn(), control: vi.fn(), ...mocks.workspace() }) }));
-vi.mock("./useDraft", () => ({ useDraft: () => ({ draft: "", setDraft: vi.fn(), storageFailed: false }) }));
 vi.mock("./useAssistantResults", () => ({ useAssistantResults: () => ({ results: {}, errors: {}, loading: false, refreshRun: vi.fn(), previewFor: vi.fn(), retryPreview: vi.fn() }) }));
 
-afterEach(() => { mocks.listAssistantFollowupMessages.mockReset(); mocks.getAssistantFollowupMessage.mockReset(); mocks.workspace.mockReset(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  mocks.listAssistantFollowupMessages.mockReset(); mocks.getAssistantFollowupMessage.mockReset(); mocks.workspace.mockReset();
+  vi.unstubAllGlobals();
+  localStorage.removeItem("dotclaw.drafts");
+});
 
 function item(id: number): FollowupMessage {
   return { id, kind: "followup", created_at: "2026-11-27T08:00:00Z", body: `跟进 ${id}`, task_refs: [{ id: "task-1", title: "验收事务" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
@@ -43,7 +46,9 @@ function page(items: FollowupMessage[], nextBefore: number | null): FollowupMess
   return { items, next_after_id: null, next_before_id: nextBefore };
 }
 
-it("丢失手机后从本机核对准备失败的原文，显式恢复不重建输入", async () => {
+it("丢失手机后按原轮次恢复，不重建输入或清除电脑两侧的附件草稿", async () => {
+  const drafts = { "assistant:personal": "截图核对结果，尚未发送", chat: "普通会话附件引用" };
+  localStorage.setItem("dotclaw.drafts", JSON.stringify(drafts));
   const refresh = vi.fn();
   const send = vi.fn();
   mocks.workspace.mockReturnValue({
@@ -60,10 +65,12 @@ it("丢失手机后从本机核对准备失败的原文，显式恢复不重建�
   expect(fetch).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "继续这次请求" }));
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch).toHaveBeenCalledWith("/api/v1/mobile-admin/turns/original/retry-prepare", expect.objectContaining({
     method: "POST", body: JSON.stringify({ run_id: "run-4" }),
   }));
   expect(send).not.toHaveBeenCalled();
+  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual(drafts);
 });
 
 it.each([

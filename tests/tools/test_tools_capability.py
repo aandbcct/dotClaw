@@ -134,6 +134,39 @@ def test_policy_none_is_passthrough():
     assert reqs == []
 
 
+def test_file_request_uses_one_target_for_policy_and_execution(tmp_path, monkeypatch):
+    """模拟两次取值不同的目录联接，执行路径必须与检查时相同。"""
+    root = str(tmp_path.resolve())
+    realpath = os.path.realpath
+    targets = iter((os.path.join(root, "first"), os.path.join(root, "second")))
+
+    def resolve(path, *args, **kwargs):
+        if path == os.path.join(root, "alias"):
+            return next(targets)
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    request, = _broker().resolve(_defn(c_read), PathArgs(path="alias"), root)
+    assert request.normalized_path == "first"
+    assert request.absolute_path == os.path.join(root, "first")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 专属路径")
+def test_nonlocal_or_alternate_stream_path_rejected_before_lookup(tmp_path, monkeypatch):
+    root = str(tmp_path.resolve())
+    realpath = os.path.realpath
+
+    def only_root(path):
+        assert path == root
+        return realpath(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", only_root)
+        for path in (r"\\invalid.example\share\doc", "doc.txt:stream"):
+            request, = _broker().resolve(_defn(c_read), PathArgs(path=path), root)
+            assert request.escaped
+
+
 def test_normalize_inside_path_is_relative_and_not_escaped():
     with tempfile.TemporaryDirectory() as root:
         normalized, escaped = normalize_workspace_path(root, "sub/file.txt")

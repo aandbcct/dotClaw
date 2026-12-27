@@ -136,6 +136,10 @@ class RuntimeDelegationAdapter(DelegationPort):
         binding: ExecutionBinding | None = parent.execution_binding
         if binding is not None:
             binding = replace(binding, allowed_tool_names=tuple(sorted(child_tool_names)))
+        elif self._granted_tool_names is not None:
+            # 普通前台没有专用工作区绑定，仍要冻结父子角色交集并传递祖先策略。
+            resource = parent.policy.policy_data.get("resource_policy", {})
+            binding = ExecutionBinding(resource.get("workspace_root"), None, tuple(sorted(child_tool_names)), (), True)
         child_request = RunRequest(
             scope=child_scope,
             lease_id=f"delegation-{child_id}",

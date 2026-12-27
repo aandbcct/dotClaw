@@ -13,6 +13,11 @@ from .followup_rules import earliest_contact_at
 type Visibility = Callable[[sqlite3.Connection, str], bool]
 
 
+# 已读或渠道已接收即视作联系过；只有已作废且从未到达用户的记录不参与去重。
+EFFECTIVE_CONTACT_SQL = """(n.superseded_at IS NULL OR n.read_at IS NOT NULL OR EXISTS(
+    SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id AND d.status='accepted'))"""
+
+
 class FollowupAccessDenied(PermissionError):
     """当前助理无权读取或引用这条主动消息。"""
 
@@ -118,8 +123,8 @@ def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: 
         if row["contact_after"] and datetime.fromisoformat(row["contact_after"]) > now:
             return False
         if row["min_contact_interval_minutes"]:
-            previous = c.execute("""SELECT max(n.created_at) FROM notifications n JOIN followup_checks f
-                ON f.id=n.followup_check_id WHERE n.id<? AND (f.attention_id=? OR EXISTS(
+            previous = c.execute(f"""SELECT max(n.created_at) FROM notifications n JOIN followup_checks f
+                ON f.id=n.followup_check_id WHERE n.id<? AND {EFFECTIVE_CONTACT_SQL} AND (f.attention_id=? OR EXISTS(
                     SELECT 1 FROM json_each(f.contact_meta_json,'$.targets') t
                     WHERE json_extract(t.value,'$.attention_id')=?))""",
                 (notification["id"], row["id"], row["id"])).fetchone()[0]

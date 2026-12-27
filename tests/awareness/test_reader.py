@@ -1,5 +1,6 @@
 """授权读取的边界、错误分类及普通 MCP 调用兼容性。"""
 
+import json
 from unittest.mock import AsyncMock, patch
 import sys
 
@@ -107,7 +108,9 @@ async def test_exact_binding_preserves_ordinary_approval_and_text(caplog):
     )
     assert "private-token" not in caplog.text
     result = await executor.execute_for_runtime(TOOL, {"folder": "inbox"}, context, approved=True)
-    assert result.output == "兼容文本" and not hasattr(result, "payload")
+    ordinary = json.loads(result.output)
+    assert ordinary["text"] == "兼容文本" and ordinary["structuredContent"] == {"items": []}
+    assert not hasattr(result, "payload")
     assert executor.requires_approval(TOOL, context)
     with pytest.raises(SourceReadError, match="invalid_arguments"):
         await _read(reader, binding, page_position="不是数字")

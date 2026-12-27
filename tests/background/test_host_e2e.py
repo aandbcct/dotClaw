@@ -202,7 +202,7 @@ async def test_assistant_history_to_reminder_loads_only_for_current_run(live_cli
         if len(outputs) == 2:
             return call("builtin.tools.discover", query="reminders.create")
         if len(outputs) == 3:
-            return call("builtin.tools.load", names=[json.loads(outputs[-1])[0]["name"]])
+            return call("builtin.tools.load", names=[json.loads(outputs[-1])["tools"][0]["name"]])
         if len(outputs) == 4:
             target = json.loads(outputs[1])["data"]["items"][0]
             return call(reminder, task_id=target["id"], expected_task_version=target["version"], rule={"kind": "at", "at": at})
@@ -223,7 +223,7 @@ async def test_assistant_history_to_reminder_loads_only_for_current_run(live_cli
     assert [names for names, _ in calls] == [initial] * 4 + [initial | {reminder}] * 2
     outputs = calls[-1][1]
     assert json.loads(outputs[0])["items"]
-    assert json.loads(outputs[2])[0]["loaded"] is False
+    assert json.loads(outputs[2])["tools"][0]["loaded"] is False
     assert json.loads(outputs[3]) == {"loaded": [reminder], "already_loaded": [], "unavailable": []}
     assert json.loads(outputs[4])["outcome"] == "succeeded"
     turn = await host.assistant_history_service.repository.find_turn("personal", client_request_id="remind")
@@ -252,7 +252,7 @@ async def test_worker_discovers_attachment_directory_in_original_run(live_client
         if len(outputs) == 1:
             return call("builtin.tools.discover", query="list_directory")
         if len(outputs) == 2:
-            return call("builtin.tools.load", names=[json.loads(outputs[-1])[0]["name"]])
+            return call("builtin.tools.load", names=[json.loads(outputs[-1])["tools"][0]["name"]])
         if len(outputs) == 3:
             return call(directory, path=outputs[0])
         if len(outputs) == 4:

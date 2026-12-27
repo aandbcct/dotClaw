@@ -88,8 +88,11 @@ async def test_real_tls_binding_management_and_reboot(desktop):
         assert (await phone.post(ROOT + "/pair", json=payload)).status_code == 401
         assert (await phone.get(ROOT + "/pair/status", headers=BEARER)).json()["status"] == "active"
         assert (await admin.post(ADMIN + "/invites", json={})).status_code == 409
-        for path in (ADMIN + "/access", "/api/v1/connectors", "/api/v1/sessions", "/docs", "/openapi.json"):
+        for path in (ADMIN + "/access", "/api/v1/connectors", "/api/v1/sessions", "/api/v1/media/options",
+                     "/api/v1/calendar", "/docs", "/openapi.json"):
             assert (await phone.get(path, headers=BEARER)).status_code == 404
+        for path in (ADMIN + "/turns/old/retry-prepare", "/api/v1/assistant/screenshot", "/api/v1/media/ask"):
+            assert (await phone.post(path, headers=BEARER, json={})).status_code == 404
         assert (await phone.get(ROOT + "/pair/status", headers={**BEARER, "X-Forwarded-For": "127.0.0.1"})).status_code == 403
         assert (await phone.get(ROOT + "/pair/status", headers={**BEARER, "Origin": LOCAL})).status_code == 403
     assert CREDENTIAL.encode() not in access.devices.path.read_bytes()
