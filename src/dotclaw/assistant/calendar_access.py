@@ -212,16 +212,15 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
         if not isinstance(item.target, AssistantTaskRef):
             continue
         before = item.target.planning.to_domain()
-        if not before.start:
-            continue
         command = item.command
         if isinstance(command, TaskStatusAction) and command.status in ("completed", "cancelled"):
             releases.append((item.target.title, command.status, before.start))
-        elif isinstance(command, TaskUpdateAction) and command.patch.planning:
+        elif before.start and isinstance(command, TaskUpdateAction) and command.patch.planning:
             after = command.patch.planning.to_domain(before)
             if not after.start or before.busy and not after.busy:
                 releases.append((item.target.title, "release", before.start))
-    if not releases:
+    # 有一项释放日程就按整份委托核对，未排同伴也不能被捎带取消。
+    if not any(start for _, _, start in releases):
         return
     current, text = await foreground_input(assistant, context)
     # 已有普通提案的确认或断点续办仍须能回查原委托，不能将无关输入视作整组同意。
@@ -237,6 +236,9 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
     if spoken.NO_COMMIT.search(text) or spoken.PREVIEW.search(text) or spoken.QUERY.search(text):
         raise CalendarFailure("forbidden", "未明确委托变更这组已排事项")
     titles = {title for title, _, _ in releases}
+    if len(releases) != len(request.proposal.items) and (
+            spoken.MOVE.search(text) or spoken.CREATE.search(text) or spoken.OPTIMIZE.search(text)):
+        raise CalendarFailure("forbidden", "混合安排需核对整组，不能只执行取消或完成")
     if len(releases) == len(request.proposal.items):
         clauses = [part for part in re.split(r"[，,。；;]|然后|但是|另外", text) if part.strip()]
         if len(clauses) == 1 and len({kind for _, kind, _ in releases}) == 1:
@@ -281,6 +283,7 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             r"我?(?:当天|今天|明天|后天)(?:时(?:[到至-]时)?)?我?(?:有(?:一场|一个|个)?)?", scope)
     action = spoken.CREATE if isinstance(prepared.intent, RequestCreateIntent) and not reselect else spoken.ACTION
     if (spoken.NO_COMMIT.search(text) or spoken.PREVIEW.search(text) or spoken.QUERY.search(text)
+            or spoken.EXCLUDED.search(text)
             or not (action.search(text) or reported or candidate or fact)):
         raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
     if reported:

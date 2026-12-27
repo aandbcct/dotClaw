@@ -217,9 +217,9 @@ class CalendarService:
         """本人要求给待办排期时复用原 ID。展示后新增的同名待办也要在提交前核对。"""
         if not isinstance(prepared.intent, RequestCreateIntent):
             return
-        pending = {(t.title, t.planning.kind) for t in snapshot.tasks if t.status in ACTIVE and not t.planning.start}
+        pending = {t.title for t in snapshot.tasks if t.status in ACTIVE and not t.planning.start}
         for task in prepared.targets:
-            if not task.planning.start or (task.title, task.planning.kind) not in pending:
+            if not task.planning.start or task.title not in pending:
                 continue
             if (len(prepared.targets) == 1 and task.title in quote
                     and re.search(r"另(?:外)?(?:新建|建|创建|新增)|再(?:新建|创建|建|加|记)一", quote)):

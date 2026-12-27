@@ -1062,3 +1062,91 @@ async def test_g11_g32_ordinal_reminder_cannot_be_transferred_to_a_different_ite
     assert not (await chat.tasks.get_detail(first["id"]))[1]
     reminders = (await chat.tasks.get_detail(second["id"]))[1]
     assert len(reminders) == 1 and reminders[0].next_fire_at.isoformat() == at("10:30").replace("Z", "+00:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "auto", "existing"])
+async def test_g12_group_distinct_windows_bind_each_named_row_before_slot_selection(chat, mode):
+    rows = []
+    if mode == "existing":
+        for title in ("复习", "写作"):
+            chat.turn("记下" + title)
+            rows.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+    quote = chat.turn("请直接安排复习明天上午，写作明天下午")
+    if rows:
+        changes = [move(rows[0], "10:00", "11:00"), move(rows[1], "11:00", "12:00")]
+        draft = await chat.call("batch.prepare", batch_args(quote, changes, direct=True))
+    else:
+        args = plan_args(quote, mode="direct")
+        if mode == "auto":
+            for item in args["items"]:
+                item.update(planning={"scheduled_time": None}, constraints={"duration_minutes": 60})
+        draft = await chat.call("plans.save", args)
+    if mode == "auto":
+        assert not draft["calendar_review"]
+        saved = await chat.call("plans.apply", apply_args(draft))
+        assert [r["planning"]["scheduled_time"]["value"] for r in saved["task_refs"]] == [at("09:00"), at("13:00")]
+    else:
+        card = draft["calendar_review"]
+        assert card and card["decisions"] == ["abandon"]
+        assert any("超出委托范围" in risk for risk in card["risks"])
+        assert len(await chat.tasks.list(None)) == len(rows)
+        assert all(task.version == 1 and not task.planning.start for task in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["请直接安排复习，写作不排", "请直接安排复习，写作先放一放", "请直接安排复习，写作暂缓"])
+async def test_g12_g26_excluded_item_never_gets_same_turn_group_authority(chat, words):
+    draft = await chat.call("plans.save", plan_args(chat.turn(words), mode="direct"))
+    assert draft["calendar_review"]
+    await chat.call("plans.apply", apply_args(draft), error="review_not_presented")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join", ["及", "以及", "还有", "跟"])
+async def test_g12_a_list_cannot_turn_into_one_direct_write(chat, join):
+    quote = chat.turn(f"请把复习{join}写作直接排进本周")
+    await chat.call("tasks.create", {"title": "复习", "source_quote": quote,
+                    "planning": plan("10:00", "11:00")}, error="needs_preview")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g12_an_existing_unplaced_task_is_not_a_new_event_with_the_same_name(chat):
+    chat.turn("记下面试")
+    original = (await chat.call("tasks.create", {"title": "面试"}))["task_refs"][0]
+    quote = chat.turn("把已记下的面试安排在明天10点到11点")
+    await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+                    "planning": plan("10:00", "11:00", event=True)}, error="needs_confirmation")
+    assert [(row.id, row.version) for row in await chat.tasks.list(None)] == [(original["id"], 1)]
+    saved = await chat.call("tasks.update", {"task_id": original["id"], "expected_version": 1,
+        "patch": {"planning": plan("10:00", "11:00")}, "source_quote": quote})
+    assert saved["task_refs"][0]["id"] == original["id"] and saved["task_refs"][0]["version"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unplaced_first", [False, True])
+async def test_g13_g27_ordinary_batch_checks_unplaced_target_before_releasing_either_task(chat, unplaced_first):
+    result = await chat.call("tasks.create", {"title": "组会",
+        "source_quote": chat.turn("安排明天10点到11点的组会，提前半小时提醒，跟进结果"),
+        "planning": plan("10:00", "11:00"), "reminders": [{"kind": "before_scheduled", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进结果", "source_quote": "跟进结果"}})
+    meeting = result["task_refs"][0]["id"]
+    chat.turn("记下面试")
+    interview = (await chat.call("tasks.create", {"title": "面试"}))["task_refs"][0]["id"]
+    ids = [interview, meeting] if unplaced_first else [meeting, interview]
+    before = [await chat.tasks.get_detail(key) for key in ids]
+    items = [{"action": "status", "task_id": key, "expected_version": 1, "status": "cancelled"} for key in ids]
+    for text, allowed in (("请取消组会，然后安排明天10点面试", False), ("请取消组会和面试", True)):
+        chat.turn(text)
+        prepared = await chat.call("batch.prepare", {"summary": "取消两项", "items": items})
+        chat.turn("确认执行")
+        result = await chat.call("batch.apply", apply_args(prepared), error=None if allowed else "forbidden")
+        if not allowed:
+            assert [await chat.tasks.get_detail(key) for key in ids] == before
+            with sqlite3.connect(chat.service._db_path) as db:
+                assert db.execute("SELECT version FROM attentions WHERE task_id=?", (meeting,)).fetchone()[0] == 1
+        else:
+            assert [r["outcome"] for r in result["items"]] == ["succeeded", "succeeded"]
+            assert all(t.status == "cancelled" and t.version == 2 for t in await chat.tasks.list(None))

@@ -19,6 +19,8 @@ from .models import AssistantRequest, RequestBatchIntent, RequestCreateIntent, R
 NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不安排|不保存|先不|不想|没说|仅|只(?:想|看|查|需|给|规划|推荐|讨论)|"
                         r"没(?:有)?(?:让|要求|叫|打算|准备|取消)|不(?:打算|准备|同意|允许|去|应该|取消|撤销|撤掉)|未取消|不再|怎么|如何|为什么|能否|可否|吗|"
                         r"假如|如果|假设|举例|比如|是否|能不能|有空吗|何时|什么时候|哪(?:段|天)|先看|先给|[?？]|[“”「」\"]")
+# 否定可出现在局部清单中。仅排除本身就是时间约束或拒绝附加动作的表达。
+EXCLUDED = re.compile(r"不(?!早于|晚于|得晚于|占|提醒|通知|跟进|联系|再问)|排除|暂缓|暂停|放一放|先放下|先搁置|除外|跳过|无须|无需")
 PREVIEW = re.compile(r"规划|建议|推荐|方案|草案|预览|看看|可不可以")
 QUERY = re.compile(r"查询|查一下|查查|查阅|查看|看一下|看下|有哪些|有没有|有无|想知道|想了解|告诉我|列出|什么时候|多少|几时|几点|什么安排")
 CREATE = re.compile(r"(?<!的)安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增")
@@ -449,7 +451,7 @@ def verify_single_item(text: str, name: str) -> None:
     count = re.search(rf"({NUMBER})(?:项|件事|个任务)", masked)
     if count and number(count[1]) > 1:
         raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
-    for part in re.split(r"[，,。；;、]|以及|还有|然后|另外|和|与", masked):
+    for part in re.split(r"[，,。；;、]|以及|还有|然后|另外|并且|和|与|及|跟(?!进)", masked):
         if not part or "◆" in part or _auxiliary_only(part):
             continue
         scope = TIME.sub("", WEEKDAY.sub("", part))

@@ -2,11 +2,13 @@
 
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 from hashlib import sha256
 import re
 from typing import TYPE_CHECKING
 
 from ..personal_tasks.calendar import ACTIVE
+from ..personal_tasks.calendar_models import CalendarSnapshot
 from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
@@ -106,6 +108,29 @@ def _revise(db, previous: AssistantRequest, caller: CalendarCaller, command: Cal
     return omitted
 
 
+def _bind_row_windows(caller: CalendarCaller, command: CalendarSubmission, snapshot: CalendarSnapshot) -> None:
+    """同一委托可以逐行给出不同的日期或时段，分配空档前就要与原有行限制取交集。"""
+    intent = command.intent
+    if isinstance(intent, RequestCreateIntent):
+        rows = [(row.title, row) for row in intent.plan_items]
+    elif isinstance(intent, RequestBatchIntent):
+        titles = {t.id: t.title for t in snapshot.tasks}
+        rows = [(titles[row.task_id], row) for row in intent.items
+                if isinstance(row, TaskUpdateAction) and row.task_id in titles]
+    else:
+        return
+    if len(rows) < 2:
+        return
+    parts = re.split(r"[，,。；;、]|以及|还有|然后|和|与|及|跟(?!进)", caller.text)
+    for title, row in rows:
+        clauses = [part for part in parts if title in part]
+        if len(clauses) != 1 or sum(name in clauses[0] for name, _ in rows) != 1:
+            continue
+        limits = spoken_window(replace(caller, text=clauses[0]), command, snapshot.timezone)
+        if limits:
+            row.constraints = combine_constraints(limits, row.constraints)
+
+
 async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepareInput | TaskUpdateInput,
                      context: ToolExecutionContext) -> AssistantOperationResult:
     plan, single = isinstance(value, PlanSaveInput), isinstance(value, TaskUpdateInput)
@@ -155,6 +180,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                 submission = actual.model_copy(update={"source_quote": quote})
             excluded = _revise(db, existing, caller, submission) if existing else []
             snapshot = await asyncio.to_thread(read_snapshot, db, tools.calendar.zone, now)
+            if not undo_of and not single:
+                _bind_row_windows(caller, submission, snapshot)
             ids = allocated(caller.key, len(intent.plan_items)) if plan else []
             prepared = prepare(snapshot, submission, ids, db)
             if not undo_of:
