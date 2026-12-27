@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -31,6 +32,8 @@ from dotclaw.runtime.application.dto import RunResult
 from dotclaw.runtime.application.ports import LLMOutputPort
 from dotclaw.runtime.domain.facts import RunErrorCode
 from dotclaw.trace.service import TraceService
+from dotclaw.trace.tool_redaction import FULL_ARGUMENT_APPROVALS, display_tool_arguments
+from dotclaw.runtime.application.tool_permissions import needs_approval_preview
 from dotclaw.tools.base import ToolDefinition, ToolSource
 from dotclaw.tools.executor import ToolExecutor
 
@@ -294,8 +297,29 @@ async def _resolve_pending_approvals(
     透传运行级输出端口；不保存任何 Agent 实例状态。
     """
     while result.state.is_waiting_approval() and result.approval_id:
-        decision = await channel.ask_user("⚠️ 工具需要审批，确认执行？(y/n): ")
-        approved = decision.strip().lower() in ("y", "yes")
+        details = await service.approval_details(result.approval_id)
+        if details is None:
+            channel.print_error("待批操作详情不可用，已保留待审状态。")
+            return result
+        call, preview = details
+        # 审批必须能核对末尾的命令、正文或批次对象，不能套用工具结果的展示上限。
+        display = display_tool_arguments(call.name, call.arguments)
+        attributes = sorted(display, key=lambda key: key in ("content", "old_text", "new_text"))
+        arguments = json.dumps({key: display[key] for key in attributes}, ensure_ascii=False)
+        summary = f"申请调用 {call.name}\n参数 {arguments}\n"
+        if preview:
+            # 终端只显示普通文本，避免正文中的控制序列改写审批提示。
+            summary += "".join(c if c.isprintable() or c == "\n" else ascii(c)[1:-1] for c in preview) + "\n"
+        hidden = call.name in FULL_ARGUMENT_APPROVALS and not display
+        if hidden or (needs_approval_preview(call) and not preview.strip()):
+            reason = "审批参数无法完整核对" if hidden else "缺少审批预览"
+            decision = await channel.ask_user(summary + reason + "，输入 n 拒绝，其他输入保留待审。")
+            if decision.strip().lower() not in ("n", "no"):
+                return result
+            approved = False
+        else:
+            decision = await channel.ask_user(summary + "确认执行？(y/n) ")
+            approved = decision.strip().lower() in ("y", "yes")
         result = await service.resolve_approval(result.approval_id, approved, output_port)
     return result
 

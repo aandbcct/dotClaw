@@ -50,6 +50,14 @@ describe("后台执行详情契约", () => {
     expect(screen.getByRole("button", { name: /等待审批/ }).getAttribute("aria-current")).toBe("true");
   });
 
+  it("后台网页审批缺少操作详情时只能拒绝", async () => {
+    setup({ ...base, controls: [{ ...approval, summary: "读取网页", target_path: null, preview: null }] });
+    render(<BackgroundTaskDetail {...props} />);
+    expect(await screen.findByText(/缺少操作详情/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "批准本次" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "拒绝" })).toHaveProperty("disabled", false);
+  });
+
   it.each([true, false])("仅详情读取预览，审批只提交本人决定和原版本 %s", async (approved) => {
     const api = setup({ ...base, controls: [approval] }, (body) => json({ request_id: body.request_id, execution_id: base.id, status: "pending", reason: null }));
     render(<BackgroundTaskDetail {...props} />);

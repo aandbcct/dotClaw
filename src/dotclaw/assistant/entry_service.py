@@ -144,6 +144,7 @@ class AssistantEntryService:
                 ConversationMessage(message_id, MessageRole.USER, content, stamp),
                 prepared.snapshot, self._profile, None, self._binding,
                 run_id=run_id, model_id=model,
+                recent_tool_run_ids=prepared.recent_tool_run_ids,
                 memory_input=await direct_input(
                     self._memory_config, self._runs, self._scope, f"{self._assistant_id}:{episode.id}",
                     prepared.snapshot, prepared.previous_run_id, at=int(now.timestamp()),

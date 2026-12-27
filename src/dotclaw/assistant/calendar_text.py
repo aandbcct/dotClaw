@@ -32,6 +32,8 @@ PREVIEW = re.compile(r"规划|建议|推荐|方案|草案|预览|看看|可不�
 QUERY = re.compile(r"查询|查一下|查查|查阅|查看|看一下|看下|有哪些|有没有|有无|想知道|想了解|告诉我|列出|什么时候|多少|几时|几点|什么安排")
 CREATE = re.compile(r"(?<!的)安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增")
 AUXILIARY = re.compile(r"提醒|通知|叫我|闹钟|跟进|追踪|督促|联系|再问|问我|确认.*进度|检查.*进展")
+CONTACT_QUALIFIER = re.compile(r"(?:(?P<condition>(?:仍|还)?(?:没(?:有)?|未)(?:收到)?(?:消息|回复|答复|回音)(?:才|再)?)"
+                               r"|一定|必须)(?=联系|问我|跟进|再问)")
 _EXTERNAL = re.compile(r"(?:外部|其他|其它|第三方|公司|工作|共享|谷歌|苹果|钉钉|飞书)(?:的)?(?:日历|日程|忙闲)|google\s*(?:calendar|日历)|outlook|icloud", re.I)
 ACTION = re.compile(r"安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增|改到|改成|改为|挪到|调整到|改期|提前到|推迟到|延长到|取消|清除|清空|撤销|撤掉|完成|做完|办完|保留")
 REPORTED = re.compile(r"(?:对方|通知|刚刚|已经|已|临时).*(?:改|调整|提前|推迟|挪|延)")
@@ -181,6 +183,7 @@ def require_coverage(text: str, sources: list[str]) -> None:
 
 def _auxiliary_only(part: str) -> bool:
     """仅略过独立的提醒、联系分句。另一件事后面有“提醒”，也不能省掉那件事。"""
+    part = CONTACT_QUALIFIER.sub("", part)
     action = AUXILIARY.search(part)
     # “把联系下限改到 9 点”中的改到只作用于联系，不覆盖前面已指定的事项时间。
     if action and re.fullmatch(

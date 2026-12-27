@@ -10,8 +10,10 @@ from dotclaw.tools.assistant_tools import register_assistant_tools
 from dotclaw.tools.awareness_tools import register_awareness_tools
 from dotclaw.tools.discovery import register_discovery_tools
 from dotclaw.tools.registry import ToolRegistry
-from dotclaw.assistant.schemas import TaskCreateInput
+from dotclaw.assistant.schemas import FollowupSetToolInput, TaskCreateInput
+from dotclaw.tools.schema import to_json_schema
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
+from dotclaw.personal_tasks.followup_models import FollowupCheckpointInput
 from dotclaw.personal_tasks.followup_repository import SqliteFollowupRepository
 from dotclaw.personal_tasks.followup_service import FollowupService
 from dotclaw.personal_tasks.models import TaskDeadline, TaskPlanning
@@ -62,6 +64,7 @@ async def test_business_tools_discoverable_by_user_vocabulary(tmp_path):
     ctx = make_context()
     ctx.default_tool_names = ("builtin.assistant.tasks.query",)
     ctx.granted_tool_descriptions = {d.name: d.description for d in registry.get_definitions()}
+    ctx.granted_tool_parameters = {d.name: d.parameters for d in registry.get_definitions()}
     discover = registry.get("builtin.tools.discover")
     for query, target in (
         ("待办", "assistant.tasks.create"),
@@ -76,9 +79,12 @@ async def test_business_tools_discoverable_by_user_vocabulary(tmp_path):
     ):
         result = await discover.execute({"query": query}, ctx)
         assert not result.is_error
-        names = {item["name"] for item in json.loads(result.output)}
+        names = {item["name"] for item in json.loads(result.output)["tools"]}
         assert f"builtin.{target}" in names
         assert not names.intersection(ctx.default_tool_names)
+    result = await discover.execute({"query": "帮我查看任务详情和全部提醒"}, ctx)
+    assert json.loads(result.output)["tools"][0]["name"] == "builtin.assistant.tasks.get"
+    assert "列表不含提醒" in registry.get("builtin.assistant.tasks.query").definition().description
     feedback = registry.get("builtin.assistant.followups.feedback").definition()
     assert {"source_quote", "report", "expected_task_version", "expected_followup_version", "update_fields"} <= set(
         feedback.parameters["required"]
@@ -445,3 +451,30 @@ async def test_feedback_update_mask_ignores_provider_nulls_and_applies_explicit_
     assert not any(node.id == contact_node.id for node in final.arrangement.checkpoints)
     assert any(node.id == original_user_time.id for node in final.arrangement.checkpoints)
     assert final.arrangement.contact_after == NOW + timedelta(days=2)
+
+
+def test_first_checkpoint_schema_matches_followup_service():
+    from pydantic import ValidationError
+
+    fields = FollowupCheckpointInput.model_json_schema()["properties"]
+    assert fields["kind"]["enum"] == ["progress", "user_time"]
+    assert "user_time" in fields["explicit_time"]["description"]
+    checkpoint = {"at": "2030-01-02T12:00:00Z", "purpose": "确认进度", "explicit_time": False}
+    for kind in ("review", "user_time"):
+        with pytest.raises(ValidationError):
+            FollowupCheckpointInput.model_validate_json(json.dumps({**checkpoint, "kind": kind}))
+    for kind, explicit in (("progress", False), ("progress", True), ("user_time", True)):
+        value = FollowupCheckpointInput.model_validate_json(json.dumps({
+            **checkpoint, "kind": kind, "explicit_time": explicit,
+        }))
+        assert value.kind.value == kind
+
+
+def test_followup_tool_schemas_separate_contact_obligation_from_explicit_time():
+    creating = to_json_schema(TaskCreateInput)["properties"]["followup"]["anyOf"][0]
+    for schema in (creating, to_json_schema(FollowupSetToolInput)):
+        fields = schema["properties"]["first_checkpoint"]["anyOf"][0]["properties"]
+        assert fields["kind"]["enum"] == ["progress", "user_time"]
+        assert "按条件" in fields["kind"]["description"] and "必须联系" in fields["kind"]["description"]
+        timing = fields["explicit_time"]["description"]
+        assert "progress" in timing and "true" in timing and "false" in timing

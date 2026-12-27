@@ -117,9 +117,11 @@ export function BackgroundExecutionControls({ execution, disabled, refresh }: {
         {control.expires_at && <p>{expired ? "已过期" : "有效至"} {new Date(control.expires_at).toLocaleString("zh-CN")}</p>}
         {control.action === "approval" ? <>
           {control.target_path && <p>目标文件：{control.target_path}</p>}
-          {control.preview !== null && <><h4>拟写入内容</h4><pre>{control.preview || "（空文件）"}</pre></>}
+          {control.preview?.trim()
+            ? <><h4>操作详情</h4><pre>{control.preview}</pre></>
+            : <p role="alert">缺少操作详情，请刷新后核对或拒绝本次申请。</p>}
           <div className="background-detail__actions">
-            <button type="button" disabled={locked} onClick={() => void submit(`approve:${version}`, (id) => decideBackgroundApproval(execution.id, control.approval_id, id, true, version))}>批准本次</button>
+            <button type="button" disabled={locked || !control.preview?.trim()} onClick={() => void submit(`approve:${version}`, (id) => decideBackgroundApproval(execution.id, control.approval_id, id, true, version))}>批准本次</button>
             <button type="button" disabled={locked} onClick={() => void submit(`reject:${version}`, (id) => decideBackgroundApproval(execution.id, control.approval_id, id, false, version))}>拒绝</button>
           </div>
         </> : <button type="button" disabled={locked} onClick={() => void submit(`resume:${version}`, (id) => resumeBackgroundExecution(execution.id, id, version))}>继续执行</button>}

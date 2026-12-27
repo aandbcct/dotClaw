@@ -241,6 +241,10 @@ class ContextPort(Protocol):
     async def build(self, request: RunRequest, execution: RunExecutionView) -> ContextBundle:
         """构造完整模型消息、工具定义和上下文元数据。"""
 
+    def reduce_tools(self, context: ContextBundle) -> ContextBundle:
+        """在压缩对话前缩减可回查的工具结果与参数。"""
+        return context
+
     def reduce_memory(self, context: ContextBundle, run_messages: tuple[RunMessage, ...]) -> ContextBundle:
         """超限时缩减可选记忆材料，不提供此类材料的端口保持原样。"""
         return context

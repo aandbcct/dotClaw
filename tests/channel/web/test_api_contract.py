@@ -660,6 +660,9 @@ async def test_activity_exposes_tool_evidence_and_web_approval_stream() -> None:
         "arguments": {"path": "README.md"},
         "result": "",
         "error": "",
+        "approval_preview": "",
+        "result_ref": "",
+        "result_truncated": False,
     }]
     assert decision.status_code == 200
     assert "event: run.cancelled" in decision.text

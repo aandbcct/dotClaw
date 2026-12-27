@@ -26,8 +26,10 @@ from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SCOPE_MI
 from ..runtime.application.request_factory import create_run_request
 from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
+from ..runtime.application.tool_permissions import checked_approval_preview, writes_reference
 from ..runtime.domain.context import ContextOwner
-from ..runtime.domain.facts import AgentRun, RunErrorCode
+from ..runtime.domain.events import RunEventType
+from ..runtime.domain.facts import AgentRun, RunErrorCode, ToolCall
 from ..runtime.domain.scope import RunProfile, RunScope, RunScopeKind
 from ..context.plan_resolver import build_context_plan_from_registry
 from ..session.session import Session, SessionManager
@@ -237,6 +239,12 @@ class SessionInteractionService:
                 True,
             )
             request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
+            # 只取当前未压缩对话已投影的主运行，不扫描全局记录。
+            history_ids = {message.message_id for message in request.input_snapshot.messages}
+            request = replace(request, recent_tool_run_ids=tuple(
+                conversation.agent_run_ids[0] for conversation in latest_session.conversations[-3:]
+                if conversation.conversation_id in history_ids and len(conversation.agent_run_ids) == 1
+            ))
             if self._memory_config:
                 projected = latest_session.conversations[-1].agent_run_ids if latest_session.conversations else []
                 request = replace(request, memory_input=await direct_input(
@@ -264,6 +272,26 @@ class SessionInteractionService:
         if run is None or run.scope != approval.scope:
             raise RunPersistenceError("审批关联运行不存在或 scope 不匹配")
         return run
+
+    async def approval_details(self, approval_id: str) -> tuple[ToolCall, str] | None:
+        """仅返回当前待批事件指向的调用与预览，不按同名工具猜测。"""
+        run = await self.get_approval_run(approval_id)
+        if not run.state.is_waiting_approval() or run.state.mode.control_id != approval_id:
+            return None
+        events = await self._run_repository.load_events(run.scope, run.run_id)
+        event = next((event for event in reversed(events) if event.event_type is RunEventType.WAITING_APPROVAL
+                      and event.data.get("approval_id") == approval_id), None)
+        if event is None:
+            return None
+        messages = await self._run_repository.load_messages(run.scope, run.run_id)
+        for message in messages:
+            for call in message.tool_calls:
+                if call.call_id == event.data.get("call_id") and call.name == event.data.get("tool_name"):
+                    if writes_reference(call):
+                        _, preview, _ = await self._coordinator.inspect_approval(approval_id)
+                        return call, preview or ""
+                    return call, checked_approval_preview(event.data)
+        return None
 
     async def resume_delegation(self, child_run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """提交 delegation 子运行结果回灌并恢复父运行，返回结构化结果；透传运行级输出端口。"""

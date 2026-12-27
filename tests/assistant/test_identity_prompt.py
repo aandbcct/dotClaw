@@ -26,6 +26,15 @@ def test_assistant_and_background_resident_tools_and_permissions():
         "builtin.memory.lookup", "builtin.files.read_text", "builtin.background.save_artifact",
     }
     assert worker.context_slot_ids == ("identity", "tools")
+    operations = {
+        "builtin.tools.authorize", "builtin.results.read", "builtin.results.search",
+        "builtin.web.read", "builtin.web.download", "builtin.web.search",
+        "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
+        "builtin.files.find", "builtin.files.search", "builtin.files.info", "builtin.files.edit",
+        "builtin.files.make_directory", "builtin.files.move", "builtin.files.copy", "builtin.files.delete",
+    }
+    workbench = load_agent_config("default", path=path.with_name("default.yaml"))
+    assert set(workbench.default_tools) == discovery | shared
     root = Path(__file__).resolve().parents[2]
     registry = ToolRegistry()
     register_awareness_tools(registry, SimpleNamespace(db_path=root / "test.sqlite3"), set())
@@ -34,10 +43,10 @@ def test_assistant_and_background_resident_tools_and_permissions():
         roles = load_config(config_path).rbac
         assert set(roles.role_for("personal-assistant").tools) == (
             set(ASSISTANT_TOOL_OPERATIONS) | ASSISTANT_HISTORY_TOOL_NAMES | awareness
-            | set(register_background_tools(ToolRegistry(), None)) | {"builtin.web.search"} | discovery | shared
+            | set(register_background_tools(ToolRegistry(), None)) | operations | discovery | shared
         )
-        assert set(roles.role_for("background-default").tools) == discovery | {
-            "builtin.files.read_text", "builtin.files.write_text", "builtin.files.list_directory",
-            "builtin.background.save_artifact", "builtin.web.search", "delegate", "builtin.memory.lookup",
+        assert operations | discovery | shared <= set(roles.role_for("default").tools)
+        assert set(roles.role_for("background-default").tools) == discovery | operations | {
+            "builtin.background.save_artifact", "delegate", "builtin.memory.lookup",
         }
     assert identity.context_slot_ids == ("identity", "tools")

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 
 from dotclaw.mcp.client import McpToolInfo, McpToolResult, McpClientState, McpUnavailableError
 from dotclaw.mcp.tool_adapter import McpToolAdapter, mcp_tool_name
@@ -159,3 +161,46 @@ def test_execution_error_maps_to_error_code():
     out = asyncio.run(run())
     assert out.is_error is True
     assert out.error_code == ToolErrorCode.EXECUTION_ERROR
+
+
+def test_mixed_mcp_failure_retains_structured_evidence_without_binary():
+    raw = SimpleNamespace(content=[
+        SimpleNamespace(type="text", text="说明"),
+        SimpleNamespace(type="image", data="不应出现", mimeType="image/png"),
+        SimpleNamespace(type="resource", resource="不应出现"),
+    ], structuredContent={"reason": "拒绝"}, isError=True)
+    client = FakeMcpClient("s1", call_result=McpToolResult.from_mcp(raw))
+    out = asyncio.run(McpToolAdapter(client, "foo", "d", {}).execute({}))
+    assert out.is_error and out.error_code == "EXECUTION_ERROR" and out.execution_evidence == "returned"
+    assert json.loads(out.output) == {
+        "text": "说明", "content_types": ["text", "image", "resource"], "content_count": 3,
+        "structuredContent": {"reason": "拒绝"},
+    }
+
+
+def test_mcp_summary_limits_type_list():
+    raw = SimpleNamespace(content=[SimpleNamespace(type=f"type{i}", data="不应出现") for i in range(500)])
+    client = FakeMcpClient("s1", call_result=McpToolResult.from_mcp(raw))
+    out = asyncio.run(McpToolAdapter(client, "foo", "d", {}).execute({}))
+    summary = json.loads(out.output)
+    assert not out.is_error and summary["content_count"] == 500
+    assert summary["content_types"] == [f"type{i}" for i in range(32)] and "不应出现" not in out.output
+    assert "structuredContent" not in summary
+
+
+def test_large_structured_content_preserves_text_and_last_field():
+    payload = {"body": "x" * 100000, "last": {"id": "末尾字段"}}
+    raw = SimpleNamespace(content=[SimpleNamespace(type="text", text="原文")], structuredContent=payload)
+    client = FakeMcpClient("s1", call_result=McpToolResult.from_mcp(raw))
+    out = asyncio.run(McpToolAdapter(client, "foo", "d", {}).execute({}))
+    result = json.loads(out.output)
+    assert not out.is_error and result["text"] == "原文"
+    assert result["structuredContent"]["last"]["id"] == "末尾字段"
+    assert result["structuredContent"] == payload
+
+
+def test_many_text_blocks_keep_plain_text_compatibility():
+    raw = SimpleNamespace(content=[SimpleNamespace(type="text", text="文本")] * 50)
+    client = FakeMcpClient("s1", call_result=McpToolResult.from_mcp(raw))
+    out = asyncio.run(McpToolAdapter(client, "foo", "d", {}).execute({}))
+    assert out.output == "\n".join(["文本"] * 50)

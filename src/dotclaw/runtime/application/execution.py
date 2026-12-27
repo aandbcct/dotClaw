@@ -11,6 +11,7 @@ from ..domain.context import ContextVersion, StagedHistoryCompression
 from ..domain.events import RunEvent
 from ..domain.facts import AgentPolicySnapshot, HistoryCompressionSnapshot, JSONMap, RunMessage, ToolCall
 from ..domain.scope import ExecutionBinding, RunScope
+from ..domain.tool_recovery import ToolCallLedger
 from dotclaw.runtime.domain.state import AgentRunState
 from .context_budget import ContextBudgetDecision
 from .dto import DelegationRequest, RunRequest
@@ -232,3 +233,5 @@ class RunExecutionView:
     input_created_at: str = ""
     """本次 Run 的用户输入消息时间。"""
     loaded_tool_names: tuple[str, ...] = ()
+    context_tool_ledger: ToolCallLedger | None = field(default=None, repr=False)
+    """只在组装上下文时复用已加载的账本，避免再次读取大正文。"""

@@ -1534,6 +1534,27 @@ async def test_g32_one_time_reminder_is_not_recurring_relative_missing_or_on_ano
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clause,kind,wrong", [
+    ("今天13点仍没消息才联系", "progress", "user_time"),
+    ("今天13点一定联系", "user_time", "progress"),
+])
+async def test_g32_first_checkpoint_distinguishes_conditional_and_required_contact(chat, clause, kind, wrong):
+    quote = chat.turn(f"安排明天10点到11点的面试，{clause}")
+    checkpoint = {"kind": wrong, "at": at("13:00", 5), "purpose": clause, "explicit_time": True}
+    args = {"title": "面试", "planning": plan("10:00", "11:00", event=True), "source_quote": quote,
+            "followup": {"agreement": clause, "source_quote": clause, "first_checkpoint": checkpoint}}
+    await chat.call("tasks.create", args, error="forbidden")
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    checkpoint["kind"] = kind
+    saved = await chat.call("tasks.create", args)
+    assert await chat.call("tasks.create", args, replay=True) == saved
+    nodes = saved["data"]["detail"]["arrangement"]["checkpoints"]
+    node, = [n for n in nodes if n["purpose"] == clause]
+    assert node["kind"] == kind and node["explicit_time"]
+    assert datetime.fromisoformat(node["at"]) == datetime.fromisoformat(checkpoint["at"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["no_lead", "no_followup", "no_checkpoint", "other_time", "extra_interval", "downgrade"])
 async def test_g32_every_requested_action_matches_its_own_time_in_the_original_message(chat, bad):
     args = {"title": "面试", "planning": plan("10:00", "11:00", event=True),

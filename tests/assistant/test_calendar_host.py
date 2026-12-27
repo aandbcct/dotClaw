@@ -51,7 +51,7 @@ async def test_g24_foreground_history_tool_discovery_conflict_and_web_display(li
         response = await client.post("/api/v1/assistant/messages", json={"client_request_id": key, "content": text})
         assert "本轮工具调用结束" in response.text, response.text[-1300:]
         outputs = model.requests[-1][2]
-        assert name in {item["name"] for item in json.loads(outputs[0])}
+        assert name in {item["name"] for item in json.loads(outputs[0])["tools"]}
         assert json.loads(outputs[1])["loaded"] == required
         result = json.loads(outputs[2])
         rejected = key == "undo" and continuation == "reminder"
@@ -215,7 +215,12 @@ async def test_g27_real_rejection_ledger_recovers_after_lost_projection_in_anoth
     text = "重新安排阅读和锻炼"
     prepared = await invoke("prepare", text, "prepare",
                             {"mode": "calendar", "summary": text, "source_quote": text, "items": items})
-    result = json.loads(host._llm_proxy.requests[-1][2][-1])
+    # 批量预览超出入模长度时，引用须指向实际调用，网页仍能读到完整待决。
+    projected = json.loads(host._llm_proxy.requests[-1][2][-1])
+    visible = await client.get("/api/v1/assistant/results", params={"run_id": prepared.run_id})
+    operation, = visible.json()["operations"]
+    assert projected["truncated"] and projected["ref"] == f"{prepared.run_id}:{operation['call_id']}"
+    result = operation["result"]
     request = result["data"]["request"]
     card = result["calendar_review"]
     display = await client.post(f"/api/v1/calendar/reviews/{request['id']}/presented", json={

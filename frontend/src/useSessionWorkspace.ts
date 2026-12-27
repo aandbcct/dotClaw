@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { abandonRun, ApiError, cancelSession, getRunActivity, getSession, listSessions, submitMessage, watchRunActivity } from "./api";
 import { readPreference, writePreference } from "./preferences";
-import type { DisplayMessage, MessageExecution, RunAcceptedData, RunActivity, RunPhase, SessionSummary, StreamEvent } from "./types";
+import type { DisplayMessage, MessageExecution, RunAcceptedData, RunActivity, RunPhase, SessionDetail, SessionSummary, StreamEvent } from "./types";
 
 export interface ConversationView {
   messages: DisplayMessage[]; phase: RunPhase; activity: RunActivity | null;
@@ -91,8 +91,15 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
     });
   }
   async function refresh(id: string): Promise<void> {
-    const detail = await getSession(id);
-    if (!alive.current) return;
+    // 活动流和消息流可能先后回填历史，旧轮次迟到的响应和错误都不能覆盖新轮次。
+    const revision = revisions.current.get(id);
+    let detail: SessionDetail;
+    try { detail = await getSession(id); }
+    catch (error) {
+      if (revision !== revisions.current.get(id)) return;
+      throw error;
+    }
+    if (!alive.current || revision !== revisions.current.get(id)) return;
     upsert(detail);
     patch(id, (current) => {
       const mergedRequests = new Set<string>();
@@ -103,7 +110,10 @@ export function useSessionWorkspace(options: SessionWorkspaceOptions = {}) {
         if (!local) return saved;
         mergedIds.set(local.id, saved.id);
         if (local.requestId) mergedRequests.add(local.requestId);
-        return { ...saved, reasoning: local.reasoning, execution: local.execution, requestId: local.requestId, pending: local.pending };
+        // 活动流可能先确认完成，回填换掉本地 ID 后，消息流无法再按旧 ID 解除挂起。
+        const completed = local.id === current.activeMessageId && current.phase === "completed" && !current.detached
+          && current.runId && saved.run_ids?.includes(current.runId);
+        return { ...saved, reasoning: local.reasoning, execution: local.execution, requestId: local.requestId, pending: completed ? false : local.pending };
       });
       // 只删除已按运行标识确认入库的本地配对，不按相同文本猜测消息身份。
       for (let index = 0; index < current.messages.length; index++) {

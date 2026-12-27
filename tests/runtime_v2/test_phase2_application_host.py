@@ -21,8 +21,8 @@ from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.tools.registry import ToolRegistry
-from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, load_config
+from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.session.session import SessionManager
 
 
@@ -122,6 +122,16 @@ class _FakeTools:
         self.connectors = ConnectorAccess()
         self.policy_engine = None
         self.capability_broker = None
+
+
+def _fake_build_tools(
+    config, skill_registry, *, http_client, assistant_service, assistant_history_service,
+    memory_use, background_service, background_artifact_service, workspace_root, private_directories, task_database,
+):
+    """与生产装配保持相同的资源边界入参，避免测试意外丢掉内部目录保护。"""
+    assert workspace_root.is_absolute() and task_database.is_absolute()
+    assert len(private_directories) == 2 and all(path.is_absolute() for path in private_directories)
+    return _FakeTools()
 
 
 class _FakeApprovalRepository:
@@ -261,7 +271,7 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", _fake_build_tools)
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
@@ -293,7 +303,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", _fake_build_tools)
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
@@ -319,6 +329,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     try:
         assert host.session_interaction is not None
         assert host.session_manager is not None
+        assert host.connectors.access is host.tool_executor.connectors
         assert host.agent_registry.get("default") is not None
         assert host._runtime_services.run_repository.recovered
         assert host._runtime_services.run_repository.cancel_recovered
@@ -342,7 +353,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(config_mod, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(app_host_mod, "_build_llm", lambda config, root: _FakeLLM())
     monkeypatch.setattr(app_host_mod, "_build_skills", lambda config, root: None)
-    monkeypatch.setattr(app_host_mod, "_build_tools", lambda config, skill_registry, http_client=None, assistant_service=None, assistant_history_service=None, memory_use=None, background_service=None, background_artifact_service=None: _FakeTools())
+    monkeypatch.setattr(app_host_mod, "_build_tools", _fake_build_tools)
 
     fake_mcp = _FakeMCP()
 

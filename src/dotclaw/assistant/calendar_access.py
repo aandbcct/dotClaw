@@ -353,9 +353,16 @@ def verify_initial(text: str, intent: RequestCreateIntent, now: datetime,
     timed = _contact_times(positive)
     first = initial.first_checkpoint
     if timed or first and first.explicit_time:
-        if (not first or not first.explicit_time or first.kind != "user_time" or len(timed) != 1
-                or not spoken.matches_auxiliary_time(timed[0], first.at.astimezone(now.tzinfo), now)):
+        if not first or not first.explicit_time or len(timed) != 1:
             raise CalendarFailure("forbidden", "首个跟进节点与本人指定的时间不符")
+        # 先分离联系条件，避免把“13点一定联系”的“一”当成分钟。
+        qualifier = spoken.CONTACT_QUALIFIER.search(timed[0])
+        timing = spoken.CONTACT_QUALIFIER.sub("", timed[0])
+        if not spoken.matches_auxiliary_time(timing, first.at.astimezone(now.tzinfo), now):
+            raise CalendarFailure("forbidden", "首个跟进节点与本人指定的时间不符")
+        expected = "progress" if qualifier and qualifier["condition"] else "user_time"
+        if first.kind != expected:
+            raise CalendarFailure("forbidden", "首个跟进节点须区分按条件检查和到时必须联系")
     if initial.min_contact_interval_minutes is not None:
         interval = re.search(rf"间隔(?:至少)?({spoken.NUMBER})(小时|分钟)", text)
         if not interval or spoken.number(interval[1]) * (60 if interval[2] == "小时" else 1) != initial.min_contact_interval_minutes:

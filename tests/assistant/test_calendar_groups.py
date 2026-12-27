@@ -217,8 +217,7 @@ async def test_g27_other_run_denial_invalidates_digest_and_child_approval_is_ind
     policy.global_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ASK
     policy.agent_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ALLOW
     chat.service.calendar_tools.executor = ToolExecutor(chat.registry, policy_engine=PolicyEngine(policy))
-    chat.context.approved = True
-    await chat.call("batch.apply", apply_args(revised), error="approval_required")
+    await chat.call("batch.apply", apply_args(revised), approve=True, error="approval_required")
     chat.service.calendar_tools.executor = chat.executor
     chat.context.available_tool_names = tuple(n for n in chat.context.available_tool_names if not n.endswith("tasks.update"))
     await chat.call("batch.apply", apply_args(revised), error="forbidden")
@@ -351,14 +350,12 @@ async def test_g20_g27_original_tool_handles_separate_approval_for_exact_review(
     policy.agent_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ALLOW
     executor = ToolExecutor(chat.registry, policy_engine=PolicyEngine(policy))
     chat.service.calendar_tools.executor = executor
-    chat.context.approved = True
-    await chat.call("calendar.resolve", decision(review), error="approval_required")
+    await chat.call("calendar.resolve", decision(review), approve=True, error="approval_required")
     command = {**edit, "source_quote": quote, "review_id": review["request_id"],
                "review_version": review["version"], "decision": "accept_overlap"}
     await chat.call("tasks.update", {**command, "patch": {"planning": plan("16:00", event=True)}}, error="forbidden")
     name = "builtin.assistant.tasks.update"
     chat.context.tool_call_id, chat.context.idempotency_key = "separate", "approve-orig"
-    chat.context.approved = False
     prompt = await executor.execute_for_runtime(name, command, chat.context, approved=False)
     assert prompt.approval_required and (await chat.tasks.get_detail(task["id"]))[0].version == 1
     if rejected:
@@ -372,7 +369,11 @@ async def test_g20_g27_original_tool_handles_separate_approval_for_exact_review(
         await chat.call("tasks.update", command, error="request_conflict")
         assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
     else:
+        missing = await executor.execute_for_runtime(name, command, chat.context, approved=True)
+        assert missing.is_error and json.loads(missing.output)["error"]["code"] == "policy_denied"
+        assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
         chat.context.approved = True
+        chat.context.approval_operation_keys = prompt.approval_operation_keys
         done = await executor.execute_for_runtime(name, command, chat.context, approved=True)
         assert not done.is_error and not done.approval_required, done.output
         again = await executor.execute_for_runtime(name, command, chat.context, approved=True)
@@ -749,11 +750,11 @@ async def test_g27_reminder_only_batch_checks_original_policy_before_every_write
         policy.global_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ASK
         policy.agent_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ALLOW
         chat.service.calendar_tools.executor = ToolExecutor(chat.registry, policy_engine=PolicyEngine(policy))
-        chat.context.approved = True
     else:
         chat.context.available_tool_names = tuple(
             name for name in chat.context.available_tool_names if not name.endswith("reminders." + change))
-    await chat.call("batch.apply", args, error="approval_required" if match == "ask" else "forbidden")
+    await chat.call("batch.apply", args, approve=match == "ask",
+                    error="approval_required" if match == "ask" else "forbidden")
     for item in items:
         task, reminders = await chat.tasks.get_detail(item["task_id"])
         assert task.version == reminders[0].version == 1 and reminders[0].status == "active"

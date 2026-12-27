@@ -9,14 +9,17 @@ import logging
 from math import isfinite
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from dotclaw.common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from ..config.settings import TaskTemplate
+    from ..runtime.domain.facts import JSONMap
     from ..runtime.domain.scope import ExecutionBinding, RunScope
     from .file_access_guard import FileAccessGuard
+    from .result_tools import StoredResult
     # HttpClient 协议由阶段二新增的 http_client.py 定义；此处仅用于类型标注，
     # 不在运行时导入，避免 base 模块过早依赖 httpx。
     from .http_client import HttpClient
@@ -129,6 +132,7 @@ class ToolResult:
     execution_evidence: ToolExecutionEvidence | None = None
     approval_required: bool = False
     approval_operation_keys: tuple[str, ...] = ()
+    approval_preview: str = ""
 
     @classmethod
     def from_error(
@@ -230,6 +234,9 @@ class ToolExecutionContext:
     file_access_guard: "FileAccessGuard | None" = None
     """共享文件路径锁与运行内版本观察器。"""
 
+    workspace_root: Path | None = None
+    """执行器实际核验的工作区根，不能由调用参数覆盖。"""
+
     available_tool_names: tuple[str, ...] = ()
     """产生本次调用的模型响应实际可见且仍获授权的工具名。"""
 
@@ -247,6 +254,21 @@ class ToolExecutionContext:
 
     default_tool_names: tuple[str, ...] = ()
     """有效常驻项，发现时排除，按名称加载时视作已加载。"""
+
+    granted_tool_parameters: dict[str, JSONMap] = field(default_factory=dict)
+    """供检索提取字段提示的冻结定义，仅在发现工具时组装。"""
+
+    task_templates: dict[str, TaskTemplate] = field(default_factory=dict)
+    """当前与冻结策略共同可用的任务授权模板，由宿主注入。"""
+
+    active_task_grants: frozenset[str] = frozenset()
+    """本运行已成功启用的任务授权版本，完全来自运行账本。"""
+
+    read_result: Callable[[str], Awaitable[StoredResult]] | None = None
+    """按调用归属读取运行库中的原始结果。"""
+
+    stored_result: StoredResult | None = None
+    """已按本次操作授权的原始结果，仅在本次调用中可见。"""
 
 
 # ToolContext 在模块末尾绑定为 ToolExecutionContext 的别名，供函数签名使用。

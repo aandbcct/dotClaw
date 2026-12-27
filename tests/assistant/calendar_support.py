@@ -82,13 +82,21 @@ class Conversation:
         self.turn(text)
         return self.context
 
-    async def call(self, operation, arguments, *, error=None, replay=False):
+    async def call(self, operation, arguments, *, error=None, replay=False, approve=False):
         if not replay:
             self.calls += 1
             self.context.tool_call_id = f"call-{self.calls}"
             self.context.idempotency_key = f"key-chat-{self.calls}"
-        output = await self.executor.execute_for_runtime(
-            "builtin.assistant." + operation, arguments, self.context, approved=self.context.approved)
+        name = "builtin.assistant." + operation
+        context = self.context
+        executor = self.executor
+        if approve:
+            # 仅批准本次预检的父操作，不把审批依据传给后续调用。
+            executor = self.service.calendar_tools.executor
+            prompt = await executor.preflight_for_runtime(name, arguments, context)
+            assert prompt.approval_required and prompt.approval_operation_keys
+            context = replace(context, approved=True, approval_operation_keys=prompt.approval_operation_keys)
+        output = await executor.execute_for_runtime(name, arguments, context, approved=context.approved)
         result = json.loads(output.output)
         assert output.is_error == (error is not None), output.output
         if error is not None:
