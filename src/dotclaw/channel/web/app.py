@@ -69,6 +69,7 @@ from .schemas import (
 from .sse import SSEOutputAdapter, SSEStreamingResponse, encode_sse_event, result_event as _result_event
 from .activity import _run_activity, _run_steps, _observation_activity
 from .personal_task_routes import router as personal_task_router
+from .calendar_routes import router as calendar_router
 from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
 from .assistant_routes import router as assistant_router
@@ -673,6 +674,7 @@ def create_app(
 
     static_directory = frontend_dir or _frontend_dist_directory()
     app.include_router(personal_task_router)
+    app.include_router(calendar_router)
     app.include_router(reminder_router)
     app.include_router(notification_router)
     if (static_directory / "index.html").is_file():

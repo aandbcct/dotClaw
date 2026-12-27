@@ -5,12 +5,14 @@ from datetime import date, datetime
 from enum import StrEnum
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from ..personal_tasks.followup_models import FollowupCheckpointInput, FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
+from ..personal_tasks.followup_models import FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
 from ..personal_tasks.models import TaskDeadline
-from .models import AssistantRequestPayload, ReminderRule, TaskPlanningInput
+from ..personal_tasks.calendar_models import Constraints
+from .models import (AssistantRequestPayload, PlanningDeadline, ReminderRule, RequestCreateIntent, RequestFollowupIntent,
+                     RequestStatusIntent, TaskCreateFollowupInput, TaskPlanningInput)
 
 
 class StrictInput(BaseModel):
@@ -58,14 +60,26 @@ class TaskGetInput(StrictInput):
     task_id: str
 
 
-class TaskCreateFollowupInput(StrictInput):
-    agreement: str
-    first_checkpoint: FollowupCheckpointInput | None = None
-    min_contact_interval_minutes: int | None = Field(default=None, ge=1)
-    source_quote: str
+class CalendarWriteInput(StrictInput):
+    constraints: Constraints | None = None
+    source_quote: str | None = Field(default=None, description="安排或改期的当前用户原文，不能引用其他轮次。")
+    review_id: str | None = None
+    review_version: int | None = Field(default=None, ge=1)
+    decision: Literal["accept_change", "accept_overlap", "accept_risk"] | None = Field(
+        default=None, description="原工具单独审批时，带已展示的待决编号、版本、用户决定和原操作。改选不填。")
+
+    @model_validator(mode="after")
+    def paired_review(self):
+        if (self.review_id is None) != (self.review_version is None):
+            raise ValueError("改选时须提供待决编号及版本")
+        if self.decision is not None and (not self.review_id or getattr(self, "mode", "direct") != "direct"):
+            raise ValueError("原动作确认需要已展示的同一待决及版本")
+        if self.request_id and self.review_id or getattr(self, "undo_of", None) and (self.review_id or self.request_id):
+            raise ValueError("改选、原请求和撤销引用不能并用")
+        return self
 
 
-class TaskCreateInput(StrictInput):
+class TaskCreateInput(CalendarWriteInput):
     title: str
     description: str = ""
     deadline: date | datetime | None = None
@@ -113,8 +127,8 @@ class FollowupFeedbackToolInput(FollowupFeedbackInput):
     next_contact: FollowupNextContact | None = Field(default=None, description="用户明确约定的下一次联系时刻与目的；仅在 update_fields 列入 next_contact 时修改，null 表示明确撤销约定。")
     summary: str | None = Field(default=None, description="摘要不可通过 null 清除；不修改时不要将 summary 列入 update_fields，修改时提供非空摘要。")
     blocker: str | None = Field(default=None, description="未修改时省略；只有用户明确要求清除阻碍时才传 null。")
-    contact_after: datetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
-    scheduled_time: TaskDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
+    contact_after: AwareDatetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
+    scheduled_time: PlanningDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
     deadline: TaskDeadline | None = Field(default=None, description="未修改截止时间时省略；只有用户明确要求清除时才传 null。")
     request_id: str | None = None
     expected_request_version: int | None = Field(default=None, ge=1)
@@ -193,7 +207,11 @@ class TaskPatch(StrictInput):
         return self
 
 
-class TaskUpdateInput(StrictInput):
+class TaskUpdateInput(CalendarWriteInput):
+    change_origin: Literal["requested", "reported"] = "requested"
+    mode: Literal["direct", "preview"] = "direct"
+    undo_of: str | None = None
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     task_id: str
     expected_version: int = Field(ge=1)
     patch: TaskPatch
@@ -208,6 +226,8 @@ class TaskUpdateInput(StrictInput):
 
 
 class TaskStatusInput(StrictInput):
+    undo_of: str | None = None
+    source_quote: str | None = None
     task_id: str
     expected_version: int = Field(ge=1)
     status: Literal["completed", "cancelled"]
@@ -296,12 +316,20 @@ class RequestSaveInput(StrictInput):
 
     @model_validator(mode="after")
     def request_version_is_paired(self):
+        intent = self.payload.intent_args
+        if (self.payload.calendar_review is not None
+                or isinstance(intent, RequestStatusIntent) and intent.origin is not None
+                or isinstance(intent, RequestCreateIntent) and intent.initial_followup is not None
+                or isinstance(intent, RequestFollowupIntent) and intent.feedback is not None):
+            raise ValueError("日程待决只能由原业务动作生成")
         if (self.id is None) != (self.expected_version is None):
             raise PydanticCustomError("request_version_pair", "id 与 expected_version 必须同时提供")
         return self
 
 
 class PlanSaveItem(StrictInput):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     title: str
     description: str = ""
     deadline: str | None = None
@@ -310,6 +338,10 @@ class PlanSaveItem(StrictInput):
 
 
 class PlanSaveInput(StrictInput):
+    mode: Literal["preview", "direct"] = "preview"
+    source_quote: str | None = None
+    constraints: Constraints = Field(default_factory=Constraints)
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     request_id: str | None = Field(default=None, description="更新计划草案时填写 data.request.id，并同时提供 expected_version；只能使用规划请求 ID，不能用事务 ID。")
     expected_version: int | None = Field(default=None, ge=1, description="计划请求版本；更新前从 requests.get 的 data.request.version 读取最新值，不要用事务 version。")
     summary: str = Field(max_length=200)
@@ -346,6 +378,8 @@ class RequestAbandonInput(StrictInput):
 
 
 class BatchUpdateItem(StrictInput):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     action: Literal["update"]
     task_id: str
     expected_version: int = Field(ge=1)
@@ -381,6 +415,12 @@ BatchItem = Annotated[BatchUpdateItem | BatchStatusItem | BatchReminderUpdateIte
 
 
 class BatchPrepareInput(StrictInput):
+    mode: Literal["ordinary", "calendar"] = "ordinary"
+    direct: bool = Field(default=False, description="仅本轮明确委托的首次排期或逐项指定改期。重新优化必须预览。")
+    source_quote: str | None = None
+    constraints: Constraints = Field(default_factory=Constraints)
+    locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
+    undo_of: str | None = None
     request_id: str | None = Field(default=None, description="关联已有请求时必须与 expected_request_version 同时提供。")
     expected_request_version: int | None = Field(default=None, ge=1, description="关联已有请求时必须与 request_id 同时提供；取自 requests.get 返回的 data.request.version。")
     summary: str = Field(max_length=200)
@@ -388,6 +428,16 @@ class BatchPrepareInput(StrictInput):
 
     @model_validator(mode="after")
     def request_reference_is_paired(self):
+        if self.mode == "calendar":
+            for item in self.items:
+                if isinstance(item, BatchUpdateItem) and item.patch.model_fields_set == {"planning"} and item.patch.planning:
+                    continue
+                if not isinstance(item, BatchStatusItem) or item.status != "cancelled":
+                    raise ValueError("日程批量仅支持安排修改和明确取消")
+        elif (self.direct or self.locked_task_ids or self.undo_of or self.constraints.model_fields_set
+              or any(isinstance(item, BatchUpdateItem) and (item.constraints or item.priority != "normal")
+                     for item in self.items)):
+            raise ValueError("日程约束或整组撤销须使用 mode=calendar")
         if (self.request_id is None) != (self.expected_request_version is None):
             raise PydanticCustomError("request_reference_pair", "request_id 与 expected_request_version 必须同时提供")
         return self

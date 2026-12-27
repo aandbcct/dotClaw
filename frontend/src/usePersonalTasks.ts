@@ -7,7 +7,8 @@ const pageSize = 50;
 
 export function usePersonalTasks() {
   const [items, setItems] = useState<PersonalTaskListItem[]>([]);
-  const [timezone, setTimezone] = useState("Asia/Shanghai");
+  const [timezone, setTimezone] = useState("");
+  const [revision, setRevision] = useState(0);
   const [filters, setFiltersState] = useState<TaskFilters>({ filter: "active", plan_filter: "all", keyword: "", deadline_from: null, deadline_until: null, overdue_only: false });
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -27,7 +28,7 @@ export function usePersonalTasks() {
     const current = ++sequence.current;
     controller.current?.abort();
     const abort = new AbortController(); controller.current = abort;
-    setLoading(true); setLoadingMore(false);
+    setLoading(true); setLoadingMore(false); setRevision((value) => value + 1);
     try {
       const query = queryRef.current;
       const first = await listPersonalTasks({ ...query, offset: 0, limit: pageSize }, abort.signal);
@@ -50,6 +51,7 @@ export function usePersonalTasks() {
       return true;
     } catch (reason) {
       if ((reason as Error).name === "AbortError" || current !== sequence.current) return true;
+      if (reason instanceof ApiError && reason.status === 403) { setItems([]); setTimezone(""); setHasMore(false); setTotal(0); }
       setError("事务列表读取失败，请重试");
       return false;
     } finally {
@@ -99,7 +101,7 @@ export function usePersonalTasks() {
 
   const run = useCallback(async <T,>(action: () => Promise<T>): Promise<T> => {
     if (mutation.current) throw new Error("请等待当前操作完成");
-    mutation.current = true; setPending(true); setError(""); sequence.current += 1; controller.current?.abort();
+    mutation.current = true; setPending(true); setLoading(false); setLoadingMore(false); setError(""); sequence.current += 1; controller.current?.abort();
     try {
       const result = await action();
       if (!await reload(true)) setError("操作已保存，列表刷新失败");
@@ -110,7 +112,7 @@ export function usePersonalTasks() {
     } finally { mutation.current = false; setPending(false); }
   }, [reload]);
 
-  return { items, timezone, filter: filters.filter, planFilter: filters.plan_filter, keyword: filters.keyword,
+  return { items, timezone, revision, filter: filters.filter, planFilter: filters.plan_filter, keyword: filters.keyword,
     deadlineFrom: filters.deadline_from, deadlineUntil: filters.deadline_until, overdueOnly: filters.overdue_only,
     total, hasMore, loading, loadingMore, pending, error,
     setFilter: (filter: PersonalTaskFilter) => setFilters({ filter }),
@@ -122,6 +124,6 @@ export function usePersonalTasks() {
     reload, loadMore,
     create: (input: PersonalTaskInput, reminders?: ReminderRule[]) => run(() => createPersonalTask(input, reminders)),
     update: (id: string, input: PersonalTaskInput, version: number) => run(() => updatePersonalTask(id, input, version)),
-    changeStatus: (task: PersonalTask, status: PersonalTaskStatus) => run(() => changePersonalTaskStatus(task.id, status, task.version)),
+    changeStatus: (task: PersonalTask, status: PersonalTaskStatus, operationId: string) => run(() => changePersonalTaskStatus(task.id, status, task.version, operationId)),
     remove: (task: PersonalTask) => run(() => deletePersonalTask(task.id, task.version)) };
 }

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query, Request, Response, status
 
 from ...personal_tasks.models import PersonalTaskFilter, PersonalTaskQuery, PlanFilter
 from ...personal_tasks.service import PersonalTaskService
+from .calendar_routes import TaskTimeChoice, reselect_time, submit_task
 from .personal_task_schemas import (ChangePersonalTaskStatusRequest, CreatePersonalTaskRequest,
     PersonalTaskDetailResponse, PersonalTaskListItemResponse, PersonalTaskListResponse, PersonalTaskResponse,
     ReminderSummaryResponse, UpdatePersonalTaskRequest, deadline_to_domain, planning_to_domain, to_reminder_response, to_task_response)
@@ -40,10 +41,16 @@ async def list_personal_tasks(request: Request, filter: PersonalTaskFilter = Per
 
 
 @router.post("", response_model=PersonalTaskResponse, status_code=status.HTTP_201_CREATED)
-async def create_personal_task(request: Request, body: CreatePersonalTaskRequest):
+async def create_personal_task(request: Request, body: CreatePersonalTaskRequest | TaskTimeChoice):
+    if isinstance(body, TaskTimeChoice):
+        return await reselect_time(request, None, body)
+    if body.operation_id:
+        return await submit_task(request, None, body)
     reminders = tuple(rule.model_dump() for rule in body.reminders)
-    return to_task_response(await _service(request).create(title=body.title, description=body.description,
-        deadline=deadline_to_domain(body.deadline), reminders=reminders, planning=planning_to_domain(body.planning)))
+    service = _service(request)
+    return to_task_response(await service.create(title=body.title, description=body.description,
+        deadline=deadline_to_domain(body.deadline), reminders=reminders,
+        planning=planning_to_domain(body.planning, service.timezone)))
 
 
 @router.get("/{task_id}", response_model=PersonalTaskDetailResponse)
@@ -58,12 +65,23 @@ async def get_personal_task(request: Request, task_id: str):
 
 
 @router.put("/{task_id}", response_model=PersonalTaskResponse)
-async def update_personal_task(request: Request, task_id: str, body: UpdatePersonalTaskRequest):
-    return to_task_response(await _service(request).update(task_id, title=body.title, description=body.description, deadline=deadline_to_domain(body.deadline), expected_version=body.expected_version, planning=planning_to_domain(body.planning) if body.planning is not None else None))
+async def update_personal_task(request: Request, task_id: str, body: UpdatePersonalTaskRequest | TaskTimeChoice):
+    if isinstance(body, TaskTimeChoice):
+        return await reselect_time(request, task_id, body)
+    if body.operation_id:
+        return await submit_task(request, task_id, body)
+    service = _service(request)
+    planning = None
+    if body.planning is not None:
+        planning = planning_to_domain(body.planning, service.timezone, (await service.get(task_id)).task.planning)
+    return to_task_response(await service.update(task_id, title=body.title, description=body.description,
+        deadline=deadline_to_domain(body.deadline), expected_version=body.expected_version, planning=planning))
 
 
 @router.post("/{task_id}/status", response_model=PersonalTaskResponse)
 async def change_personal_task_status(request: Request, task_id: str, body: ChangePersonalTaskStatusRequest):
+    if body.operation_id:
+        return await submit_task(request, task_id, body)
     return to_task_response(await _service(request).change_status(task_id, status=body.status, expected_version=body.expected_version))
 
 

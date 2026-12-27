@@ -7,9 +7,17 @@ import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from ..awareness.models import AttentionReceipt
-from ..personal_tasks.followup_models import FollowupCheck, FollowupContactPreferenceSnapshot, FollowupDetail
+from ..personal_tasks.calendar_models import (
+    CalendarCheck, CalendarPreferences, CalendarRange, CalendarReceipt, CalendarReceipts, CalendarReview,
+    CalendarSlots, Constraints,
+)
+from ..personal_tasks.models import PersonalTaskKind, PersonalTaskView, TaskDeadline, TaskPlanning
+from ..personal_tasks.followup_models import (
+    FollowupCheck, FollowupCheckpointInput, FollowupContactPreferenceSnapshot, FollowupDetail, FollowupFeedbackInput,
+)
 
 
 class StrictModel(BaseModel):
@@ -35,7 +43,7 @@ class BeforeDeadlineReminderRule(StrictModel):
 
 
 class BeforeEventReminderRule(StrictModel):
-    kind: Literal["before_event"]
+    kind: Literal["before_event", "before_scheduled"]
     offset_minutes: int = Field(ge=0)
 
 
@@ -70,6 +78,26 @@ class TaskPlanningInput(StrictModel):
     scheduled_time: PlanningDeadline | None = Field(default=None, description="任务安排时间；精确时刻使用业务本地 RFC3339 偏移，不转换为 Z。")
     time_text: str = ""
     related_task_id: str | None = None
+    end_time: PlanningDeadline | None = Field(default=None, description="不含结束日期或时刻，须与开始精度一致。未改时长时省略。")
+    busy: bool = Field(default=True, description="仅用户明确不占用时设为 false。")
+    estimated: bool = Field(default=False, description="仅新委托的执行任务由助理估时才设为 true。")
+
+    def to_domain(self, previous: TaskPlanning | None = None) -> TaskPlanning:
+        def deadline(item):
+            return TaskDeadline(item.kind, item.value) if item is not None else None
+        return (previous or TaskPlanning()).revised(
+            self.model_fields_set, kind=PersonalTaskKind(self.kind), event_time=deadline(self.event_time),
+            scheduled_time=deadline(self.scheduled_time), time_text=self.time_text,
+            related_task_id=self.related_task_id, end_time=deadline(self.end_time), busy=self.busy,
+            estimated=self.estimated)
+
+    @classmethod
+    def from_domain(cls, plan: TaskPlanning) -> "TaskPlanningInput":
+        def value(item):
+            return PlanningDeadline(kind=item.kind, value=item.value) if item else None
+        return cls(kind=plan.kind.value, event_time=value(plan.event_time), scheduled_time=value(plan.scheduled_time),
+                   end_time=value(plan.end_time), busy=plan.busy, estimated=plan.estimated,
+                   time_text=plan.time_text, related_task_id=plan.related_task_id)
 
     @model_validator(mode="after")
     def kind_specific_time(self):
@@ -144,6 +172,8 @@ class TaskPatch(StrictModel):
 
 
 class TaskUpdateAction(StrictModel):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     action: Literal["update_task"]
     task_id: str
     expected_version: int = Field(ge=1)
@@ -182,11 +212,20 @@ AssistantBatchCommand = Annotated[
 
 
 class PlanItem(StrictModel):
+    priority: Literal["high", "normal", "low"] = "normal"
+    constraints: Constraints | None = None
     title: str
     description: str = ""
     deadline: str | None = None
     planning: TaskPlanningInput | None = None
     reminders: list[ReminderRule] = Field(default_factory=list)
+
+
+class TaskCreateFollowupInput(StrictModel):
+    agreement: str
+    first_checkpoint: FollowupCheckpointInput | None = None
+    min_contact_interval_minutes: int | None = Field(default=None, ge=1)
+    source_quote: str
 
 
 class RequestCreateIntent(StrictModel):
@@ -197,6 +236,7 @@ class RequestCreateIntent(StrictModel):
     reminders: list[ReminderRule] = Field(default_factory=list)
     planning: TaskPlanningInput | None = None
     plan_items: list[PlanItem] | None = Field(default=None, max_length=20)
+    initial_followup: SkipJsonSchema[TaskCreateFollowupInput | None] = None
 
 
 class RequestUpdateIntent(StrictModel):
@@ -210,7 +250,14 @@ class RequestStatusIntent(StrictModel):
     action: Literal["change_status"]
     task_id: str | None = None
     expected_version: int | None = Field(default=None, ge=1)
-    status: Literal["completed", "cancelled"] | None = None
+    status: Literal["completed", "cancelled", "pending", "in_progress"] | None = None
+    origin: SkipJsonSchema[Literal["web_reopen"] | None] = None
+
+    @model_validator(mode="after")
+    def web_only(self):
+        if (self.status in ("pending", "in_progress")) != (self.origin == "web_reopen"):
+            raise ValueError("仅允许受信 Web 入口设置进行中或重新开启")
+        return self
 
 
 class RequestReminderIntent(StrictModel):
@@ -231,6 +278,7 @@ class RequestBatchIntent(StrictModel):
 class RequestFollowupIntent(StrictModel):
     action: Literal["followup"]
     task_id: str | None = None
+    feedback: SkipJsonSchema[FollowupFeedbackInput | None] = None
 
 
 AssistantRequestIntent = Annotated[
@@ -252,6 +300,33 @@ class TemporalValue(StrictModel):
     timezone: str
 
 
+class CalendarReviewState(StrictModel):
+    """只由服务端构造，完整操作仅保存在 intent_args 中。"""
+    origin: Literal["web", "tool"]
+    operation: Literal["tasks.create", "tasks.update", "tasks.status", "followups.feedback", "plans.apply", "batch.apply"]
+    reason: Literal["conflict", "uncertain", "replan", "plan", "batch", "undo", "rejected"]
+    operation_key: str
+    run_id: str | None = None
+    input_id: str | None = None
+    initial_source: AssistantSourceRef | None = None
+    session_id: str | None = None
+    source_quote: str | None = None
+    web_id: str | None = None
+    allocated_ids: list[str] = Field(default_factory=list, max_length=20)
+    constraints: Constraints = Field(default_factory=Constraints)
+    preference_version: int = Field(ge=1)
+    check: CalendarCheck
+    change_origin: Literal["reported", "requested"] = "requested"
+    # 早期 v12 曾用此键要求刷新。现在每次重读都按最新记录核对，不再写回该键。
+    refresh: bool = Field(default=False, exclude=True)
+    direct: bool = False
+    locked: dict[str, int] = Field(default_factory=dict)
+    unplaced: list[str] = Field(default_factory=list)
+    previous_id: str | None = None
+    undo_of: str | None = None
+    group_digest: str | None = None
+
+
 class AssistantRequestPayload(StrictModel):
     intent_args: AssistantRequestIntent
     missing_fields: list[str] = Field(max_length=20)
@@ -260,6 +335,7 @@ class AssistantRequestPayload(StrictModel):
     temporal_values: list[TemporalValue]
     last_error: str | None = None
     planning_stage: Literal["needs_input", "drafting", "proposed"] | None = None
+    calendar_review: SkipJsonSchema[CalendarReviewState | None] = None
 
     @field_validator("candidate_task_ids")
     @classmethod
@@ -341,6 +417,10 @@ class AssistantProposalItem(StrictModel):
 
 class AssistantProposal(StrictModel):
     summary: str = Field(max_length=200)
+    mode: Literal["calendar"] | None = None
+    constraints: Constraints | None = None
+    locked: dict[str, int] | None = None
+    undo_of: str | None = None
     items: list[AssistantProposalItem] = Field(min_length=2, max_length=20)
 
     def canonical_json(self) -> str:
@@ -451,7 +531,25 @@ class WorkReceipt(StrictModel):
     new_check_id: str | None = None
 
 
+class CalendarPresented(StrictModel):
+    kind: Literal["calendar_presented"] = "calendar_presented"
+    request_id: str
+    version: int
+    display_digest: str
+    presented: Literal[True] = True
+
+
+class CalendarWriteGuard(StrictModel):
+    task_id: str
+    version: int
+    reminder_versions: dict[str, int]
+    followup_version: int | None
+    progress_sequence: int
+    original_planning: TaskPlanningInput | None
+
+
 AssistantOperationData = Annotated[
+    CalendarRange | CalendarSlots | CalendarCheck | CalendarPreferences | CalendarPresented | CalendarReceipts |
     TaskPageData | TaskDetailData | RequestPageData | RequestDetailData | ResultSetData | FollowupDetailData | FollowupPreferencesData | FollowupCheckData | AttentionReceipt | SourceReceipt | WorkReceipt,
     Field(discriminator="kind"),
 ]
@@ -471,6 +569,8 @@ class AssistantBatchItemResult(StrictModel):
 
 
 AssistantOperationName = Literal[
+    "calendar.query", "calendar.freebusy", "calendar.check", "calendar.preferences.get", "calendar.preferences.set",
+    "calendar.resolve", "calendar.receipt", "calendar.presented", "calendar.undo",
     "tasks.query", "tasks.get", "tasks.create", "tasks.update", "tasks.status",
     "reminders.create", "reminders.update", "reminders.status", "requests.list",
     "requests.get", "requests.save", "requests.abandon", "results.get",
@@ -494,6 +594,13 @@ class AssistantOperationResult(StrictModel):
     error: AssistantError | None = None
     result_set_id: str | None = None
     request_id: str | None = None
+    calendar_review: CalendarReview | None = None
+    calendar_suggestion: CalendarReview | None = None
+    receipt_id: str | None = None
+    calendar_receipt: CalendarReceipt | None = None
+    calendar_guards: list[CalendarWriteGuard] = Field(default_factory=list)
+    impacts: list[str] = Field(default_factory=list)
+    web_task: PersonalTaskView | None = None
     items: list[AssistantBatchItemResult] = Field(default_factory=list, max_length=20)
 
 

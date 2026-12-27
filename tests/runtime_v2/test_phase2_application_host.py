@@ -337,6 +337,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
         assert host.assistant_history_service is not None
         assert host.assistant_entry_service is not None
         assert host.tool_executor is not None
+        assert host.assistant_service.calendar_tools.executor is host.tool_executor
         assert host.tool_executor.registry.get("builtin.awareness.attention.create") is not None
         assert not (tmp_path / "sessions" / "personal-assistant").exists()
     finally:

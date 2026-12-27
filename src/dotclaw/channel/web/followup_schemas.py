@@ -64,6 +64,9 @@ class FollowupNextContactRequest(StrictFollowupRequest):
 class FollowupFeedbackRequest(StrictFollowupRequest):
     """提交进展时保留未提供字段与显式空值的区别。"""
 
+    review_id: str | None = None
+    review_version: int | None = Field(default=None, ge=1)
+
     request_id: str = Field(min_length=1, max_length=100)
     task_id: str = Field(min_length=1)
     expected_task_version: int = Field(ge=1, strict=True)

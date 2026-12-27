@@ -66,3 +66,16 @@ describe("提醒时间快捷项", () => {
     expect(onSave).toHaveBeenCalledWith({ kind: "before_event", offset_minutes: 120 }, undefined);
   });
 });
+
+it("G14/G15 仅精确计划任务可设置执行前提醒，允许提前零分钟", async () => {
+  const onSave = vi.fn(async () => undefined);
+  const task = makeTask(null);
+  task.planning.scheduled_time = { kind: "date", value: "2026-12-30" };
+  const { rerender } = render(<ReminderEditor {...common} task={task} onSave={onSave} />);
+  expect((screen.getByRole("option", { name: "执行前" }) as HTMLOptionElement).disabled).toBe(true);
+  const scheduled = { ...task, planning: { ...task.planning, scheduled_time: { kind: "datetime" as const, value: "2026-12-30T08:00:00Z" } } };
+  rerender(<ReminderEditor {...common} task={scheduled} onSave={onSave} />);
+  fireEvent.change(screen.getByLabelText("提醒规则"), { target: { value: "before_scheduled" } });
+  fireEvent.click(screen.getByText("保存提醒"));
+  expect(onSave).toHaveBeenCalledExactlyOnceWith({ kind: "before_scheduled", offset_minutes: 0 }, undefined);
+});

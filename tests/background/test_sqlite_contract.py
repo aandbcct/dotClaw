@@ -24,7 +24,7 @@ async def test_create_replay_returns_original_receipt_and_v11_schema(tmp_path):
     replay = await service.create_job(command, source, "run-1:call-1")
     assert first == replay
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
         assert connection.execute("SELECT version,context_epoch,lifecycle FROM background_jobs WHERE id=?", (first.id,)).fetchone() == (1, 1, "active")
         assert {row[1] for row in connection.execute("PRAGMA table_info(notifications)")} >= {
             "background_execution_id", "deliver_after", "background_event_key",

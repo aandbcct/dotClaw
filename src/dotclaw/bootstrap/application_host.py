@@ -305,6 +305,7 @@ class ApplicationHost:
             ),
             on_fail=CRITICAL,
         )
+        assistant_service.calendar_tools.executor = self._tool_executor
         assistant_tool_names = {
             name for name in self._tool_executor.registry.all_names()
             if name.startswith("builtin.assistant.")

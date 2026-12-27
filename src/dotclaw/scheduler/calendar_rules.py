@@ -52,9 +52,12 @@ def _local_candidates(rule: dict, zone: ZoneInfo, after: datetime) -> datetime |
             return None
         utc_candidate = candidate.astimezone(UTC)
         roundtrip = utc_candidate.astimezone(zone)
-        if roundtrip.replace(tzinfo=None) == candidate.replace(tzinfo=None) and candidate.fold == 0 and utc_candidate > after:
+        # 定时器可能将跳过的墙上时刻规范到下一小时，必须按原规则复核。
+        if (_matches(rule, roundtrip.date()) and (roundtrip.hour, roundtrip.minute) == (hour, minute)
+                and roundtrip.fold == 0 and utc_candidate > after):
             return utc_candidate
-        cursor = candidate + timedelta(seconds=1)
+        # 回拨的第二次同名时刻不能通过当地时间加一秒，否则会退回第一轮。
+        cursor = (utc_candidate + timedelta(seconds=1)).astimezone(zone)
 
 
 def _matches(rule: dict, day: date) -> bool:

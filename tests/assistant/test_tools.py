@@ -20,6 +20,7 @@ from dotclaw.personal_tasks.models import TaskDeadline, TaskPlanning
 from dotclaw.personal_tasks.service import PersonalTaskService
 from dotclaw.tools.executor import ToolExecutor
 
+from .calendar_support import chat
 from .test_service import NOW, add_user_run, make_context, make_service
 
 
@@ -67,6 +68,8 @@ async def test_business_tools_discoverable_by_user_vocabulary(tmp_path):
     discover = registry.get("builtin.tools.discover")
     for query, target in (
         ("待办", "assistant.tasks.create"),
+        ("空闲", "assistant.calendar.freebusy"),
+        ("日程", "assistant.calendar.query"),
         ("修改提醒", "assistant.reminders.update"),
         ("跟进", "assistant.followups.feedback"),
         ("计划", "assistant.plans.save"),
@@ -199,9 +202,9 @@ async def test_requests_save_validates_payload_and_saves_unresolved_reminder(tmp
 
 
 @pytest.mark.asyncio
-async def test_task_create_request_reference_requires_version_before_side_effects(tmp_path):
+async def test_task_create_request_reference_requires_version_before_side_effects(chat):
     """缺关联版本时不创建事务；配对版本后创建提醒并解析请求。"""
-    service, task_repository, _ = await make_service(tmp_path / "assistant.sqlite3")
+    service, task_repository = chat.service, chat.tasks
     registry = ToolRegistry()
     register_assistant_tools(registry, service)
     save_handler = registry.get("builtin.assistant.requests.save")
@@ -255,9 +258,10 @@ async def test_task_create_request_reference_requires_version_before_side_effect
             "title": "确定后的事务",
             "request_id": request["id"],
             "expected_request_version": request["version"],
+            "source_quote": chat.turn("记下确定后的事务，4月10日9点提醒"),
             "reminders": [{"kind": "at", "at": "2032-04-10T09:00:00+00:00"}],
         },
-        make_context(call_id="create-with-version", key="create-with-version"),
+        chat.context,
     )
     assert not created.is_error
     operation = json.loads(created.output)

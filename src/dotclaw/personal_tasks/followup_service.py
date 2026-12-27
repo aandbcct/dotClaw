@@ -5,7 +5,7 @@ from typing import Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .models import PersonalTask, PersonalTaskKind, PersonalTaskStatus, TaskDeadline, TaskPlanning
+from .models import PersonalTask, PersonalTaskKind, PersonalTaskStatus, ReminderChange, TaskDeadline, TaskPlanning
 from .repository import FollowupRepository, PersonalTaskVersionConflict
 from .service import InvalidPersonalTaskInput
 from .followup_models import (FollowupArrangementSnapshot, FollowupContactPreferenceSnapshot, FollowupMode,
@@ -70,7 +70,8 @@ class FollowupService:
             event_time = self._deadline(task.event_time_kind, task.event_time)
             scheduled = self._deadline(task.scheduled_time_kind, task.scheduled_time)
             now = self._clock().astimezone(UTC)
-            personal_task = PersonalTask(task.id, task.title, task.description, PersonalTaskStatus(task.status), deadline, now, now, None, task.version, TaskPlanning(PersonalTaskKind.EVENT if event_time else PersonalTaskKind.TASK, event_time, scheduled, task.time_text))
+            personal_task = PersonalTask(task.id, task.title, task.description, PersonalTaskStatus(task.status), deadline, now, now, None, task.version, TaskPlanning(PersonalTaskKind.EVENT if event_time else PersonalTaskKind.TASK, event_time, scheduled, task.time_text,
+                end_time=self._deadline(task.end_time_kind, task.end_time)))
             preferences = await self._repository.get_preferences()
             generated = task_checkpoints(personal_task, now=now, timezone=self._timezone, preferences=preferences)
             nodes.extend(node for node in generated if node.kind not in (FollowupNodeKind.PROGRESS, FollowupNodeKind.USER_TIME))
@@ -108,6 +109,12 @@ class FollowupService:
         return await self._repository.get(value.task_id)
 
     async def record_feedback(self, value: FollowupFeedbackInput, source: FollowupSource, operation_key: str) -> FollowupDetail:
+        detail, _ = await self.record_feedback_with_changes(value, source, operation_key)
+        return detail
+
+    async def record_feedback_with_changes(self, value: FollowupFeedbackInput, source: FollowupSource,
+                                           operation_key: str) -> tuple[FollowupDetail, tuple[ReminderChange, ...]]:
+        """返回本次写入实际产生的提醒变动，避免从最终状态猜测原因。"""
         detail = await self._repository.get(value.task_id)
         current = detail.arrangement
         if current is None:
@@ -123,14 +130,14 @@ class FollowupService:
         if "next_contact" in fields and (source.kind not in (FollowupSourceKind.ASSISTANT_INPUT, FollowupSourceKind.WEB_INPUT) or not (source.input_message_id or source.request_id)):
             raise InvalidPersonalTaskInput("next_contact 必须来自当前真实用户输入")
         progress = FollowupProgress(str(uuid4()), 0, summary, blocker, value.report, source, value.source_quote, now, operation_key)
-        await self._repository.record_feedback(value.task_id, progress,
+        changes = await self._repository.record_feedback(value.task_id, progress,
             expected_task_version=value.expected_task_version, expected_followup_version=value.expected_followup_version,
             deadline_supplied="deadline" in fields, deadline=value.deadline,
             scheduled_time_supplied="scheduled_time" in fields, scheduled_time=value.scheduled_time,
             contact_after_supplied="contact_after" in fields, contact_after=value.contact_after,
             next_contact_supplied="next_contact" in fields, next_contact=value.next_contact,
             now=now, timezone=self._timezone)
-        return await self._repository.get(value.task_id)
+        return await self._repository.get(value.task_id), changes
 
     async def update_preferences(self, value: FollowupContactPreferenceSnapshot, *, expected_version: int) -> FollowupContactPreferenceSnapshot:
         try:
