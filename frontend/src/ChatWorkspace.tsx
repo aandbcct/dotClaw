@@ -112,6 +112,19 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   }
   return <>
     <ConversationPanel {...panelProps} draft={draft} setDraft={setDraft} assistantMode={false} conversationKey={selectedId || undefined}
+      resetErrorKey={resetErrorKey} mediaModel={selected?.model || nextChoice?.model} mediaDisabled={modelBusy}
+      createMediaSession={async (model, signal, onCreated) => {
+        const choices = await loadOptions();
+        signal.throwIfAborted();
+        const created = await createSession({ agent_id: nextChoice?.agent_id || choices.default_agent_id, model, title: "附件问答" });
+        workspace.upsert(created);
+        signal.throwIfAborted();
+        // 仅把原来的普通草稿迁到新会话，附件问题由弹窗独立保管。
+        if (draft) { setDraft(draft, created.id); setDraft("", "new"); }
+        onCreated(created.id);
+        void workspace.open(created);
+        return created.id;
+      }}
       messages={view.messages} phase={view.phase} activity={view.activity} activitiesByRunId={view.activitiesByRunId}
       activeMessageId={view.activeMessageId} abandoningRunId={view.abandoningRunId} loading={workspace.loading || view.loading}
       error={newError || workspace.loadError || (!view.activeMessageId ? view.error : "")} detached={view.detached} busy={busy} streaming={workspace.isStreaming(selectedId)} creating={creating && !selectedId}

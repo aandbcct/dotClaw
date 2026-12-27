@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type KeyboardEvent } from "react";
 import { CopyButton, MessageContent } from "./MessageContent";
 import { RunActivityPanel } from "./RunActivityPanel";
 import { useConversationScroll } from "./useConversationScroll";
 import { AssistantResults } from "./AssistantResults";
 import { AssistantFollowupMessage } from "./AssistantFollowupMessage";
+import { MediaDialog, type CreateMediaSession } from "./MediaDialog";
+import { ReadAloud, VoiceInput } from "./VoiceControls";
 import type { ApiError } from "./api";
 import type { AssistantRunResults, DisplayMessage, RunActivity, RunPhase, FollowupMessage, WorkTarget } from "./types";
 import type { AssistantPreviewState } from "./useAssistantResults";
@@ -20,6 +22,9 @@ export interface ConversationPanelProps {
   onControl: (messageId: string, runId: string, action: "approve" | "reject" | "delegation" | "resume") => void;
   renderSources?: (message: DisplayMessage) => ReactNode;
   assistantMode?: boolean;
+  mediaModel?: string;
+  mediaDisabled?: boolean;
+  createMediaSession?: CreateMediaSession;
   active?: boolean;
   resetErrorKey?: number;
   ready?: boolean;
@@ -71,6 +76,18 @@ export function ConversationPanel(props: ConversationPanelProps) {
     canLoadOlderFollowups = false, loadingFollowups = false,
   } = props;
   const composing = useRef(false);
+  const owner = assistantMode ? "assistant" : conversationKey || "new";
+  const scope = (id: string) => JSON.stringify([id, props.resetErrorKey]);
+  const [media, setMedia] = useState<{ scope: string; files: File[] } | null>(null);
+  if (media && (!active || media.scope !== scope(owner))) setMedia(null);
+  useLayoutEffect(() => {
+    // 弹窗初始化时已接收文件，父级仅保留会话归属。
+    if (media?.files.length) setMedia({ scope: media.scope, files: [] });
+  }, [media]);
+  const mediaDisabled = !ready || busy || loading || creating || props.mediaDisabled;
+  function openMedia(files: File[]) {
+    if (active && !mediaDisabled) setMedia({ scope: scope(owner), files });
+  }
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
   const resultsButtonRef = useRef<HTMLButtonElement>(null);
@@ -87,13 +104,13 @@ export function ConversationPanel(props: ConversationPanelProps) {
     setSidebar(next);
   }
   useEffect(() => {
-    if (!assistantMode || !active || !sidebar || modalOpen) return;
+    if (!assistantMode || !active || !sidebar || modalOpen || media) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") { closeSidebar(); (sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [assistantMode, active, sidebar, modalOpen]);
+  }, [assistantMode, active, sidebar, modalOpen, media]);
   useEffect(() => {
     if (!targetMessage || loading || !active) return;
     const followupMatch = /^followup-message-(\d+)$/.exec(targetMessage);
@@ -132,7 +149,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submit(); }
   }
-  function submit(): void { scrollToBottom(); void onSubmit(); }
+  function submit(): void { if (!media) { scrollToBottom(); void onSubmit(); } }
   return <>
     <header className="workspace-header">{header}
       {assistantMode && <>
@@ -176,6 +193,8 @@ export function ConversationPanel(props: ConversationPanelProps) {
             </div>
             {message.role === "assistant" && !message.pending && <div className="message-actions">
               {message.content && <CopyButton getText={() => message.content} label="复制回答" />}
+              {message.content.trim() && (!message.execution || message.execution.stage === "completed") &&
+                <ReadAloud rendered key={conversationKey} active={active && !media} text={message.content} />}
               {message.content && <button type="button" onClick={() => { setDraft(message.content); inputRef.current?.focus(); }}>引用到输入框</button>}
             </div>}
             {message.role === "assistant" && !message.pending && renderSources?.(message)}
@@ -185,7 +204,14 @@ export function ConversationPanel(props: ConversationPanelProps) {
       </div>}
     </section>
     {assistantMode && active && sidebar && <aside id="assistant-sidebar" className={`assistant-sidebar assistant-sidebar--${sidebar}`} aria-label={sidebar === "results" ? "事务结果" : "事务跟进"}><header><h2>{sidebar === "results" ? "事务结果" : "事务跟进"}</h2><button type="button" onClick={() => { closeSidebar(); (sidebar === "results" ? resultsButtonRef : detailsButtonRef).current?.focus(); }}>关闭</button></header>{sidebar === "results" ? <div className="assistant-details-content"><AssistantResults results={results} errors={resultErrors} loading={resultsLoading} onRetry={onRetryResults || (() => undefined)} onOpenTask={onFocusTask || (() => undefined)} /></div> : <div className="assistant-followups-content">{followupMessages.length === 0 && !externalError && <p className="assistant-followup-empty" role={loadingFollowups ? "status" : "note"}>{loadingFollowups ? "正在读取跟进…" : "暂无事务跟进"}</p>}{followupMessages.slice().sort((a, b) => b.id - a.id).map((message) => <div key={`followup-${message.id}`} className={highlight === `followup-message-${message.id}` ? "message--highlight" : ""}><AssistantFollowupMessage revision={props.followupRevision} onDenied={props.onFollowupDenied} onNavigateWork={onNavigateWork} message={message} onOpenMessage={onJumpToFollowup} onReply={(id, title) => { const narrow = window.matchMedia("(max-width: 640px)").matches; onReplyToFollowup?.(id, title); if (narrow) closeSidebar(); requestAnimationFrame(() => { if (narrow) scrollToBottom(); inputRef.current?.focus(); }); }} onOpenTask={onFocusTask || (() => undefined)} /></div>)}{canLoadOlderFollowups && <button className="assistant-followup-older" type="button" disabled={loadingFollowups} onClick={onLoadOlderFollowups}>{loadingFollowups ? "正在读取跟进…" : "加载更早跟进"}</button>}{externalError && <p role="alert">{externalError}</p>}</div>}</aside>}
-    <div className="composer-region">
+    <div className="composer-region"
+      onPaste={(event) => {
+        if (event.clipboardData.files.length) { event.preventDefault(); openMedia(Array.from(event.clipboardData.files)); }
+      }}
+      onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+      onDrop={(event) => {
+        if (event.dataTransfer.files.length) { event.preventDefault(); openMedia(Array.from(event.dataTransfer.files)); }
+      }}>
       {awayFromBottom && <button className="back-to-bottom" type="button" onClick={scrollToBottom}>{hasNewContent ? "有新内容 · 回到底部" : "回到底部"} ↓</button>}
       {(externalError || error) && <div className="error-strip" role="alert"><p>{externalError || error}</p></div>}
       <form className="composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
@@ -198,7 +224,13 @@ export function ConversationPanel(props: ConversationPanelProps) {
         <textarea ref={inputRef} id={assistantMode ? "assistant-message-input" : "message-input"} value={draft} placeholder={assistantMode ? "描述要处理的事务…" : "输入消息…"} rows={2} disabled={!ready} onChange={(event) => setDraft(event.target.value)} onKeyDown={keyDown} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
         {["running", "stopping"].includes(phase) && (!detached || activity?.status === "running") ? <button className="composer-action" type="button" aria-label="停止运行" disabled={phase === "stopping"} onClick={() => onStop()}>■</button> : <button className="composer-action" aria-label="发送消息" type="submit" disabled={!draft.trim() || busy || !ready || creating}>↑</button>}
       </form>
-      <div className="composer-hint"><span>Enter 发送 · Shift + Enter 换行</span>{extraHint}{storageFailed && <span role="alert">草稿保存失败</span>}</div>
+      <div className="composer-hint"><span>Enter 发送 · Shift + Enter 换行</span>
+        <button type="button" disabled={mediaDisabled} onClick={() => openMedia([])}>附件问答</button>
+        <VoiceInput key={scope(conversationKey || "new")} active={active && !media} disabled={Boolean(mediaDisabled)} onInsert={restoreQuestion} />
+        {extraHint}{storageFailed && <span role="alert">草稿保存失败</span>}</div>
     </div>
+    {media && <MediaDialog owner={owner} initialFiles={media.files} model={props.mediaModel}
+      createSession={props.createMediaSession} onCreated={(id) => setMedia({ scope: scope(id), files: [] })}
+      onClose={() => setMedia(null)} onQuote={(answer) => { setMedia(null); restoreQuestion(answer); }} />}
   </>;
 }

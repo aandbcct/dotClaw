@@ -75,6 +75,7 @@ from .assistant_routes import router as assistant_router
 from .followup_routes import router as followup_router
 from .awareness_routes import router as awareness_router
 from .background_routes import router as background_router
+from .media_routes import router as media_router
 
 logger = logging.getLogger("dotclaw.channel.web")
 
@@ -116,6 +117,7 @@ def create_app(
     app.include_router(followup_router)
     app.include_router(awareness_router)
     app.include_router(background_router)
+    app.include_router(media_router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(

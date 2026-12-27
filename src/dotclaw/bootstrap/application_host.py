@@ -636,6 +636,13 @@ class ApplicationHost:
         return self._llm_proxy.models_for_purpose("chat")
 
     @property
+    def llm_proxy(self) -> LLMProxy:
+        """供只读媒体入口复用当前路由的限流及熔断状态。"""
+        if self._llm_proxy is None:
+            raise RuntimeError("ApplicationHost 尚未初始化")
+        return self._llm_proxy
+
+    @property
     def router_config(self):
         """返回模型路由配置，敏感字段由具体展示边界负责裁剪。"""
         if self._llm_proxy is None:
