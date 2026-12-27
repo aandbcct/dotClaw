@@ -121,7 +121,7 @@ export function CalendarView({ timezone, view, revision, date, onDate, onOpen, o
         <div className={view === "week" ? "calendar-grid calendar-grid--week" : "calendar-grid"} inert={range?.revision !== revision}>
           <FullCalendar key={view + from} plugins={plugins} initialView={view === "week" ? "timeGridWeek" : "timeGridDay"}
             initialDate={first.toISODate()!} timeZone={timezone} locale={zhCn} firstDay={1} nowIndicator
-            headerToolbar={false} height="min(70vh, 760px)" scrollTime="07:00:00" allDayText="全天"
+            headerToolbar={false} height="var(--calendar-height, min(70vh, 760px))" scrollTime="07:00:00" allDayText="全天"
             selectable editable={false} selectMirror slotEventOverlap={false} eventInteractive
             events={events}
             eventClick={({ event }) => onOpen(event.id)}

@@ -62,8 +62,11 @@
 .desktop-shell .task-view-switch :is(button:not([aria-pressed]), .calendar-history) { color: var(--muted); }
 .desktop-shell .task-view-switch .calendar-warning { color: var(--danger); }
 .desktop-shell .personal-tasks > .calendar-view {
-  flex: 1; min-height: 0; overflow: auto; align-content: start; padding: 12px var(--work-pad);
+  display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; padding: 12px var(--work-pad);
 }
+/* 时间轴使用工具栏下方的剩余高度，只有展开长提示后才需要滚动外层。 */
+.desktop-shell .calendar-view > :not(.calendar-grid) { flex: none; }
+.desktop-shell .calendar-view .calendar-grid { --calendar-height: 100%; flex: 1 0 230px; }
 .desktop-shell .calendar-view .calendar-actions { gap: 4px 8px; }
 .desktop-shell .calendar-view .calendar-actions label { display: inline-flex; gap: 6px; align-items: center; }
 .desktop-shell .calendar-view .calendar-actions .primary-button { color: var(--accent); background: var(--accent-soft); }
