@@ -142,7 +142,6 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                 constraints=constraints or {}, locked_task_ids=locks, undo_of=undo_of)
             if not undo_of:
                 require_coverage(caller.text, submission.constraints.sources)
-            if not undo_of and (single or plan and len(value.items) == 1):
                 limits = spoken_window(caller, submission, tools.calendar.zone)
                 submission = submission.model_copy(update={"constraints": combine_constraints(submission.constraints, limits)})
             if undo_of:

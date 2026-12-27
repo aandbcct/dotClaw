@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from datetime import UTC, datetime
+import re
 import sqlite3
 from typing import TYPE_CHECKING, Literal
 
@@ -211,8 +212,24 @@ class CalendarService:
 
         return await self._execute("calendar.presented", caller, value, action)
 
+    @staticmethod
+    def _check_creations(prepared: PreparedCalendar, snapshot: CalendarSnapshot, quote: str) -> None:
+        """本人要求给待办排期时复用原 ID。展示后新增的同名待办也要在提交前核对。"""
+        if not isinstance(prepared.intent, RequestCreateIntent):
+            return
+        pending = {(t.title, t.planning.kind) for t in snapshot.tasks if t.status in ACTIVE and not t.planning.start}
+        for task in prepared.targets:
+            if not task.planning.start or (task.title, task.planning.kind) not in pending:
+                continue
+            if (len(prepared.targets) == 1 and task.title in quote
+                    and re.search(r"另(?:外)?(?:新建|建|创建|新增)|再(?:新建|创建|建|加|记)一", quote)):
+                continue
+            raise CalendarFailure("needs_confirmation", f"已有未排的“{task.title}”，请用原事务及版本安排，或明确另建")
+
     def _state(self, submission: CalendarSubmission, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
                caller: CalendarCaller, ids: list[str]) -> CalendarReviewState:
+        if caller.origin == "tool":
+            self._check_creations(prepared, snapshot, submission.source_quote or "")
         if submission.undo_of:
             reason = "undo"
         elif submission.mode == "preview":
@@ -404,6 +421,8 @@ class CalendarService:
         if state.unplaced or state.reason == "rejected":
             raise AssistantRequestConflict("存在未安排事项或已拒绝的申请，请重新准备")
         prepared = prepare(snapshot, _submission(request), state.allocated_ids, db)
+        if state.origin == "tool":
+            self._check_creations(prepared, snapshot, state.source_quote or "")
         self._check_pending_times(prepared, snapshot)
         if (not same_basis(state.check, prepared.check) or state.preference_version != snapshot.preferences.version
                 or prepared.locked != state.locked):

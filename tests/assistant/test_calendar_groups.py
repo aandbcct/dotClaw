@@ -857,3 +857,94 @@ async def test_g25_repeated_plan_title_does_not_collapse_distinct_time_limits(ch
     assert [c["after"] for c in later["calendar_review"]["changes"]] == [
         {"start": at("10:00"), "end": at("10:50")}, {"start": at("15:00"), "end": at("15:50")}]
     assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["single", "group", "concurrent"])
+async def test_g12_schedule_existing_tasks_in_place_without_creating_duplicates(chat, operation):
+    from zoneinfo import ZoneInfo
+
+    from dotclaw.personal_tasks.service import PersonalTaskService
+
+    service = PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now)
+    if operation == "concurrent":
+        draft = await chat.call("plans.save", plan_args(chat.turn("把复习和写作直接排进本周"), mode="direct"))
+        assert not draft["calendar_review"]
+    originals = [(await service.create(title=title)).task for title in ("复习", "写作")]
+    if operation == "concurrent":
+        await chat.call("plans.apply", apply_args(draft), error="needs_confirmation")
+        await chat.show((await chat.service.calendar.reviews("tool"))[0].model_dump(mode="json"))
+        chat.turn("放弃")
+        await chat.call("calendar.resolve", {**apply_args(draft), "decision": "abandon"})
+    elif operation == "group":
+        quote = chat.turn("把已记下的复习和写作直接排进本周")
+        await chat.call("plans.save", plan_args(quote, mode="direct"), error="needs_confirmation")
+    else:
+        quote = chat.turn("把已记下的复习直接安排在明天10点到11点")
+        await chat.call("tasks.create", {"title": "复习", "source_quote": quote,
+                        "planning": plan("10:00", "11:00")}, error="needs_confirmation")
+    assert not await chat.service.calendar.reviews("tool")
+    assert set(t.id for t in await chat.tasks.list(None)) == set(t.id for t in originals)
+    assert all(t.version == 1 and not t.planning.start for t in await chat.tasks.list(None))
+    items = [move({"id": t.id, "version": 1}, start, end)
+             for t, start, end in zip(originals, ("10:00", "11:00"), ("11:00", "12:00"), strict=True)]
+    quote = chat.turn("把已记下的复习和写作直接排进本周")
+    saved = await chat.call("batch.prepare", batch_args(quote, items, direct=True))
+    applied = await chat.call("batch.apply", apply_args(saved))
+    assert [t["id"] for t in applied["task_refs"]] == [t.id for t in originals]
+    assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["new", "existing", "auto"])
+async def test_g12_group_window_applies_to_each_item_and_to_slot_selection(chat, operation):
+    rows = []
+    if operation == "existing":
+        for title in ("复习", "写作"):
+            chat.turn("记下" + title)
+            rows.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+    quote = chat.turn("把复习和写作直接安排在明天下午")
+    if operation == "existing":
+        items = [move(rows[0], "10:00", "11:00"), move(rows[1], "14:00", "15:00")]
+        draft = await chat.call("batch.prepare", batch_args(quote, items, direct=True))
+    else:
+        args = plan_args(quote, mode="direct")
+        if operation == "auto":
+            for row in args["items"]:
+                row.update(planning={"scheduled_time": None}, constraints={"duration_minutes": 60})
+        draft = await chat.call("plans.save", args)
+    if operation == "auto":
+        assert draft["calendar_review"] is None
+        applied = await chat.call("plans.apply", apply_args(draft))
+        times = [t["planning"] for t in applied["task_refs"]]
+        assert all(at("13:00") <= p["scheduled_time"]["value"] < p["end_time"]["value"] <= at("18:00") for p in times)
+        return
+    card = draft["calendar_review"]
+    assert card and card["decisions"] == ["abandon"]
+    assert any("超出委托范围" in r for r in card["risks"])
+    await chat.show(card)
+    chat.turn("确认这版方案")
+    blocked = apply_args(draft)
+    if rows:
+        assert not draft["data"]["request"]["proposal_hash"]
+        blocked["proposal_hash"] = "0" * 64
+    await chat.call("batch.apply" if rows else "plans.apply", blocked, error="request_conflict")
+    assert len(await chat.tasks.list(None)) == len(rows)
+    assert all(t.version == 1 and not t.planning.start for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_day", [6, 12])
+async def test_g26_group_reference_must_fit_the_week_in_the_reply(chat, last_day):
+    args = plan_args(chat.turn("给我一版复习和写作的安排"))
+    args["items"][1]["planning"] = plan("11:00", "12:00", day=last_day)
+    draft = await chat.call("plans.save", args)
+    await chat.show(draft["calendar_review"])
+    chat.turn("那就把这两项直接排进本周")
+    if last_day == 12:
+        await chat.call("plans.apply", apply_args(draft), error="forbidden")
+        assert not await chat.tasks.list(None)
+        chat.turn("确认复习和写作")
+    applied = await chat.call("plans.apply", apply_args(draft))
+    assert len(applied["task_refs"]) == 2
+    assert applied["task_refs"][1]["planning"]["scheduled_time"]["value"] == at("11:00", last_day)

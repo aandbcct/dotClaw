@@ -202,15 +202,26 @@ def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: Zon
         if not plan or not (plan.event_time or plan.scheduled_time):
             # 清除具体时间后保留的“晚上”等原文不是新的排程窗口。
             return None
-    timing, _, bounds = _clocks(caller.text)
+    if _AUXILIARY.search(caller.text) and not (_CREATE.search(caller.text) or _MOVE.search(caller.text)
+            or _OPTIMIZE.search(caller.text) or _PREVIEW.search(caller.text)):
+        # “写作加一个今天上午的提醒”里的上午不限制写作本身。
+        return None
+    timing, exact, bounds = _clocks(caller.text)
     today = caller.current.created_at.astimezone(zone).date()
     # 明确的周内截止随原请求保存，改选不使用下一轮的相对日期重新解释它。
     deadline = _week_cutoff(caller.text, today, zone)
-    # “下午三点”已指定时刻；只有单独的“下午”“晚上”才采用委托窗口。
-    period = re.search(r"下午(?!茶)|晚上", _TIME.sub("", timing))
-    if not bounds and not period:
+    # “下午三点”已指定时刻。多项委托仅共享共同的日期和窗口，各行独立给出的时间仍逐行核对。
+    group = (isinstance(intent, RequestBatchIntent)
+             or isinstance(intent, RequestCreateIntent) and len(intent.plan_items or []) > 1)
+    periods = set(re.findall(r"上午|下午(?!茶)|晚上", _TIME.sub("", timing)))
+    days = [today + timedelta(days=n) for n, label in enumerate(("今天", "明天", "后天")) if label in timing]
+    if group and (len(periods) > 1 or len(set(_DATE.findall(caller.text))) > 1 or len(_MOVE.findall(caller.text)) > 1):
         return Constraints(deadline=deadline) if deadline else None
-    day = next((today + timedelta(days=n) for n, label in enumerate(("今天", "明天", "后天")) if label in timing), None)
+    if len(periods) > 1:
+        raise CalendarFailure("needs_confirmation", "请明确本项的可排窗口")
+    if not bounds and not periods and not (group and len(days) == 1 and not exact):
+        return Constraints(deadline=deadline) if deadline else None
+    day = days[0] if days else None
     if day is None:
         if isinstance(intent, RequestCreateIntent):
             plan = (intent.plan_items or [intent])[0].planning
@@ -224,8 +235,8 @@ def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: Zon
             raise CalendarFailure("needs_confirmation", "请明确可排时间所属的日期")
         day = hint.astimezone(zone).date()
     midnight = datetime.combine(day, datetime.min.time(), zone)
-    if period:
-        lower, upper = (13, 18) if period[0] == "下午" else (19, 21)
+    if periods:
+        lower, upper = {"上午": (9, 12), "下午": (13, 18), "晚上": (19, 21)}[periods.pop()]
         start, end = midnight.replace(hour=lower), midnight.replace(hour=upper)
     else:
         start, end = midnight, midnight + timedelta(days=1)
@@ -353,6 +364,10 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
     review = request.payload.calendar_review
     changes = review.check.changes
     if decision == "accept_change" and len(pending) == 1 and len(changes) > 1 and matches_group(choice, len(changes)):
+        if re.search(r"[这本]周", choice):
+            week = datetime.combine(today - timedelta(days=today.weekday()), datetime.min.time(), zone)
+            if any(not c.after or c.after.start < week or c.after.end > week + timedelta(days=7) for c in changes):
+                raise CalendarFailure("forbidden", "原方案不完全在本周内，请先按新范围修订再确认")
         return
 
     # 标题和时间只能限定本版的对象，不能把与安排无关的“同意/确认”当作接受。
