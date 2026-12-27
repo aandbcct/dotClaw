@@ -21,7 +21,7 @@ export function SettingsPanel({ desktop, theme, onTheme, settings, loading, busy
   const local = desktop?.mode === "local";
   const sections: [Section, string][] = desktop ? [
     ["connection", "工作区连接"], ["desktop", "桌面行为"],
-    ...SECTIONS.filter(([id]) => local || id !== "connectors"),
+    ...SECTIONS.filter(([id]) => local || (id !== "connectors" && id !== "mobile")),
   ] : SECTIONS;
   return <Dialog title="设置" className="settings-panel" onClose={onClose} backLabel={desktop ? "返回工作区" : undefined}>
     <div className="settings-layout">

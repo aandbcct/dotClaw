@@ -18,7 +18,10 @@ from .listener import MobileAccess
 
 
 async def local_only(request: Request, response: Response) -> None:
-    """同时验证真实对端、目标和浏览器同源写，拒绝转发来访。"""
+    """受管桌面由宿主验证，其余请求同时核对真实对端、目标和浏览器同源写。"""
+    if request.scope.get("dotclaw.local_desktop") is True:
+        response.headers["Cache-Control"] = "no-store"
+        return
     try:
         local = request.client is not None and ip_address(request.client.host).is_loopback
     except ValueError:

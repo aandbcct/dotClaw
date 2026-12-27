@@ -185,6 +185,9 @@ def test_real_service_cold_start_auth_lock_restart_upgrade(tmp_path: Path) -> No
             assert client.get("/api/v1/options", headers=headers).json()["models"] == ["desktop-chat"]
             connectors = client.get("/api/v1/connectors", headers={**headers, "Sec-Fetch-Site": "cross-site"})
             assert connectors.status_code == 200 and isinstance(connectors.json()["items"], list)
+            devices = client.get("/api/v1/mobile-admin/devices", headers={**headers, "Sec-Fetch-Site": "cross-site"})
+            assert devices.status_code == 200 and devices.headers["Cache-Control"] == "no-store"
+            assert devices.json() == {"active": None, "invitation": None}
             media = client.get("/api/v1/media/options?owner=new", headers=headers).json()
             assert media["model"] == "desktop-chat" and media["vision_models"] == ["desktop-chat"]
             assert media["transcription_model"] == "desktop-transcription"

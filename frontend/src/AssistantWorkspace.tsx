@@ -17,7 +17,8 @@ import type { WorkTarget, AssistantHistoryTarget, AssistantWorkRef, FollowupCont
 import "./assistant-workspace.css";
 
 /** 助理入口持续观察运行，交谈段变化不会切换草稿归属。 */
-export function AssistantWorkspace({ wakeRevision, locateNotificationId, onLocated, onNavigateWork, controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+export function AssistantWorkspace({ desktopMode, wakeRevision, locateNotificationId, onLocated, onNavigateWork, controlExecutionId, onControlExecution, active: enabled, theme, onToggleTheme, onOpenNavigation, onFocusTask, onOpenWork, onOperationsCommitted, notificationRevision = 0, targetNotificationId, onTargetNotificationHandled }: {
+  desktopMode?: "local" | "external";
   wakeRevision?: number; locateNotificationId?: number | null; onLocated?: () => void;
   onNavigateWork?: (ref: WorkTarget) => void;
   controlExecutionId?: string | null; onControlExecution?: (id: string | null) => void;
@@ -238,7 +239,7 @@ export function AssistantWorkspace({ wakeRevision, locateNotificationId, onLocat
     try { const value = await getAssistantBatch(id); setOrganizerMessage(`整理批次 ${value.id} · ${value.state} · 第 ${value.attempt} 次${value.error_message ? " · " + value.error_message : ""}`); }
     catch (failure) { setOrganizerError(failure instanceof Error ? failure.message : "读取整理状态失败"); }
   }
-  const failedMobile = workspace.state?.active_turn?.can_retry_mobile ? workspace.state.active_turn : null;
+  const failedMobile = desktopMode !== "external" && workspace.state?.active_turn?.can_retry_mobile ? workspace.state.active_turn : null;
   const savedInput = failedMobile && workspace.messages.find((message) => message.id === failedMobile.user_message_id);
   const savedTarget = failedMobile?.mobile_continue;
   async function continueMobile() {

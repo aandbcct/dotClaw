@@ -192,3 +192,65 @@ it("仅展示未被取代的最新跟进，追问、撤销或撤权都不覆盖�
   expect(entry.value).toBe("留给下次的问题");
   expect(fetcher.mock.calls.every(([, init]) => !init.method || init.method === "GET")).toBe(true);
 });
+
+it.each(["local", "external"] as const)("手机管理只对本机工作区开放，设置菜单和窄窗选择器一致 %s", async (mode) => {
+  const { fetcher } = fixture((path) => {
+    if (path === "/mobile-admin/access") return result({ enabled: false, addresses: [], url: null, lan_address: null, error: null });
+    if (path === "/mobile-admin/devices") return result({ active: null, invitation: null });
+  });
+  render(<App desktop={{ ...desktop, mode }} />);
+  key(",");
+  await screen.findByText("本机连接表单");
+  const picker = screen.getByLabelText("设置分类", { selector: "select" });
+  const reads = () => fetcher.mock.calls.filter(([url]) => url.includes("/mobile-admin/"));
+  expect(picker.querySelector("option[value=mobile]") !== null).toBe(mode === "local");
+  expect(reads()).toHaveLength(0);
+  if (mode === "external") {
+    expect(screen.queryByRole("button", { name: "手机访问" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "连接器" })).toBeNull();
+    return;
+  }
+  fireEvent.click(button("手机访问"));
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  for (const [url, init] of reads()) {
+    expect(url).toContain("http://127.0.0.1:31233/api/v1/mobile-admin/");
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer isolated");
+  }
+});
+
+it.each(["local", "external"] as const)("仅本机可核对手机请求并显式恢复原轮，保留模型选择 %s", async (mode) => {
+  const turn = { id: "original", user_message_id: "input", user_text: "按上次的方法演示", seq: 1, run_id: "first",
+    episode_id: "slides", phase: "preparing", accepted_at: time, error_code: "prepare_failed", assistant_text: null,
+    reply_to_notification: { notification_id: 72, title: "备份提示", body: "先核对现场投影", created_at: time } };
+  const { fetcher } = fixture((path, init) => {
+    if (path === "/assistant/state") return result({
+      current_episode: { id: "slides", title: "演示事项" }, model_id: mode === "local" ? "desktop-chat" : "remote-model", focus: null,
+      active_turn: { ...turn, can_retry_mobile: true, mobile_continue: { kind: "topic", id: "target", label: "上周的演示备份", at: time } },
+      organizing: { pending: 0, failed: 0, running_batch_id: null, index_failed_turn_ids: [], index_failed_count: 0, failed_batch_ids: [] },
+    });
+    if (path === "/assistant/results") return result({ schema_version: 1, run_id: turn.run_id, result_sets: [], operations: [] });
+    if (path === "/assistant/episodes/slides/turns") return result({ items: [turn], next_cursor: null });
+    if (path === "/mobile-admin/turns/original/retry-prepare" && init.method === "POST") {
+      return result({ phase: "active", turn_id: turn.id, run_id: turn.run_id });
+    }
+  });
+  render(<App desktop={{ ...desktop, mode }} />);
+  await screen.findAllByText(/按上次的方法演示/);
+  const writes = () => fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+  expect(writes()).toHaveLength(0);
+  expect(button(mode === "local" ? "sample-model" : "remote-model").classList).toContain("model-selector");
+  if (mode === "external") {
+    expect(screen.queryByRole("button", { name: "继续这次请求" })).toBeNull();
+    expect(screen.queryByText(/上周的演示备份/)).toBeNull();
+    return;
+  }
+  const resume = await screen.findByRole("button", { name: "继续这次请求" });
+  const summary = resume.closest(".assistant-pending-request")?.textContent;
+  for (const text of [turn.user_text, "上周的演示备份", "备份提示", "先核对现场投影"]) expect(summary).toContain(text);
+  fireEvent.click(resume);
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const [[url, init]] = writes();
+  expect(url).toBe("http://127.0.0.1:31233/api/v1/mobile-admin/turns/original/retry-prepare");
+  expect(new Headers(init.headers).get("Authorization")).toBe("Bearer isolated");
+  expect(JSON.parse(String(init.body))).toEqual({ run_id: turn.run_id });
+});
