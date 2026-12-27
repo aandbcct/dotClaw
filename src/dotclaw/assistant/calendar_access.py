@@ -132,7 +132,8 @@ def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> 
 _CONTACT = re.compile(r"跟进|追踪|督促|再问|问我|联系|盯进度|确认.*进度|检查.*进展")
 _REMINDER = re.compile(r"提醒|通知|叫我|闹钟")
 _DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
-_LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前别|前不要|后再联系|之前不")
+_LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前(?:请)?(?:别|不)|后再联系|联系时间限制")
+_CLEAR_CONTACT = re.compile(r"取消|清除|解除|去掉|撤销|删除|移除")
 _AUX_SPLIT = re.compile(r"[，,。；;]|并且|并|然后|还要|同时|以及")
 
 
@@ -155,14 +156,16 @@ def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: date
                          ("contact_after", feedback.contact_after)):
         clauses = [part for part in parts if bool(_LOWER_BOUND.search(part)) == (field == "contact_after")]
         if field not in fields:
-            if _contact_times(clauses):
+            if _contact_times(clauses) or any(_CLEAR_CONTACT.search(c) for c in clauses):
                 raise CalendarFailure("forbidden", "本轮还明确约定了联系时间，请一并核对")
             continue
         if len(clauses) != 1 or spoken.QUERY.search(text):
             raise CalendarFailure("forbidden", "改动后续联系约定需要明确说明")
         clause = clauses[0]
         if value is None:
-            if not _DECLINE.search(clause):
+            # “九点前别联系”要求设置下限，不能把局部否定视为清空联系时间的委托。
+            if (not _CLEAR_CONTACT.search(clause) or spoken.NO_COMMIT.search(clause)
+                    or _contact_times(clauses) or re.search(r"提醒|通知|闹钟", clause)):
                 raise CalendarFailure("forbidden", "本轮没有明确取消原有联系约定")
         elif (field == "next_contact" and _DECLINE.search(clause)
               or not spoken.matches_auxiliary_time(clause, value.astimezone(now.tzinfo), now)):

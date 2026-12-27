@@ -1,7 +1,7 @@
 """G 线单项工具、回执、反馈与网页联调。"""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1640,3 +1640,46 @@ async def test_g06_omitting_planning_cannot_turn_a_dated_fact_into_an_unschedule
     assert await chat.call("tasks.create", {"title": "面试"}, replay=True) == saved
     task, = await chat.tasks.list(None)
     assert task.title == "面试" and not task.planning.start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incorrect", ["clear", "omit", "replace", "wrong_time", "other_contact"])
+async def test_g18_g28_progress_without_rescheduling_must_preserve_the_stated_contact_bound(chat, incorrect):
+    created = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"),
+        "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    key = created["task_refs"][0]["id"]
+    args = {"task_id": key, "expected_task_version": 1, "expected_followup_version": 1,
+            "report": "updated", "update_fields": ["contact_after"],
+            "source_quote": chat.turn("材料明天8点前别联系"), "contact_after": at("08:00")}
+    first = (await chat.call("followups.feedback", args))["data"]["detail"]["arrangement"]
+    assert first["contact_after"] == at("08:00")
+    args.update(expected_followup_version=first["version"], summary="交了一半", contact_after=at("09:00"),
+                update_fields=["summary", "contact_after"], source_quote=chat.turn("材料交了一半，明天9点前别联系"))
+    wrong = dict(args)
+    if incorrect == "clear":
+        wrong["contact_after"] = None
+    elif incorrect == "omit":
+        wrong["update_fields"] = ["summary"]
+    elif incorrect == "replace":
+        wrong.update(update_fields=["summary", "next_contact"], next_contact={"at": at("09:00"), "purpose": "进展"})
+    elif incorrect == "wrong_time":
+        wrong["contact_after"] = at("08:00")
+    else:
+        wrong.update(update_fields=["summary", "contact_after", "next_contact"], next_contact=None)
+    denied = await chat.call("followups.feedback", wrong, error="forbidden")
+    assert not denied["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    with sqlite3.connect(chat.service._db_path) as db:
+        version, bound = db.execute("SELECT version,contact_after FROM attentions WHERE task_id=?", (key,)).fetchone()
+        assert version == first["version"] and datetime.fromisoformat(bound) == datetime.fromisoformat(at("08:00"))
+        assert db.execute("SELECT count(*) FROM task_progress WHERE task_id=?", (key,)).fetchone()[0] == 1
+    saved = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == saved
+    current = saved["data"]["detail"]["arrangement"]
+    assert current["contact_after"] == at("09:00") and current["version"] == first["version"] + 1
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress WHERE task_id=?", (key,)).fetchone()[0] == 2
+    args.update(expected_followup_version=current["version"], source_quote=chat.turn("请解除材料的联系下限"),
+                update_fields=["contact_after"], contact_after=None)
+    cleared = await chat.call("followups.feedback", args)
+    assert cleared["data"]["detail"]["arrangement"]["contact_after"] is None
