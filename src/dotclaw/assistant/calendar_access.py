@@ -133,6 +133,19 @@ def _deadline_clauses(text: str) -> list[str]:
             if re.search(r"截止|期限|到期", part) and not spoken.AUXILIARY.search(part)]
 
 
+def _shared_deadline(text: str, names: set[str]) -> str | None:
+    _, masked = spoken.mask_titles(text, names)
+    clauses = _deadline_clauses(masked)
+    if len(clauses) != 1 or len(re.findall(r"截止|期限|到期", clauses[0])) != 1:
+        return None
+    clause = clauses[0]
+    if spoken.SHARED.search(clause):
+        return clause
+    if clause.count("◆") > 1:
+        raise CalendarFailure("needs_confirmation", "请明确截止是整组共用还是只针对其中一项")
+    return None
+
+
 def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> None:
     clauses = _deadline_clauses(text)
     if len(clauses) != 1 or spoken.NO_COMMIT.search(text) or spoken.QUERY.search(text):
@@ -251,7 +264,7 @@ def verify_initial(text: str, intent: RequestCreateIntent, now: datetime,
             if len(rows) > 1:
                 named = {i for i, row in enumerate(rows) if row.title in part}
                 positions = {spoken.number(n) - 1 for n in re.findall(rf"第({spoken.NUMBER})项", part)}
-                shared = re.search(r"都|全部|每项|各自|均", part)
+                shared = spoken.SHARED.search(part)
                 recipients = named or positions or (set(range(len(rows))) if shared else set())
                 if (named and positions and named != positions or len(recipients) > 1 and not shared
                         or any(i < 0 or i >= len(rows) for i in recipients)
@@ -361,18 +374,24 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
 
 
 def verify_group_facts(text: str, prepared: PreparedCalendar, now: datetime) -> None:
-    """先核明确指定的整日和截止。即使有重叠，也不能用重叠确认来批准另一个日期。"""
-    if "全天" not in text and not _deadline_clauses(text):
+    """先核明示的事实与截止。冲突确认不能代替对日期或时长的委托。"""
+    record = spoken.RECORD.search(text)
+    if not record and "全天" not in text and not _deadline_clauses(text):
         return
-    clauses = spoken.group_clauses(text, {task.title for task in prepared.targets})
+    names = {task.title for task in prepared.targets}
+    shared = _shared_deadline(text, names) if len(prepared.targets) > 1 else None
+    clauses = spoken.group_clauses(text, names)
     for task in prepared.targets:
         if task.status not in ACTIVE:
             continue
         scope = text.replace(task.title, "◆") if len(prepared.targets) == 1 else clauses.get(task.title, "")
-        if _deadline_clauses(scope):
-            _check_deadline(scope, task.deadline, now)
+        if shared or _deadline_clauses(scope):
+            _check_deadline(shared or scope, task.deadline, now)
         if "全天" in scope:
             spoken.verify_all_day(scope, task.planning, now.date())
+        elif record and scope:
+            spoken.verify_record_precision(scope, task.planning)
+            spoken.verify_item_time(scope, task.planning, now)
 
 
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
@@ -390,13 +409,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         spoken.verify_unscheduled(text)
     if (len(prepared.targets) == 1 and isinstance(prepared.intent, RequestCreateIntent)
             and target.planning.start and not candidate and not reselect
-            and (target.planning.kind == PersonalTaskKind.EVENT or re.search(r"记下|记录|登记", text))):
-        # “记下”等动词只授权记录事实，不能替代事实本身的日期、钟点和时长。
-        timing, stated, _ = spoken.parse_clocks(text)
-        has_end = bool(len(stated) == 2 or spoken.DURATION.search(timing) or "全天" in timing)
-        if (not spoken.DATE.search(timing) or (target.planning.start.kind == "datetime") != bool(stated)
-                or bool(target.planning.end_time) != has_end):
-            raise CalendarFailure("needs_confirmation", "请按原话保留事件日期和起止精度，缺失的时刻须先确认")
+            and (target.planning.kind == PersonalTaskKind.EVENT or spoken.RECORD.search(text))):
+        spoken.verify_record_precision(text, target.planning)
         statement = text.strip().rstrip("。！")
         prefix = statement.removesuffix(target.title)
         scope = spoken.TIME.sub("时", spoken.WEEKDAY.sub("当天", prefix))
@@ -426,9 +440,10 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         clauses = spoken.group_clauses(text, names, direct=True,
                                       allow_shared_reminder=isinstance(prepared.intent, RequestCreateIntent))
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
+        shared = _shared_deadline(text, set(clauses)) if clauses else None
         for task in prepared.targets:
             scope = clauses.get(task.title, text)
-            if task.deadline and not _deadline_clauses(scope):
+            if task.deadline and not shared and not _deadline_clauses(scope):
                 raise CalendarFailure("needs_preview", "计划中增加了未明确委托的截止时间，请先核对")
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)
@@ -443,6 +458,11 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                                   "未明确说明该事项已经完成或授权取消该事项")
         if len(prepared.targets) == 1 and not candidate:
             spoken.verify_single_item(text, name)
+        if (isinstance(prepared.intent, RequestUpdateIntent) and target.planning == before.planning
+                and target.deadline != before.deadline):
+            # 截止已按原话单独核对，不能拿新截止去比对未改动的执行时刻。
+            for due in _deadline_clauses(text):
+                caller = replace(caller, text=caller.text.replace(due, ""))
         moving = before and target.planning.start != before.planning.start
         if (not before or moving or reselect) and target.status in ACTIVE and target.planning.start and not candidate:
             # 同一句可以要求安排甲、取消乙。乙被点名并不表示它也要排入。
@@ -457,7 +477,11 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 raise CalendarFailure("needs_confirmation", "请明确改选的时段，取消或放弃不能作为改选")
             # 会议本身与它的提醒、跟进、截止是独立的时间。逐项定位动作，不能互换。
             for part in re.split(r"[，,。；;、]", text):
-                if name in part and spoken.RELATED_TIME.search(spoken.MOVE.split(part.replace(name, ""), maxsplit=1)[0]):
+                scope = part.replace(name, "")
+                if (len(prepared.targets) > 1 and not before.planning.start
+                        and spoken.CREATE.search(text) and not spoken.MOVE.search(scope)):
+                    scope = spoken.DUE_STAMP.sub("", scope)
+                if name in part and spoken.RELATED_TIME.search(spoken.MOVE.split(scope, maxsplit=1)[0]):
                     raise CalendarFailure("needs_confirmation", "本轮涉及关联时间，请明确是否改动事项本身")
         if before and before.planning.start and target.status in ACTIVE and (
                 before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
@@ -496,7 +520,7 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             clause, stated, bounds = spoken.parse_clocks(part)
             if "全天" in clause:
                 continue  # 在生成冲突或预览之前已按当地日期核对。
-            if task.planning.start.kind != "datetime" or (re.search(r"(?<!已)记下|记录|登记", text) and not stated):
+            if task.planning.start.kind != "datetime":
                 raise CalendarFailure("needs_preview", "请逐项保留原日期和钟点精度")
             if bounds:
                 raise CalendarFailure("needs_preview", "多项时间窗口须先展示整组安排")

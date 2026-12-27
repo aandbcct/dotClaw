@@ -1929,3 +1929,22 @@ async def test_g18_g28_a_hold_applies_to_the_full_feedback_even_outside_the_exce
     assert saved["data"]["detail"]["arrangement"]["contact_after"] == args.get("contact_after")
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_g06_g20_moving_a_dated_deadline_cannot_move_the_task(chat):
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点的材料，后天截止"),
+        "planning": plan("10:00", "11:00"), "deadline": "2032-04-07"})
+    key = created["task_refs"][0]["id"]
+    args = {"task_id": key, "expected_version": 1, "source_quote": chat.turn("把材料的后天截止改到明天14点"),
+            "patch": {"planning": plan("14:00", "15:00")}}
+    denied = await chat.call("tasks.update", args, error="needs_confirmation")
+    assert not denied["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    item = (await chat.tasks.get_detail(key))[0]
+    assert item.version == 1 and item.planning.start.value == datetime.fromisoformat(at("10:00"))
+    args.update(source_quote=chat.turn("把材料的截止改到明天14点"), patch={"deadline": at("14:00")})
+    saved = await chat.call("tasks.update", args)
+    assert await chat.call("tasks.update", args, replay=True) == saved
+    item = (await chat.tasks.get_detail(key))[0]
+    assert item.version == 2 and item.deadline.value == datetime.fromisoformat(at("14:00"))
+    assert item.planning.start.value == datetime.fromisoformat(at("10:00"))

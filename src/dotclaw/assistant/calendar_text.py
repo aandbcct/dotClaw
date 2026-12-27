@@ -44,6 +44,9 @@ MOVE = re.compile(r"改期(?:到|至|为)?|改到|改为|改成|挪到|调整到
 DATE = re.compile(r"今天|明天|后天|周[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{2}-\d{2}")
 ITEM_SEPARATOR = re.compile(r"[，,。；;、]|以及|还有|然后|另外|并且|和|与|及|跟(?!进)")
 RELATED_TIME = re.compile(r"提醒|闹钟|跟进|截止|到期|联系时间|通知时间")
+RECORD = re.compile(r"(?<!已)(?:记下|记录|登记)")
+SHARED = re.compile(r"都|均|全部|每项|各自")
+DUE_STAMP = re.compile(rf"(?:{WEEKDAY.pattern}|{DATE.pattern})(?:{TIME.pattern})?(?:截止|到期)")
 DURATION = re.compile(rf"({NUMBER})(?:个)?(小时|分钟)")
 LEAD = re.compile(rf"(?P<anchor>截止|到期|开始|执行)?(?:提前|前)(半|{NUMBER})(?:个)?(小时|分钟)(?=提醒|通知|叫我|闹钟)")
 _DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
@@ -197,7 +200,8 @@ def parse_clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Mat
     clauses = re.split(r"[，,。；;]", text)
     timing = "，".join(LEAD.sub("", part) for index, part in enumerate(clauses)
                       if not index or not (_auxiliary_only(part) or part.endswith(("截止", "到期"))))
-    timing = MOVE.split(timing)[-1]
+    # 明天截止可以今天做。日期截止仍由截止字段核对，不能再当作执行日期。
+    timing = MOVE.split(DUE_STAMP.sub("", timing))[-1]
     # 保留原文位置，跨日区间的两个日期分别归属起点和终点。
     clocks = list(TIME.finditer(WEEKDAY.sub(lambda m: "·" * len(m[0]), timing)))
     exact, bounds = [], []
@@ -563,13 +567,16 @@ def release_matches(text: str, title: str, action: str, start: TaskDeadline | No
     return bool(re.fullmatch(rf"{words}(?:◆{words}{verb}|{verb}{words}◆){words}", clause))
 
 
+def mask_titles(text: str, names: set[str]) -> tuple[list[str], str]:
+    pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
+    text = text.replace("◆", "")
+    return pattern.findall(text), pattern.sub("◆", text)
+
+
 def group_clauses(text: str, names: set[str], *, direct: bool = False,
                   allow_shared_reminder: bool = False) -> dict[str, str]:
     """先遮住完整标题再分句。约束只绑定确定的行，同轮直办还要求每条指令都能对应。"""
-    pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
-    text = text.replace("◆", "")
-    terms = pattern.findall(text)
-    masked = pattern.sub("◆", text)
+    terms, masked = mask_titles(text, names)
     if direct:
         counts = re.findall(rf"({NUMBER})(?:项|件事|个任务)", masked)
         if len(terms) != len(names) or set(terms) != names or any(number(n) != len(names) for n in counts):
@@ -583,8 +590,11 @@ def group_clauses(text: str, names: set[str], *, direct: bool = False,
             continue
         if not direct:
             continue
+        if (not keys and SHARED.search(clause) and re.search(r"截止|到期|期限", clause)
+                and not AUXILIARY.search(clause) and scheduling_clause(clause)):
+            continue
         if allow_shared_reminder and re.fullmatch(
-                rf"(?:这)?(?:{NUMBER}项)?(?:都|均|全部|每项|各自)(?:提醒|通知|叫我|闹钟)我?", LEAD.sub("", clause)):
+                rf"(?:这)?(?:{NUMBER}项)?(?:{SHARED.pattern})(?:提醒|通知|叫我|闹钟)我?", LEAD.sub("", clause)):
             continue
         raise CalendarFailure("needs_preview", "请逐项核对委托对象和办理方式")
     return rows
@@ -597,7 +607,7 @@ def scheduling_clause(clause: str) -> bool:
     scope = re.sub(rf"{NUMBER}(?:项|件事|个任务)", "", scope)
     scope = MOVE.sub("", CREATE.sub("", scope))
     return bool(re.fullmatch(
-        r"(?:◆|我|请|帮我|替我|给我|先|把|将|在|也|要|的|已|直接|都|全部|这|一起|同时|并|"
+        rf"(?:◆|我|请|帮我|替我|给我|先|把|将|在|也|要|的|已|直接|{SHARED.pattern}|这|一起|同时|并|"
         r"从|到|至|前|后|之前|之后|开始|连续|时长|共|本周|这周|下周|上午|下午|晚上|中午|凌晨|早上|"
         r"全天|次日|截止|到期|期限|提醒|通知|叫我|闹钟|不占用|透明|标为空闲|[！!\s–—-])*", scope))
 
@@ -650,6 +660,15 @@ def matches_span(timing: str, times: list[re.Match], start: datetime, end: datet
     return end.date() == start.date() + timedelta(days=int(overnight))
 
 
+def verify_record_precision(text: str, plan: TaskPlanning) -> None:
+    """单项和整组记录都保持原话的精度，不能把只给开始的事实补成估时安排。"""
+    timing, stated, _ = parse_clocks(text)
+    has_end = bool(len(stated) == 2 or DURATION.search(timing) or "全天" in timing)
+    if (not DATE.search(timing) or not plan.start or (plan.start.kind == "datetime") != bool(stated)
+            or bool(plan.end_time) != has_end or plan.estimated):
+        raise CalendarFailure("needs_confirmation", "请按原话保留事件日期和起止精度，缺失的时刻须先确认")
+
+
 def verify_all_day(text: str, plan: TaskPlanning, today: date) -> None:
     if (not plan.start or plan.start.kind != "date" or not plan.end_time
             or plan.end_time.value != plan.start.value + timedelta(days=1)
@@ -657,10 +676,31 @@ def verify_all_day(text: str, plan: TaskPlanning, today: date) -> None:
         raise CalendarFailure("invalid_time", "全天须使用指定日期和当地次日边界")
 
 
+def verify_item_time(text: str, plan: TaskPlanning, now: datetime) -> None:
+    """用事项本身的当地起止核对原话。时长按保存在库中的绝对时间计算。"""
+    timing, times, _ = parse_clocks(text)
+    if "全天" in timing:
+        verify_all_day(timing, plan, now.date())
+    if plan.start.kind == "date":
+        matches = not times and _matches_day(timing, plan.start.value, now.date())
+    else:
+        start = plan.start.value.astimezone(now.tzinfo)
+        end = plan.end_time.value.astimezone(now.tzinfo) if plan.end_time else None
+        matches = matches_span(timing, times, start, end, now.date())
+    if not matches:
+        raise CalendarFailure("invalid_time", "安排日期或起止与指定时间不一致")
+    duration = DURATION.search(timing)
+    if duration and not re.search(r"提前|提醒|推迟|延后|跟进", timing):
+        minutes = number(duration[1]) * (60 if duration[2] == "小时" else 1)
+        if not plan.end_time or plan.end_time.value - plan.start.value != timedelta(minutes=minutes):
+            raise CalendarFailure("invalid_time", "安排与委托时长不一致")
+
+
 def verify_times(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneInfo) -> None:
     """只核对能从委托明确提取的期限；相对日期以原输入日为准。"""
     text = caller.text
-    today = caller.current.created_at.astimezone(zone).date()
+    local_input = caller.current.created_at.astimezone(zone)
+    today = local_input.date()
     week = today - timedelta(days=today.weekday())
     deadline = _week_cutoff(text, today, zone)
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
@@ -677,14 +717,4 @@ def verify_times(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneI
             if start.date() < week or end > datetime.combine(week + timedelta(days=7), datetime.min.time(), zone):
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
-            timing, times, _ = parse_clocks(text)
-            if "全天" in timing:
-                verify_all_day(timing, target.planning, today)
-            if (times and target.planning.start.kind != "datetime"
-                    or not matches_span(timing, times, start, end if change.after else None, today)):
-                raise CalendarFailure("invalid_time", "安排日期或起止与指定时间不一致")
-            duration = DURATION.search(timing)
-            if duration and not re.search(r"提前|提醒|推迟|延后|跟进", timing):
-                minutes = number(duration[1]) * (60 if duration[2] == "小时" else 1)
-                if not change.after or change.after.end - change.after.start != timedelta(minutes=minutes):
-                    raise CalendarFailure("invalid_time", "安排与委托时长不一致")
+            verify_item_time(text, target.planning, local_input)
