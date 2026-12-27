@@ -1,0 +1,11 @@
+.gradle/
+.android-user/
+.kotlin/
+**/build/
+local.properties
+*.iml
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/

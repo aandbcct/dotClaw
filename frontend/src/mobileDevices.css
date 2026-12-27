@@ -1,0 +1,17 @@
+.mobile-devices header,.mobile-address {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.mobile-devices h3 {font-size:20px;margin:0}
+.mobile-devices header span {padding:4px 10px;border-radius:14px;color:var(--muted);background:var(--soft);font-size:13px}
+.mobile-devices .online {color:var(--accent);background:var(--accent-soft)}
+.mobile-devices p {line-height:1.65;margin:8px 0 16px}
+.mobile-devices fieldset {border:0;padding:0;margin:0;min-width:0}
+.mobile-devices .settings-card {margin:16px 0;overflow-wrap:anywhere}
+.mobile-devices input,.mobile-devices textarea {display:block;width:100%;padding:9px 12px;margin:6px 0;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text)}
+.mobile-address label {flex:1;min-width:165px}
+.mobile-devices .mobile-address {align-items:end;margin:16px 0}
+.mobile-devices button {padding:9px 12px;margin:4px 4px 4px 0}
+.mobile-devices .primary {background:var(--accent);color:var(--accent-ink)}
+.mobile-devices .danger {color:var(--danger)}
+.mobile-devices .mobile-code {display:block;letter-spacing:.2em;font-size:30px;font-variant-numeric:tabular-nums;margin:12px 0}
+.mobile-devices img {display:block;max-width:100%;height:auto;image-rendering:pixelated}
+.mobile-devices details {color:var(--muted);margin:12px 0}
+.mobile-devices textarea {min-height:110px;font-size:12px;word-break:break-all}

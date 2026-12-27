@@ -78,6 +78,10 @@ from .followup_routes import router as followup_router
 from .awareness_routes import router as awareness_router
 from .background_routes import router as background_router
 from .media_routes import router as media_router
+from ..mobile.admin import router as mobile_admin_router
+from ..mobile.devices import MobileError
+from ..mobile.boundary import mobile_error
+from ..mobile.listener import MobileAccess
 
 logger = logging.getLogger("dotclaw.channel.web")
 
@@ -102,9 +106,16 @@ def create_app(
         _load_runtime_preferences(host)
         app.state.host = host
         app.state.submission_tasks = set()
+        root = getattr(host, "project_root", None)
+        mobile = MobileAccess(host, app.state.submission_tasks, Path(root) / "data") if root is not None else None
+        app.state.mobile_access = mobile
         try:
+            if mobile:
+                await mobile.restore()
             yield
         finally:
+            if mobile:
+                await mobile.close()
             # 先让宿主拒绝新提交并请求停止，不能在此无限等待仍阻塞的生产者。
             await host.shutdown()
             tasks = _submission_tasks(app)
@@ -115,6 +126,8 @@ def create_app(
     from .connectors import router as connectors_router
 
     app.include_router(connectors_router)
+    app.include_router(mobile_admin_router)
+    app.add_exception_handler(MobileError, mobile_error)
     app.include_router(assistant_router)
     app.include_router(followup_router)
     app.include_router(awareness_router)

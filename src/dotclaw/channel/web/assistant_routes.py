@@ -85,6 +85,28 @@ async def _respond(operation: Awaitable[dict | BaseModel]) -> JSONResponse:
 async def _state(host: ApplicationHost) -> dict:
     await host.assistant_entry_service.reconcile()
     state = await AssistantHistoryViews(host.assistant_history_service).state(host.preferred_chat_model)
+    active = state["active_turn"]
+    if active and active["phase"] == "preparing" and active["error_code"] == "prepare_failed":
+        repository = host.assistant_history_service.repository
+        turn = await repository.find_turn("personal", run_id=active["run_id"])
+        if turn and turn.client_request_id.startswith("mobile/"):
+            active["can_retry_mobile"] = True
+            # 原请求可只写“按上次的办”。按保存的目标取回本人可见的标题或原文，绝不回传冻结请求。
+            if target := turn.continue_ref:
+                preview = target.model_dump()
+                if target.kind == "turn":
+                    source = await repository.get_turn("personal", target.id)
+                    if source:
+                        preview.update(label=source.user_text[:80], at=source.accepted_at)
+                elif target.kind == "episode":
+                    episode = await repository.get_episode("personal", target.id)
+                    if episode:
+                        preview.update(label=episode.title, at=episode.started_at)
+                else:
+                    topic = await repository.get_topic("personal", target.id)
+                    if topic:
+                        preview.update(label=topic.title, at=topic.created_at)
+                active["mobile_continue"] = preview
     state["organizing"] = await _organizing(host)
     return state
 
@@ -170,6 +192,8 @@ async def post_screenshot(request: Request) -> JSONResponse:
 async def post_message(payload: AssistantMessageRequest, request: Request) -> StreamingResponse | JSONResponse:
     """响应建立前接受并prepare，生产者先accepted，重复请求只观察旧运行。"""
     host = request.app.state.host
+    if payload.client_request_id.startswith("mobile/"):
+        return _error(HistoryValidationError("请使用本机客户端请求标识"))
     try:
         accepted = await host.assistant_entry_service.accept(payload.content, payload.client_request_id,
                                                             payload.reply_to_notification_id, payload.continue_ref)

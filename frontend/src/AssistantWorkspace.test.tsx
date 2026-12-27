@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import type { FollowupMessage, FollowupMessagesPage } from "./types";
 
-const mocks = vi.hoisted(() => ({ listAssistantFollowupMessages: vi.fn(), getAssistantFollowupMessage: vi.fn() }));
+const mocks = vi.hoisted(() => ({ listAssistantFollowupMessages: vi.fn(), getAssistantFollowupMessage: vi.fn(), workspace: vi.fn() }));
 
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
@@ -11,7 +11,8 @@ vi.mock("./api", async (importOriginal) => ({
   getAssistantFollowupMessage: mocks.getAssistantFollowupMessage,
 }));
 vi.mock("./ConversationPanel", () => ({
-  ConversationPanel: ({ followupMessages, onLoadOlderFollowups, onJumpToFollowup, externalError, targetMessage, replyReference }: {
+  ConversationPanel: ({ inputReference, followupMessages, onLoadOlderFollowups, onJumpToFollowup, externalError, targetMessage, replyReference }: {
+    inputReference?: React.ReactNode;
     followupMessages: FollowupMessage[];
     onLoadOlderFollowups: () => void;
     onJumpToFollowup: (notificationId: number) => void;
@@ -19,6 +20,7 @@ vi.mock("./ConversationPanel", () => ({
     targetMessage: string | null;
     replyReference: { notificationId: number } | null;
   }) => <div>
+    {inputReference}
     <output data-testid="followup-ids">{followupMessages.map((item) => item.id).join(",")}</output>
     <output data-testid="target-message">{targetMessage}</output>
     <output data-testid="reply-reference">{replyReference?.notificationId}</output>
@@ -27,11 +29,14 @@ vi.mock("./ConversationPanel", () => ({
     {externalError && <p role="alert">{externalError}</p>}
   </div>,
 }));
-vi.mock("./useAssistantWorkspace", () => ({ useAssistantWorkspace: () => ({ state: null, messages: [], activities: {}, activeMessageId: null, activity: null, phase: "idle", loading: false, error: "", busy: false, streaming: false, detached: false, pending: null, abandoningRunId: null, before: null, refresh: vi.fn(), send: vi.fn(), loadRun: vi.fn(), stop: vi.fn(), abandon: vi.fn(), control: vi.fn() }) }));
-vi.mock("./useDraft", () => ({ useDraft: () => ({ draft: "", setDraft: vi.fn(), storageFailed: false }) }));
+vi.mock("./useAssistantWorkspace", () => ({ useAssistantWorkspace: () => ({ state: null, messages: [], activities: {}, activeMessageId: null, activity: null, phase: "idle", loading: false, error: "", busy: false, streaming: false, detached: false, pending: null, abandoningRunId: null, before: null, refresh: vi.fn(), send: vi.fn(), loadRun: vi.fn(), stop: vi.fn(), abandon: vi.fn(), control: vi.fn(), ...mocks.workspace() }) }));
 vi.mock("./useAssistantResults", () => ({ useAssistantResults: () => ({ results: {}, errors: {}, loading: false, refreshRun: vi.fn(), previewFor: vi.fn(), retryPreview: vi.fn() }) }));
 
-afterEach(() => { mocks.listAssistantFollowupMessages.mockReset(); mocks.getAssistantFollowupMessage.mockReset(); });
+afterEach(() => {
+  mocks.listAssistantFollowupMessages.mockReset(); mocks.getAssistantFollowupMessage.mockReset(); mocks.workspace.mockReset();
+  vi.unstubAllGlobals();
+  localStorage.removeItem("dotclaw.drafts");
+});
 
 function item(id: number): FollowupMessage {
   return { id, kind: "followup", created_at: "2026-11-27T08:00:00Z", body: `跟进 ${id}`, task_refs: [{ id: "task-1", title: "验收事务" }], read_at: null, superseded_at: null, delivery_summary: { attempted: 0, accepted: 0, failed: 0, skipped: 0 } };
@@ -40,6 +45,51 @@ function item(id: number): FollowupMessage {
 function page(items: FollowupMessage[], nextBefore: number | null): FollowupMessagesPage {
   return { items, next_after_id: null, next_before_id: nextBefore };
 }
+
+it("丢失手机后按原轮次恢复，不重建输入或清除电脑两侧的文字草稿", async () => {
+  const drafts = { "assistant:personal": "截图核对结果，尚未发送", chat: "普通会话附件引用" };
+  localStorage.setItem("dotclaw.drafts", JSON.stringify(drafts));
+  const refresh = vi.fn();
+  const send = vi.fn();
+  mocks.workspace.mockReturnValue({
+    state: { active_turn: { id: "original", can_retry_mobile: true, run_id: "run-4", user_message_id: "m",
+      accepted_at: "2026-11-27T08:00:00Z", phase: "preparing", error_code: "prepare_failed" } },
+    messages: [{ role: "user", id: "m", content: "帮我准备出差材料" }], refresh, busy: true, send,
+  });
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([], null));
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ phase: "active" })));
+  vi.stubGlobal("fetch", fetch);
+  render(<AssistantWorkspace active={false} onOpenWork={vi.fn()} theme="light" notificationRevision={0}
+    onToggleTheme={vi.fn()} onOpenNavigation={vi.fn()} onFocusTask={vi.fn()} onOperationsCommitted={vi.fn()} />);
+  expect(await screen.findByText(/帮我准备出差材料/)).toBeTruthy();
+  expect(fetch).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "继续这次请求" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith("/api/v1/mobile-admin/turns/original/retry-prepare", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ run_id: "run-4" }),
+  }));
+  expect(send).not.toHaveBeenCalled();
+  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual(drafts);
+});
+
+it.each([
+  ["turn", "turn-a", "整理邀请函"],
+  ["episode", "episode-b", "核对下月行程"],
+])("没有本页缓存时也能区分相同指令引用的历史目标 %s", async (kind, id, label) => {
+  mocks.workspace.mockReturnValue({
+    state: { active_turn: { id: "original", can_retry_mobile: true, run_id: "run-4", user_message_id: "m",
+      mobile_continue: { kind, id, label, at: "2026-11-26T09:00:00Z" },
+      accepted_at: "2026-11-27T08:00:00Z", phase: "preparing", error_code: "prepare_failed" } },
+    messages: [{ role: "user", id: "m", content: "按上次的办" }], busy: true,
+  });
+  mocks.listAssistantFollowupMessages.mockResolvedValue(page([], null));
+  render(<AssistantWorkspace active={false} onOpenWork={vi.fn()} theme="light" notificationRevision={0}
+    onToggleTheme={vi.fn()} onOpenNavigation={vi.fn()} onFocusTask={vi.fn()} onOperationsCommitted={vi.fn()} />);
+  expect(screen.getByText(/按上次的办/)).toBeTruthy();
+  expect(screen.getByText(new RegExp(label))).toBeTruthy();
+  expect(screen.getByText(new RegExp(id))).toBeTruthy();
+});
 
 it("同步超过两页的新增跟进，失败重试仍从已消费游标继续且不漏项", async () => {
   let failFirstIncrement = true;

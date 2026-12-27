@@ -75,8 +75,13 @@ export function useAssistantWorkspace(active = true) {
         return [...new Map([...existing, ...page.items].map((turn) => [turn.id, turn])).values()].sort((a, b) => a.seq - b.seq);
       }); setBefore((current) => sameEpisode ? current : page.next_cursor); setLoading(false);
       if (next.active_turn) {
-        runRef.current = next.active_turn.run_id;
-        observe(next.active_turn.run_id);
+        if (next.active_turn.phase === "preparing") {
+          // 尚未建立运行，靠轮次刷新接回，避免不存在的观察目标一直占据输入位。
+          stopObservation(); runRef.current = null;
+        } else {
+          runRef.current = next.active_turn.run_id;
+          observe(next.active_turn.run_id);
+        }
       } else if (!next.current_episode && !streamingRef.current) {
         stopObservation(); runRef.current = null; setDetached(false);
       } else if (runRef.current && !streamingRef.current) {

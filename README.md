@@ -543,6 +543,12 @@ npm run dev
 
 事务 HTTP 列表 `GET /api/v1/personal-tasks` 默认返回最多50条，使用 `offset`、`limit`（1—100）及返回的 `total` 分页；旧客户端不能再假定一次返回全部事务。支持 `filter`、`keyword`、`deadline_from`、`deadline_until`、`overdue_only`；截止日期范围按应用时区，起始包含、结束不包含。详情包含完整提醒，事务修改/状态响应中的 `reminder_changes` 为同次提交实际产生的联动结果。非网页调用复用事务及提醒服务，详细契约见 [PA2 spec](docs/Development/personal-assistant/pa2-RemindersNotifications/spec.md)。
 
+### Android 手机接续
+
+在同一受信局域网，电脑 Web 进入 **设置 → 手机访问**，选择电脑网卡并开启访问。Android 扫码申请，两端六位数字一致时在电脑确认。手机访问默认关闭，启用后只提供独立的 HTTPS 端口 8766。无需把完整 Web 工作区开放给手机。
+
+手机可接续个人助理、查事务和站内动态、明确完成事务，以及处理受支持的前台批量审批。电脑离线时能起草和查看最近一页事务缓存。重新连接先核对回执，不自动提交草稿。当前无公网中继和锁屏推送。安装、授权及失机处理见 [Android 使用说明](android/README.md)。
+
 ### 自然语言个人助理（#64）
 
 每轮执行过程采用紧凑事件列表：模型或工具名称、状态和时间同行，参数、结果及思考正文默认折叠，按需展开；执行记录仍跟随对应回复，不汇总到事务侧栏。
@@ -763,6 +769,8 @@ mcp.<server>.<tool>
 ```text
 data/
 ├── personal-assistant.sqlite3
+├── mobile.sqlite3        # 开启手机访问后生成，保存主机身份和设备绑定
+├── mobile.key            # 主机私钥，Windows 上由当前系统用户保护
 ├── sessions/
 │   └── {session_id}/session.json
 ├── runtime/
@@ -814,7 +822,7 @@ dotClaw/
 ├── src/dotclaw/
 │   ├── agent/           # AgentIdentity 与声明加载
 │   ├── bootstrap/       # ApplicationHost 与应用入口
-│   ├── channel/         # CLI 和运行级输出适配
+│   ├── channel/         # CLI、Web、局域网手机入口和运行级输出适配
 │   ├── config/          # 配置模型、加载与兼容
 │   ├── context/         # Slot、Plan、缓存与物化
 │   ├── eval/            # Fixture 评测、Dataset、Playback、Gate 与失败归因
@@ -833,6 +841,7 @@ dotClaw/
 ├── .dotclaw/agentConfig/
 ├── docs/wiki/
 ├── skills/
+├── android/             # 个人助理 Android 客户端
 ├── tests/
 ├── .env.example
 ├── config.example.yaml

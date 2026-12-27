@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, date, datetime
 from enum import Enum
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -1642,7 +1643,7 @@ class AssistantService:
         if replay is not None:
             return replay
 
-        async def read_proposal(connection, task_service, reminder_service, now):
+        async def read_proposal(connection, task_service, reminder_service, now, *, denied: CalendarFailure | None = None):
             existing = await self._repository.get_operation(operation_key, connection=connection)
             if existing is not None:
                 if existing.arguments_hash != arguments_hash:
@@ -1681,7 +1682,7 @@ class AssistantService:
                 )
                 return summary.result
             request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
-            conflict = None
+            conflict = denied
             if (request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version
                     or request.proposal_hash != input.proposal_hash or request.proposal is None):
                 conflict = AssistantRequestConflict(input.request_id)
@@ -1733,7 +1734,8 @@ class AssistantService:
                     pending.append((self._batch_item_tool_name(command), args))
                 await preflight_calls(self.calendar_tools.executor, context, pending)
             except CalendarFailure as error:
-                return self._domain_error_result(tool_name, error)
+                # 核权期间已释放写锁。重新核对原调用及提案，再按原键记录失败，不创建批量成功汇总。
+                return await self._in_transaction(partial(read_proposal, denied=error))
         child_results: list[AssistantBatchItemResult] = []
         final_result: AssistantOperationResult | None = None
 
@@ -1983,21 +1985,62 @@ class AssistantService:
         result_sets, operations = await self._repository.list_run_results(assistant_id, run_id, visible=self._visibility(ASSISTANT_AGENT_ID))
         return AssistantRunResults(run_id=run_id, result_sets=result_sets, operations=operations)
 
+    async def is_current_batch_proposal(self, run_id: str, request_id: str) -> bool:
+        """只读判断本轮能否展示批量入口。读卡和提交仍在事务内核对全部目标。"""
+        request = await self._repository.get_request(ASSISTANT_ID, request_id)
+        return bool(request and request.status == "awaiting_confirmation" and request.proposal_run_id == run_id)
+
     async def get_proposal(
         self,
         assistant_id: str,
         request_id: str,
         version: int,
         proposal_hash: str,
+        *,
+        pending_run_id: str | None = None,
     ) -> AssistantProposalPreview:
         if assistant_id != ASSISTANT_ID:
             raise AssistantRequestSourceError("批量提案只允许从个人助理归属读取")
-        request = await self._repository.get_request(assistant_id, request_id)
-        if request is None:
-            raise AssistantRequestNotFound(request_id)
-        if request.version != version or request.proposal_hash != proposal_hash or request.proposal is None or request.proposal_run_id is None:
-            raise AssistantRequestConflict(request_id)
-        run = await self._run_repo().find_run(request.proposal_run_id)
-        if run is None:
-            raise AssistantRequestSourceError("批量提案来源运行不存在")
+
+        async def load(connection: sqlite3.Connection | None = None) -> AssistantRequest:
+            request = await self._repository.get_request(assistant_id, request_id, connection=connection)
+            if request is None:
+                raise AssistantRequestNotFound(request_id)
+            if (request.version != version or request.proposal_hash != proposal_hash
+                    or request.proposal is None or request.proposal_run_id is None):
+                raise AssistantRequestConflict(request_id)
+            return request
+
+        async def require_source(run_id: str) -> None:
+            if await self._run_repo().find_run(run_id) is None:
+                raise AssistantRequestSourceError("批量提案来源运行不存在")
+
+        # 历史回查允许已结算的提案。待批卡在同一短事务内核对原提案与所有目标，
+        # 防止读第二项期间另一端先改掉第一项。运行仓储查询不占用业务库写锁。
+        async def pending(connection, tasks, reminder_service, now):
+            request = await load(connection)
+            if (request.kind != "batch" or request.status != "awaiting_confirmation"
+                    or request.proposal_run_id != pending_run_id
+                    or sha256(request.proposal.canonical_json().encode("utf-8")).hexdigest() != proposal_hash):
+                raise AssistantRequestConflict(request_id)
+            for item in request.proposal.items:
+                target = item.target
+                if isinstance(target, AssistantReminderRef):
+                    view, reminders = await tasks.get_detail(target.task_id)
+                    matches = (isinstance(item.command, (ReminderUpdateAction, ReminderStatusAction))
+                               and view.task.version == item.command.expected_task_version
+                               and any(reminder.id == target.id and reminder.version == target.version
+                                       for reminder in reminders))
+                else:
+                    matches = (await tasks.get(target.id)).task.version == target.version
+                if not matches:
+                    raise AssistantRequestConflict(request_id)
+            return request
+
+        if pending_run_id is None:
+            request = await load()
+            await require_source(request.proposal_run_id)
+        else:
+            await require_source(pending_run_id)
+            request = await self._in_transaction(pending)
         return AssistantProposalPreview(request_id=request.id, version=request.version, hash=proposal_hash, items=request.proposal.items)

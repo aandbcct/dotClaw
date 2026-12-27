@@ -202,6 +202,21 @@ class AssistantEntryService:
             await self._history.mark_prepare_error(self._assistant_id, turn.run_id, "prepare_failed", str(error))
             raise AssistantPrepareError("输入已保存，运行准备失败，请用相同请求重试") from error
 
+    async def retry_preparation(self, turn_id: str, run_id: str) -> AssistantAccepted:
+        """本人显式补齐已落库的失败轮次。原请求、运行号和排他条件都不改变。"""
+        async with self._lock:
+            turn = await self._require_control_turn(run_id)
+            if not self._accepting or turn.id != turn_id:
+                raise HistoryConflict("当前轮次已变化")
+            if turn.phase == "preparing":
+                if turn.error_code != "prepare_failed":
+                    raise HistoryConflict("当前轮次不需要手动重试")
+                turn = await self._prepare(turn)
+                run = await self._runs.find_run(run_id)
+                if run is not None and isinstance(run.state.mode, Created):
+                    self._coordinator.schedule_prepared(run_id)
+            return self._accepted(turn, True)
+
     async def drive(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """只启动Created；已开始的运行只观察，恢复交给既有运行控制。"""
         turn = await self._require_turn(run_id)

@@ -42,6 +42,9 @@ gui = [
     "pypdfium2>=5.0,<6",
     "fastapi>=0.141.1,<1.0",
     "uvicorn>=0.52.4,<1.0",
+    "cryptography>=44",
+    "pywin32>=306; sys_platform == 'win32'",
+    "segno>=1.6,<2",
 ]
 windows = [
     "Windows-Toasts==1.4.0; sys_platform == 'win32'",

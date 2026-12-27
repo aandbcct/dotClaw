@@ -5,11 +5,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 
 const send = vi.hoisted(() => vi.fn());
+const recovery = vi.hoisted(() => vi.fn());
 const model = vi.hoisted(() => ({ id: "test" }));
 vi.mock("./useAssistantWorkspace", () => ({
   useAssistantWorkspace: () => ({
     state: { model_id: model.id }, messages: [], activities: {}, phase: "idle", send,
     pending: null, busy: false, loading: false, streaming: false, error: "",
+    ...recovery(),
   }),
 }));
 vi.mock("./api", async (importOriginal) => ({
@@ -22,6 +24,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   send.mockReset();
+  recovery.mockReset();
   model.id = "test";
   localStorage.removeItem("dotclaw.drafts");
 });
@@ -72,6 +75,44 @@ it("助理粘贴后显式临时发送，追问重传原件与问答，引用前�
   expect(draft.value).toBe("原草稿\n\n三点");
   expect(screen.queryByText("<img src=x> 周五")).toBeNull();
   expect(send).not.toHaveBeenCalled();
+});
+
+it("附件回答引用到助理草稿后，手机原轮恢复失败与重试均不发送或覆盖草稿", async () => {
+  localStorage.setItem("dotclaw.drafts", JSON.stringify({ chat: "普通会话保留" }));
+  const request = assistant([]).mockResolvedValueOnce(json({ ...saved, id: null }))
+    .mockResolvedValueOnce(json({ error: { code: "unavailable", message: "原请求尚未恢复" } }, 503))
+    .mockResolvedValueOnce(json({ phase: "active" }));
+  const draft = screen.getByLabelText("输入助理消息") as HTMLTextAreaElement;
+  fireEvent.paste(draft, { clipboardData: { files: [file] } });
+  fireEvent.click(screen.getByLabelText("临时问答"));
+  ask("何时");
+  await submitFile();
+  await screen.findByText("周五");
+  click("引用回答到普通草稿");
+  expect(draft.value).toBe("周五");
+  // 电脑先保存草稿。再次打开时手机请求已经占用助理，此时禁止新建附件问答。
+  cleanup();
+  const refresh = vi.fn();
+  recovery.mockReturnValue({
+    state: { model_id: model.id, active_turn: { id: "original", run_id: "run-4", user_message_id: "m",
+      can_retry_mobile: true, accepted_at: "2026-11-27T08:00:00Z", phase: "preparing", error_code: "prepare_failed" } },
+    messages: [{ role: "user", id: "m", content: "手机上的原文" }], busy: true, refresh,
+  });
+  render(<AssistantWorkspace active theme="light" onToggleTheme={vi.fn()} onOpenNavigation={vi.fn()}
+    onFocusTask={vi.fn()} onOpenWork={vi.fn()} onOperationsCommitted={vi.fn()} />);
+  expect((screen.getByRole("button", { name: "附件问答" }) as HTMLButtonElement).disabled).toBe(true);
+  click("继续这次请求");
+  await screen.findByText("原请求尚未恢复");
+  expect((screen.getByLabelText("输入助理消息") as HTMLTextAreaElement).value).toBe("周五");
+  click("继续这次请求");
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("原请求尚未恢复")).toBeNull();
+  expect(request.mock.calls.slice(3)).toEqual(Array(2).fill([
+    "/api/v1/mobile-admin/turns/original/retry-prepare",
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ run_id: "run-4" }) }),
+  ]));
+  expect(send).not.toHaveBeenCalled();
+  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ chat: "普通会话保留", "assistant:personal": "周五" });
 });
 
 it("切换历史后普通追问只带标识与版本，单删保留问答，整组删除后移出列表", async () => {
