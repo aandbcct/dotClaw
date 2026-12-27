@@ -14,6 +14,14 @@ internal val testHost = Host("host", "https://127.0.0.1:4848", "a".repeat(64))
 
 class ProtocolTest {
     private val now = Instant.parse("2026-01-01T00:00:00Z")
+
+    @Test fun businessReceiptsDistinguishPreviewsNoChangeDenialAndAppliedChanges() {
+        assertEquals("需要处理", label("needs_attention"))
+        assertEquals("未更改", label("unchanged"))
+        assertEquals("失败", label("failed"))
+        assertEquals("已完成", label("succeeded"))
+    }
+
     private fun qr(url: String) = """{
         "api_version":1,"host_id":"host","url":"$url","spki_sha256":"${"a".repeat(64)}",
         "invite":"${"X".repeat(43)}","expires_at":"2026-01-01T08:05:00+08:00"

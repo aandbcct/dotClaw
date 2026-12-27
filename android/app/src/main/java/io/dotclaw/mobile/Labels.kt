@@ -20,6 +20,7 @@ internal fun label(value: String?) = when (value) {
     "in_progress", "running", "dispatched" -> "执行中"
     "pending" -> "待办"
     "completed", "succeeded", "finished" -> "已完成"
+    "unchanged" -> "未更改"
     "cancelled" -> "已取消"
     "ended" -> "已结束"
     "settled" -> "已结算"

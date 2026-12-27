@@ -281,9 +281,18 @@ async def apply_group(tools: "CalendarTools", value: PlanApplyInput | BatchApply
                 tools._decision(db, caller, request, "accept_change")
         await reconcile(tools.assistant, [request], context)
         await tools._validate_origin(request)
-        await preflight(tools.executor, caller, request.payload.intent_args, state.allocated_ids, include_original=False)
+        refusal = None
+        try:
+            await preflight(tools.executor, caller, request.payload.intent_args, state.allocated_ids, include_original=False)
+        except CalendarFailure as error:
+            if not batch:
+                raise
+            # 已核实来源的批量调用即使子操作被拒，也要按原调用键保存一次失败回执。
+            refusal = tools.assistant._domain_error_result("builtin.assistant.batch.apply", error)
 
         async def action(db, tasks, reminders, now):
+            if refusal is not None:
+                return refusal.model_copy(update={"request_id": request.id})
             current = load_review(db, value.request_id, "tool", value.expected_version)
             if state.undo_of:
                 inverse(db, "tool", state.undo_of)

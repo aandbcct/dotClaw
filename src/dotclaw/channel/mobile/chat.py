@@ -281,6 +281,11 @@ async def results(run_id: str, request: Request) -> dict:
             if status == "succeeded":
                 status = "needs_attention"
             summary = "本次日程提案未应用，请在电脑核对当前状态"
+        elif (status == "succeeded" and result.operation in ("tasks.update", "batch.prepare")
+              and result.impacts and not changes and not result.request_id and not result.receipt_id):
+            # 原时段与提议时段相同，日历只返回影响说明，没有待确认提案或写入回执。
+            status = "unchanged"
+            summary = "安排未变化，未写入事务"
         if result.error:
             reason = "权限不足" if result.error.code == "forbidden" else result.error.code
             summary += f"（{reason}）"
