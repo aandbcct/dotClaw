@@ -11,7 +11,7 @@ from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_quote, verify_task_fields,
+    preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_initial, verify_quote, verify_task_fields,
 )
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
@@ -123,6 +123,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
         if previous:
             await reconcile(tools.assistant, [previous], context)
         intent = _intent(tools, value, previous)
+        if plan:
+            verify_initial(caller.text, intent, previous.payload.intent_args if previous else None)
         if single and value.patch.model_fields_set != {"planning"}:
             raise InvalidPersonalTaskInput("重排只修改原安排")
         if undo_of and request_id:

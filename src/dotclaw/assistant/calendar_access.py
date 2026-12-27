@@ -51,6 +51,7 @@ _MOVE = re.compile(r"改期(?:到|至|为)?|改到|改为|改成|挪到|调整�
 _DATE = re.compile(r"今天|明天|后天|周[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{2}-\d{2}")
 _RELATED_TIME = re.compile(r"提醒|闹钟|跟进|截止|到期|联系时间|通知时间")
 _DURATION = re.compile(rf"({_NUMBER})(?:个)?(小时|分钟)")
+_LEAD = re.compile(rf"(?P<anchor>截止|到期|开始|执行)?(?:提前|前)(半|{_NUMBER})(?:个)?(小时|分钟)(?=提醒|通知|叫我|闹钟)")
 _DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
 _DIGITS["两"] = 2
 
@@ -161,11 +162,21 @@ def require_coverage(text: str, sources: list[str]) -> None:
         raise CalendarFailure("needs_confirmation", "本轮要求核对外部日历，请补充来源或明确改为仅按本地日程办理")
 
 
+def _auxiliary_only(part: str) -> bool:
+    """仅略过独立的提醒、联系分句。另一件事后面有“提醒”，也不能省掉那件事。"""
+    action = _AUXILIARY.search(part)
+    if not action or _CREATE.search(part) or _MOVE.search(part):
+        return False
+    prefix = _DURATION.sub("", _TIME.sub("", _WEEKDAY.sub("", part[:action.start()])))
+    return bool(re.fullmatch(r"(?:并|还|也|请|要|给我|帮我|记得|不|用|需要|再|额外|顺便|主动|设置|提前|半小时|"
+                             r"截止|开始|到期|执行|之|前|后|在|今天|明天|后天|明早|明晚|今晚|早上|上午|下午|晚上|\s)*", prefix))
+
+
 def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
     """只看要办理的时间，原时刻、提醒和联系约定不算新安排的指定时刻。"""
     clauses = re.split(r"[，,。；;]", text)
-    timing = "，".join(part for index, part in enumerate(clauses)
-                      if not index or not _AUXILIARY.search(part) or _CREATE.search(part) or _MOVE.search(part))
+    timing = "，".join(_LEAD.sub("", part) for index, part in enumerate(clauses)
+                      if not index or not (_auxiliary_only(part) or part.endswith(("截止", "到期"))))
     timing = _MOVE.split(timing)[-1]
     # 保留原文位置，跨日区间的两个日期分别归属起点和终点。
     clocks = list(_TIME.finditer(_WEEKDAY.sub(lambda m: "·" * len(m[0]), timing)))
@@ -496,13 +507,38 @@ def verify_task_fields(text: str, prepared: PreparedCalendar, snapshot: Calendar
                 raise CalendarFailure("forbidden", "请明确单独修改此项与事件的关联，再重新排程")
 
 
-def verify_initial(text: str, intent: RequestCreateIntent) -> None:
+def verify_initial(text: str, intent: RequestCreateIntent, previous: RequestCreateIntent | None = None) -> None:
     negative = r"(?:不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭)(?:给我|再|任何|主动|自动|额外|设置|提前)*"
     reminder = r"(?:提醒|通知|叫我|闹钟)"
     contact = r"(?:跟进|追踪|盯|督促|再问|问我|确认.*进度|检查.*进展)"
-    if any(item.reminders for item in intent.plan_items or [intent]) and (
-            not re.search(reminder, text) or re.search(negative + reminder, text)):
-        raise CalendarFailure("forbidden", "本轮未明确委托添加提醒")
+    rows = intent.plan_items or [intent]
+    for index, item in enumerate(rows):
+        if not item.reminders:
+            continue
+        if previous and previous.plan_items and index < len(previous.plan_items):
+            prior = previous.plan_items[index]
+            if (prior.title, prior.reminders) == (item.title, item.reminders):
+                continue
+        scope = text
+        if len(rows) > 1:
+            clauses = [part for part in re.split(r"[，,。；;、]", text) if item.title in part]
+            if len(clauses) != 1 or (sum(r.title in clauses[0] for r in rows) > 1
+                                     and not re.search(r"都|全部|每项|各自", clauses[0])):
+                raise CalendarFailure("forbidden", "请明确提醒对应的事项")
+            scope = clauses[0]
+        if not re.search(reminder, scope) or re.search(negative + reminder, scope):
+            raise CalendarFailure("forbidden", f"本轮未明确委托给“{item.title}”添加提醒")
+        leads = list(_LEAD.finditer(scope))
+        if leads:
+            expected = []
+            for lead in leads:
+                offset = 30 if lead[2] == "半" else _number(lead[2]) * (60 if lead[3] == "小时" else 1)
+                anchor = ("before_deadline" if lead["anchor"] in ("截止", "到期") else
+                          "before_event" if item.planning and item.planning.kind == "event" else "before_scheduled")
+                expected.append((anchor, offset))
+            actual = [(rule.kind, getattr(rule, "offset_minutes", None)) for rule in item.reminders]
+            if sorted(actual) != sorted(expected):
+                raise CalendarFailure("forbidden", "提前提醒的依据和分钟数需要与本项委托一致")
     if intent.initial_followup:
         quote = intent.initial_followup.source_quote
         verify_quote(text, quote)
@@ -587,14 +623,27 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
         current, text = await verify_input(assistant, ref.run_id, ref.message_id)
     zone = assistant.calendar.zone
     today = current.created_at.astimezone(zone).date()
-    if _NO_COMMIT.search(text) or _PREVIEW.search(text):
+    if _NO_COMMIT.search(text) or _PREVIEW.search(text) or _QUERY.search(text):
         raise CalendarFailure("forbidden", "未明确委托变更这组已排事项")
-    count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
-    if (count and _number(count[1]) == len(releases) == len(request.proposal.items)
-            and len({kind for _, kind, _ in releases}) == 1 and re.search(r"都|全部|一起", text)
-            and _release_matches(text, count[0], releases[0][1], None, zone, today)):
-        return
-    if len({title for title, _, _ in releases}) != len(releases) or any(
+    titles = {title for title, _, _ in releases}
+    if len(releases) == len(request.proposal.items):
+        clauses = [part for part in re.split(r"[，,。；;]|然后|但是|另外", text) if part.strip()]
+        if len(clauses) == 1 and len({kind for _, kind, _ in releases}) == 1:
+            # 共享一个终态动词时，数量或完整的并列清单必须恰好对应整组。
+            count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
+            if (count and _number(count[1]) == len(releases) and re.search(r"都|全部|一起", text)
+                    and _release_matches(text, count[0], releases[0][1], None, zone, today)):
+                return
+            name = "(?:" + "|".join(map(re.escape, sorted(titles, key=len, reverse=True))) + ")"
+            group = re.search(rf"{name}(?:(?:、|和|与|及|以及){name})+", text)
+            if group and len(titles) == len(releases):
+                listed = re.findall(name, group[0])
+                if (len(listed) == len(releases) and set(listed) == titles
+                        and _release_matches(text, group[0], releases[0][1], None, zone, today)):
+                    return
+        if any(not any(title in part for title in titles) for part in clauses):
+            raise CalendarFailure("forbidden", "请先核对完整委托，不能只办理其中的终态动作")
+    if len(titles) != len(releases) or any(
             not _release_matches(text, title, action, start, zone, today) for title, action, start in releases):
         raise CalendarFailure("forbidden", "请明确每项已排事项的完成、取消或释放操作")
 
@@ -605,13 +654,13 @@ def _single_item_scope(text: str, name: str) -> None:
     count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", masked)
     if count and _number(count[1]) > 1:
         raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
-    for part in re.split(r"[，,。；;、]|以及|还有|和|与", masked):
-        if not part or "◆" in part or _AUXILIARY.search(part):
+    for part in re.split(r"[，,。；;、]|以及|还有|然后|另外|和|与", masked):
+        if not part or "◆" in part or _auxiliary_only(part):
             continue
         scope = _TIME.sub("", _WEEKDAY.sub("", part))
         scope = _DURATION.sub("", _MOVE.sub("", scope))
         if re.fullmatch(r"(?:明天|今天|后天|本周|这周|下周|上午|下午|晚上|中午|凌晨|给我|帮我|请|在|从|到|至|改|前|后|之|以|"
-                        r"最早|最晚|最迟|截止|不得晚于|不晚于|不早于|开始|结束|之间|时段内|要|只|需|连续|"
+                        r"最早|最晚|最迟|截止|不得晚于|不晚于|不早于|开始|结束|之间|时段内|要|只|需|连续|(?:清空|清除)执行时间|"
                         r"就|那|还|你|来|自己|定|时长|估计|估时|保留(?:重叠)?|允许重叠|直接|安排|[！!\s])*", scope):
             continue
         raise CalendarFailure("needs_preview", "有分句无法归入本项，请先核对完整安排")
@@ -679,8 +728,6 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if reselect and not candidate and _implicit_day_change(
             _clocks(text)[0], reselect_from, target.planning.start, snapshot.timezone):
         raise CalendarFailure("invalid_time", "改选只指定了钟点，须保留已展示的日期或明确指定新日期")
-    if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
-        verify_initial(text, prepared.intent)
     existing = {task.id: task for task in snapshot.tasks}
     today = caller.current.created_at.astimezone(snapshot.timezone).date()
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
@@ -690,7 +737,11 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             raise CalendarFailure("needs_confirmation", "请明确本次委托所含的事项，不能扩大办理范围")
         if before and not candidate:
             _same_name_target(text, snapshot, caller, target.id, name)
-        if len(prepared.targets) == 1 and not candidate and target.status in ACTIVE:
+        if target.status in ("completed", "cancelled") and not _release_matches(
+                text, name, target.status, before.planning.start, snapshot.timezone, today):
+            raise CalendarFailure("needs_preview" if len(prepared.targets) > 1 else "forbidden",
+                                  "未明确说明该事项已经完成或授权取消该事项")
+        if len(prepared.targets) == 1 and not candidate:
             _single_item_scope(text, name)
         moving = before and target.planning.start != before.planning.start
         if (moving or reselect) and target.status in ACTIVE and not candidate:
@@ -717,10 +768,6 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 if duration_changed and not (_DURATION.search(text) or len(exact) >= 2
                                              or re.search(r"结束|延长|缩短|时长", text)):
                     raise CalendarFailure("needs_preview", "原时长发生变化，请先核对起止")
-        if target.status in ("completed", "cancelled") and not _release_matches(
-                text, name, target.status, before.planning.start, snapshot.timezone, today):
-            raise CalendarFailure("needs_preview" if len(prepared.targets) > 1 else "forbidden",
-                                  "未明确说明该事项已经完成或授权取消该事项")
         if not target.planning.busy and (not before or before.planning.busy) and not re.search(r"不占|透明|标为空闲", text):
             raise CalendarFailure("forbidden", "不能通过改为不占用来消除冲突")
     if len(prepared.targets) > 1:

@@ -948,3 +948,80 @@ async def test_g26_group_reference_must_fit_the_week_in_the_reply(chat, last_day
     applied = await chat.call("plans.apply", apply_args(draft))
     assert len(applied["task_refs"]) == 2
     assert applied["task_refs"][1]["planning"]["scheduled_time"]["value"] == at("11:00", last_day)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["写作明天11点并提前半小时提醒", "写作明天11点并跟进结果", "写作也要安排，记得提醒"])
+async def test_g12_reminder_language_cannot_hide_another_row_from_a_single_write(chat, words):
+    quote = chat.turn("请直接安排复习明天10点，" + words)
+    await chat.call("tasks.create", {"title": "复习", "source_quote": quote, "planning": plan("10:00", "11:00")},
+                    error="needs_preview")
+    assert not await chat.tasks.list(None)
+    assert not await chat.service.calendar.reviews("tool")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join", ["，然后", "，", "然后"])
+async def test_g13_g20_mixed_request_cannot_cancel_first_or_stop_any_linked_actions(chat, join):
+    quote = chat.turn("安排明天10点到11点的组会，提前半小时提醒，跟进结果")
+    result = await chat.call("tasks.create", {"title": "组会", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "reminders": [{"kind": "before_scheduled", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进结果", "source_quote": "跟进结果"}})
+    task_id = result["task_refs"][0]["id"]
+    before = await chat.tasks.get_detail(task_id)
+    chat.turn(f"请取消组会{join}安排明天10点面试")
+    args = {"task_id": task_id, "expected_version": 1, "status": "cancelled"}
+    result = await chat.call("tasks.status", args, error="needs_preview")
+    assert not result["receipt_id"] and await chat.tasks.get_detail(task_id) == before
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT version FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] == 1
+    chat.turn("请取消组会")
+    saved = await chat.call("tasks.status", args)
+    assert saved["task_refs"][0]["status"] == "cancelled"
+    assert (await chat.tasks.get_detail(task_id))[1][0].status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["preview", "direct"])
+@pytest.mark.parametrize("wrong", ["target", "minutes"])
+async def test_g12_g32_reminder_belongs_to_its_own_row_and_offset(chat, mode, wrong):
+    quote = chat.turn("请直接安排复习明天10点并提前半小时提醒，写作明天11点")
+    args = plan_args(quote, mode=mode)
+    args["items"][1 if wrong == "target" else 0]["reminders"] = [
+        {"kind": "before_scheduled", "offset_minutes": 30 if wrong == "target" else 90}]
+    await chat.call("plans.save", args, error="forbidden")
+    assert not await chat.service.calendar.reviews("tool") and not await chat.tasks.list(None)
+    args = plan_args(quote, mode=mode)
+    args["items"][0]["reminders"] = [{"kind": "before_scheduled", "offset_minutes": 30}]
+    draft = await chat.call("plans.save", args)
+    if mode == "preview":
+        await chat.show(draft["calendar_review"])
+        chat.turn("确认执行")
+    else:
+        assert not draft["calendar_review"]
+    saved = await chat.call("plans.apply", apply_args(draft))
+    assert await chat.call("plans.apply", apply_args(draft), replay=True) == saved
+    first, second = saved["task_refs"]
+    reminders = (await chat.tasks.get_detail(first["id"]))[1]
+    assert len(reminders) == 1 and reminders[0].next_fire_at.isoformat() == at("09:30").replace("Z", "+00:00")
+    assert not (await chat.tasks.get_detail(second["id"]))[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words,allowed", [("阅读和锻炼都完成了", True), ("锻炼、阅读都完成了", True),
+                                             ("阅读和锻炼和写作都完成了", False), ("阅读和锻炼的提醒都完成了", False),
+                                             ("阅读和锻炼都完成了，安排明天10点面试", False)])
+async def test_g27_named_ordinary_batch_completes_only_the_entire_stated_list(chat, words, allowed):
+    first = (await chat.create("阅读", "10:00", "11:00"))["task_refs"][0]
+    second = (await chat.create("锻炼", "11:00", "12:00"))["task_refs"][0]
+    chat.turn(words)
+    prepared = await chat.call("batch.prepare", {"summary": "全部完成", "items": [
+        {"action": "status", "task_id": row["id"], "expected_version": 1, "status": "completed"}
+        for row in (first, second)]})
+    chat.turn("确认执行")
+    saved = await chat.call("batch.apply", apply_args(prepared), error=None if allowed else "forbidden")
+    if allowed:
+        assert [item["outcome"] for item in saved["items"]] == ["succeeded", "succeeded"]
+    for row in (first, second):
+        current = (await chat.tasks.get_detail(row["id"]))[0]
+        assert (current.version, current.status.value) == ((2, "completed") if allowed else (1, "pending"))
