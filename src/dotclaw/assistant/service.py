@@ -141,7 +141,9 @@ from .sqlite_repository import (
     SqliteAssistantTransaction,
 )
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
-from .calendar_access import FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller
+from .calendar_access import (
+    FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller, verify_feedback_fields,
+)
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
@@ -984,6 +986,7 @@ class AssistantService:
             try:
                 caller = await tool_caller(self, context)
                 intent = self.calendar_tools._command(value).intent
+                verify_feedback_fields(caller.text, intent.feedback)
                 await preflight(self.calendar_tools.executor, caller, intent, [], include_original=False)
             except CalendarFailure as error:
                 return self._domain_error_result("builtin.assistant.followups.feedback", error)

@@ -12,6 +12,7 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_models import (
     CalendarChange, CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, Constraints, Interval,
 )
+from ..personal_tasks.followup_models import FollowupFeedbackInput
 from ..personal_tasks.models import PersonalTaskKind, TaskDeadline
 from ..runtime.domain.facts import MessageRole, RunMessageKind
 from ..runtime.domain.scope import RunScope, RunScopeKind
@@ -440,6 +441,45 @@ def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id:
     return command
 
 
+def _check_deadline(text: str, *, clearing: bool) -> None:
+    deadline = r"(?:截止|期限|到期)"
+    remove = r"(?:取消|删除|去掉|清除|清空|移除|解除|不设)"
+    if (not re.search(deadline, text) or _NO_COMMIT.search(text) or _QUERY.search(text)
+            or clearing and not re.search(rf"{remove}[^，,。；;]*{deadline}|{deadline}[^，,。；;]*{remove}", text)):
+        raise CalendarFailure("forbidden", "改动或清除截止时间需要单独明确说明")
+
+
+def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput) -> None:
+    """使用实际生效的反馈字段，不能借改期清空截止或替用户增加联系约定。"""
+    fields = feedback.model_fields_set
+    if "deadline" in fields:
+        _check_deadline(text, clearing=feedback.deadline is None)
+    if fields & {"next_contact", "contact_after"} and not _AUXILIARY.search(text):
+        raise CalendarFailure("forbidden", "改动后续联系约定需要明确说明")
+
+
+def verify_task_fields(text: str, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
+    """逐个核对原事务的实际差异，单项、组内和预览都不能借排程移除原限制。"""
+    existing = {task.id: task for task in snapshot.tasks}
+    for target in prepared.targets:
+        before = existing.get(target.id)
+        if not before:
+            continue
+        if target.deadline != before.deadline:
+            _check_deadline(text, clearing=target.deadline is None)
+        if (target.title != before.title and target.title not in text
+                or target.description != before.description and not re.search(r"说明|描述|备注", text)):
+            raise CalendarFailure("forbidden", "改期不能附带未委托的标题或说明变更")
+        if target.planning.related_task_id != before.planning.related_task_id:
+            new = existing.get(target.planning.related_task_id)
+            if new:
+                allowed = new.title in text and re.search(r"关联|绑定|准备", text)
+            else:
+                allowed = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", text)
+            if len(prepared.targets) > 1 or before.title not in text or not allowed or _NO_COMMIT.search(text):
+                raise CalendarFailure("forbidden", "请明确单独修改此项与事件的关联，再重新排程")
+
+
 def verify_initial(text: str, intent: RequestCreateIntent) -> None:
     negative = r"(?:不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭)(?:给我|再|任何|主动|自动|额外|设置|提前)*"
     reminder = r"(?:提醒|通知|叫我|闹钟)"
@@ -610,11 +650,6 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             for part in re.split(r"[，,。；;、]", text):
                 if name in part and _RELATED_TIME.search(_MOVE.split(part.replace(name, ""), maxsplit=1)[0]):
                     raise CalendarFailure("needs_confirmation", "本轮涉及关联时间，请明确是否改动事项本身")
-        if before and isinstance(prepared.intent, RequestUpdateIntent) and (
-                target.title != before.title and target.title not in text
-                or target.description != before.description and not re.search(r"说明|描述|备注", text)
-                or target.deadline != before.deadline and not re.search(r"截止|期限|到期", text)):
-            raise CalendarFailure("forbidden", "改期不能附带未委托的标题、说明或截止变更")
         if before and before.planning.start and target.status in ACTIVE and (
                 before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
             releasing = not target.planning.start and _release_matches(

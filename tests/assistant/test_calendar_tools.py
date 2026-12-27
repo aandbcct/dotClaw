@@ -1139,3 +1139,55 @@ async def test_g05_delete_last_window_by_its_actual_day_mode_and_hours(chat):
         assert (await chat.call("calendar.preferences.get", {}))["data"] == first
     saved = await chat.call("calendar.preferences.set", {**remove, "source_quote": chat.turn("删除每周一19点到22点的禁排时间")})
     assert saved["data"]["windows"] == [] and saved["data"]["version"] == first["version"] + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", ["clear", "postpone", "only_clear", "unasked_contact"])
+async def test_g18_g20_feedback_cannot_relax_deadline_or_change_contact_by_rescheduling(chat, extra):
+    quote = chat.turn("安排明天10点到11点的材料，15点截止，截止前半小时提醒，跟进进度")
+    initial = await chat.call("tasks.create", {"title": "材料", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "deadline": at("15:00"),
+        "reminders": [{"kind": "before_deadline", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    task_id = initial["task_refs"][0]["id"]
+    before = await chat.tasks.get_detail(task_id)
+    args = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+            "report": "updated", "source_quote": chat.turn("材料改到明天16点"),
+            "scheduled_time": {"kind": "datetime", "value": at("16:00")}, "update_fields": ["scheduled_time"]}
+    if extra == "unasked_contact":
+        args.update(source_quote=chat.turn("材料改到明天13点"), scheduled_time={"kind": "datetime", "value": at("13:00")},
+                    next_contact={"at": at("18:00"), "purpose": "额外追问"}, update_fields=["scheduled_time", "next_contact"])
+    else:
+        args.update(deadline={"kind": "datetime", "value": at("19:00")} if extra == "postpone" else None,
+                    update_fields=["deadline"] if extra == "only_clear" else ["scheduled_time", "deadline"])
+    failure = await chat.call("followups.feedback", args, error="forbidden")
+    assert not failure["receipt_id"] and await chat.tasks.get_detail(task_id) == before
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        assert db.execute("SELECT version FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] == 1
+    saved = await chat.call("followups.feedback", {**args, "source_quote": chat.turn("材料改到明天13点"),
+        "scheduled_time": {"kind": "datetime", "value": at("13:00")}, "update_fields": ["scheduled_time"]})
+    assert saved["receipt_id"] and not saved["changes"]
+    after = await chat.tasks.get_detail(task_id)
+    assert after[0].deadline == before[0].deadline and after[1] == before[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("mode", ["direct", "preview"])
+async def test_g30_move_cannot_silently_remove_a_preparation_link(chat, closed, mode):
+    exam = (await chat.create("考试", "14:00", "15:00", event=True))["task_refs"][0]
+    linked = {**plan("10:00", "11:00"), "related_task_id": exam["id"]}
+    item = (await chat.call("tasks.create", {"title": "复习", "planning": linked,
+            "source_quote": chat.turn("请安排明天10点到11点的考试复习")}))["task_refs"][0]
+    if closed:
+        chat.turn("取消考试")
+        await chat.call("tasks.status", {"task_id": exam["id"], "expected_version": 1, "status": "cancelled"})
+    args = {"task_id": item["id"], "expected_version": 1,
+            "patch": {"planning": {**plan("16:00", "17:00"), "related_task_id": None}}}
+    await chat.call("tasks.update", {**args, "mode": mode, "source_quote": chat.turn("把复习改到明天16点")}, error="forbidden")
+    current = (await chat.tasks.get_detail(item["id"]))[0]
+    assert current.version == 1 and current.planning.related_task_id == exam["id"]
+    assert not await chat.service.calendar.reviews("tool")
+    saved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("解除复习的关联，改到明天16点")})
+    assert saved["task_refs"][0]["planning"]["related_task_id"] is None

@@ -17,7 +17,8 @@ from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersio
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
     decision_matches, matches_choice, matches_group, preflight, require_coverage, require_direct, spoken_window, tool_caller,
-    verified_inverse, verify_initial, verify_input, verify_preferences, verify_quote,
+    verified_inverse, verify_feedback_fields, verify_initial, verify_input, verify_preferences, verify_quote,
+    verify_task_fields,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -336,6 +337,11 @@ class CalendarTools:
                 if not submission.undo_of:
                     require_coverage(caller.text, command.constraints.sources)
                 prepared = prepare(snapshot, command, ids)
+                if not previous and not command.undo_of:
+                    if isinstance(command.intent, RequestFollowupIntent):
+                        verify_feedback_fields(caller.text, command.intent.feedback)
+                    elif isinstance(command.intent, RequestUpdateIntent):
+                        verify_task_fields(caller.text, prepared, snapshot)
                 candidate = False
                 if not submission.undo_of and command.mode == "direct":
                     if previous:

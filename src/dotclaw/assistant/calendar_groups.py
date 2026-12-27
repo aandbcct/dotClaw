@@ -10,7 +10,9 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
-from .calendar_access import preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_quote
+from .calendar_access import (
+    preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_quote, verify_task_fields,
+)
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import combine_constraints, prepare
@@ -154,6 +156,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             ids = allocated(caller.key, len(intent.plan_items)) if plan else []
             prepared = prepare(snapshot, submission, ids, db)
             if not undo_of:
+                if not plan:
+                    verify_task_fields(caller.text, prepared, snapshot)
                 for target in prepared.targets:
                     require_independent(db, task_id=None if plan else target.id,
                                         title=target.title if plan else None, current=request_id)
