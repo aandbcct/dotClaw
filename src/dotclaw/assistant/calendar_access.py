@@ -16,7 +16,7 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..tools.base import ToolExecutionContext
 from . import calendar_text as spoken
 from .calendar_inputs import CalendarSubmission
-from .calendar_planning import PreparedCalendar
+from .calendar_planning import PreparedCalendar, _deadline
 from .calendar_reviews import CalendarFailure, inverse, receipts
 from .calendar_service import CalendarCaller
 from .models import (
@@ -114,32 +114,40 @@ def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id:
     return command
 
 
-def _check_deadline(text: str, *, clearing: bool) -> None:
-    deadline = r"(?:截止|期限|到期)"
-    remove = r"(?:取消|删除|去掉|清除|清空|移除|解除|不设)"
-    if (not re.search(deadline, text) or spoken.NO_COMMIT.search(text) or spoken.QUERY.search(text)
-            or clearing and not re.search(rf"{remove}[^，,。；;]*{deadline}|{deadline}[^，,。；;]*{remove}", text)):
-        raise CalendarFailure("forbidden", "改动或清除截止时间需要单独明确说明")
+def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> None:
+    clauses = [part for part in re.split(r"[，,。；;]|并且|并|然后", text)
+               if re.search(r"截止|期限|到期", part) and not spoken.AUXILIARY.search(part)]
+    if len(clauses) != 1 or spoken.NO_COMMIT.search(text) or spoken.QUERY.search(text):
+        raise CalendarFailure("forbidden", "改动截止时间需要单独明确说明，不能用提醒或跟进代替")
+    clause = clauses[0]
+    clearing = bool(re.search(r"取消|删除|去掉|清除|清空|移除|解除|不设", clause))
+    if clearing != (deadline is None):
+        raise CalendarFailure("forbidden", "清除截止与修改日期是不同操作，请明确委托")
+    if deadline:
+        local = deadline.value.astimezone(now.tzinfo) if deadline.kind == "datetime" else deadline.value
+        if not spoken.matches_auxiliary_time(clause, local, now):
+            raise CalendarFailure("forbidden", "截止日期或时刻与委托不符")
 
 
-def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput) -> None:
+def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: datetime) -> None:
     """使用实际生效的反馈字段，不能借改期清空截止或替用户增加联系约定。"""
     fields = feedback.model_fields_set
     if "deadline" in fields:
-        _check_deadline(text, clearing=feedback.deadline is None)
+        _check_deadline(text, feedback.deadline, now)
     if fields & {"next_contact", "contact_after"} and not spoken.AUXILIARY.search(text):
         raise CalendarFailure("forbidden", "改动后续联系约定需要明确说明")
 
 
-def verify_task_fields(text: str, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
+def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
     """逐个核对原事务的实际差异，单项、组内和预览都不能借排程移除原限制。"""
+    text = caller.text
     existing = {task.id: task for task in snapshot.tasks}
     for target in prepared.targets:
         before = existing.get(target.id)
         if not before:
             continue
         if target.deadline != before.deadline:
-            _check_deadline(text, clearing=target.deadline is None)
+            _check_deadline(text, target.deadline, caller.current.created_at.astimezone(snapshot.timezone))
         if (target.title != before.title and target.title not in text
                 or target.description != before.description and not re.search(r"说明|描述|备注", text)):
             raise CalendarFailure("forbidden", "改期不能附带未委托的标题或说明变更")
@@ -150,7 +158,12 @@ def verify_task_fields(text: str, prepared: PreparedCalendar, snapshot: Calendar
         if target.planning.related_task_id != before.planning.related_task_id:
             new = existing.get(target.planning.related_task_id)
             if new:
-                allowed = new.title in text and re.search(r"关联|绑定|准备", text)
+                # 主项名称可能自带“面试准备”，不能据此认定用户指定了另一场面试。
+                scope = text.replace(before.title, "◆", 1)
+                link = re.search(r"(?:重新)?(?:关联|改绑|绑定)(?:至|到|为)?([^，,。；;]+)", scope)
+                allowed = link and new.title in link[1] and not re.search(r"取消|解除|移除|不再|解绑", scope)
+                if allowed:
+                    spoken.verify_same_name_target(link[1], snapshot, caller, new.id, new.title)
             else:
                 allowed = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", text)
             if len(prepared.targets) > 1 or before.title not in text or not allowed or spoken.NO_COMMIT.search(text):
@@ -207,12 +220,14 @@ def verify_initial(text: str, intent: RequestCreateIntent, previous: RequestCrea
 
 async def require_release_batch(assistant: "AssistantService", context: ToolExecutionContext,
                                 request: AssistantRequest) -> None:
-    releases = []
+    releases, deadlines = [], []
     for item in request.proposal.items:
         if not isinstance(item.target, AssistantTaskRef):
             continue
         before = item.target.planning.to_domain()
         command = item.command
+        if before.start and isinstance(command, TaskUpdateAction) and item.before.deadline != item.after.deadline:
+            deadlines.append((item.target.title, _deadline(item.after.deadline)))
         if isinstance(command, TaskStatusAction) and command.status in ("completed", "cancelled"):
             releases.append((item.target.title, command.status, before.start))
         elif before.start and isinstance(command, TaskUpdateAction) and command.patch.planning:
@@ -220,7 +235,7 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
             if not after.start or before.busy and not after.busy:
                 releases.append((item.target.title, "release", before.start))
     # 有一项释放日程就按整份委托核对，未排同伴也不能被捎带取消。
-    if not any(start for _, _, start in releases):
+    if not deadlines and not any(start for _, _, start in releases):
         return
     current, text = await foreground_input(assistant, context)
     # 已有普通提案的确认或断点续办仍须能回查原委托，不能将无关输入视作整组同意。
@@ -235,6 +250,13 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
     today = current.created_at.astimezone(zone).date()
     if spoken.NO_COMMIT.search(text) or spoken.PREVIEW.search(text) or spoken.QUERY.search(text):
         raise CalendarFailure("forbidden", "未明确委托变更这组已排事项")
+    for title, deadline in deadlines:
+        clauses = [part for part in re.split(r"[，,。；;]", text) if title in part]
+        if len(clauses) != 1:
+            raise CalendarFailure("forbidden", "请逐项指定要修改的截止时间")
+        _check_deadline(clauses[0], deadline, current.created_at.astimezone(zone))
+    if not releases:
+        return
     titles = {title for title, _, _ in releases}
     if len(releases) != len(request.proposal.items) and (
             spoken.MOVE.search(text) or spoken.CREATE.search(text) or spoken.OPTIMIZE.search(text)):

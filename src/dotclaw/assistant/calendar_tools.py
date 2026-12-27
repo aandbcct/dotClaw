@@ -348,9 +348,10 @@ class CalendarTools:
                 prepared = prepare(snapshot, command, ids)
                 if not previous and not command.undo_of:
                     if isinstance(command.intent, RequestFollowupIntent):
-                        verify_feedback_fields(caller.text, command.intent.feedback)
+                        verify_feedback_fields(caller.text, command.intent.feedback,
+                                               caller.current.created_at.astimezone(snapshot.timezone))
                     elif isinstance(command.intent, RequestUpdateIntent):
-                        verify_task_fields(caller.text, prepared, snapshot)
+                        verify_task_fields(caller, prepared, snapshot)
                 candidate = False
                 if not submission.undo_of and (command.mode == "direct" or command.change_origin == "reported"):
                     if previous:

@@ -760,6 +760,8 @@ class AssistantService:
             if title is None or description is None:
                 raise InvalidPersonalTaskInput("事务标题和描述不能设为 null")
             deadline = current.task.deadline if "deadline" not in patch_fields else self._deadline(input.patch.deadline)
+            if current.task.planning.start and deadline != current.task.deadline:
+                raise CalendarFailure("forbidden", "修改已排事项的截止时间请引用本轮明确委托的原文")
             view = await task_service.update(
                 input.task_id,
                 title=title,
@@ -986,7 +988,7 @@ class AssistantService:
             try:
                 caller = await tool_caller(self, context)
                 intent = self.calendar_tools._command(value).intent
-                verify_feedback_fields(caller.text, intent.feedback)
+                verify_feedback_fields(caller.text, intent.feedback, caller.current.created_at.astimezone(self.calendar.zone))
                 await preflight(self.calendar_tools.executor, caller, intent, [], include_original=False)
             except CalendarFailure as error:
                 return self._domain_error_result("builtin.assistant.followups.feedback", error)
@@ -1434,10 +1436,14 @@ class AssistantService:
 
     @staticmethod
     def _requires_calendar_batch(item: AssistantProposalItem) -> bool:
-        if not isinstance(item.command, TaskUpdateAction) or not item.command.patch.planning:
+        if not isinstance(item.command, TaskUpdateAction):
             return False
         before = item.before.planning.to_domain()
+        if not item.command.patch.planning:
+            return False
         after = item.command.patch.planning.to_domain(before)
+        if before.related_task_id != after.related_task_id:
+            return True
         # 只释放时间可沿用普通批量。即使同时改为透明，移动或改变时长仍属于改期。
         return bool(after.start and (after.start != before.start or after.end_time != before.end_time
                                      or after.kind != before.kind or after.busy and after != before))
@@ -1455,7 +1461,7 @@ class AssistantService:
             request = await self._associated_request(connection, ASSISTANT_ID, input.request_id, input.expected_request_version)
             prepared = [await self._prepare_item(item, task_service) for item in input.items]
             if any(self._requires_calendar_batch(item) for item, _ in prepared):
-                raise InvalidPersonalTaskInput("新增或移动占用请使用 mode=calendar，整组尚未执行")
+                raise InvalidPersonalTaskInput("新增、移动占用或更改关联请使用 mode=calendar，整组尚未执行")
             proposal = AssistantProposal(summary=input.summary, items=[item for item, _ in prepared])
             proposal_hash = sha256(proposal.canonical_json().encode("utf-8")).hexdigest()
             commands = [command for _, command in prepared]

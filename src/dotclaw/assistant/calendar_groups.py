@@ -186,7 +186,7 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             prepared = prepare(snapshot, submission, ids, db)
             if not undo_of:
                 if not plan:
-                    verify_task_fields(caller.text, prepared, snapshot)
+                    verify_task_fields(caller, prepared, snapshot)
                 for target in prepared.targets:
                     require_independent(db, task_id=None if plan else target.id,
                                         title=target.title if plan else None, current=request_id)

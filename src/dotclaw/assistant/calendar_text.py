@@ -296,6 +296,29 @@ def _matches_day(text: str, day: date, today: date) -> bool:
     return not iso or iso[0] == day.isoformat()
 
 
+def matches_auxiliary_time(text: str, local: date | datetime, now: datetime) -> bool:
+    """单独核对提醒、联系或截止分句。日期锚定原输入，不借用主项的起止钟点。"""
+    text = (text.replace("明早", "明天早上").replace("明晚", "明天晚上")
+            .replace("今晚", "今天晚上").replace("今早", "今天早上"))
+    day = local.date() if isinstance(local, datetime) else local
+    if not _matches_day(text, day, now.date()):
+        return False
+    clocks = list(TIME.finditer(WEEKDAY.sub("", text)))
+    period = re.search(r"凌晨|早上|上午|中午|下午|晚上", text)
+    if not isinstance(local, datetime):
+        return bool(DATE.search(text)) and not clocks and not period
+    if not DATE.search(text) and day not in (now.date(), now.date() + timedelta(days=1)):
+        return False
+    if clocks:
+        return (len(clocks) == 1 and _clock_parts(clocks[0]) == (local.hour, local.minute)
+                and not local.second and not local.microsecond)
+    if not period:
+        return False
+    lower, upper = {"凌晨": (0, 6), "早上": (6, 12), "上午": (6, 12),
+                    "中午": (11, 14), "下午": (12, 18), "晚上": (18, 24)}[period[0]]
+    return lower <= local.hour < upper
+
+
 def matches_choice(text: str, choice: Interval | None, alternatives: list[Interval],
                    zone: ZoneInfo, title: str) -> bool:
     """只有完整指代候选的答复才能省略事项名。相同时刻不代表同一件事。"""

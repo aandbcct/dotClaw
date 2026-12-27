@@ -1409,3 +1409,66 @@ async def test_g31_moving_start_only_task_does_not_authorize_an_end(chat):
     assert (await chat.tasks.get_detail(ref["id"]))[0].version == 1
     moved = await chat.call("tasks.update", {**args, "patch": {"planning": plan("11:00")}})
     assert moved["task_refs"][0]["planning"]["end_time"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["feedback", "legacy", "ordinary_batch", "explicit"])
+async def test_g18_g20_remove_deadline_alarm_is_not_permission_to_clear_deadline(chat, entry):
+    quote = chat.turn("安排明天10点到11点的材料，15点截止，截止前半小时提醒，跟进进度")
+    initial = await chat.call("tasks.create", {"title": "材料", "source_quote": quote,
+        "planning": plan("10:00", "11:00"), "deadline": at("15:00"),
+        "reminders": [{"kind": "before_deadline", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    task_id = initial["task_refs"][0]["id"]
+    other = (await chat.create("阅读", "12:00", "13:00"))["task_refs"][0]
+    before = await chat.tasks.get_detail(task_id)
+    quote = chat.turn("材料改到明天16点并取消截止提醒")
+    update = {"task_id": task_id, "expected_version": 1, "patch": {"deadline": None}}
+    if entry == "feedback":
+        args = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+                "report": "updated", "source_quote": quote, "deadline": None,
+                "scheduled_time": {"kind": "datetime", "value": at("16:00")},
+                "update_fields": ["scheduled_time", "deadline"]}
+        await chat.call("followups.feedback", args, error="forbidden")
+    elif entry == "ordinary_batch":
+        prepared = await chat.call("batch.prepare", {"summary": "修改两项", "items": [
+            {**update, "action": "update"}, {"action": "status", "task_id": other["id"],
+             "expected_version": 1, "status": "completed"}]})
+        proposal = prepared["data"]["request"]
+        chat.turn("确认执行")
+        await chat.call("batch.apply", {"request_id": proposal["id"], "expected_version": proposal["version"],
+                        "proposal_hash": proposal["proposal_hash"]}, error="forbidden")
+    else:
+        if entry == "explicit":
+            update["source_quote"] = quote
+        await chat.call("tasks.update", update, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id)) == before
+    assert (await chat.tasks.get_detail(other["id"]))[0].version == 1
+    assert not await chat.service.calendar.reviews("tool")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        assert db.execute("SELECT version FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] == 1
+    saved = await chat.call("tasks.update", {**update, "source_quote": chat.turn("取消材料的截止时间")})
+    assert saved["task_refs"][0]["deadline"] is None and saved["task_refs"][0]["version"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "preview"])
+async def test_g30_mentioning_the_preparation_title_does_not_rebind_the_event(chat, mode):
+    first = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    later = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
+    linked = {**plan("10:00", "11:00"), "related_task_id": first["id"]}
+    item = (await chat.call("tasks.create", {"title": "面试准备", "planning": linked,
+        "source_quote": chat.turn("请安排明天10点到11点的面试准备")}))["task_refs"][0]
+    args = {"task_id": item["id"], "expected_version": 1, "mode": mode,
+            "patch": {"planning": {**plan("16:00", "17:00"), "related_task_id": later["id"]}}}
+    for words, error in [("把面试准备改到明天16点", "forbidden"),
+                         ("把面试准备关联到面试，改到明天16点", "needs_confirmation"),
+                         ("把面试准备关联到明天14点的面试，改到明天16点", "needs_confirmation")]:
+        await chat.call("tasks.update", {**args, "source_quote": chat.turn(words)}, error=error)
+        row = (await chat.tasks.get_detail(item["id"]))[0]
+        assert row.version == 1 and row.planning.related_task_id == first["id"]
+        assert not await chat.service.calendar.reviews("tool")
+    words = chat.turn("把面试准备关联到明天18点的面试，改到明天16点")
+    saved = await chat.call("tasks.update", {**args, "mode": "direct", "source_quote": words})
+    assert saved["task_refs"][0]["planning"]["related_task_id"] == later["id"]
