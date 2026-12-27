@@ -72,7 +72,9 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
   }, [tasks.accessDenied]);
   const selectedRow = visibleTasks.find((task) => task.id === selectedId);
   const located = focusResult?.items.find((task) => task.id === selectedId);
-  const selectedTask = located && (!selectedRow || located.version > selectedRow.version) ? located : selectedRow;
+  // 定位详情可能先于列表返回，应用时区由列表提供。
+  const selectedTask = !tasks.timezone ? undefined
+    : located && (!selectedRow || located.version > selectedRow.version) ? located : selectedRow;
   const extraFilters = [tasks.deadlineFrom, tasks.deadlineUntil, tasks.overdueOnly, tasks.planFilter !== "all"].filter(Boolean).length;
   const filtered = Boolean(extraFilters || tasks.keyword || tasks.filter !== "active");
   function locate(target: { taskId?: string; notificationId?: number }) {
@@ -249,7 +251,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
       <label><input aria-label="仅逾期" type="checkbox" checked={tasks.overdueOnly} onChange={(event) => tasks.setOverdueOnly(event.target.checked)} />仅逾期</label>
   </>;
   const focusTitle = focusTarget?.notificationId ? "摘要关联事务" : "定位事务";
-  const location = (focusResult || focusLoading || focusError) && <section className="task-focus-results" aria-label={focusTitle}>
+  const location = !tasks.accessDenied && (focusResult || focusLoading || focusError) && <section className="task-focus-results" aria-label={focusTitle}>
     <header><h2>{focusTitle}</h2><button onClick={() => {
       if (located) setSelectedId(null);
       setFocusResult(null); setFocusError(""); setFocusTarget(null); setFocusLoading(false);
@@ -257,7 +259,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     {focusLoading && <p>正在读取关联事务…</p>}
     {focusError && <p role="alert">{focusError} <button onClick={() => setFocusRetry((value) => value + 1)}>重试</button></p>}
     {focusResult?.items.map((task) => desktop ?
-      <button key={task.id} type="button" aria-current={selectedId === task.id} onClick={(event) => { opener.current = event.currentTarget; setSelectedId(task.id); }}>
+      <button key={task.id} type="button" disabled={!tasks.timezone} aria-current={selectedId === task.id} onClick={(event) => { opener.current = event.currentTarget; setSelectedId(task.id); }}>
         <strong>{task.title}</strong> · {labels[task.status]}{task.is_overdue ? " · 逾期" : ""}
       </button> :
       <p key={task.id}><strong>{task.title}</strong> · {labels[task.status]}{task.is_overdue ? " · 逾期" : ""} <button type="button" disabled={!tasks.timezone} onClick={() => void openTask(task.id)}>查看事务详情</button></p>)}

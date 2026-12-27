@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { PersonalTasks } from "../PersonalTasks";
 import { DesktopLayout } from "./DesktopLayout";
 import type { DesktopControls } from "./DesktopRoot";
 import { bindDesktop } from "./transport";
@@ -253,4 +254,40 @@ it.each(["local", "external"] as const)("仅本机可核对手机请求并显式
   expect(url).toBe("http://127.0.0.1:31233/api/v1/mobile-admin/turns/original/retry-prepare");
   expect(new Headers(init.headers).get("Authorization")).toBe("Bearer isolated");
   expect(JSON.parse(String(init.body))).toEqual({ run_id: turn.run_id });
+});
+
+it.each([false, true])("首次定位事务时详情先到，等列表返回应用时区再显示截止时间，撤权后移除。首次读取失败 %s", async (retry) => {
+  let denied = false;
+  let finish!: (response: Response) => void;
+  const target = {
+    id: "outside", title: "演示验收", status: "pending", description: "", version: 1,
+    deadline: { kind: "datetime", value: "2026-11-18T08:30:00Z" },
+    planning: { kind: "task", scheduled_time: null, event_time: null, related_task_id: null, time_text: "" },
+  };
+  fixture((path) => {
+    if (path === "/personal-tasks") {
+      if (denied) return result({ error: { code: "access_denied", message: "禁止访问事务" } }, 403);
+      return new Promise((resolve) => { finish = resolve; });
+    }
+    if (path === "/personal-tasks/outside") return result(target);
+    if (path === "/settings") return result({ general: { scheduler_enabled: true } });
+  });
+  render(<PersonalTasks onOpenNavigation={vi.fn()} focusTaskId={target.id} />);
+  await screen.findByText(target.title);
+  expect(screen.queryByLabelText("事务详情")).toBeNull();
+  if (retry) {
+    finish(result({ error: { code: "unavailable", message: "暂不可用" } }, 503));
+    await screen.findByText("事务列表读取失败，请重试");
+    expect(screen.queryByLabelText("事务详情")).toBeNull();
+    fireEvent.click(button("重试"));
+  }
+  finish(result({ items: [], timezone: "Asia/Shanghai", offset: 0, total: 0, has_more: false }));
+  const detail = await screen.findByLabelText("事务详情");
+  expect(detail.textContent).toContain("16:30");
+  expect(detail.textContent).toContain("Asia/Shanghai");
+  denied = true;
+  fireEvent.click(button("刷新"));
+  await screen.findByText("禁止访问事务");
+  expect(screen.queryByLabelText("事务详情")).toBeNull();
+  expect(screen.queryByText(target.title)).toBeNull();
 });
