@@ -211,8 +211,12 @@ def verify_feedback_target(caller: CalendarCaller, feedback: FollowupFeedbackInp
         names, _ = spoken.mask_titles(caller.text, set(matches.values()))
         if set(names) != {matches.get(feedback.task_id)}:
             raise CalendarFailure("forbidden", "本轮点名的事项与提交的反馈目标不一致")
-        if not bound:
-            spoken.verify_same_name_target(caller.text, snapshot, caller, feedback.task_id, names[0])
+        if not bound and list(matches.values()).count(names[0]) > 1:
+            # 新截止、下次联系和改期目标不能用来猜测原事项。
+            prefix = caller.text.partition(names[0])[0]
+            subject = re.sub(r"^(?:请|帮我|把|给|将|关于|我)*", "", prefix) + names[0]
+            hint = spoken.subject_hint(subject, names[0])
+            spoken.verify_same_name_target(hint, snapshot, caller, feedback.task_id, names[0])
     elif not bound and feedback.model_fields_set.intersection({"scheduled_time", "deadline", "contact_after", "next_contact"}):
         raise CalendarFailure("needs_confirmation", "请先明确要调整安排的反馈事项")
 
@@ -220,8 +224,8 @@ def verify_feedback_target(caller: CalendarCaller, feedback: FollowupFeedbackInp
 def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: datetime) -> None:
     """按原输入的联系分句核对实际值，明确区分联系下限与下次约定。"""
     fields = feedback.model_fields_set
-    if "scheduled_time" not in fields:
-        # 改期不能因工具漏填掩码落到普通进展。改截止、提醒和联系约定不移动主项。
+    if feedback.scheduled_time is None:
+        # 明示改期时，漏填掩码和传空值都没有提供新时刻。改截止、提醒和联系约定不移动主项。
         for part in _DEADLINE_SPLIT.split(text):
             move = spoken.MOVE.search(part)
             if move and not (spoken.RELATED_TIME.search(part[:move.start()]) or _CONTACT.search(part[:move.start()])):
@@ -286,7 +290,7 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
             if new:
                 allowed = link and new.title in link[1] and not re.search(r"取消|解除|移除|不再|解绑", scope)
                 if allowed:
-                    hint = spoken.event_hint(link[1], new.title)
+                    hint = spoken.subject_hint(link[1], new.title)
                     spoken.verify_same_name_target(hint, snapshot, caller, new.id, new.title, explicit=bool(hint))
             else:
                 allowed = unlink and not target.planning.related_task_id
@@ -534,6 +538,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
             releasing = not target.planning.start and spoken.release_matches(
                 text, name, "release", before.planning.start, snapshot.timezone, today)
+            if not target.planning.start and not releasing:
+                raise CalendarFailure("forbidden", "未明确要求清空原执行时间，不能以空值代替改期")
             timing, exact, bounds = spoken.parse_clocks(text)
             if len(prepared.targets) == 1 and not candidate and not reselect and spoken.implicit_day_change(
                     timing, before.planning.start, target.planning.start, snapshot.timezone):

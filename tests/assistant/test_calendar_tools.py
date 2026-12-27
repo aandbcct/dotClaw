@@ -2074,3 +2074,62 @@ async def test_g18_g28_feedback_must_match_subject_and_requested_move(chat, bad)
     assert other.version == 1 and not other.deadline
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [True, False])
+async def test_g18_g28_feedback_separates_original_target_from_new_dates_and_null_moves(chat, ambiguous):
+    slots = [(6, "10:00", "11:00"), (7, "11:00", "12:00")] if ambiguous else [(6, "10:00", None)]
+    ids = []
+    for day, start, end in slots:
+        when = ("明天" if day == 6 else "后天") + start + ("到" + end if end else "")
+        created = await chat.call("tasks.create", {"title": "材料", "planning": plan(start, end, day=day),
+            "source_quote": chat.turn(f"安排{when}的材料，跟进进度"),
+            "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+        ids.append(created["task_refs"][0]["id"])
+    before = await chat.tasks.list(None)
+    words = "材料交了一半，" + ("" if ambiguous else "改到明天15点并") + "后天截止"
+    args = {"task_id": ids[-1], "expected_task_version": 1, "expected_followup_version": 1,
+            "report": "updated", "source_quote": chat.turn(words), "update_fields": ["summary", "deadline"],
+            "summary": "交了一半", "deadline": {"kind": "date", "value": "2032-04-07"}}
+    if not ambiguous:
+        args["update_fields"].append("scheduled_time")
+        args["scheduled_time"] = None
+    denied = await chat.call("followups.feedback", args, error="needs_confirmation" if ambiguous else "forbidden")
+    assert not denied["receipt_id"] and not denied["task_refs"] and not await chat.service.calendar.reviews("tool")
+    assert await chat.tasks.list(None) == before
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        assert db.execute("SELECT version FROM attentions").fetchall() == [(1,)] * len(ids)
+    if ambiguous:
+        args.update(task_id=ids[0], source_quote=chat.turn("明天10点的" + words))
+    else:
+        args["scheduled_time"] = {"kind": "datetime", "value": at("15:00")}
+    saved = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == saved
+    task = (await chat.tasks.get_detail(ids[0]))[0]
+    assert task.version == 2 and task.deadline.value.isoformat() == "2032-04-07"
+    assert task.planning.start.value == datetime.fromisoformat(at("10:00" if ambiguous else "15:00"))
+    if ambiguous:
+        assert (await chat.tasks.get_detail(ids[1]))[0].version == 1
+    else:
+        assert task.planning.end_time is None
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_g04_g19_a_move_cannot_clear_a_start_only_task_without_explicit_release(chat):
+    created = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00"),
+        "source_quote": chat.turn("安排明天10点的材料")})
+    key = created["task_refs"][0]["id"]
+    args = {"task_id": key, "expected_version": 1, "patch": {"planning": {"scheduled_time": None}},
+            "source_quote": chat.turn("把材料改到明天15点")}
+    before = await chat.tasks.get_detail(key)
+    denied = await chat.call("tasks.update", args, error="forbidden")
+    assert not denied["receipt_id"] and await chat.tasks.get_detail(key) == before
+    args["source_quote"] = chat.turn("清空材料的执行时间")
+    saved = await chat.call("tasks.update", args)
+    assert await chat.call("tasks.update", args, replay=True) == saved
+    task = (await chat.tasks.get_detail(key))[0]
+    assert task.version == 2 and task.planning.start is None

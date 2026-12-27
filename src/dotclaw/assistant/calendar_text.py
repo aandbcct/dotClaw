@@ -496,12 +496,12 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
 
 
-def event_hint(phrase: str, title: str) -> str:
-    """显式关联须完整对应事件标题，标题以外只允许用于消歧的日期和时刻。"""
+def subject_hint(phrase: str, title: str) -> str:
+    """只用紧邻完整事项标题的日期和时刻消歧。"""
     match = re.fullmatch(rf"((?:{WEEKDAY.pattern}|{DATE.pattern})?(?:{TIME.pattern})?)(?:的)?{re.escape(title)}",
                          phrase.strip())
     if not match:
-        raise CalendarFailure("needs_confirmation", "请核对关联事件的完整名称和日期或时刻")
+        raise CalendarFailure("needs_confirmation", "请核对事项的完整名称和原日期或时刻")
     return match[1]
 
 
@@ -520,7 +520,7 @@ def creation_scope(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         if len(prepared.targets) == 1:
             suffix = re.search(r"[，,；;](?:关联|绑定)(?:到|至)?([^，,。；;！]+)[。！]?$", text)
             if suffix:
-                hint = event_hint(suffix[1], event.title)
+                hint = subject_hint(suffix[1], event.title)
                 text = text[:suffix.start()]
         if not suffix and any(
                 other.status in ACTIVE and other.planning.kind == "event" and other.title != event.title
