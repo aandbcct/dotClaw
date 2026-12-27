@@ -20,7 +20,7 @@ from ..personal_tasks.calendar_store import collect_writes, get_preferences, rea
 from ..personal_tasks.followup_models import FollowupSetInput, FollowupSource, FollowupSourceKind
 from ..personal_tasks.models import PersonalTaskKind, TaskDeadline, validate_planning_time
 from ..personal_tasks.service import PersonalTaskService
-from .calendar_access import CalendarCaller, verify_task_fields
+from .calendar_access import CalendarCaller, verify_feedback_target, verify_task_fields
 from .calendar_inputs import (
     CalendarCheckInput, CalendarPreferencesGet, CalendarPresentedInput, CalendarReceiptInput, CalendarReselection, CalendarResolveInput,
     CalendarSubmission,
@@ -348,6 +348,8 @@ class CalendarService:
                 creation_scope(caller, prepared, snapshot)
             elif isinstance(prepared.intent, RequestUpdateIntent):
                 verify_task_fields(caller, prepared, snapshot)
+            elif isinstance(prepared.intent, RequestFollowupIntent):
+                verify_feedback_target(caller, prepared.intent.feedback, snapshot, previous)
         state = self._state(submission, prepared, snapshot, caller, ids)
         if prior and caller.origin == "web" and isinstance(prepared.intent, RequestFollowupIntent):
             state.web_id = prior.web_id

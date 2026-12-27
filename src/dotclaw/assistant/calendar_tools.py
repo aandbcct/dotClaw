@@ -17,7 +17,7 @@ from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersio
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
     preflight, require_direct, tool_caller, verified_inverse, verify_feedback_fields, verify_initial,
-    verify_input, verify_quote, verify_task_fields,
+    verify_feedback_target, verify_input, verify_quote, verify_task_fields,
 )
 from .calendar_inputs import (
     CalendarCheckInput, CalendarFreebusyInput, CalendarPreferencesGet, CalendarPreferencesUpdate,
@@ -351,6 +351,7 @@ class CalendarTools:
                     if isinstance(command.intent, RequestFollowupIntent):
                         verify_feedback_fields(caller.text, command.intent.feedback,
                                                caller.current.created_at.astimezone(snapshot.timezone))
+                        verify_feedback_target(caller, command.intent.feedback, snapshot)
                     elif isinstance(command.intent, RequestUpdateIntent):
                         verify_task_fields(caller, prepared, snapshot)
                 candidate = False

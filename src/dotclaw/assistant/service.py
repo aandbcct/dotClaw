@@ -140,10 +140,11 @@ from .sqlite_repository import (
     SqliteAssistantRepository,
     SqliteAssistantTransaction,
 )
+from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .calendar_access import (
     FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller, verify_feedback_fields,
-    verify_initial,
+    verify_feedback_target, verify_initial,
 )
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
@@ -943,6 +944,7 @@ class AssistantService:
         operation: Literal["set", "feedback", "stop"],
         value: FollowupSetToolInput | FollowupFeedbackToolInput | FollowupStopToolInput,
         context: ToolExecutionContext,
+        *, caller: CalendarCaller | None = None,
     ) -> AssistantOperationResult:
         tool_name = f"builtin.assistant.followups.{operation}"
 
@@ -966,6 +968,9 @@ class AssistantService:
                     if field not in value.update_fields:
                         payload.pop(field, None)
                 plain = FollowupFeedbackInput.model_validate_json(json.dumps(payload, ensure_ascii=False))
+                if caller:
+                    snapshot = await asyncio.to_thread(read_snapshot, connection, self.calendar.zone, now)
+                    verify_feedback_target(caller, plain, snapshot, request)
                 detail, changes = await service.record_feedback_with_changes(plain, source, context.idempotency_key)
             else:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
@@ -991,6 +996,7 @@ class AssistantService:
         if value.report.value in ("completed", "cancelled") or "scheduled_time" in value.update_fields:
             return await self.calendar_tools.single(value, context)
         # 未改期的反馈也按本人原话核对，不能因工具漏传联系字段而只写进展。
+        caller = None
         if context.scope is not None or self.calendar_tools.executor is not None:
             try:
                 caller = await tool_caller(self, context)
@@ -999,7 +1005,7 @@ class AssistantService:
                 await preflight(self.calendar_tools.executor, caller, intent, [], include_original=False)
             except CalendarFailure as error:
                 return self._domain_error_result("builtin.assistant.followups.feedback", error)
-        return await self._save_followup("feedback", value, context)
+        return await self._save_followup("feedback", value, context, caller=caller)
 
     async def stop_followup(self, value: FollowupStopToolInput, context: ToolExecutionContext) -> AssistantOperationResult:
         return await self._save_followup("stop", value, context)

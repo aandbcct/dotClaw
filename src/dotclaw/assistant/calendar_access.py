@@ -200,9 +200,32 @@ def _contact_times(parts: list[str]) -> list[str]:
             or re.search(r"明早|明晚|今晚|早上|上午|中午|下午|晚上", s)]
 
 
+def verify_feedback_target(caller: CalendarCaller, feedback: FollowupFeedbackInput, snapshot: CalendarSnapshot,
+                           request: AssistantRequest | None = None) -> None:
+    """本人点名的反馈必须写给该事项。只有旧请求确实绑定的目标可以承接省略的指代。"""
+    bound = request and request.payload.intent_args.task_id
+    if bound and bound != feedback.task_id:
+        raise CalendarFailure("forbidden", "反馈事项与原跟进请求不一致")
+    matches = {t.id: t.title for t in snapshot.tasks if t.status in ACTIVE and t.title in caller.text}
+    if matches:
+        names, _ = spoken.mask_titles(caller.text, set(matches.values()))
+        if set(names) != {matches.get(feedback.task_id)}:
+            raise CalendarFailure("forbidden", "本轮点名的事项与提交的反馈目标不一致")
+        if not bound:
+            spoken.verify_same_name_target(caller.text, snapshot, caller, feedback.task_id, names[0])
+    elif not bound and feedback.model_fields_set.intersection({"scheduled_time", "deadline", "contact_after", "next_contact"}):
+        raise CalendarFailure("needs_confirmation", "请先明确要调整安排的反馈事项")
+
+
 def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: datetime) -> None:
     """按原输入的联系分句核对实际值，明确区分联系下限与下次约定。"""
     fields = feedback.model_fields_set
+    if "scheduled_time" not in fields:
+        # 改期不能因工具漏填掩码落到普通进展。改截止、提醒和联系约定不移动主项。
+        for part in _DEADLINE_SPLIT.split(text):
+            move = spoken.MOVE.search(part)
+            if move and not (spoken.RELATED_TIME.search(part[:move.start()]) or _CONTACT.search(part[:move.start()])):
+                raise CalendarFailure("forbidden", "本轮还明确要求改期，请与进展一并核对")
     if "deadline" in fields:
         _check_deadline(text, feedback.deadline, now)
     elif _deadline_clauses(text):
@@ -254,18 +277,19 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
             kind = "事件" if target.planning.kind == PersonalTaskKind.EVENT else "任务"
             if not re.search(rf"(?:转为|改为|转换为|改成){kind}", text):
                 raise CalendarFailure("forbidden", "仅改期不能转换事项类型并停止原有联动")
-        if target.planning.related_task_id != before.planning.related_task_id:
+        # 完整结果须兑现明示关联，即使工具省略字段或照抄旧值，也不能只写时间。
+        scope = text.replace(before.title, "◆", 1)
+        link = re.search(r"(?:重新)?(?:关联|改绑|绑定)(?:至|到|为)?([^，,。；;]+)", scope)
+        unlink = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", scope)
+        if target.planning.related_task_id != before.planning.related_task_id or link or unlink:
             new = existing.get(target.planning.related_task_id)
             if new:
-                # 主项名称可能自带“面试准备”，不能据此认定用户指定了另一场面试。
-                scope = text.replace(before.title, "◆", 1)
-                link = re.search(r"(?:重新)?(?:关联|改绑|绑定)(?:至|到|为)?([^，,。；;]+)", scope)
                 allowed = link and new.title in link[1] and not re.search(r"取消|解除|移除|不再|解绑", scope)
                 if allowed:
                     hint = spoken.event_hint(link[1], new.title)
                     spoken.verify_same_name_target(hint, snapshot, caller, new.id, new.title, explicit=bool(hint))
             else:
-                allowed = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", text)
+                allowed = unlink and not target.planning.related_task_id
             if len(prepared.targets) > 1 or before.title not in text or not allowed or spoken.NO_COMMIT.search(text):
                 raise CalendarFailure("forbidden", "请明确单独修改此项与事件的关联，再重新排程")
 
