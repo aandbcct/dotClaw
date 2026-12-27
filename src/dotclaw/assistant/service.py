@@ -143,11 +143,13 @@ from .sqlite_repository import (
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .calendar_access import (
     FOREGROUND, foreground_input, preflight, preflight_calls, require_release_batch, tool_caller, verify_feedback_fields,
+    verify_initial,
 )
 from .calendar_approvals import reconcile as reconcile_calendar
 from .calendar_groups import apply_group, save_group
 from .calendar_reviews import CalendarFailure
 from .calendar_service import CalendarCaller, CalendarService
+from .calendar_text import verify_unscheduled
 from .calendar_tools import CalendarTools
 from .calendar_reviews import require_independent
 from .calendar_inputs import CalendarSubmission
@@ -729,6 +731,10 @@ class AssistantService:
             if request is not None and request.kind != "create_task":
                 raise InvalidPersonalTaskInput("只能通过 create_task 类型的未结请求创建事务")
             require_independent(connection, title=input.title.strip())
+            if context.scope == FOREGROUND:
+                ref, text = await foreground_input(self, context)
+                verify_unscheduled(text)
+                verify_initial(text, self.calendar_tools._command(input).intent, ref.created_at.astimezone(self.calendar.zone))
             view = await task_service.create(
                 title=input.title,
                 description=input.description,

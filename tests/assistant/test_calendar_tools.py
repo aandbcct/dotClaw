@@ -1620,3 +1620,23 @@ async def test_g05_moving_a_window_preserves_existing_rules_on_the_destination_d
     assert result["data"]["windows"] == [tuesday, moved]
     assert result["data"]["version"] == saved["version"] + 1
     assert await chat.call("calendar.preferences.set", update, replay=True) == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["记下明天全天面试", "记下明天10点面试", "安排明天的面试"])
+@pytest.mark.parametrize("shape", ["plain", "quoted", "empty"])
+async def test_g06_omitting_planning_cannot_turn_a_dated_fact_into_an_unscheduled_task(chat, words, shape):
+    quote = chat.turn(words)
+    args = {"title": "面试"}
+    if shape != "plain":
+        args["source_quote"] = quote
+    if shape == "empty":
+        args["planning"] = {"kind": "task"}
+    refused = await chat.call("tasks.create", args, error="needs_confirmation")
+    assert not refused["receipt_id"] and not await chat.tasks.list(None)
+    assert not await chat.service.calendar.reviews("tool")
+    chat.turn("先记下待办面试")
+    saved = await chat.call("tasks.create", {"title": "面试"})
+    assert await chat.call("tasks.create", {"title": "面试"}, replay=True) == saved
+    task, = await chat.tasks.list(None)
+    assert task.title == "面试" and not task.planning.start

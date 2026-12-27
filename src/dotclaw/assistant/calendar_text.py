@@ -205,6 +205,15 @@ def parse_clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Mat
     return timing, exact, bounds
 
 
+def verify_unscheduled(text: str) -> None:
+    """即使工具没有提供任何排程字段，也不能将已说明日期或时段的事项降为普通待办。"""
+    timing, _, _ = parse_clocks(text)
+    for clause in re.split(r"[，,。；;]|并且|并|然后", timing):
+        if "全天" in clause or (not re.search(r"截止|期限|到期", clause)
+                and (DATE.search(clause) or TIME.search(clause) or DURATION.search(clause))):
+            raise CalendarFailure("needs_confirmation", "请保留原话中的日期和时段，无法确定时先补问")
+
+
 def _week_cutoff(text: str, today: date, zone: ZoneInfo) -> datetime | None:
     deadline = re.search(r"(本|这|下)?周([一二三四五六日天])前", text)
     if not deadline:

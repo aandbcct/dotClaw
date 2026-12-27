@@ -326,6 +326,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     target = prepared.targets[0]
     reselect = reselect_from is not None
     fact = False
+    if (isinstance(prepared.intent, RequestCreateIntent) and len(prepared.targets) == 1
+            and not prepared.unplaced and not target.planning.start):
+        spoken.verify_unscheduled(text)
     if (len(prepared.targets) == 1 and isinstance(prepared.intent, RequestCreateIntent)
             and target.planning.start and not candidate and not reselect
             and (target.planning.kind == PersonalTaskKind.EVENT or re.search(r"记下|记录|登记", text))):
