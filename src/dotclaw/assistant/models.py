@@ -317,6 +317,8 @@ class CalendarReviewState(StrictModel):
     preference_version: int = Field(ge=1)
     check: CalendarCheck
     change_origin: Literal["reported", "requested"] = "requested"
+    # 早期 v12 曾用此键要求刷新。现在每次重读都按最新记录核对，不再写回该键。
+    refresh: bool = Field(default=False, exclude=True)
     direct: bool = False
     locked: dict[str, int] = Field(default_factory=dict)
     unplaced: list[str] = Field(default_factory=list)

@@ -379,6 +379,10 @@ async def test_g09_reselecting_only_the_start_retains_original_duration(chat):
     card = proposal["calendar_review"]
     await chat.show(card)
     quote = chat.turn("面试改到明天16:00")
+    await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("16:00", "18:00", event=True), "review_id": card["request_id"],
+        "review_version": card["version"]}, error="invalid_time")
+    assert len(await chat.tasks.list(None)) == 1
     result = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
         "planning": {"kind": "event", "event_time": {"kind": "datetime", "value": at("16:00")}},
         "review_id": card["request_id"], "review_version": card["version"]})
@@ -713,3 +717,29 @@ async def test_g18_deadline_only_feedback_retains_update_permission_without_movi
     after = (await chat.tasks.get_detail(task_id))[0]
     assert after.deadline.value.isoformat() == "2032-04-10"
     assert after.planning == before.planning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["preview", "direct"])
+async def test_g30_new_request_cannot_reuse_an_unresolved_report(chat, mode):
+    item = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    await chat.create("组会", "13:00", "15:00")
+    args = {"task_id": item["id"], "expected_version": 1}
+    result = await chat.call("tasks.update", {**args, "change_origin": "reported",
+        "source_quote": chat.turn("对方把面试改到明天14点到16点"),
+        "patch": {"planning": plan("14:00", "16:00", event=True)}}, error="calendar_conflict")
+    report = result["calendar_review"]
+    await chat.show(report)
+    quote = chat.turn("先看看面试改到明天17点的方案" if mode == "preview" else "面试改到明天14点半")
+    await chat.call("tasks.update", {**args, "mode": mode, "source_quote": quote,
+        "review_id": report["request_id"], "review_version": report["version"],
+        "patch": {"planning": plan("17:00" if mode == "preview" else "14:30", event=True)}},
+        error="request_conflict")
+    check = await chat.call("calendar.freebusy", {"from": at("15:00"), "until": at("16:00"),
+                                                  "duration_minutes": 30})
+    assert not check["data"]["free"] and not check["data"]["candidates"]
+    assert (await chat.tasks.get_detail(item["id"]))[0].version == 1
+    chat.turn("放弃本次请求")
+    await chat.call("calendar.resolve", decision(report, "abandon"))
+    after = await chat.call("calendar.freebusy", {"from": at("15:00"), "until": at("16:00")})
+    assert len(after["data"]["free"]) == 1

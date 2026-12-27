@@ -698,3 +698,26 @@ async def test_g27_ordinary_release_batch_cannot_cancel_scheduled_items_for_a_qu
         chat.turn(text)
         await chat.call("batch.apply", apply_args(draft), error="forbidden")
     assert all(item.version == 1 for item in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["group", "row"])
+async def test_g25_explicit_empty_revision_keeps_original_hard_window(chat, scope):
+    args = plan_args(chat.turn("安排复习和写作的方案，须在明天10点到12点内"))
+    limits = {"from": at("10:00"), "until": at("12:00")}
+    if scope == "group":
+        args["constraints"] = limits
+    else:
+        args["items"][0]["constraints"] = limits
+    original = await chat.call("plans.save", args)
+    await chat.show(original["calendar_review"])
+    revision = plan_args(chat.turn("给复习换个时间，写作不动"))
+    revision["constraints"] = {}
+    revision["items"][0].update(planning=plan("14:00", "15:00"), constraints={})
+    updated = await chat.call("plans.save", {**revision, **apply_args(original)})
+    assert updated["calendar_review"]["decisions"] == ["abandon"]
+    assert any("超出委托范围" in risk for risk in updated["calendar_review"]["risks"])
+    await chat.show(updated["calendar_review"])
+    chat.turn("同意")
+    await chat.call("plans.apply", apply_args(updated), error="request_conflict")
+    assert not await chat.tasks.list(None)

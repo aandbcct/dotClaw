@@ -31,17 +31,26 @@ if TYPE_CHECKING:
     from .calendar_tools import CalendarTools
 
 
-def _intent(tools: "CalendarTools", value: PlanSaveInput | BatchPrepareInput | TaskUpdateInput):
+def _intent(tools: "CalendarTools", value: PlanSaveInput | BatchPrepareInput | TaskUpdateInput,
+            previous: AssistantRequest | None):
+    old = previous.payload.intent_args if previous else None
     if isinstance(value, PlanSaveInput):
-        return RequestCreateIntent(action="create_task", plan_items=[
-            PlanItem.model_validate(item.model_dump(exclude_unset=True)) for item in value.items])
+        prior = {item.title: item.constraints for item in (old.plan_items or []) if item.constraints} if old else {}
+        rows = [PlanItem.model_validate(item.model_dump(exclude_unset=True)) for item in value.items]
+        for row in rows:
+            if row.title in prior:
+                row.constraints = combine_constraints(prior[row.title], row.constraints)
+        return RequestCreateIntent(action="create_task", plan_items=rows)
     if isinstance(value, TaskUpdateInput):
         return tools._command(value).intent
     items = []
+    prior = {row.task_id: row.constraints for row in old.items
+             if isinstance(row, TaskUpdateAction) and row.constraints} if isinstance(old, RequestBatchIntent) else {}
     for item in value.items:
         command = tools.assistant._batch_command(item)
         if isinstance(command, TaskUpdateAction):
-            command = command.model_copy(update={"priority": item.priority, "constraints": item.constraints})
+            limits = combine_constraints(prior[item.task_id], item.constraints) if item.task_id in prior else item.constraints
+            command = command.model_copy(update={"priority": item.priority, "constraints": limits})
         items.append(command)
     return RequestBatchIntent(action="batch", summary=value.summary, items=items)
 
@@ -61,7 +70,7 @@ def _old_request(db, request_id: str | None, version: int | None, *, plan: bool)
             raise AssistantRequestConflict("请指定原规划请求")
     elif not review or review.operation not in ("tasks.update", "batch.apply"):
         raise AssistantRequestConflict("请指定原重排请求")
-    if review and (review.origin != "tool" or review.undo_of):
+    if review and (review.origin != "tool" or review.undo_of or review.change_origin == "reported"):
         raise AssistantRequestConflict("该提案不可从此入口修改")
     return request
 
@@ -103,7 +112,7 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             previous = _old_request(db, request_id, version, plan=plan)
         if previous:
             await reconcile(tools.assistant, [previous], context)
-        intent = _intent(tools, value)
+        intent = _intent(tools, value, previous)
         if single and value.patch.model_fields_set != {"planning"}:
             raise InvalidPersonalTaskInput("重排只修改原安排")
         if undo_of and request_id:
@@ -113,9 +122,12 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             existing = _old_request(db, request_id, version, plan=plan)
             prior = existing.payload.calendar_review if existing else None
             locks = list(dict.fromkeys([*(prior.locked if prior else []), *value.locked_task_ids]))
-            constraints = value.constraints
-            if prior and "constraints" not in value.model_fields_set:
-                constraints = prior.constraints
+            # 草案改版沿用整组和对应行的限制。显式空对象与省略都不能扩大原委托范围。
+            constraints = combine_constraints(prior.constraints, value.constraints) if prior else value.constraints
+            if single and prior and isinstance(existing.payload.intent_args, RequestBatchIntent):
+                for old in existing.payload.intent_args.items:
+                    if isinstance(old, TaskUpdateAction) and old.task_id == intent.task_id:
+                        constraints = combine_constraints(constraints, old.constraints)
             submission = CalendarSubmission(intent=intent, mode="preview", source_quote=quote,
                 constraints=constraints or {}, locked_task_ids=locks, undo_of=undo_of)
             if not undo_of and (single or plan and len(value.items) == 1):

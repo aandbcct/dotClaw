@@ -844,3 +844,45 @@ async def test_g04_start_only_preparation_after_exam_is_not_saved(web, keyed):
     assert response.status_code == 422 and "关联事件" in response.text
     assert [t.id for t in await repo.list(None)] == [exam["id"]]
     assert not (await client.get(CAL + "/reviews")).json()["items"]
+
+
+async def test_g23_editor_review_rechecks_the_current_time_after_display(web):
+    client, repo, _ = web
+    await client.post(TASKS, json=create("busy", "组会", "14:30", "15:30"))
+    collision = await client.post(TASKS, json=create("first", "面试", "15:00", "16:00"))
+    card = collision.json()["error"]["details"]
+    await present(client, card)
+    link = {"review_id": card["request_id"], "review_version": card["version"]}
+    past = plan("16:00", "17:00")
+    for field in ("scheduled_time", "end_time"):
+        past[field]["value"] = past[field]["value"].replace("12-29", "12-27")
+    response = await client.post(TASKS, json={"operation_id": "late", "title": "面试", "planning": past, **link})
+    assert response.status_code == 422 and "时间" in response.text
+    assert len(await repo.list(None)) == 1
+    assert (await client.get(CAL + "/reviews")).json()["items"] == [card]
+    assert (await client.post(TASKS, json=create("new", "面试", "16:00", "17:00", **link))).status_code == 201
+    assert len(await repo.list(None)) == 2
+
+
+async def test_g22_early_v12_report_refresh_flag_is_read_without_writing_it_back(web):
+    client, repo, restart = web
+    await client.post(TASKS, json=create("group", "组会", "13:00", "15:00"))
+    event = (await client.post(TASKS, json=create("interview", "面试", "10:00", "11:00",
+        planning=plan("10:00", "11:00", event=True)))).json()
+    pending = await client.put(f"{TASKS}/{event['id']}", json={"expected_version": 1, "title": "面试",
+        "change_origin": "reported", "operation_id": "report", "description": "", "deadline": None,
+        "planning": plan("14:00", "16:00", event=True)})
+    key = pending.json()["error"]["details"]["request_id"]
+    edited = await client.put(f"{TASKS}/{event['id']}", json={"title": "复试", "expected_version": 1,
+        "description": "", "deadline": None, "operation_id": "rename"})
+    assert edited.status_code == 200
+    with closing(repo._connect()) as db:
+        db.execute("""UPDATE assistant_requests SET payload_json=json_set(payload_json,
+            '$.calendar_review.refresh',json('true')) WHERE id=?""", (key,))
+        db.commit()
+    await restart()
+    current = (await client.get(CAL + "/reviews")).json()["items"][0]
+    assert current["changes"][0]["title"] == "复试" and current["request_id"] == key
+    with closing(repo._connect()) as db:
+        assert db.execute("""SELECT json_type(payload_json,'$.calendar_review.refresh')
+            FROM assistant_requests WHERE id=?""", (key,)).fetchone()[0] is None

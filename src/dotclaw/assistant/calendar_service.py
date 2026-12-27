@@ -240,12 +240,14 @@ class CalendarService:
             if old.action != new.action or getattr(old, "task_id", None) not in (None, getattr(new, "task_id", None)):
                 raise AssistantRequestConflict("请接续同一事务的原始请求")
             return previous
+        if state.change_origin == "reported" and submission.change_origin != "reported":
+            raise AssistantRequestConflict("普通改期不能覆盖待核实的报告，请先处理原报告")
         if state.operation != submission.operation or getattr(old, "task_id", None) != getattr(new, "task_id", None):
             raise CalendarFailure("forbidden", "改选须保留原动作和同一目标")
         if caller.origin == "web":
             review = display(previous)
             presented_at(db, review)
-            if review.reselect in ("tasks.create", "tasks.update") and state.constraints.duration_minutes:
+            if review.reselect in ("tasks.create", "tasks.update"):
                 planning = (new.planning if isinstance(new, RequestCreateIntent) else
                             new.patch.planning if isinstance(new, RequestUpdateIntent) else None)
                 if not planning or not (planning.event_time or planning.scheduled_time):
@@ -317,6 +319,8 @@ class CalendarService:
             ids = (prior.allocated_ids if prior else
                    allocated(caller.key, len(submission.intent.plan_items or [submission.intent])))
         prepared = prepare(snapshot, submission, ids, db)
+        if prior:
+            self._check_pending_times(prepared, snapshot)
         if prepared.unplaced and submission.mode != "preview":
             raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
         if prepared.check.violations and not prepared.unplaced:
@@ -372,14 +376,24 @@ class CalendarService:
 
         return await self._execute(operation, caller, arguments or value, action)
 
+    @staticmethod
+    def _check_pending_times(prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
+        """确认和所有改选入口都以获得写锁后的时刻为准，保留直接补录历史事实的能力。"""
+        for target in prepared.targets:
+            start = target.planning.start
+            if target.status not in ACTIVE or not start:
+                continue
+            if (start.kind == "datetime" and start.value <= snapshot.as_of
+                    or start.kind == "date" and start.value < snapshot.as_of.astimezone(snapshot.timezone).date()):
+                raise CalendarFailure("invalid_time", "原安排开始时间已过，请改选")
+
     async def _accept(self, db, task_service, snapshot: CalendarSnapshot, caller: CalendarCaller,
                       request: AssistantRequest) -> AssistantOperationResult:
         state = request.payload.calendar_review
         if state.unplaced or state.reason == "rejected":
             raise AssistantRequestConflict("存在未安排事项或已拒绝的申请，请重新准备")
         prepared = prepare(snapshot, _submission(request), state.allocated_ids, db)
-        if any(change.after is not None and change.after.start < snapshot.as_of for change in prepared.check.changes):
-            raise CalendarFailure("invalid_time", "原安排开始时间已过，请改选")
+        self._check_pending_times(prepared, snapshot)
         if (not same_basis(state.check, prepared.check) or state.preference_version != snapshot.preferences.version
                 or prepared.locked != state.locked):
             updated = state.model_copy(update={"check": prepared.check, "direct": False,

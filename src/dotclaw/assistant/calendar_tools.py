@@ -305,14 +305,27 @@ class CalendarTools:
                                     or "followup" in value.model_fields_set and old.initial_followup != value.followup
                                     or "deadline" in value.model_fields_set and old.deadline != submission.intent.deadline):
                                 raise CalendarFailure("forbidden", "改选时段不能丢弃或替换原提醒、跟进和事务内容")
-                            if not submission.intent.planning:
-                                raise CalendarFailure("forbidden", "改选必须指定新的安排")
-                            moved = derive_planning(submission.intent.planning, old.planning.to_domain(),
-                                                    command.constraints, snapshot)
-                            command = command.model_copy(update={
-                                "intent": old.model_copy(update={"planning": TaskPlanningInput.from_domain(moved)})})
                         elif isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:
                             raise CalendarFailure("forbidden", "改选时段只能调整安排")
+                        if isinstance(value, (TaskCreateInput, TaskUpdateInput)):
+                            create = isinstance(value, TaskCreateInput)
+                            old = previous.payload.intent_args
+                            original = (old.planning if create else old.patch.planning).to_domain()
+                            supplied = submission.intent.planning if create else submission.intent.patch.planning
+                            if not supplied or not (supplied.scheduled_time or supplied.event_time):
+                                raise CalendarFailure("forbidden", "改选必须指定新的安排")
+                            moved = derive_planning(supplied, original, command.constraints, snapshot)
+                            # 待建事项尚无正式记录，时长和关联要同已展示的安排比对。
+                            if original.end_time and (not moved.end_time or moved.start.kind != original.start.kind or
+                                    moved.end_time.value - moved.start.value != original.end_time.value - original.start.value):
+                                raise CalendarFailure("invalid_time", "改选须保持原时长，如需改变请另行安排")
+                            if (moved.kind, moved.related_task_id, moved.busy, moved.time_text) != (
+                                    original.kind, original.related_task_id, original.busy, original.time_text):
+                                raise CalendarFailure("forbidden", "改选不能更换事务类型、关联或占用设置")
+                            planning = TaskPlanningInput.from_domain(moved).model_copy(update={"estimated": original.estimated})
+                            intent = old.model_copy(update={"planning": planning} if create else {
+                                "patch": old.patch.model_copy(update={"planning": planning})})
+                            command = command.model_copy(update={"intent": intent})
                 if isinstance(value, TaskCreateInput) and not previous:
                     # 已有草案时先引导回到原方案，不能提示用户另建一份整组预览。
                     require_independent(db, title=command.intent.title, current=command.review_id)
