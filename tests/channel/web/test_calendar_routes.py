@@ -977,3 +977,35 @@ async def test_g23_empty_and_omitted_constraints_have_identical_backfill_and_rep
     replay = await client.post(TASKS, json=again)
     assert replay.status_code == 201 and replay.json() == result.json()
     assert len(await repo.list(None)) == 1
+
+
+@pytest.mark.parametrize("reload", [False, True])
+async def test_g10_g23_g30_web_reselection_rechecks_linked_event_before_creation(web, reload):
+    client, repo, restart = web
+    interview = (await client.post(TASKS, json=create("interview", "面试", "14:00", "15:00",
+        planning=plan("14:00", "15:00", event=True)))).json()
+    await client.post(TASKS, json=create("busy", "组会", "10:00", "11:00"))
+    linked = {"related_task_id": interview["id"]}
+    original = create("prep", "复习", "10:00", "11:00", planning={**plan("10:00", "11:00"), **linked})
+    review = (await client.post(TASKS, json=original)).json()["error"]["details"]
+    await present(client, review)
+    renamed = await client.put(f"{TASKS}/{interview['id']}", json={
+        "operation_id": "rename", "title": "复诊", "expected_version": 1, "description": "", "deadline": None})
+    assert renamed.status_code == 200, renamed.text
+    if reload:
+        await restart()
+        choice = {"task_id": None, "display_digest": review["display_digest"],
+                  "start": {"kind": "datetime", "value": at("11:00")}}
+    else:
+        choice = {**original, "planning": {**plan("11:00", "12:00"), **linked}}
+    choice.update(review_id=review["request_id"], review_version=review["version"], operation_id="choose")
+    result = await client.post(TASKS, json=choice)
+    assert result.status_code == 409 and result.json()["error"]["code"] == "review_changed", result.text
+    current = result.json()["error"]["details"]
+    assert current["version"] == review["version"] + 1 and any("复诊" in x for x in current["impacts"])
+    assert len(await repo.list(None)) == 2 and (await client.post(TASKS, json=choice)).json() == result.json()
+    await present(client, current, "show-new")
+    saved = await resolve(client, current, decision="accept_change")
+    assert saved.status_code == 200 and saved.json()["receipt_id"]
+    assert (await resolve(client, current, decision="accept_change")).json() == saved.json()
+    assert len(await repo.list(None)) == 3

@@ -1745,3 +1745,36 @@ async def test_g10_g30_initial_link_is_checked_again_if_event_renamed_after_tool
     assert not refused["receipt_id"] and not await chat.service.calendar.reviews("tool")
     original, = await chat.tasks.list(None)
     assert original.id == event["id"] and original.version == 2 and original.title == "复诊"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_g09_g10_g30_reselect_creation_checks_the_original_event_version(chat, changed):
+    interview = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    await chat.create("组会", "10:00", "11:00")
+    initial = {"title": "复习", "source_quote": chat.turn("安排明天10点到11点复习，关联到明天14点的面试"),
+               "planning": {**plan("10:00", "11:00"), "related_task_id": interview["id"]},
+               "reminders": []}
+    blocked = await chat.call("tasks.create", initial, error="calendar_conflict")
+    card = blocked["calendar_review"]
+    await chat.show(card)
+    if changed:
+        service = PersonalTaskService(chat.tasks, timezone=ZoneInfo("UTC"), clock=lambda: chat.now)
+        await service.update(interview["id"], title="复诊", expected_version=1, description="", deadline=None)
+    args = {"title": "复习", "review_id": card["request_id"], "review_version": card["version"],
+            "source_quote": chat.turn("复习改到明天11点"), "planning": plan("11:00", "12:00")}
+    selected = await chat.call("tasks.create", args, error="review_changed" if changed else None)
+    assert await chat.call("tasks.create", args, replay=True, error="review_changed" if changed else None) == selected
+    if changed:
+        revised = selected["calendar_review"]
+        assert not selected["receipt_id"] and len(await chat.tasks.list(None)) == 2
+        assert revised["version"] == card["version"] + 1 and any("复诊" in x for x in revised["impacts"])
+        await chat.call("calendar.resolve", decision(card), error="request_conflict")
+        await chat.call("calendar.resolve", decision(revised, "accept_change"), error="review_not_presented")
+        await chat.show(revised)
+        chat.turn("确认执行")
+        selected = await chat.call("calendar.resolve", decision(revised, "accept_change"))
+    assert selected["receipt_id"] and len(await chat.tasks.list(None)) == 3
+    task, = selected["task_refs"]
+    assert task["planning"]["related_task_id"] == interview["id"]
+    assert task["planning"]["scheduled_time"]["value"] == at("11:00")

@@ -368,6 +368,18 @@ class CalendarService:
             state.initial_source = prior.initial_source or AssistantSourceRef(run_id=prior.run_id, message_id=prior.input_id)
             state.session_id = prior.session_id
         conflict = _has_conflict(prepared.check)
+        if prior:
+            # 改选会改变时间和相交集合，不能用新空档替代对原关联和联动依据的确认。
+            original = previous.payload.intent_args
+            old_plan = (original.planning if isinstance(original, RequestCreateIntent) else
+                        original.patch.planning if isinstance(original, RequestUpdateIntent) else None)
+            link = prepared.targets[0].planning.related_task_id
+            if (old_plan and old_plan.related_task_id != link
+                    or link and prior.check.versions.get(link) != prepared.check.versions.get(link)
+                    or prior.preference_version != state.preference_version or prior.locked != state.locked
+                    or prior.check.source_versions != state.check.source_versions
+                    or prior.check.linked_versions != state.check.linked_versions):
+                conflict = "review_changed"
         if conflict or submission.mode == "preview":
             saved = save_review(db, self.repo, prepared, state, now, existing=previous, current=caller.current)
             return _review_result(submission.operation, saved, conflict)
