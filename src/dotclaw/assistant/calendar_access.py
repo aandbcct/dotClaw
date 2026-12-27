@@ -128,22 +128,38 @@ def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id:
     return command
 
 
+_DEADLINE_SPLIT = re.compile(r"[，,。；;]|并且|并|然后")
+
+
 def _deadline_clauses(text: str) -> list[str]:
-    return [part for part in re.split(r"[，,。；;]|并且|并|然后", text)
+    return [part for part in _DEADLINE_SPLIT.split(text)
             if re.search(r"截止|期限|到期", part) and not spoken.AUXILIARY.search(part)]
 
 
-def _shared_deadline(text: str, names: set[str]) -> str | None:
-    _, masked = spoken.mask_titles(text, names)
-    clauses = _deadline_clauses(masked)
-    if len(clauses) != 1 or len(re.findall(r"截止|期限|到期", clauses[0])) != 1:
-        return None
-    clause = clauses[0]
-    if spoken.SHARED.search(clause):
-        return clause
-    if clause.count("◆") > 1:
-        raise CalendarFailure("needs_confirmation", "请明确截止是整组共用还是只针对其中一项")
-    return None
+def _shared_deadlines(text: str, names: set[str]) -> dict[str, str]:
+    """共同截止只管本分句列出的事项。单独的“这两项都…”回指前面尚未分配的清单。"""
+    titles, masked = spoken.mask_titles(text, names)
+    labels = iter(titles)
+    shared = {}
+    preceding = []
+    for clause in _DEADLINE_SPLIT.split(masked):
+        named = [next(labels) for _ in range(clause.count("◆"))]
+        if not _deadline_clauses(clause):
+            preceding.extend(named)
+            continue
+        if spoken.SHARED.search(clause):
+            recipients = named if len(named) > 1 else preceding + named
+            counts = re.findall(rf"({spoken.NUMBER})(?:项|件事|个任务)", clause)
+            if not recipients or any(spoken.number(n) != len(recipients) for n in counts):
+                raise CalendarFailure("needs_confirmation", "请明确哪些事项共用这个截止时间")
+            for name in recipients:
+                if name in shared:
+                    raise CalendarFailure("needs_confirmation", "同一事项有多个截止，请先明确")
+                shared[name] = clause
+        elif len(named) > 1 and len(re.findall(r"截止|期限|到期", clause)) == 1:
+            raise CalendarFailure("needs_confirmation", "请明确截止是整组共用还是只针对其中一项")
+        preceding.clear()
+    return shared
 
 
 def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> None:
@@ -189,6 +205,8 @@ def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: date
     fields = feedback.model_fields_set
     if "deadline" in fields:
         _check_deadline(text, feedback.deadline, now)
+    elif _deadline_clauses(text):
+        raise CalendarFailure("forbidden", "本轮还明确约定了截止时间，请与进展一并核对")
     parts = _contact_clauses(text)
     for field, value in (("next_contact", feedback.next_contact.at if feedback.next_contact else None),
                          ("contact_after", feedback.contact_after)):
@@ -222,7 +240,12 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
         before = existing.get(target.id)
         if not before:
             continue
-        if target.deadline != before.deadline:
+        due = _deadline_clauses(text.replace(before.title, "◆")) if isinstance(prepared.intent, RequestUpdateIntent) else []
+        if target.planning.start != before.planning.start and any(
+                "◆" in part and spoken.MOVE.search(part) and re.search(
+                    r"截止|期限|到期", spoken.MOVE.split(part, maxsplit=1)[0]) for part in due):
+            raise CalendarFailure("needs_confirmation", "本轮指定的是截止时间，请明确是否改动事项本身")
+        if target.deadline != before.deadline or due:
             _check_deadline(text, target.deadline, caller.current.created_at.astimezone(snapshot.timezone))
         if (target.title != before.title and target.title not in text
                 or target.description != before.description and not re.search(r"说明|描述|备注", text)):
@@ -239,8 +262,8 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
                 link = re.search(r"(?:重新)?(?:关联|改绑|绑定)(?:至|到|为)?([^，,。；;]+)", scope)
                 allowed = link and new.title in link[1] and not re.search(r"取消|解除|移除|不再|解绑", scope)
                 if allowed:
-                    spoken.verify_same_name_target(link[1], snapshot, caller, new.id, new.title,
-                        explicit=bool(spoken.DATE.search(link[1]) or spoken.TIME.search(link[1])))
+                    hint = spoken.event_hint(link[1], new.title)
+                    spoken.verify_same_name_target(hint, snapshot, caller, new.id, new.title, explicit=bool(hint))
             else:
                 allowed = re.search(r"解绑|(?:解除|取消|移除|清除|去掉)[^，,。；;]*(?:关联|绑定)", text)
             if len(prepared.targets) > 1 or before.title not in text or not allowed or spoken.NO_COMMIT.search(text):
@@ -379,14 +402,14 @@ def verify_group_facts(text: str, prepared: PreparedCalendar, now: datetime) -> 
     if not record and "全天" not in text and not _deadline_clauses(text):
         return
     names = {task.title for task in prepared.targets}
-    shared = _shared_deadline(text, names) if len(prepared.targets) > 1 else None
+    shared = _shared_deadlines(text, names) if len(prepared.targets) > 1 else {}
     clauses = spoken.group_clauses(text, names)
     for task in prepared.targets:
         if task.status not in ACTIVE:
             continue
         scope = text.replace(task.title, "◆") if len(prepared.targets) == 1 else clauses.get(task.title, "")
-        if shared or _deadline_clauses(scope):
-            _check_deadline(shared or scope, task.deadline, now)
+        if task.title in shared or _deadline_clauses(scope):
+            _check_deadline(shared.get(task.title, scope), task.deadline, now)
         if "全天" in scope:
             spoken.verify_all_day(scope, task.planning, now.date())
         elif record and scope:
@@ -440,10 +463,10 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         clauses = spoken.group_clauses(text, names, direct=True,
                                       allow_shared_reminder=isinstance(prepared.intent, RequestCreateIntent))
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
-        shared = _shared_deadline(text, set(clauses)) if clauses else None
+        shared = _shared_deadlines(text, set(clauses)) if clauses else {}
         for task in prepared.targets:
             scope = clauses.get(task.title, text)
-            if task.deadline and not shared and not _deadline_clauses(scope):
+            if task.deadline and task.title not in shared and not _deadline_clauses(scope):
                 raise CalendarFailure("needs_preview", "计划中增加了未明确委托的截止时间，请先核对")
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)

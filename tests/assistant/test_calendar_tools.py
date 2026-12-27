@@ -1948,3 +1948,85 @@ async def test_g06_g20_moving_a_dated_deadline_cannot_move_the_task(chat):
     item = (await chat.tasks.get_detail(key))[0]
     assert item.version == 2 and item.deadline.value == datetime.fromisoformat(at("14:00"))
     assert item.planning.start.value == datetime.fromisoformat(at("10:00"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "preview"])
+@pytest.mark.parametrize("has_due", [False, True])
+async def test_g06_g20_moving_an_item_cannot_omit_the_requested_due_date(chat, mode, has_due):
+    initial = {"title": "材料", "planning": plan("10:00", "11:00")}
+    if has_due:
+        initial["deadline"] = "2032-04-06"
+    initial["source_quote"] = chat.turn("安排明天10点到11点的材料" + ("，明天截止" if has_due else ""))
+    key = (await chat.call("tasks.create", initial))["task_refs"][0]["id"]
+    before = await chat.tasks.get_detail(key)
+    args = {"task_id": key, "expected_version": 1, "source_quote": chat.turn("把材料改到明天15点并后天截止"),
+            "mode": mode, "patch": {"planning": plan("15:00", "16:00")}}
+    failed = await chat.call("tasks.update", args, error="forbidden")
+    assert not failed["receipt_id"] and await chat.tasks.get_detail(key) == before
+    assert not await chat.service.calendar.reviews("tool")
+    args.update(mode="direct", patch={**args["patch"], "deadline": "2032-04-07"})
+    saved = await chat.call("tasks.update", args)
+    assert await chat.call("tasks.update", args, replay=True) == saved
+    row = (await chat.tasks.get_detail(key))[0]
+    assert row.version == 2 and row.planning.start.value == datetime.fromisoformat(at("15:00"))
+    assert row.deadline.value.isoformat() == "2032-04-07"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "preview", "create", "implicit"])
+async def test_g30_link_requires_the_full_event_title_not_a_substring(chat, mode):
+    week = (await chat.create("周会", "14:00", "15:00", event=True))["task_refs"][0]
+    short = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
+    exact = (await chat.create("技术面试", "19:00", "20:00", event=True))["task_refs"][0]
+    proposed = {**plan("16:00", "17:00"), "related_task_id": short["id"]}
+    if mode in ("create", "implicit"):
+        method = "tasks.create"
+        text = "安排明天16点到17点技术面试材料" if mode == "implicit" else "安排明天16点到17点材料，关联到技术面试"
+        args = {"title": "材料", "planning": proposed, "source_quote": chat.turn(text)}
+    else:
+        method = "tasks.update"
+        task = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点材料，关联到周会"),
+            "planning": {**plan("10:00", "11:00"), "related_task_id": week["id"]}})
+        args = {"task_id": task["task_refs"][0]["id"], "expected_version": 1, "mode": mode,
+                "source_quote": chat.turn("把材料关联到技术面试，改到明天16点"), "patch": {"planning": proposed}}
+    before = await chat.tasks.list(None)
+    failed = await chat.call(method, args, error="needs_confirmation")
+    assert not failed["receipt_id"] and await chat.tasks.list(None) == before
+    assert not await chat.service.calendar.reviews("tool")
+    proposed["related_task_id"] = exact["id"]
+    if mode == "preview":
+        args["mode"] = "direct"
+    saved = await chat.call(method, args)
+    assert await chat.call(method, args, replay=True) == saved
+    item, = [row for row in await chat.tasks.list(None) if row.title == "材料"]
+    assert item.planning.related_task_id == exact["id"] and item.version == (1 if method == "tasks.create" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", [True, False])
+async def test_g18_g28_feedback_cannot_drop_a_stated_due_date(chat, move):
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    key = created["task_refs"][0]["id"]
+    quote = chat.turn("材料交了一半，" + ("改到明天15点并" if move else "") + "后天截止")
+    fields = ["summary"]
+    args = {"task_id": key, "expected_task_version": 1, "expected_followup_version": 1, "report": "updated",
+            "update_fields": fields, "summary": "交了一半", "source_quote": quote}
+    if move:
+        fields.append("scheduled_time")
+        args["scheduled_time"] = {"kind": "datetime", "value": at("15:00")}
+    before = await chat.tasks.get_detail(key)
+    denied = await chat.call("followups.feedback", args, error="forbidden")
+    assert not denied["receipt_id"] and await chat.tasks.get_detail(key) == before
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    fields.append("deadline")
+    args["deadline"] = {"kind": "date", "value": "2032-04-07"}
+    saved = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == saved
+    task = (await chat.tasks.get_detail(key))[0]
+    assert task.version == 2 and task.deadline.value.isoformat() == "2032-04-07"
+    assert task.planning.start.value == datetime.fromisoformat(at("15:00" if move else "10:00"))
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1

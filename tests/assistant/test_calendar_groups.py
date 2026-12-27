@@ -1449,3 +1449,30 @@ async def test_g06_g12_unscoped_deadline_after_two_titles_needs_clarification(ch
     refused = await chat.call("plans.save", args, error="needs_confirmation")
     assert not refused["receipt_id"] and not await chat.tasks.list(None)
     assert not await chat.service.calendar.reviews("tool")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["。", "，"])
+async def test_g06_g12_joint_deadline_only_covers_the_named_subset(chat, separator):
+    quote = chat.turn("请直接安排复习和写作都明天截止" + separator + "请今天14点到15点安排运动")
+    args = plan_args(quote, mode="direct")
+    for item in args["items"]:
+        item["deadline"] = "2032-04-06"
+    args["items"].append({"title": "运动", "planning": plan("14:00", "15:00", day=5), "deadline": "2032-04-06"})
+    draft = await chat.call("plans.save", args)
+    assert draft["calendar_review"] and not draft["receipt_id"]
+    denied = await chat.call("plans.apply", apply_args(draft), error="review_not_presented")
+    assert not denied["receipt_id"] and not await chat.tasks.list(None)
+    await chat.show(draft["calendar_review"])
+    chat.turn("放弃本次请求")
+    await chat.call("calendar.resolve", decision(draft["calendar_review"], "abandon"))
+    args["source_quote"] = chat.turn(quote)
+    args["items"][-1].pop("deadline")
+    proper = await chat.call("plans.save", args)
+    assert not proper["calendar_review"]
+    saved = await chat.call("plans.apply", apply_args(proper))
+    assert await chat.call("plans.apply", apply_args(proper), replay=True) == saved
+    tasks = await chat.tasks.list(None)
+    assert len(tasks) == 3
+    assert {t.title: t.deadline and t.deadline.value.isoformat() for t in tasks} == {
+        "复习": "2032-04-06", "写作": "2032-04-06", "运动": None}

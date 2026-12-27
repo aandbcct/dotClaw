@@ -197,10 +197,10 @@ def _auxiliary_only(part: str) -> bool:
 
 def parse_clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
     """只看要办理的时间，原时刻、提醒和联系约定不算新安排的指定时刻。"""
-    clauses = re.split(r"[，,。；;]", text)
+    # 先拆出独立截止分句，保留“改到十五点并后天截止”中的改期。截止不限定执行日期。
+    clauses = re.split(r"[，,。；;]|并(?:且)?(?=[^，,。；;]*(?:截止|到期))", text)
     timing = "，".join(LEAD.sub("", part) for index, part in enumerate(clauses)
                       if not index or not (_auxiliary_only(part) or part.endswith(("截止", "到期"))))
-    # 明天截止可以今天做。日期截止仍由截止字段核对，不能再当作执行日期。
     timing = MOVE.split(DUE_STAMP.sub("", timing))[-1]
     # 保留原文位置，跨日区间的两个日期分别归属起点和终点。
     clocks = list(TIME.finditer(WEEKDAY.sub(lambda m: "·" * len(m[0]), timing)))
@@ -496,6 +496,15 @@ def decision_matches(text: str, decision: str, request: AssistantRequest,
         raise CalendarFailure("forbidden", "这条输入没有明确选择当前处理方式")
 
 
+def event_hint(phrase: str, title: str) -> str:
+    """显式关联须完整对应事件标题，标题以外只允许用于消歧的日期和时刻。"""
+    match = re.fullmatch(rf"((?:{WEEKDAY.pattern}|{DATE.pattern})?(?:{TIME.pattern})?)(?:的)?{re.escape(title)}",
+                         phrase.strip())
+    if not match:
+        raise CalendarFailure("needs_confirmation", "请核对关联事件的完整名称和日期或时刻")
+    return match[1]
+
+
 def creation_scope(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> str:
     """只剥离已匹配的关联事件说明，避免拿准备任务的钟点去猜同名事件。"""
     text = caller.text
@@ -507,13 +516,16 @@ def creation_scope(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         if not event or event.title not in text:
             raise CalendarFailure("needs_confirmation", "请指明这项准备工作要关联的事件")
         hint = ""
+        suffix = None
         if len(prepared.targets) == 1:
-            suffix = re.search(rf"[，,；;](?:关联|绑定)(?:到|至)?([^，,。；;]*?){re.escape(event.title)}[。！]?$", text)
+            suffix = re.search(r"[，,；;](?:关联|绑定)(?:到|至)?([^，,。；;！]+)[。！]?$", text)
             if suffix:
-                hint = suffix[1].removesuffix("的")
-                if not re.fullmatch(rf"(?:(?:本|这|下)?周[一二三四五六日天]|{DATE.pattern})?(?:{TIME.pattern})?", hint):
-                    raise CalendarFailure("needs_confirmation", "请明确关联事件的日期或时刻")
+                hint = event_hint(suffix[1], event.title)
                 text = text[:suffix.start()]
+        if not suffix and any(
+                other.status in ACTIVE and other.planning.kind == "event" and other.title != event.title
+                and event.title in other.title and other.title in text for other in snapshot.tasks):
+            raise CalendarFailure("needs_confirmation", "事件名称与另一场事件重合，请明确完整的关联名称")
         verify_same_name_target(hint, snapshot, caller, event.id, event.title, explicit=bool(hint))
     return text
 
@@ -625,7 +637,7 @@ def verify_single_item(text: str, name: str) -> None:
         scope = DURATION.sub("", MOVE.sub("", scope))
         if re.fullmatch(r"(?:明天|今天|后天|本周|这周|下周|上午|下午|晚上|中午|凌晨|给我|帮我|请|在|从|到|至|改|前|后|之|以|"
                         r"最早|最晚|最迟|截止|不得晚于|不晚于|不早于|开始|结束|之间|时段内|要|只|需|连续|(?:清空|清除)执行时间|"
-                        r"就|那|还|你|来|自己|定|时长|估计|估时|保留(?:重叠)?|允许重叠|直接|安排|[！!\s])*", scope):
+                        r"就|那|还|并|你|来|自己|定|时长|估计|估时|保留(?:重叠)?|允许重叠|直接|安排|[！!\s])*", scope):
             continue
         raise CalendarFailure("needs_preview", "有分句无法归入本项，请先核对完整安排")
 
