@@ -7,7 +7,7 @@ import json
 import time
 import logging
 import uuid
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from datetime import UTC, datetime
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -174,7 +174,7 @@ class RuntimeEngine:
         confirm_run_tools: Callable[[str], None] | None = None,
         repeat_policy: ToolRepeatPolicy | None = None,
         release_sandbox: Callable[[str], Awaitable[None]] | None = None,
-        confirm_sandbox: Callable[[str], AbstractContextManager[None]] | None = None,
+        confirm_sandbox: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         sandbox_commit_guard: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         recovered_sandboxes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
@@ -997,7 +997,7 @@ class RuntimeEngine:
                 # 先排除新的沙箱客户端，再写审计。写入失败时仍保留待核标记。
                 sandbox_fault = record.diagnostic_code in {_SANDBOX_PROCESS_CLEANUP, _JOINT_PROCESS_CLEANUP}
                 guard = self._confirm_sandbox(run_id) if sandbox_fault and self._confirm_sandbox is not None else nullcontext()
-                with guard:
+                async with guard:
                     events = await self._run_repository.load_events(run.scope, run_id)
                     await self._event(run, len(events), RunEventType.CANCELLATION_CLEANUP_CONFIRMED, (),
                         "人工确认资源已经停止", {"request_id": record.request.request_id, "manual": True, "reason": reason})

@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import os
+import shutil
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -19,8 +20,9 @@ from dotclaw.runtime.domain.events import RunEventType
 from dotclaw.runtime.domain.facts import ToolCall
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.tools.file_access_guard import FileAccessGuard
+from dotclaw.tools.process_supervisor import ProcessResult
 from dotclaw.tools.sandbox import files, service as sandbox_module
-from dotclaw.tools.sandbox.service import Permit, SandboxService
+from dotclaw.tools.sandbox.service import Permit, SandboxNotStarted, SandboxService
 from dotclaw.tools.sandbox.tools import EXECUTE, EXPORT, INSPECT
 from tests.runtime_v2.test_runtime_engine import _engine
 from tests.tools.test_sandbox_runtime import import_call, scenario
@@ -210,6 +212,92 @@ async def test_preflight_client_failure_survives_full_disk_and_restart(tmp_path,
     assert result.state.outcome() is RunOutcome.CANCELLED
 
 
+async def test_creation_requires_durable_name_before_launch(tmp_path, monkeypatch):
+    engine, request, service, workspace = scenario(tmp_path, [])
+    run_id = await engine.prepare_run(request)
+    permit = Permit(run_id, request.execution_binding.sandbox_id, "python", "sha256:" + "c" * 64,
+                    (), (), False, workspace, workspace, None)
+    original = Path.write_text
+
+    def write(path, *args, **kwargs):
+        if path == service._process_marker(run_id):
+            raise OSError(errno.ENOSPC, "无法记录容器名")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+    with pytest.raises(SandboxNotStarted, match="无法记录容器名"):
+        await service.open(permit, {})
+    service.backend.create.assert_not_awaited()
+    service.backend.remove.assert_not_awaited()
+    assert not service._process_marker(run_id).exists()
+    assert not list(service.root.glob("dotclaw-sbx-*"))
+
+
+@pytest.mark.parametrize("fault", [None, "absent", "label", "handle"])
+async def test_restart_rechecks_late_creation_after_client_confirmation(tmp_path, fault):
+    engine, request, service, _ = scenario(tmp_path, [import_call()])
+    first = await engine.execute(request)
+    run_id = first.run_id
+    lost = tmp_path / "lost"
+
+    async def creating(name, image, inputs):
+        # 截取创建已发起、容器还未登记的真实文件状态。失主后的宿主不继承活锁。
+        shutil.copytree(service.root, lost / "private", ignore=shutil.ignore_patterns("lease", "admission-*"))
+        shutil.copytree(tmp_path / "runtime", lost / "runtime")
+        return "a" * 64
+
+    service.backend.create.side_effect = creating
+    await engine.resolve_approval(first.approval_id, True)
+    await service.shutdown()
+    recovery = SandboxService(lost / "private", service.settings, FileAccessGuard())
+    directory, = recovery.root.glob("dotclaw-sbx-*")
+    assert (directory / "owner").exists() and not (directory / "container").exists()
+    name, cid = directory.name, "b" * 64
+    containers = set()
+    checks = []
+
+    async def cli(*args):
+        if args[:2] == ("container", "inspect"):
+            assert args[-1] == name
+            checks.append(name)
+            if len(checks) == 1:
+                assert (directory / "input").is_dir()
+                # 重启查询取得不存在的响应后，旧客户端才完成创建。
+                if fault != "absent":
+                    containers.add(cid)
+                return ProcessResult(1, b"", f"Error: No such container: {name}\n".encode())
+            if not containers:
+                return ProcessResult(1, b"", f"Error: No such container: {name}\n".encode())
+            if len(checks) == 2 and fault == "handle":
+                raise ResourceCleanupError("process_tree", "process_handle_close_failed", "复查句柄未关闭")
+            label = "other" if len(checks) == 2 and fault == "label" else name
+            return ProcessResult(0, f"{cid} /{name} {label}\n".encode(), b"")
+        assert args == ("rm", "-f", cid)
+        containers.remove(cid)
+        return ProcessResult(0, f"{cid}\n".encode(), b"")
+
+    recovery.backend._run = AsyncMock(side_effect=cli)
+    await recovery.recover()
+    assert containers == (set() if fault == "absent" else {cid})
+    restarted = _engine(lost / "runtime", context_tool_names=SANDBOX_TOOLS)
+    restarted._release_sandbox = recovery.release
+    restarted._confirm_sandbox = recovery.confirm_cleanup
+    restarted._recovered_sandboxes = frozenset(recovery.recovered)
+    await restarted.request_cancel(run_id, "重启后停止")
+    await restarted.recover_cancellations()
+    assert not (await restarted.complete_cancellation(run_id)).state.is_ended()
+    if fault in {"label", "handle"}:
+        with pytest.raises(ResourceCleanupError):
+            await restarted.confirm_cancellation_cleanup(run_id, "旧创建客户端已退出")
+        assert (await restarted.refresh_cancellation_progress(run_id)).phase is CancellationPhase.BLOCKED
+        assert recovery._process_marker(run_id).exists() and containers == {cid}
+    result = await restarted.confirm_cancellation_cleanup(run_id, "已核实客户端全部退出")
+    assert result.state.outcome() is RunOutcome.CANCELLED
+    assert not containers
+    assert not recovery._process_marker(run_id).exists()
+    assert len(checks) == (3 if fault in {"label", "handle"} else 2)
+
+
 async def test_confirmation_audit_excludes_new_removal_failure(tmp_path, monkeypatch):
     engine, request, service, _ = scenario(tmp_path, _calls())
     engine._tool_port._executor._approval_commands.add(EXECUTE)
@@ -248,7 +336,7 @@ async def test_confirmation_audit_excludes_new_removal_failure(tmp_path, monkeyp
         assert service.backend.remove.await_count == 2
     finally:
         service.backend.remove.side_effect = None
-        with service.confirm_cleanup(run_id):
+        async with service.confirm_cleanup(run_id):
             pass
         await service.shutdown()
 
@@ -267,8 +355,9 @@ async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
 
     async def retry(*args):
         # 另一宿主对上次故障的人工确认不能撤下本次回收所需的证据。
-        with pytest.raises(ResourceCleanupError, match="尚未结束"), other.confirm_cleanup(run_id):
-            pytest.fail("仍在移除时不能写入确认审计")
+        with pytest.raises(ResourceCleanupError, match="尚未结束"):
+            async with other.confirm_cleanup(run_id):
+                pytest.fail("仍在移除时不能写入确认审计")
         raise fault
 
     try:
@@ -278,12 +367,12 @@ async def test_other_host_cannot_confirm_a_removal_still_in_progress(tmp_path):
         service.backend.remove.side_effect = None
         with pytest.raises(ResourceCleanupError, match="客户端"):
             await service.release(run_id)
-        with other.confirm_cleanup(run_id):
+        async with other.confirm_cleanup(run_id):
             assert other._process_marker(run_id, removing=True).exists()
         await service.release(run_id)
     finally:
         service.backend.remove.side_effect = None
-        with other.confirm_cleanup(run_id):
+        async with other.confirm_cleanup(run_id):
             pass
         await service.shutdown()
 
@@ -399,7 +488,7 @@ async def test_directory_retry_does_not_start_an_unowned_client(tmp_path: Path, 
         service.backend.remove.assert_awaited_once()
     finally:
         service.backend.remove.side_effect = None
-        with service.confirm_cleanup(run_id):
+        async with service.confirm_cleanup(run_id):
             pass
         await service.shutdown()
 
@@ -724,7 +813,7 @@ async def test_client_failure_before_cancel_still_requires_confirmation(tmp_path
             engine._confirm_sandbox = restarted.confirm_cleanup
             engine._recovered_sandboxes = frozenset(restarted.recovered)
         await service.release("unrelated")
-        with service.confirm_cleanup("unrelated"):
+        async with service.confirm_cleanup("unrelated"):
             assert service._process_marker(run_id, removing=True).exists()
         await engine.request_cancel(run_id, "稍后停止")
         assert not (await engine.complete_cancellation(run_id)).state.is_ended()

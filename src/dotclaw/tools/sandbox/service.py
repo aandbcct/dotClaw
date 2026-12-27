@@ -216,6 +216,8 @@ class SandboxService:
 
         async def start() -> None:
             with self._client(permit.run_id):
+                # 失主后的第一次按名查询可能早于容器登记。客户端退出前须保留复查依据。
+                self._process_marker(permit.run_id).write_text(directory.name, encoding="ascii")
                 task.remove_pending = True
                 task.container_id = await self.backend.create(directory.name, permit.image_id, inputs)
             (directory / "container").write_text(task.container_id, encoding="ascii")
@@ -347,12 +349,20 @@ class SandboxService:
                 except OSError as error:
                     raise ResourceCleanupError("process_tree", _PROCESS_UNVERIFIED, "无法撤下客户端待核记录") from error
 
-    @contextmanager
-    def confirm_cleanup(self, run_id: str) -> Iterator[None]:
-        """审计期间锁住普通与移除客户端，仅在审计成功后撤下本次标记。"""
+    @asynccontextmanager
+    async def confirm_cleanup(self, run_id: str) -> AsyncIterator[None]:
+        """审计及复查期间锁住两种客户端，全部成功后才能撤下标记。"""
         with self._admission(run_id), self._admission(run_id, removing=True):
             yield
-            self._process_marker(run_id).unlink(missing_ok=True)
+            marker = self._process_marker(run_id)
+            try:
+                pending_name = read_regular(marker, 64)
+            except FileNotFoundError:
+                pending_name = b""
+            if pending_name:
+                # 只有创建客户端会留下名称。仍由后端核实名称和标签，再按实际 ID 删除。
+                await self.backend.remove(pending_name.decode("ascii"), None)
+            marker.unlink(missing_ok=True)
             self._process_marker(run_id, removing=True).unlink(missing_ok=True)
 
     async def _remove(
