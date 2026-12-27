@@ -157,7 +157,7 @@ async def test_g16_new_end_can_contact_once_unless_user_already_received_questio
             second.notification_id if prior == "pending" else first.notification_id]
 
 
-@pytest.mark.parametrize("reached", [False, True])
+@pytest.mark.parametrize("reached", [None, "read", "accepted"])
 async def test_g16_extension_requeues_only_unreached_independent_nodes_from_combined_question(tmp_path, reached):
     path, tasks, repo, followups = await _setup(tmp_path, NOW, ZONE)
     plan = TaskPlanning(PersonalTaskKind.EVENT, event_time=instant(14), end_time=instant(17))
@@ -181,9 +181,12 @@ async def test_g16_extension_requeues_only_unreached_independent_nodes_from_comb
     original = {n.kind: n for n in combined.input.due_checkpoints}
     assert set(original) == {FollowupNodeKind.USER_TIME, FollowupNodeKind.PLANNED_RESULT}
     sent = await contact(combined, due, "面试如何，材料核好了吗？")
-    if reached:
-        with sqlite3.connect(path) as db:
+    with sqlite3.connect(path) as db:
+        if reached == "read":
             db.execute("UPDATE notifications SET read_at=? WHERE id=?", (due.isoformat(), sent.notification_id))
+        elif reached == "accepted":
+            db.execute("""INSERT INTO notification_deliveries(notification_id,channel,claim_id,status,attempted_at,reported_at)
+                VALUES(?,'browser','combined','accepted',?,?)""", (sent.notification_id, due.isoformat(), due.isoformat()))
     changed = due + timedelta(minutes=1)
     tasks._clock = lambda: changed
     await tasks.update(task.id, title=task.title, description="", deadline=None, expected_version=1,

@@ -453,6 +453,8 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
         rule = (per_task or {}).get(task.id, constraints)
         changed = time_changed(before, task)
         new_relation = bool(plan.related_task_id and (not before or before.planning.related_task_id != plan.related_task_id))
+        if before and before.planning.related_task_id and not plan.related_task_id and task.status in ACTIVE:
+            result.impacts.append(f"“{task.title}”将解除原事件关联")
         if task.status not in ACTIVE or not (changed or new_relation):
             continue
         if plan.related_task_id and (new_relation or plan.start):
@@ -462,7 +464,8 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
                 result.violations.append(f"{task.title}：关联事件已失效，请解除关联或改绑")
                 continue
             result.versions[target.id] = target.version
-            result.impacts.append(f"“{task.title}”关联事件“{target.title}”")
+            event_at = _visible_time(target.planning.event_time, zone)
+            result.impacts.append(f"“{task.title}”关联事件“{target.title}”（{event_at.value if event_at else '时间待补'}）")
         if plan.kind == PersonalTaskKind.EVENT and plan.start and changed:
             limit = boundary(plan.start, zone)
             for prep in final.values():

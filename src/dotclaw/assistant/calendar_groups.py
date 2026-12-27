@@ -197,8 +197,11 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                     raise InvalidPersonalTaskInput("计划只能新增任务，且必须关联有效事件")
             if excluded:
                 prepared.check.impacts.append("本版不办理：" + "、".join(excluded))
-            if not plan and not prepared.unplaced and all(c.before == c.after and c.before is not None
-                                                         for c in prepared.check.changes):
+            # 起止相同仍可能更换关联、改为透明或解除关联。只忽略版本与更新时间。
+            originals = {task.id: task for task in snapshot.tasks}
+            if not plan and not prepared.unplaced and all(
+                    (task.planning, task.status) == (originals[task.id].planning, originals[task.id].status)
+                    for task in prepared.targets):
                 if existing:
                     retire(db, tools.repo, existing, now)
                 return AssistantOperationResult(operation=operation, outcome="succeeded", impacts=["安排未变化，未写入事务"])

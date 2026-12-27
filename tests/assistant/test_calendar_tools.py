@@ -1,5 +1,6 @@
 """G 线单项工具、回执、反馈与网页联调。"""
 
+from dataclasses import replace
 from datetime import timedelta
 import sqlite3
 from types import SimpleNamespace
@@ -1573,3 +1574,27 @@ async def test_g32_explicit_repeating_rule_keeps_its_calendar_and_clock(chat, ph
     result = await chat.call("tasks.create", {**args, "reminders": [correct]})
     reminder, = (await chat.tasks.get_detail(result["task_refs"][0]["id"]))[1]
     assert reminder.rule == correct
+
+
+@pytest.mark.asyncio
+async def test_g30_relink_only_preview_shows_the_new_event_time_and_requires_confirmation(chat):
+    original = (await chat.create("面试", "14:00", "15:00", event=True))["task_refs"][0]
+    later = (await chat.create("面试", "18:00", "19:00", event=True))["task_refs"][0]
+    linked = {**plan("10:00", "11:00"), "related_task_id": original["id"]}
+    item = (await chat.call("tasks.create", {"title": "复习", "planning": linked,
+        "source_quote": chat.turn("安排明天10点到11点复习")}))["task_refs"][0]
+    args = {"task_id": item["id"], "expected_version": 1, "mode": "preview",
+        "patch": {"planning": {"related_task_id": later["id"]}},
+        "source_quote": chat.turn("把复习关联到明天18点的面试")}
+    draft = await chat.call("tasks.update", args)
+    card = draft["calendar_review"]
+    assert card and card["decisions"] == ["accept_change", "abandon"]
+    assert any("面试" in line and "18:00" in line for line in card["impacts"])
+    before = (await chat.tasks.get_detail(item["id"]))[0]
+    assert before.version == 1 and before.planning.related_task_id == original["id"]
+    await chat.show(card)
+    chat.turn("确认执行")
+    accepted = await chat.call("calendar.resolve", decision(card, "accept_change"))
+    assert await chat.call("calendar.resolve", decision(card, "accept_change"), replay=True) == accepted
+    after = (await chat.tasks.get_detail(item["id"]))[0]
+    assert after.version == 2 and after.planning == replace(before.planning, related_task_id=later["id"])

@@ -961,3 +961,19 @@ async def test_g02_g23_web_first_save_rechecks_chosen_slot_without_blocking_back
     assert (await client.post(TASKS, json=create("history", "补记", "10:00", "11:00"))).status_code == 201
     fresh = await client.post(TASKS, json=create("fresh", "健身", "16:30", "18:00", constraints=window))
     assert fresh.status_code == 201, fresh.text
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+async def test_g23_empty_and_omitted_constraints_have_identical_backfill_and_replay_semantics(web, empty_first):
+    client, repo, restart = web
+    body = create("past", "补记", "10:00", "11:00")
+    body["planning"]["scheduled_time"]["value"] = "2026-12-27T10:00:00+08:00"
+    body["planning"]["end_time"]["value"] = "2026-12-27T11:00:00+08:00"
+    empty = {**body, "constraints": {}}
+    original, again = (empty, body) if empty_first else (body, empty)
+    result = await client.post(TASKS, json=original)
+    assert result.status_code == 201, result.text
+    await restart()
+    replay = await client.post(TASKS, json=again)
+    assert replay.status_code == 201 and replay.json() == result.json()
+    assert len(await repo.list(None)) == 1
