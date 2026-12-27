@@ -42,6 +42,7 @@ def supports_result_reference(name: str, *, same_run: bool = False) -> bool:
         )
     return name != "delegate" and not name.startswith((
         "builtin.memory.", "builtin.tools.", "builtin.results.", "builtin.awareness.", "builtin.assistant.history_",
+        "builtin.sandbox.",
     ))
 
 

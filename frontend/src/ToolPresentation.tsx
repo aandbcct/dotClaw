@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CopyButton } from "./MessageContent";
 import { parseToolSearchSources, SearchSourceList } from "./SearchSources";
+import { SandboxApprovalSummary, SandboxResult } from "./SandboxPresentation";
 import type { ToolExecution } from "./types";
 
 const PREVIEW_LIMIT = 4000;
@@ -69,6 +70,10 @@ export function approvalDetailsReady(tool: ToolExecution): boolean {
   switch (tool.name) {
     case "builtin.tools.authorize": return (has("template") || tool.arguments.template === null) && preview;
     case "builtin.process.execute": return has("command");
+    case "builtin.sandbox.import": return has("environment") && Array.isArray(tool.arguments.inputs)
+      && Array.isArray(tool.arguments.outputs) && typeof tool.arguments.return_output === "boolean";
+    case "builtin.sandbox.execute": return has("language") && has("code");
+    case "builtin.sandbox.export": return has("filename");
     case "builtin.web.download": return has("url") && has("path") && preview;
     case "builtin.web.read": return has("url") && preview;
     case "builtin.results.read": return has("ref") && preview;
@@ -98,6 +103,9 @@ export function approvalDetailsReady(tool: ToolExecution): boolean {
 /** 只展示当前审批精确关联的参数，不猜测其他工具的操作。 */
 export function ToolApprovalSummary({ tool }: { tool?: ToolExecution }) {
   if (!tool) return <p>审批操作详情暂不可用，请刷新</p>;
+  if (tool.name.startsWith("builtin.sandbox.")) return approvalDetailsReady(tool)
+    ? <SandboxApprovalSummary tool={tool} />
+    : <p>沙箱操作详情缺失或已隐藏，无法批准。请拒绝后重新申请。</p>;
   const browser = parseBrowserApproval(tool);
   if (browser !== undefined) {
     const batch = tool.name === "builtin.browser.authorize";
@@ -212,6 +220,7 @@ function ResultBody({ tool }: { tool: ToolExecution }) {
     return <TextPreview text={tool.result} partial={tool.result_truncated} label={tool.status === "uncertain" ? "结果待确认" : "工具错误"} />;
   }
   if (tool.result_truncated) return <TextPreview text={tool.result} label="工具结果片段" partial />;
+  if (tool.name.startsWith("builtin.sandbox.")) return <SandboxResult tool={tool} preview={TextPreview} />;
   const path = argument(tool, "path");
   if (tool.name === "builtin.web.read") {
     const data = resultRecord(tool.result);

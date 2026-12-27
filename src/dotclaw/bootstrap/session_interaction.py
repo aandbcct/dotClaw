@@ -24,6 +24,7 @@ from ..runtime.adapters.run_repository import RunRepositoryAdapter
 from ..runtime.application.dto import RunRequest, RunResult
 from ..runtime.application.ports import ContextPort, LLMOutputPort, RUN_SCOPE_MISMATCH_REASON, RunPersistenceError
 from ..runtime.application.request_factory import create_run_request
+from ..runtime.application.sandbox import SANDBOX_TOOLS, approval_preview, requests_sandbox, sandbox_binding
 from ..runtime.application.run_coordinator import RunCoordinator
 from ..runtime.application.run_watch_service import RunWatchService, RunWatchCursor, RunObservation
 from ..runtime.application.tool_permissions import checked_approval_preview, writes_reference
@@ -238,7 +239,9 @@ class SessionInteractionService:
                 identity.max_loop_steps,
                 True,
             )
-            request = create_run_request(latest_session, identity.agent_id, user_message, profile, scope=scope)
+            binding = sandbox_binding() if requests_sandbox(user_message) else None
+            request = create_run_request(latest_session, identity.agent_id, user_message, profile,
+                                         execution_binding=binding, scope=scope)
             # 只取当前未压缩对话已投影的主运行，不扫描全局记录。
             history_ids = {message.message_id for message in request.input_snapshot.messages}
             request = replace(request, recent_tool_run_ids=tuple(
@@ -287,6 +290,15 @@ class SessionInteractionService:
         for message in messages:
             for call in message.tool_calls:
                 if call.call_id == event.data.get("call_id") and call.name == event.data.get("tool_name"):
+                    if call.name in SANDBOX_TOOLS:
+                        if not run.execution_binding or not run.execution_binding.sandbox_id:
+                            return None
+                        ledger = await self._run_repository.load_tool_ledger(run.scope, run.run_id)
+                        if ledger:
+                            for record in ledger.calls:
+                                if record.approval_id == approval_id and record.call == call:
+                                    return call, approval_preview(record)
+                        return None
                     if writes_reference(call):
                         _, preview, _ = await self._coordinator.inspect_approval(approval_id)
                         return call, preview or ""

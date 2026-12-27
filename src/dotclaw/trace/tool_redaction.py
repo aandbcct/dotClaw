@@ -15,6 +15,7 @@ _PRIVATE = SENSITIVE_FIELD_NAMES | {
 BROWSER_APPROVALS = {"builtin.browser.authorize", "builtin.browser.confirm"}
 FULL_ARGUMENT_APPROVALS = BROWSER_APPROVALS | {
     "builtin.process.execute", "builtin.files.write_text", "builtin.files.edit",
+    "builtin.sandbox.import", "builtin.sandbox.execute", "builtin.sandbox.export",
 }
 _ASSIGNMENT = re.compile(
     r"""(?i)(?<![\w])(?:""" + "|".join(sorted(_PRIVATE)) +
@@ -60,7 +61,7 @@ def display_tool_arguments(name: str, arguments: JSONMap) -> JSONMap:
         return {"template": None}
     cleaned = cast(JSONMap, clean_tool_value(arguments))
     if name in FULL_ARGUMENT_APPROVALS and cleaned != arguments:
-        # 不能用已被脱敏替换的命令、写入正文或浏览器目标批准原调用。
+        # 不能用已被脱敏替换的操作详情批准原调用。
         return {}
     return cleaned
 

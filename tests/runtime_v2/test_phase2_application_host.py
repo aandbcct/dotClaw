@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import types
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,11 +18,12 @@ from dotclaw.agent.identity import AgentIdentity
 from dotclaw.bootstrap import application_host as app_host_mod
 from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.bootstrap.runtime_factory import RuntimeServices
+from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.assistant.service import ASSISTANT_TOOL_OPERATIONS
 from dotclaw.tools.assistant_history_tools import ASSISTANT_HISTORY_TOOL_NAMES
 from dotclaw.tools.discovery import DISCOVERY_TOOL_NAMES
 from dotclaw.tools.registry import ToolRegistry
-from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, load_config
+from dotclaw.config.settings import KnowledgeConfig, ModelConfig, RouterConfig, SandboxSettings, load_config
 from dotclaw.connectors.access import ConnectorAccess
 from dotclaw.session.session import SessionManager
 
@@ -126,7 +128,7 @@ class _FakeTools:
 
 def _fake_build_tools(
     config, skill_registry, *, http_client, assistant_service, assistant_history_service,
-    memory_use, background_service, background_artifact_service, workspace_root, private_directories, task_database,
+    memory_use, background_service, background_artifact_service, workspace_root, private_directories, task_database, sandbox,
 ):
     """与生产装配保持相同的资源边界入参，避免测试意外丢掉内部目录保护。"""
     assert workspace_root.is_absolute() and task_database.is_absolute()
@@ -153,6 +155,7 @@ def _fake_config(session_dir: str) -> types.SimpleNamespace:
         allowed_mcp_servers=[],
     )
     tools = types.SimpleNamespace(
+        sandbox=SandboxSettings(),
         builtin_enabled=False,
         disabled_tools=[],
         policy=tools_policy,
@@ -233,6 +236,18 @@ def test_runtime_services_has_no_diagnostic_fields() -> None:
         assert not hasattr(rs, removed), f"诊断字段 {removed} 不应再出现在 RuntimeServices"
 
 
+async def test_shutdown_reports_browser_and_sandbox_failures(tmp_path: Path) -> None:
+    host = ApplicationHost(_fake_config(str(tmp_path / "sessions")), tmp_path)
+    browser = ExceptionGroup("关页失败", [RuntimeError("浏览器未关闭")])
+    sandbox = ExceptionGroup("沙箱未释放", [RuntimeError("容器未退出")])
+    host._tool_executor = types.SimpleNamespace(browser_sessions=types.SimpleNamespace(
+        shutdown=AsyncMock(side_effect=browser)))
+    host._sandbox.shutdown = AsyncMock(side_effect=sandbox)
+    with pytest.raises(RuntimeError, match="资源关闭未完整成功") as failed:
+        await host.shutdown()
+    assert failed.value.__cause__.exceptions == (browser, sandbox)
+
+
 async def test_application_host_shutdown_releases_context_and_closes_mcp(tmp_path: Path) -> None:
     """Host 关闭：关闭已就绪的 MCP Provider、释放 Context 缓存（启动就绪语义，幂等）。"""
     host = ApplicationHost(_fake_config(str(tmp_path / "sessions")), tmp_path)
@@ -275,7 +290,7 @@ async def test_application_host_build_fails_without_identities(tmp_path: Path, m
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model, sandbox=None):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -307,7 +322,7 @@ async def test_application_host_build_exposes_interaction_and_manager(tmp_path: 
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _noop_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model, sandbox=None):
         return RuntimeServices(
             engine=_FakeLLM(),
             context_port=_FakeContextPort(),
@@ -363,7 +378,7 @@ async def test_application_host_build_cleans_up_partial_resources_on_init_failur
     monkeypatch.setattr(app_host_mod, "_build_mcp", lambda config, tool_executor: _fake_mcp())
 
     def _fake_build_runtime_services(*, config, project_root, identity, llm_proxy, tool_executor,
-                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model):
+                                      session_manager, skill_registry, knowledge_base, memory_use, agent_registry, preferred_model, sandbox=None):
         raise RuntimeError("注入 Runtime 装配故障")
 
     monkeypatch.setattr(app_host_mod, "build_runtime_services", _fake_build_runtime_services)

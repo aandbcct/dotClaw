@@ -738,6 +738,12 @@ class ToolExecutor:
             definition.policy_profile in item["unattended_allow_profiles"] for item in snapshots
         )
         approval_operation_keys += source_keys
+        if name == "builtin.sandbox.import" and provided_keys:
+            from .sandbox.tools import SandboxHandler
+
+            # 通用层只比较自己生成的键。原上下文保留末尾的沙箱键，供预检和执行各自复核。
+            if isinstance(handler, SandboxHandler):
+                provided_keys = provided_keys[:-1]
         if (runtime_approval and (pre_approved or provided_keys is not None)
                 and (approval_operation_keys or provided_keys) and provided_keys != approval_operation_keys):
             return self._finish(ToolResult.from_error(

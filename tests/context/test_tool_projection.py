@@ -50,6 +50,13 @@ def test_task_page_does_not_claim_there_are_no_reminders(width):
     assert json.loads(messages[1].content) == page
 
 
+def test_sandbox_truncation_does_not_offer_unavailable_lookup():
+    messages = _messages((ToolCall("a", "builtin.sandbox.execute", {"code": "x" * 9000}), "y" * 9000))
+    call, result = project_tool_messages(messages)
+    for value in (call.tool_calls[0].arguments, json.loads(result.content)):
+        assert value["truncated"] and "ref" not in value
+
+
 def test_multi_call_recent_first_bounded_pair_and_compact():
     messages = _messages(*(
         (ToolCall(str(i), "mcp.fake.op", {"path": str(i), "body": "参" * 9000}), "正文" * 5000)

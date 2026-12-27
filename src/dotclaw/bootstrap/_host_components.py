@@ -12,6 +12,9 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 from ..common.logging_setup import exception_diagnostic
+from ..runtime.application.sandbox import SANDBOX_TOOLS
+from ..tools.sandbox.service import SandboxService
+from ..tools.sandbox.tools import SandboxHandler
 
 if TYPE_CHECKING:
     from dotclaw.channel.base import Channel
@@ -164,6 +167,7 @@ def _build_tools(
     workspace_root: Path | None = None,
     private_directories: tuple[Path, ...] = (),
     task_database: Path | None = None,
+    sandbox: SandboxService | None = None,
 ):
     """构建 ToolExecutor + ToolRegistry + ApprovalManager。
 
@@ -186,7 +190,7 @@ def _build_tools(
     from dotclaw.tools.file_access_guard import FileAccessGuard
 
     registry = ToolRegistry()
-    file_access_guard = FileAccessGuard()
+    file_access_guard = sandbox.guard if sandbox is not None else FileAccessGuard()
     browser_sessions = None
 
     # 阶段二：通过可信包 Discovery 自动发现并注册 builtin，不再手工 register_all。
@@ -234,6 +238,11 @@ def _build_tools(
     scope.denied_paths = list(config.tools.policy.denied_paths or scope.denied_paths)
     # 结果、审批、会话与助理数据库只能通过各自的受控入口访问。
     root = Path(scope.workspace_root).expanduser().resolve()
+    if sandbox is not None:
+        private = sandbox.root.resolve()
+        if root.is_relative_to(private):
+            raise ValueError("工作区不能指向沙箱控制目录或其子目录")
+        private_directories = (*private_directories, private)
     for directory in private_directories:
         if directory.is_relative_to(root):
             relative = glob.escape(directory.relative_to(root).as_posix())
@@ -295,6 +304,10 @@ def _build_tools(
         file_access_guard=file_access_guard,
         browser_sessions=browser_sessions,
     )
+    if sandbox is not None and config.tools.builtin_enabled:
+        for name in SANDBOX_TOOLS:
+            if name not in config.tools.disabled_tools:
+                registry.register(SandboxHandler(name, sandbox, executor))
     return executor
 
 
