@@ -326,9 +326,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 raise CalendarFailure("needs_preview", "未指定新日期，跨日改期须先核对差异")
             if not releasing and (spoken.OPTIMIZE.search(text) or not exact and (bounds or not reported)):
                 raise CalendarFailure("needs_preview", "由助理重新选择已有时段时，须先展示差异")
-            if (before.planning.kind == PersonalTaskKind.EVENT and not before.planning.end_time
-                    and target.planning.end_time and not candidate and len(exact) < 2 and not spoken.DURATION.search(timing)):
-                raise CalendarFailure("needs_confirmation", "原事件结束未知，请明确结束或只改开始时刻")
+            if (len(prepared.targets) == 1 and not before.planning.end_time and target.planning.end_time
+                    and not candidate and len(exact) < 2 and not spoken.DURATION.search(timing) and "全天" not in timing):
+                raise CalendarFailure("needs_confirmation", "原事项结束未知，请明确结束或只改开始时刻")
             if change.before and not releasing and len(prepared.targets) == 1:
                 duration_changed = not change.after or (
                     change.after.end - change.after.start != change.before.end - change.before.start)
@@ -375,6 +375,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                     or not spoken.matches_span(clause, stated, start, end, today)):
                 raise CalendarFailure("needs_preview", "指定日期或时刻与安排对象无法对应，请先展示差异")
             duration = spoken.DURATION.search(clause)
+            if prior and prior.planning.start and not prior.planning.end_time and end and len(stated) < 2 and not duration:
+                raise CalendarFailure("needs_preview", "原事项结束未知，请先核对增加的时长")
             if duration or len(stated) == 1 and change.before:
                 expected = (timedelta(minutes=spoken.number(duration[1]) * (60 if duration[2] == "小时" else 1))
                             if duration else change.before.end - change.before.start)

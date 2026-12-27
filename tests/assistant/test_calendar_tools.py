@@ -1331,3 +1331,81 @@ async def test_g19_report_preview_keeps_new_time_uncertain_until_resolved(chat):
     await chat.call("calendar.resolve", decision(review, "abandon"))
     assert (await chat.call("calendar.freebusy", query))["data"]["free"]
     assert (await chat.tasks.get_detail(task["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,update", [
+    ("把每周一可排时间改为20点到22点", {"start": "20:00"}),
+    ("把每周一19点到22点的可排时间改为禁排", {"mode": "block"}),
+])
+async def test_g05_replacement_must_match_the_whole_result_not_just_an_added_row(chat, change, update):
+    chat.turn("我的可排时间")
+    initial = (await chat.call("calendar.preferences.get", {}))["data"]
+    original = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "allow"}
+    saved = (await chat.call("calendar.preferences.set", {"timezone": initial["timezone"],
+        "expected_version": initial["version"], "windows": [original],
+        "source_quote": chat.turn("把每周一19点到22点设为可排时间")}))["data"]
+    new = {**original, **update}
+    args = {"expected_version": saved["version"], "timezone": saved["timezone"], "source_quote": chat.turn(change)}
+    for bad in ([original, new], [original], [new, new]):
+        await chat.call("calendar.preferences.set", {**args, "windows": bad}, error="forbidden")
+        assert (await chat.call("calendar.preferences.get", {}))["data"] == saved
+    result = await chat.call("calendar.preferences.set", {**args, "windows": [new]})
+    assert result["data"]["windows"] == [new] and result["data"]["version"] == saved["version"] + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase,start,end,wrong", [
+    ("明天上午10点到11点安排阅读", "10:00", "11:00", "23:00"),
+    ("明天下午2点到3点安排阅读", "14:00", "15:00", "03:00"),
+    ("明天23点到后天1点安排阅读", "23:00", "01:00", "13:00"),
+])
+async def test_g06_interval_end_resolves_against_the_spoken_start(chat, phrase, start, end, wrong):
+    args = {"title": "阅读", "source_quote": chat.turn(phrase)}
+    for finish, error in ((wrong, "invalid_time"), (end, None)):
+        timing = plan(start, finish)
+        if finish < start or "后天" in phrase:
+            timing["end_time"]["value"] = at(finish, day=7)
+        await chat.call("tasks.create", {**args, "planning": timing}, error=error)
+    task, = await chat.tasks.list(None)
+    assert task.planning.end_time.value.isoformat() == at(end, day=7 if "后天" in phrase else 6).replace("Z", "+00:00")
+
+
+@pytest.mark.asyncio
+async def test_g06_one_all_day_fact_cannot_occupy_multiple_days(chat):
+    args = {"title": "面试", "source_quote": chat.turn("记下明天全天面试")}
+    dates = {"kind": "event", "event_time": {"kind": "date", "value": "2032-04-06"},
+             "end_time": {"kind": "date", "value": "2032-04-08"}}
+    await chat.call("tasks.create", {**args, "planning": dates}, error="invalid_time")
+    assert not await chat.tasks.list(None)
+    dates["end_time"]["value"] = "2032-04-07"
+    result = await chat.call("tasks.create", {**args, "planning": dates})
+    assert result["task_refs"][0]["planning"]["end_time"] == dates["end_time"]
+
+
+@pytest.mark.asyncio
+async def test_g09_pending_start_only_reselection_cannot_add_an_unstated_end(chat):
+    await chat.create("组会", "14:30", "15:30")
+    pending = await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn("记下明天15点的面试"),
+        "planning": plan("15:00", event=True)}, error="calendar_uncertain")
+    card = pending["calendar_review"]
+    await chat.show(card)
+    args = {"title": "面试", "review_id": card["request_id"], "review_version": card["version"],
+            "source_quote": chat.turn("面试改到16点")}
+    await chat.call("tasks.create", {**args, "planning": plan("16:00", "17:00", event=True)}, error="invalid_time")
+    assert len(await chat.tasks.list(None)) == 1
+    assert (await chat.service.calendar.reviews("tool"))[0].version == card["version"]
+    result = await chat.call("tasks.create", {**args, "planning": plan("16:00", event=True)})
+    assert result["task_refs"][0]["planning"]["end_time"] is None
+
+
+@pytest.mark.asyncio
+async def test_g31_moving_start_only_task_does_not_authorize_an_end(chat):
+    saved = await chat.call("tasks.create", {"title": "复习", "source_quote": chat.turn("记下明天10点的复习"),
+                                           "planning": plan("10:00")})
+    ref = saved["task_refs"][0]
+    args = {"task_id": ref["id"], "expected_version": 1, "source_quote": chat.turn("把复习改到明天11点")}
+    await chat.call("tasks.update", {**args, "patch": {"planning": plan("11:00", "20:00")}}, error="needs_confirmation")
+    assert (await chat.tasks.get_detail(ref["id"]))[0].version == 1
+    moved = await chat.call("tasks.update", {**args, "patch": {"planning": plan("11:00")}})
+    assert moved["task_refs"][0]["planning"]["end_time"] is None

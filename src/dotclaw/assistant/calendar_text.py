@@ -65,6 +65,37 @@ def _matches_time(match: re.Match, local: datetime) -> bool:
     return (hour, minute) == (local.hour, local.minute)
 
 
+def _end_clock(match: re.Match, start: tuple[int, int]) -> tuple[int, int]:
+    """结束未标明上下午时，从已知起点顺推到最近的同名钟点。"""
+    hour, minute = _clock_parts(match)
+    if not match["period"] and not match["m"] and 1 <= hour <= 12:
+        hour = hour % 12 + start[0] // 12 * 12
+        if (hour, minute) < start:
+            hour = (hour + 12) % 24
+    return hour, minute
+
+
+def _weekly_windows(text: str, days: set[int], mode: str) -> set[tuple[int, str, str, str]]:
+    """把原文中的规则换算成与网页一致的同日窗口，跨午夜在次日继续。"""
+    clocks = list(TIME.finditer(WEEKDAY.sub("", text)))
+    if not days or not clocks or len(clocks) % 2 or len(days) > 1 and len(clocks) > 2:
+        raise CalendarFailure("forbidden", "请明确长期规则的星期、起止和可排或禁排方式")
+    result = set()
+    for first, last in zip(clocks[::2], clocks[1::2], strict=True):
+        start = "%02d:%02d" % _clock_parts(first)
+        end = "%02d:%02d" % _end_clock(last, _clock_parts(first))
+        if start == end:
+            raise CalendarFailure("forbidden", "请明确不同的窗口起止时间")
+        for day in days:
+            if start < end:
+                result.add((day, start, end, mode))
+            else:
+                result.add((day, start, "24:00", mode))
+                if end != "00:00":
+                    result.add((day % 7 + 1, "00:00", end, mode))
+    return result
+
+
 def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPreferencesSet) -> None:
     """整周替换保留未委托的规则，逐项删除和重置整周分别核对。"""
     text = re.sub(r"不(?:可(?:以)?排|能排|允许安排|允许排)", "禁排", text)
@@ -94,50 +125,34 @@ def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPr
         days.update((6, 7))
     modes = {"allow": r"可排|只排|只许|只允许", "block": r"禁排|禁止安排",
              "prefer": r"优先|偏好", "avoid": r"尽量避开|尽量不排"}
-    clocks = ["%02d:%02d" % _clock_parts(m) for m in TIME.finditer(WEEKDAY.sub("", text))]
-    ranges = set(zip(clocks[::2], clocks[1::2]))
-    removed = [w for w in before.windows if w not in after.windows]
-    added = [w for w in after.windows if w not in before.windows]
+    # 先从原规则和本轮指令算出完整结果，再与工具提交的整周集合比对。
+    prior = {(w.weekday, w.start, w.end, w.mode) for w in before.windows}
+    actual = {(w.weekday, w.start, w.end, w.mode) for w in after.windows}
+    split = re.split(r"改为|改成|改到|设为", text, maxsplit=1)
+    source, target = split[0], split[-1]
+    old_modes = {m for m, pattern in modes.items() if re.search(pattern, source)}
+    new_modes = {m for m, pattern in modes.items() if re.search(pattern, target)} or old_modes
+    if len(old_modes) > 1 or len(new_modes) != 1:
+        raise CalendarFailure("forbidden", "请明确可排、禁排或偏好的规则类型")
+    mode = next(iter(new_modes))
+    replacing = len(split) == 2 and old_modes and not re.search(r"新增|增加|添加", text)
     if deleting:
-        if added or not removed:
-            raise CalendarFailure("forbidden", "删除时只能移除指定的原有时间窗口")
+        removed = _weekly_windows(text, days, mode)
+        expected = prior - removed
+    elif replacing:
+        previous_mode = next(iter(old_modes))
+        if TIME.search(WEEKDAY.sub("", source)):
+            removed = _weekly_windows(source, days, previous_mode)
+        else:
+            removed = {w for w in prior if w[0] in days and w[3] == previous_mode}
+            if len(removed) != len(days) or {w[0] for w in removed} != days:
+                raise CalendarFailure("forbidden", "请明确要替换的原时段")
+        new_times = target if TIME.search(WEEKDAY.sub("", target)) else source
+        expected = (prior - removed) | _weekly_windows(new_times, days, mode)
     else:
-        for old in removed:
-            same_kind = [w for w in before.windows if w.weekday == old.weekday and w.mode == old.mode]
-            if (old.weekday not in days or not re.search(modes[old.mode], text)
-                    or not re.search(r"改为|改成|改到", text)
-                    or not any(w.weekday == old.weekday for w in added)
-                    or len(same_kind) > 1 and (old.start, old.end) not in ranges):
-                raise CalendarFailure("forbidden", "请保留未明确修改的原有周规则，或在时间窗口编辑器逐项调整")
-        ranges -= {(w.start, w.end) for w in removed}
-
-    # 增删都要逐项核对星期、起止及方向。跨夜包含午夜两侧，删除最后一条也只核对该条。
-    changed = removed if deleting else added
-    if not changed:
-        return
-    if (not days or not ranges or len(clocks) % 2 or len({w.mode for w in changed}) != 1
-            or len(days) > 1 and len(ranges) > 1):
-        raise CalendarFailure("forbidden", "请逐个明确长期规则的星期、起止时间和可排或禁排方式")
-    mode = changed[0].mode
-    target = re.split(r"设为|改为|改成", text)[-1]
-    stated = {m for m, pattern in modes.items() if re.search(pattern, target)}
-    if not stated:
-        stated = {m for m, pattern in modes.items() if re.search(pattern, text)}
-    if stated != {mode}:
-        raise CalendarFailure("forbidden", "可排或禁排类型与本轮请求不符")
-    expected = set()
-    for start, end in ranges:
-        if start == end:
-            raise CalendarFailure("forbidden", "请明确不同的窗口起止时间")
-        for day in days:
-            if start < end:
-                expected.add((day, start, end))
-            else:
-                expected.add((day, start, "24:00"))
-                if end != "00:00":
-                    expected.add((day % 7 + 1, "00:00", end))
-    actual = {(w.weekday, w.start, w.end) for w in (removed if deleting else after.windows) if w.mode == mode}
-    if not expected <= actual or any((w.weekday, w.start, w.end) not in expected for w in changed):
+        removed = set()
+        expected = prior | _weekly_windows(text, days, mode)
+    if not removed <= prior or expected != actual or len(actual) != len(after.windows):
         raise CalendarFailure("forbidden", "提交的整周窗口与明确指定的日期、时段或类型不一致")
 
 
@@ -293,8 +308,10 @@ def matches_choice(text: str, choice: Interval | None, alternatives: list[Interv
         matching = [slot for slot in alternatives if _matches_time(stamps[0], slot.start.astimezone(zone))]
         if choice not in matching or not ordinals and len(matching) != 1:
             return False
-        if len(stamps) > 1 and (len(stamps) != 2 or not _matches_time(stamps[1], choice.end.astimezone(zone))):
-            return False
+        if len(stamps) > 1:
+            start, end = choice.start.astimezone(zone), choice.end.astimezone(zone)
+            if len(stamps) != 2 or _end_clock(stamps[1], (start.hour, start.minute)) != (end.hour, end.minute):
+                return False
     elif not ordinals and len(alternatives) != 1:
         return False
     rest = re.sub(r"第[一二三123](?:项|个|段)?|今天|明天|后天", "", TIME.sub("", words))
@@ -461,7 +478,7 @@ def matches_span(timing: str, times: list[re.Match], start: datetime, end: datet
         return False
     if len(times) == 1:
         return _matches_day(timing, start.date(), today)
-    if len(times) != 2 or end is None or not _matches_time(times[1], end):
+    if len(times) != 2 or end is None or _end_clock(times[1], (start.hour, start.minute)) != (end.hour, end.minute):
         return False
     between = timing[times[0].end():times[1].start()]
     link = re.search(r"到|至|[-–—]", between)
@@ -495,6 +512,9 @@ def verify_times(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneI
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
             timing, times, _ = parse_clocks(text)
+            if "全天" in timing and (target.planning.start.kind != "date" or not target.planning.end_time
+                    or target.planning.end_time.value != target.planning.start.value + timedelta(days=1)):
+                raise CalendarFailure("invalid_time", "单日全天安排须以当地次日为结束边界")
             if (times and target.planning.start.kind != "datetime"
                     or not matches_span(timing, times, start, end if change.after else None, today)):
                 raise CalendarFailure("invalid_time", "安排日期或起止与指定时间不一致")

@@ -327,8 +327,10 @@ class CalendarTools:
                                 raise CalendarFailure("forbidden", "改选必须指定新的安排")
                             moved = derive_planning(supplied, original, command.constraints, snapshot)
                             # 待建事项尚无正式记录，时长和关联要同已展示的安排比对。
-                            if original.end_time and (not moved.end_time or moved.start.kind != original.start.kind or
-                                    moved.end_time.value - moved.start.value != original.end_time.value - original.start.value):
+                            if (moved.start.kind != original.start.kind
+                                    or bool(moved.end_time) != bool(original.end_time)
+                                    or original.end_time and moved.end_time.value - moved.start.value
+                                    != original.end_time.value - original.start.value):
                                 raise CalendarFailure("invalid_time", "改选须保持原时长，如需改变请另行安排")
                             if (moved.kind, moved.related_task_id, moved.busy, moved.time_text) != (
                                     original.kind, original.related_task_id, original.busy, original.time_text):
