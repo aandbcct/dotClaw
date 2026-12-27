@@ -114,9 +114,13 @@ def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id:
     return command
 
 
+def _deadline_clauses(text: str) -> list[str]:
+    return [part for part in re.split(r"[，,。；;]|并且|并|然后", text)
+            if re.search(r"截止|期限|到期", part) and not spoken.AUXILIARY.search(part)]
+
+
 def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> None:
-    clauses = [part for part in re.split(r"[，,。；;]|并且|并|然后", text)
-               if re.search(r"截止|期限|到期", part) and not spoken.AUXILIARY.search(part)]
+    clauses = _deadline_clauses(text)
     if len(clauses) != 1 or spoken.NO_COMMIT.search(text) or spoken.QUERY.search(text):
         raise CalendarFailure("forbidden", "改动截止时间需要单独明确说明，不能用提醒或跟进代替")
     clause = clauses[0]
@@ -125,12 +129,18 @@ def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> 
         raise CalendarFailure("forbidden", "清除截止与修改日期是不同操作，请明确委托")
     if deadline:
         local = deadline.value.astimezone(now.tzinfo) if deadline.kind == "datetime" else deadline.value
+        # “明天十点开工，十五点截止”中的截止钟点沿用前文唯一的日期。
+        if not spoken.DATE.search(clause):
+            dates = set(re.findall(rf"(?:本|这|下)?周[一二三四五六日天]|{spoken.DATE.pattern}", spoken.parse_clocks(text)[0]))
+            if len(dates) == 1:
+                clause = dates.pop() + clause
         if not spoken.matches_auxiliary_time(clause, local, now):
             raise CalendarFailure("forbidden", "截止日期或时刻与委托不符")
 
 
 _CONTACT = re.compile(r"跟进|追踪|督促|再问|问我|联系|盯进度|确认.*进度|检查.*进展")
 _REMINDER = re.compile(r"提醒|通知|叫我|闹钟")
+_SHARED_REMINDER = re.compile(rf"(?:这)?(?:{spoken.NUMBER}项)?(?:都|均|全部|每项|各自)(?:提醒|通知|叫我|闹钟)我?")
 _DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
 _LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前(?:请)?(?:别|不)|后再联系|联系时间限制")
 _CLEAR_CONTACT = re.compile(r"取消|清除|解除|去掉|撤销|删除|移除")
@@ -207,24 +217,31 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
 def verify_initial(text: str, intent: RequestCreateIntent, now: datetime,
                    previous: RequestCreateIntent | None = None) -> None:
     rows = intent.plan_items or [intent]
+    if not intent.plan_items and (intent.deadline or _deadline_clauses(text.replace(intent.title, "◆"))):
+        _check_deadline(text, _deadline(intent.deadline), now)
+    # 顿号连接的主语可以共用一条提醒，只有前一项已带提醒动作时才分开。
+    parts = re.split(r"[，,。；;]|(?<=提醒)、|(?<=通知)、", text)
     for index, item in enumerate(rows):
         prior = previous.plan_items[index] if previous and previous.plan_items and index < len(previous.plan_items) else None
-        if prior and prior.title == item.title and prior.reminders == item.reminders:
-            continue
         clauses = []
-        for part in re.split(r"[，,。；;、]", text):
+        for part in parts:
             scope = part.replace(item.title, "")
             if not _REMINDER.search(scope):
                 continue
             if len(rows) > 1:
                 named = {i for i, row in enumerate(rows) if row.title in part}
                 positions = {spoken.number(n) - 1 for n in re.findall(rf"第({spoken.NUMBER})项", part)}
-                if (named and positions and named != positions
-                        or len(named or positions) > 1 and not re.search(r"都|全部|每项|各自", part)):
+                shared = re.search(r"都|全部|每项|各自|均", part)
+                recipients = named or positions or (set(range(len(rows))) if shared else set())
+                if (named and positions and named != positions or len(recipients) > 1 and not shared
+                        or any(i < 0 or i >= len(rows) for i in recipients)
+                        or not recipients and not _DECLINE.search(part)):
                     raise CalendarFailure("forbidden", "请明确提醒对应的事项")
-                if index not in (named or positions):
+                if index not in recipients:
                     continue
             clauses.extend(c for c in _AUX_SPLIT.split(scope) if _REMINDER.search(c) and not _DECLINE.search(c))
+        if not clauses and prior and prior.title == item.title and prior.reminders == item.reminders:
+            continue
         # 每条明示提醒恰好对应一条规则，漏办、扩项或将一次提醒改成重复规则都不能放行。
         for rule in item.reminders:
             matched = next((c for c in clauses if spoken.matches_reminder(
@@ -249,8 +266,8 @@ def verify_initial(text: str, intent: RequestCreateIntent, now: datetime,
     timed = _contact_times(positive)
     first = initial.first_checkpoint
     if timed or first and first.explicit_time:
-        if (not first or len(timed) != 1 or not spoken.matches_auxiliary_time(
-                timed[0], first.at.astimezone(now.tzinfo), now)):
+        if (not first or not first.explicit_time or first.kind != "user_time" or len(timed) != 1
+                or not spoken.matches_auxiliary_time(timed[0], first.at.astimezone(now.tzinfo), now)):
             raise CalendarFailure("forbidden", "首个跟进节点与本人指定的时间不符")
     if initial.min_contact_interval_minutes is not None:
         interval = re.search(rf"间隔(?:至少)?({spoken.NUMBER})(小时|分钟)", text)
@@ -425,7 +442,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             clauses = spoken.ITEM_SEPARATOR.split(masked.strip("。！!"))
             if (len(set(terms)) != len(prepared.targets) or count and spoken.number(count[1]) != len(names)
                     or re.search(r"或者|或是|二选一|选其一", masked)
-                    or any("◆" not in clause for clause in clauses)):
+                    or any("◆" not in clause and not (isinstance(prepared.intent, RequestCreateIntent)
+                           and _SHARED_REMINDER.fullmatch(spoken.LEAD.sub("", clause))) for clause in clauses)):
                 raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
         # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。
         parts = re.split(r"[，,；;。、]", text)

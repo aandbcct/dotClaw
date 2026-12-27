@@ -93,7 +93,8 @@ async def test_g06_g20_refuse_spoofed_source_query_and_wrong_owner(chat):
 @pytest.mark.parametrize("failure", ["expired", "progress_expired", "missing", "disabled", None])
 async def test_g32_initial_followup_and_reminder_share_original_id_and_source(chat, monkeypatch, failure):
     await chat.create("组会", "14:30", "15:30")
-    quote = chat.turn("安排明天15:00到16:00的面试，提前30分钟提醒，并跟进准备进展，今天13点再问")
+    followup_text = "跟进准备进展" if failure == "progress_expired" else "跟进准备进展，今天13点再问"
+    quote = chat.turn(f"安排明天15:00到16:00的面试，提前30分钟提醒，并{followup_text}")
     captured = []
     preflight = chat.executor.preflight_for_runtime
 
@@ -105,7 +106,7 @@ async def test_g32_initial_followup_and_reminder_share_original_id_and_source(ch
     monkeypatch.setattr(chat.executor, "preflight_for_runtime", observe)
     args = {"title": "面试", "planning": plan("15:00", "16:00", event=True), "source_quote": quote,
             "reminders": [{"kind": "before_event", "offset_minutes": 30}],
-            "followup": {"agreement": "跟进准备进展", "source_quote": "跟进准备进展，今天13点再问",
+            "followup": {"agreement": "跟进准备进展", "source_quote": followup_text,
                          "first_checkpoint": {"kind": "user_time", "at": at("13:00", 5),
                                               "purpose": "问准备进展", "explicit_time": True}}}
     if failure == "progress_expired":
@@ -1533,7 +1534,7 @@ async def test_g32_one_time_reminder_is_not_recurring_relative_missing_or_on_ano
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["no_lead", "no_followup", "no_checkpoint", "other_time", "extra_interval"])
+@pytest.mark.parametrize("bad", ["no_lead", "no_followup", "no_checkpoint", "other_time", "extra_interval", "downgrade"])
 async def test_g32_every_requested_action_matches_its_own_time_in_the_original_message(chat, bad):
     args = {"title": "面试", "planning": plan("10:00", "11:00", event=True),
             "source_quote": chat.turn("安排明天10点到11点的面试，提前半小时提醒，今天13点跟进材料"),
@@ -1549,6 +1550,9 @@ async def test_g32_every_requested_action_matches_its_own_time_in_the_original_m
         del wrong["followup"]["first_checkpoint"]
     if bad == "other_time":
         wrong["followup"]["first_checkpoint"] = {**args["followup"]["first_checkpoint"], "at": at("15:00")}
+    if bad == "downgrade":
+        wrong["followup"]["first_checkpoint"] = {
+            **args["followup"]["first_checkpoint"], "kind": "progress", "explicit_time": False}
     if bad == "extra_interval":
         wrong["followup"]["min_contact_interval_minutes"] = 480
     await chat.call("tasks.create", wrong, error="forbidden")
@@ -1683,3 +1687,20 @@ async def test_g18_g28_progress_without_rescheduling_must_preserve_the_stated_co
                 update_fields=["contact_after"], contact_after=None)
     cleared = await chat.call("followups.feedback", args)
     assert cleared["data"]["detail"]["arrangement"]["contact_after"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [at("18:00"), at("15:00", day=7), None])
+async def test_g18_g32_initial_deadline_is_independent_of_the_reminder_offset(chat, bad):
+    args = {"title": "材料", "planning": plan("10:00", "11:00"), "deadline": at("15:00"),
+            "source_quote": chat.turn("安排明天10点到11点的材料，15点截止，截止前半小时提醒"),
+            "reminders": [{"kind": "before_deadline", "offset_minutes": 30}]}
+    refused = await chat.call("tasks.create", {**args, "deadline": bad}, error="forbidden")
+    assert not refused["receipt_id"] and not await chat.tasks.list(None)
+    assert not await chat.service.calendar.reviews("tool")
+    saved = await chat.call("tasks.create", args)
+    assert await chat.call("tasks.create", args, replay=True) == saved
+    task, reminders = await chat.tasks.get_detail(saved["task_refs"][0]["id"])
+    assert task.deadline.value == datetime.fromisoformat(at("15:00"))
+    reminder, = reminders
+    assert reminder.next_fire_at == datetime.fromisoformat(at("14:30"))

@@ -1183,3 +1183,30 @@ async def test_g12_g26_direct_scope_includes_all_names_and_the_requested_action_
         assert draft["calendar_review"] and not draft["receipt_id"]
         denied = await chat.call(apply, apply_args(draft), error="review_not_presented")
         assert not denied["receipt_id"] and await chat.tasks.list(None) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "preview"])
+@pytest.mark.parametrize("words", [
+    "请直接安排复习、写作都提前半小时提醒",
+    "请直接安排复习、写作，两项都提前半小时提醒",
+])
+async def test_g12_g32_a_shared_reminder_applies_once_to_every_named_row(chat, mode, words):
+    args = plan_args(chat.turn(words), mode=mode)
+    rule = {"kind": "before_scheduled", "offset_minutes": 30}
+    args["items"][1]["reminders"] = [rule]
+    rejected = await chat.call("plans.save", args, error="forbidden")
+    assert not rejected["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    assert not await chat.tasks.list(None)
+    args["items"][0]["reminders"] = [rule]
+    draft = await chat.call("plans.save", args)
+    if mode == "preview":
+        await chat.show(draft["calendar_review"])
+        chat.turn("确认执行")
+    else:
+        assert not draft["calendar_review"]
+    saved = await chat.call("plans.apply", apply_args(draft))
+    assert await chat.call("plans.apply", apply_args(draft), replay=True) == saved
+    for ref, fire in zip(saved["task_refs"], ("09:30", "10:30"), strict=True):
+        reminder, = (await chat.tasks.get_detail(ref["id"]))[1]
+        assert reminder.next_fire_at.isoformat() == at(fire).replace("Z", "+00:00")
