@@ -296,6 +296,8 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
       })}</ul>}
     {!tasks.loading && tasks.hasMore && <button className="desk-task-more" disabled={tasks.loadingMore || tasks.pending} onClick={() => void tasks.loadMore()}>{tasks.loadingMore ? "正在加载…" : "加载更多"}</button>}
   </>;
+  const history = tasks.timezone && (view !== "list" || taskSuccess?.receipt_id) && <CalendarHistory revision={tasks.revision} timezone={tasks.timezone}
+      receiptId={taskSuccess?.receipt_id} onOpen={openTask} onResolved={resolved} />;
   return <section className="personal-tasks">
     <header><button className="menu-button" onClick={onOpenNavigation}>☰</button>
       <h1>事务{desktop && !tasks.loading && <small>{tasks.total}</small>}</h1>
@@ -309,6 +311,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     <nav className="task-view-switch" aria-label="事务视图">
       {(["week", "day", "list"] as const).map((mode) => <button key={mode} type="button" aria-pressed={view === mode} onClick={() => setView(mode)}>{{ week: "周视图", day: "日视图", list: "列表" }[mode]}</button>)}
       <button type="button" onClick={() => setPreferences(true)}>可排窗口</button>
+      {desktop && history}
     </nav>
     {view === "list" && (desktop ? <div className="desk-task-toolbar">
       {statusFilter}
@@ -346,8 +349,7 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     {schedulerStatusError && <p role="status">无法确认后台调度器状态：{schedulerStatusError}</p>}
     {!desktop && view !== "list" && location}
     {opening && <p role="status">正在读取日程详情…</p>}
-    {tasks.timezone && (view !== "list" || taskSuccess?.receipt_id) && <CalendarHistory revision={tasks.revision} timezone={tasks.timezone}
-      receiptId={taskSuccess?.receipt_id} onOpen={openTask} onResolved={resolved} />}
+    {!desktop && history}
     {view !== "list" ? tasks.timezone && <Suspense fallback={<p role="status">正在加载日历…</p>}>
       <CalendarView key={tasks.timezone} view={view} timezone={tasks.timezone} revision={tasks.revision} date={date} onDate={setDate} onOpen={openTask} onSelect={newTask} />
     </Suspense> : desktop ? <div className="desk-task-browser" data-open={!!selectedTask}>

@@ -31,7 +31,7 @@
 .desktop-shell :is(.personal-tasks, .notification-workspace, .background-workspace, .background-detail) > header > button:not(.menu-button) {
   flex: none; min-height: 30px; padding: 5px 8px; border: 0; color: var(--muted); background: transparent;
 }
-.desktop-shell :is(.desk-task-toolbar, .background-workspace, .notification-workspace) button[aria-pressed=true],
+.desktop-shell :is(.task-view-switch, .desk-task-toolbar, .background-workspace, .notification-workspace) button[aria-pressed=true],
 .desktop-shell .desk-task-toolbar button[aria-expanded=true] {
   background: var(--soft); color: var(--text); font-weight: 600;
 }
@@ -55,11 +55,23 @@
 .desktop-shell .personal-tasks > header > button.desk-task-create:hover:not(:disabled),
 .desktop-shell .personal-tasks .modal .reminder-primary:hover:not(:disabled),
 .desktop-shell .personal-tasks .desk-followup-dialog .followup-details__form button[type=submit]:hover:not(:disabled) { background: var(--accent); filter: brightness(.93); }
+.desktop-shell .personal-tasks > .task-view-switch {
+  flex: none; gap: 4px; padding: 0 var(--work-pad) 8px; max-height: 28dvh; overflow: auto;
+}
+.desktop-shell .task-view-switch > button:last-of-type { margin-left: auto; }
+.desktop-shell .task-view-switch :is(button:not([aria-pressed]), .calendar-history) { color: var(--muted); }
+.desktop-shell .task-view-switch .calendar-warning { color: var(--danger); }
+.desktop-shell .personal-tasks > .calendar-view {
+  flex: 1; min-height: 0; overflow: auto; align-content: start; padding: 12px var(--work-pad);
+}
+.desktop-shell .calendar-view .calendar-actions { gap: 4px 8px; }
+.desktop-shell .calendar-view .calendar-actions label { display: inline-flex; gap: 6px; align-items: center; }
+.desktop-shell .calendar-view .calendar-actions .primary-button { color: var(--accent); background: var(--accent-soft); }
 .desktop-shell .desk-task-toolbar, .desktop-shell .desk-task-advanced, .desktop-shell .desk-task-actions {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
 }
 .desktop-shell .desk-task-toolbar {
-  flex: none; padding: 2px var(--work-pad) 10px; border-bottom: 1px solid var(--line);
+  flex: none; padding: 8px var(--work-pad); border-bottom: 1px solid var(--line);
   max-height: 40dvh; overflow: auto;
 }
 .desktop-shell .desk-task-toolbar nav { display: flex; gap: 2px; margin-right: auto; }
