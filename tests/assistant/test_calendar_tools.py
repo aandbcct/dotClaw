@@ -743,3 +743,84 @@ async def test_g30_new_request_cannot_reuse_an_unresolved_report(chat, mode):
     await chat.call("calendar.resolve", decision(report, "abandon"))
     after = await chat.call("calendar.freebusy", {"from": at("15:00"), "until": at("16:00")})
     assert len(after["data"]["free"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_g07_feedback_tool_rejects_gap_before_utc_normalization(chat):
+    quote = chat.turn("帮我安排明天10点到11点的材料，跟进进度")
+    task = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"),
+        "source_quote": quote, "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    task_id = task["task_refs"][0]["id"]
+    chat.service._timezone = chat.service.calendar.zone = ZoneInfo("America/New_York")
+    # 归一化后会落到 03:30，即使同本轮给出的时刻一致也不能认可不存在的当地输入。
+    request = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+        "report": "updated", "source_quote": chat.turn("材料改到三点半"), "update_fields": ["scheduled_time"],
+        "scheduled_time": {"kind": "datetime", "value": "2033-03-13T02:30:00-05:00"}}
+    error = await chat.call("followups.feedback", request, error="invalid_arguments")
+    assert "偏移" in error["error"]["message"]
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_g32_naive_first_checkpoint_is_an_input_error_without_any_write(chat):
+    quote = chat.turn("安排明天10点到11点的材料，今天13点跟进进度")
+    args = {"title": "材料", "planning": plan("10:00", "11:00"), "source_quote": quote,
+        "followup": {"agreement": "跟进进度", "source_quote": "今天13点跟进进度",
+                     "first_checkpoint": {"kind": "user_time", "at": "2032-04-05T13:00:00",
+                                          "purpose": "问进度", "explicit_time": True}}}
+    invalid = await chat.call("tasks.create", args, error="invalid_arguments")
+    assert "first_checkpoint.at" in invalid["error"]["message"]
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("again", [False, True])
+async def test_g28_feedback_reselection_changes_only_the_time_and_keeps_original_facts(chat, again):
+    await chat.create("组会", "14:30", "15:30")
+    quote = chat.turn("帮我安排明天10点到11点的材料，跟进进度，提前半小时提醒")
+    task = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"),
+        "source_quote": quote, "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"},
+        "reminders": [{"kind": "before_scheduled", "offset_minutes": 30}]})
+    task_id = task["task_refs"][0]["id"]
+    facts = chat.turn("材料交了一半，改到三点，明早再问")
+    original = chat.context.agentrun_id
+    base = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1, "report": "updated"}
+    pending = await chat.call("followups.feedback", {**base, "source_quote": facts,
+        "scheduled_time": {"kind": "datetime", "value": at("15:00")}, "summary": "交了一半",
+        "next_contact": {"at": at("09:00"), "purpose": "问进度"},
+        "update_fields": ["summary", "scheduled_time", "next_contact"]}, error="calendar_conflict")
+    card = pending["calendar_review"]
+    await chat.show(card)
+    alternative = "14:00" if again else "16:00"
+    later = chat.turn(f"材料改到{alternative}")
+    args = {**base, "source_quote": later, "scheduled_time": {"kind": "datetime", "value": at(alternative)},
+        "update_fields": ["scheduled_time"], "request_id": card["request_id"],
+        "expected_request_version": card["version"]}
+    await chat.call("followups.feedback", {**args, "summary": "全部完成",
+        "update_fields": ["scheduled_time", "summary"]}, error="forbidden")
+    await chat.call("followups.feedback", {**args, "next_contact": None,
+        "update_fields": ["scheduled_time", "next_contact"]}, error="forbidden")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    changed = await chat.call("followups.feedback", args, error="calendar_conflict" if again else None)
+    if again:
+        current = changed["calendar_review"]
+        assert current["version"] > card["version"] and any(facts in s for s in current["impacts"])
+        await chat.show(current)
+        chat.turn("保留重叠")
+        changed = await chat.call("calendar.resolve", decision(current))
+        assert await chat.call("calendar.resolve", decision(current), replay=True) == changed
+    else:
+        assert await chat.call("followups.feedback", args, replay=True) == changed
+    detail = changed["data"]["detail"]
+    assert detail["progress"]["source"]["run_id"] == original
+    assert detail["progress"]["quote"] == facts and detail["progress"]["summary"] == "交了一半"
+    assert any(n["purpose"] == "问进度" for n in detail["arrangement"]["checkpoints"])
+    assert changed["changes"][0]["action"] == "rescheduled" and changed["changes"][0]["version"] == 2
+    assert changed["calendar_receipt"]["changes"][0]["after"]["start"] == at(alternative)
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM attention_inputs WHERE input_message_id=?",
+                          (detail["progress"]["source"]["input_message_id"],)).fetchone()[0] == 1

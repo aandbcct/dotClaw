@@ -321,7 +321,10 @@ async def test_feedback_is_all_or_nothing_with_original_source_and_mask(web, res
     with closing(repo._connect()) as db:
         rows = db.execute("SELECT summary,source_json FROM task_progress").fetchall()
         assert len(rows) == 1 and rows[0][0] == "材料交了一半" and "feedback-original" in rows[0][1]
-    assert (await repo.list_reminders(task_id))[0].version == 2
+    reminder = (await repo.list_reminders(task_id))[0]
+    assert reminder.version == 2
+    assert saved.json()["changes"] == [{"id": reminder.id, "action": "rescheduled", "reason": reminder.reason,
+        "next_fire_at": reminder.next_fire_at.isoformat().replace("+00:00", "Z"), "version": 2}]
 
 
 async def test_g23_busy_storage_has_no_effect_and_original_key_can_retry(web):
@@ -886,3 +889,51 @@ async def test_g22_early_v12_report_refresh_flag_is_read_without_writing_it_back
     with closing(repo._connect()) as db:
         assert db.execute("""SELECT json_type(payload_json,'$.calendar_review.refresh')
             FROM assistant_requests WHERE id=?""", (key,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("web", [ZoneInfo("America/New_York")], indirect=True)
+async def test_g07_g18_followup_rejects_a_missing_wall_time_before_recording_progress(web):
+    client, repo, _ = web
+    created = await client.post(TASKS, json={"operation_id": "entry", "title": "论文", "planning": {
+        "scheduled_time": {"kind": "datetime", "value": "2027-03-14T10:00:00-04:00"},
+        "end_time": {"kind": "datetime", "value": "2027-03-14T11:00:00-04:00"}}})
+    task_id = created.json()["id"]
+    url = f"{TASKS}/{task_id}/followup"
+    setup = await client.put(url, json={"task_id": task_id, "request_id": "start",
+        "expected_task_version": 1, "expected_followup_version": None, "agreement": "请跟进", "source_quote": "请跟进"})
+    assert setup.status_code == 200
+    body = dict(task_id=task_id, expected_task_version=1, expected_followup_version=1, report="updated",
+                source_quote="改到凌晨两点半", summary="初稿")
+    response = await client.post(url + "/feedback", json={**body, "request_id": "gap",
+        "scheduled_time": {"kind": "datetime", "value": "2027-03-14T02:30:00-05:00"}})
+    assert response.status_code == 422 and "偏移" in response.text
+    assert (await repo.get(task_id)).version == 1
+    with closing(repo._connect()) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    real = await client.post(url + "/feedback", json={**body, "request_id": "valid", "source_quote": "改到凌晨三点半",
+        "scheduled_time": {"kind": "datetime", "value": "2027-03-14T03:30:00-04:00"}})
+    assert real.status_code == 200 and (await repo.get(task_id)).version == 2
+
+
+async def test_g18_feedback_receipt_reports_paused_and_cancelled_reminder(web):
+    client, repo, _ = web
+    created = await client.post(TASKS, json=create("entry", "论文", "10:00", "11:00",
+        reminders=[{"kind": "before_scheduled", "offset_minutes": 30}]))
+    task_id = created.json()["id"]
+    url = f"{TASKS}/{task_id}/followup"
+    setup = await client.put(url, json={"task_id": task_id, "request_id": "start",
+        "expected_task_version": 1, "expected_followup_version": None, "agreement": "请跟进", "source_quote": "请跟进"})
+    assert setup.status_code == 200
+    move = {"task_id": task_id, "request_id": "now", "expected_task_version": 1, "expected_followup_version": 1,
+            "report": "updated", "source_quote": "十分钟后做", "scheduled_time": {
+                "kind": "datetime", "value": (NOW + timedelta(minutes=10)).isoformat()}}
+    saved = (await client.post(url + "/feedback", json=move)).json()
+    reminder = (await repo.list_reminders(task_id))[0]
+    assert saved["changes"] == [{"id": reminder.id, "action": "paused", "reason": "scheduled_moved_past",
+                                  "next_fire_at": None, "version": reminder.version}]
+    done = {"task_id": task_id, "request_id": "end", "expected_task_version": 2,
+            "expected_followup_version": saved["data"]["detail"]["arrangement"]["version"],
+            "report": "completed", "source_quote": "完成论文"}
+    result = (await client.post(url + "/feedback", json=done)).json()
+    assert result["changes"] == [{"id": reminder.id, "action": "cancelled", "reason": "task_ended",
+                                   "next_fire_at": None, "version": reminder.version + 1}]

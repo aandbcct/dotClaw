@@ -1013,7 +1013,7 @@ class SqliteFollowupRepository:
             if duplicate:
                 if duplicate[0] != digest:
                     raise ValueError("幂等键参数不一致")
-                return
+                return ()
             if f is None or task_row["version"] != expected_task_version or f["version"] != expected_followup_version:
                 raise PersonalTaskVersionConflict(task_id)
             if next_contact is not None and next_contact.at.astimezone(UTC) <= now.astimezone(UTC):
@@ -1037,18 +1037,19 @@ class SqliteFollowupRepository:
             elif progress.report == FollowupReportKind.CANCELLED:
                 status = PersonalTaskStatus.CANCELLED
                 completed_at = None
+            reminder_changes = ()
             if new_deadline != before.deadline or planning != before.planning or status != before.status:
                 updated = replace(before, deadline=new_deadline, planning=planning, status=status, completed_at=completed_at,
                     updated_at=now, version=before.version + 1)
                 task_repo = SqlitePersonalTaskRepository(self._db_path, timezone, connection=c)
-                task_repo._replace_sync(updated, expected_task_version, now, timezone)
+                _, reminder_changes = task_repo._replace_sync(updated, expected_task_version, now, timezone)
             sequence = c.execute("SELECT coalesce(max(sequence),0)+1 FROM task_progress WHERE task_id=?", (task_id,)).fetchone()[0]
             c.execute("INSERT INTO task_progress(id,task_id,sequence,summary,blocker,report,source_json,quote,operation_key,operation_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (progress.id, task_id, sequence, progress.summary, progress.blocker, progress.report.value, source_json,
                     progress.quote, progress.operation_key, digest, self._stamp(progress.created_at)))
             f = c.execute("SELECT * FROM attentions WHERE kind='task_progress' AND task_id=?", (task_id,)).fetchone()
             if progress.report in (FollowupReportKind.COMPLETED, FollowupReportKind.CANCELLED):
-                return
+                return reminder_changes
             new_contact_after = contact_after if contact_after_supplied else self._dt(f["contact_after"])
             last_contact = c.execute("SELECT max(n.created_at) FROM notifications n JOIN followup_checks fc ON fc.id=n.followup_check_id AND fc.strategy='task' WHERE n.kind='followup' AND fc.task_id=?", (task_id,)).fetchone()[0]
             lower_bound = new_contact_after
@@ -1104,6 +1105,7 @@ class SqliteFollowupRepository:
                 raise PersonalTaskVersionConflict(task_id)
             c.execute("UPDATE followup_checks SET state='stale',error_code='feedback_received',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (self._stamp(now), task_id))
             _supersede_pending_questions(c, task_id, f["id"], now)
+            return reminder_changes
 
     def _append_progress(self, task_id, progress, expected_task_version, expected_followup_version):
         with self._scope(True) as c:

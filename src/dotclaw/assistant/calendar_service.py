@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from datetime import UTC, datetime
 import sqlite3
@@ -260,6 +260,17 @@ class CalendarService:
             raise AssistantRequestConflict("重排修订后须重新展示")
         return previous
 
+    @staticmethod
+    def reselect_feedback(previous: RequestFollowupIntent, revised: RequestFollowupIntent) -> RequestFollowupIntent:
+        """改选轮只提供新的执行时刻。第一次报告的进展、字段掩码、版本和约定仍是一份事实。"""
+        before, after = previous.feedback, revised.feedback
+        fields = after.model_fields_set - {"source_quote", "scheduled_time"}
+        if (after.scheduled_time is None or not fields <= before.model_fields_set
+                or any(getattr(after, field) != getattr(before, field) for field in fields)):
+            raise CalendarFailure("forbidden", "改选不能替换原反馈内容、版本或联系约定")
+        feedback = before.model_copy(update={"scheduled_time": after.scheduled_time})
+        return previous.model_copy(update={"feedback": feedback})
+
     async def reselect_web(self, value: CalendarReselection, operation: AssistantOperationName,
                            caller: CalendarCaller) -> AssistantOperationResult:
         async def action(db, tasks, reminders, now):
@@ -308,6 +319,9 @@ class CalendarService:
         snapshot = await asyncio.to_thread(read_snapshot, db, self.zone, now)
         prior = previous.payload.calendar_review if previous else None
         if prior:
+            if isinstance(submission.intent, RequestFollowupIntent):
+                restored = self.reselect_feedback(previous.payload.intent_args, submission.intent)
+                submission = submission.model_copy(update={"intent": restored})
             # 入锁后按原版本取交集，网页漏传或工具显式传空都不能放宽第一次的约束。
             submission = submission.model_copy(update={
                 "constraints": combine_constraints(prior.constraints, submission.constraints, reselect=True)})
@@ -327,12 +341,9 @@ class CalendarService:
             raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
         state = self._state(submission, prepared, snapshot, caller, ids)
         if prior and caller.origin == "web" and isinstance(prepared.intent, RequestFollowupIntent):
-            # 只改选时间时保留原反馈的事实来源，新操作键单独记录此次选择。
-            old = previous.payload.intent_args.feedback
-            if old.model_dump(exclude={"scheduled_time"}, exclude_unset=True) == prepared.intent.feedback.model_dump(
-                    exclude={"scheduled_time"}, exclude_unset=True):
-                state.web_id = prior.web_id
-        if prior and caller.current and isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.initial_followup:
+            state.web_id = prior.web_id
+        if prior and caller.current and (isinstance(prepared.intent, RequestFollowupIntent)
+                or isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.initial_followup):
             state.initial_source = prior.initial_source or AssistantSourceRef(run_id=prior.run_id, message_id=prior.input_id)
             state.session_id = prior.session_id
         conflict = _has_conflict(prepared.check)
@@ -463,11 +474,11 @@ class CalendarService:
                     view = await tasks.change_status(target.id, expected_version=command.expected_version, status=target.status)
                 elif isinstance(command, RequestFollowupIntent):
                     service = self.assistant._followup_service(db, now, "personal-assistant")
-                    detail = await service.record_feedback(command.feedback, source, key)
+                    detail, adjusted = await service.record_feedback_with_changes(command.feedback, source, key)
                     if state.origin == "tool":
                         db.execute("INSERT INTO attention_inputs(attention_id,input_message_id,operation_key) VALUES(?,?,?)",
                                    (f"task:{target.id}", source.input_message_id, key))
-                    view = await tasks.get(target.id)
+                    view = replace(await tasks.get(target.id), reminder_changes=adjusted)
                 else:
                     view = await tasks.update(target.id, expected_version=command.expected_version,
                                               title=target.title, description=target.description,
@@ -475,7 +486,7 @@ class CalendarService:
                 _, saved_reminders = await tasks.get_detail(target.id)
                 refs.append(self.assistant._task_ref(view))
                 reminders.extend(self.assistant._reminder_ref(r) for r in saved_reminders)
-                changes.extend(self.assistant._changes(view))
+                changes.extend(self.assistant._changes(view.reminder_changes))
                 if caller.origin == "web" and len(prepared.targets) == 1:
                     web_task = view
         if request:

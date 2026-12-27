@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 from .models import TaskDeadline
 
 
@@ -265,7 +265,7 @@ class StrictFollowupModel(BaseModel):
 
 class FollowupCheckpointInput(StrictFollowupModel):
     kind: FollowupNodeKind
-    at: datetime
+    at: AwareDatetime
     purpose: str
     explicit_time: bool
 

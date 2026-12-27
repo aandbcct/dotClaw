@@ -5,13 +5,13 @@ from datetime import date, datetime
 from enum import StrEnum
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from ..personal_tasks.followup_models import FollowupFeedbackInput, FollowupNextContact, FollowupReportKind, FollowupSetInput, FollowupStopInput
 from ..personal_tasks.models import TaskDeadline
 from ..personal_tasks.calendar_models import Constraints
-from .models import (AssistantRequestPayload, ReminderRule, RequestCreateIntent, RequestFollowupIntent,
+from .models import (AssistantRequestPayload, PlanningDeadline, ReminderRule, RequestCreateIntent, RequestFollowupIntent,
                      RequestStatusIntent, TaskCreateFollowupInput, TaskPlanningInput)
 
 
@@ -127,8 +127,8 @@ class FollowupFeedbackToolInput(FollowupFeedbackInput):
     next_contact: FollowupNextContact | None = Field(default=None, description="用户明确约定的下一次联系时刻与目的；仅在 update_fields 列入 next_contact 时修改，null 表示明确撤销约定。")
     summary: str | None = Field(default=None, description="摘要不可通过 null 清除；不修改时不要将 summary 列入 update_fields，修改时提供非空摘要。")
     blocker: str | None = Field(default=None, description="未修改时省略；只有用户明确要求清除阻碍时才传 null。")
-    contact_after: datetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
-    scheduled_time: TaskDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
+    contact_after: AwareDatetime | None = Field(default=None, description="未修改联系时间时省略；只有用户明确要求清除时才传 null。")
+    scheduled_time: PlanningDeadline | None = Field(default=None, description="未修改计划时间时省略；只有用户明确要求清除时才传 null。")
     deadline: TaskDeadline | None = Field(default=None, description="未修改截止时间时省略；只有用户明确要求清除时才传 null。")
     request_id: str | None = None
     expected_request_version: int | None = Field(default=None, ge=1)

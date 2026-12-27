@@ -12,7 +12,7 @@ from ..personal_tasks.calendar import ACTIVE, find_slots, query_calendar
 from ..personal_tasks.calendar_models import CalendarCheck, CalendarQuery, CalendarReceipts, CalendarReview, Constraints, Interval
 from ..personal_tasks.calendar_store import get_preferences, read_snapshot
 from ..personal_tasks.followup_models import FollowupFeedbackInput
-from ..personal_tasks.models import InvalidPersonalTaskInput
+from ..personal_tasks.models import InvalidPersonalTaskInput, validate_planning_time
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
@@ -174,9 +174,9 @@ class CalendarTools:
         _, text = await verify_input(self.assistant, state.run_id, state.input_id)
         verify_quote(text, state.source_quote)
         intent = request.payload.intent_args
+        if state.initial_source:
+            _, text = await verify_input(self.assistant, state.initial_source.run_id, state.initial_source.message_id)
         if isinstance(intent, RequestCreateIntent) and intent.initial_followup:
-            if state.initial_source:
-                _, text = await verify_input(self.assistant, state.initial_source.run_id, state.initial_source.message_id)
             verify_initial(text, intent)
         if isinstance(intent, RequestFollowupIntent):
             verify_quote(text, intent.feedback.source_quote)
@@ -261,6 +261,10 @@ class CalendarTools:
         submission = self._command(value)
 
         async def run(caller):
+            # 校验原始偏移；submission 内的领域时刻已经归一到 UTC。
+            if (isinstance(value, FollowupFeedbackToolInput) and "scheduled_time" in value.update_fields
+                    and value.scheduled_time is not None):
+                validate_planning_time(value.scheduled_time.value, self.calendar.zone)
             # 老状态工具允许省略摘录，此时只用已核实的整轮本人输入判断取消或完成。
             quote = submission.source_quote
             if isinstance(value, TaskStatusInput) and quote is None and not value.undo_of:
@@ -298,7 +302,10 @@ class CalendarTools:
                             raise CalendarFailure("forbidden", "须在完整展示后再明确改选")
                         command = command.model_copy(update={
                             "constraints": combine_constraints(state.constraints, limits, reselect=True)})
-                        if isinstance(value, TaskCreateInput):
+                        if isinstance(value, FollowupFeedbackToolInput):
+                            restored = self.calendar.reselect_feedback(previous.payload.intent_args, submission.intent)
+                            command = command.model_copy(update={"intent": restored})
+                        elif isinstance(value, TaskCreateInput):
                             old = previous.payload.intent_args
                             if (any(getattr(old, field) != getattr(value, field) for field in ("description", "reminders")
                                     if field in value.model_fields_set)

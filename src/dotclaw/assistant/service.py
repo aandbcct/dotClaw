@@ -23,6 +23,8 @@ from ..personal_tasks.models import (
     TaskPlanning,
     PersonalTaskKind,
     PersonalTaskView,
+    ReminderChange,
+    validate_planning_time,
 )
 from ..personal_tasks.reminder_models import Reminder, ReminderRule, ReminderStatus
 from ..personal_tasks.reminder_service import ReminderService
@@ -57,6 +59,7 @@ from ..runtime.domain.tool_recovery import ToolCallLedger, ToolCallRecord, ToolC
 from ..tools.base import ToolExecutionContext
 from ..tools.function_handler import _await_io_completion
 from .models import (
+    PlanningDeadline,
     AssistantBatchCommand,
     AssistantBatchItemResult,
     AssistantChange,
@@ -542,8 +545,8 @@ class AssistantService:
             next_fire_at=reminder.next_fire_at,
         )
 
-    @classmethod
-    def _changes(cls, task_view: PersonalTaskView) -> list[AssistantChange]:
+    @staticmethod
+    def _changes(changes: tuple[ReminderChange, ...]) -> list[AssistantChange]:
         return [
             AssistantChange(
                 id=change.reminder_id,
@@ -552,7 +555,7 @@ class AssistantService:
                 next_fire_at=change.next_fire_at,
                 version=change.version,
             )
-            for change in task_view.reminder_changes
+            for change in changes
         ]
 
     @staticmethod
@@ -733,7 +736,7 @@ class AssistantService:
             return self._result(
                 "tasks.create",
                 task_refs=[self._task_ref(view)],
-                changes=self._changes(view),
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
@@ -769,7 +772,7 @@ class AssistantService:
                 "tasks.update",
                 task_refs=[self._task_ref(view)],
                 reminder_refs=[self._reminder_ref(item) for item in reminders],
-                changes=self._changes(view),
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
@@ -797,7 +800,7 @@ class AssistantService:
                 "tasks.status",
                 task_refs=[self._task_ref(view)],
                 reminder_refs=[self._reminder_ref(item) for item in reminders],
-                changes=self._changes(view),
+                changes=self._changes(view.reminder_changes),
                 request_id=request_id,
             )
 
@@ -938,6 +941,7 @@ class AssistantService:
                 raise InvalidPersonalTaskInput("只能关联 followup 类型的未结请求")
             source = await self._followup_source(context, value.source_quote, now, value.request_id)
             service = self._followup_service(connection, now, context.agent_id)
+            changes = ()
             if operation == "set":
                 payload = value.model_dump(mode="json", exclude_unset=True, exclude={"request_id", "expected_request_version", "update_fields"})
                 for field in ("first_checkpoint", "remove_checkpoint_ids", "min_contact_interval_minutes"):
@@ -951,7 +955,7 @@ class AssistantService:
                     if field not in value.update_fields:
                         payload.pop(field, None)
                 plain = FollowupFeedbackInput.model_validate_json(json.dumps(payload, ensure_ascii=False))
-                detail = await service.record_feedback(plain, source, context.idempotency_key)
+                detail, changes = await service.record_feedback_with_changes(plain, source, context.idempotency_key)
             else:
                 plain = FollowupStopInput.model_validate_json(value.model_dump_json(exclude_unset=True, exclude={"request_id", "expected_request_version"}))
                 detail = await service.stop(plain, source, context.idempotency_key)
@@ -964,7 +968,7 @@ class AssistantService:
             return self._result(
                 ASSISTANT_TOOL_OPERATIONS[tool_name],
                 data=FollowupDetailData(kind="followup_detail", detail=detail),
-                request_id=resolved_id,
+                changes=self._changes(changes), request_id=resolved_id,
             )
 
         return await self._execute_once(self._operation_key(context), tool_name, value, context, action)
@@ -1017,6 +1021,9 @@ class AssistantService:
         }
         if operation is FollowupWebOperation.FEEDBACK and ("scheduled_time" in payload or "review_id" in payload):
             facts = {k: v for k, v in payload.items() if k not in ("review_id", "review_version")}
+            if facts.get("scheduled_time") is not None:
+                # 反馈的领域模型会立即转 UTC，须先核对用户提交的当地时刻。
+                validate_planning_time(PlanningDeadline.model_validate(facts["scheduled_time"]).value, self._timezone)
             feedback = FollowupFeedbackInput.model_validate_json(json.dumps(facts, ensure_ascii=False))
             command = CalendarSubmission(intent=RequestFollowupIntent(action="followup", task_id=feedback.task_id,
                 feedback=feedback), review_id=payload.get("review_id"), review_version=payload.get("review_version"))
@@ -1042,16 +1049,18 @@ class AssistantService:
             service = self._followup_service(connection, now, ASSISTANT_AGENT_ID)
             source = FollowupSource(FollowupSourceKind.WEB_INPUT, now, session_id=None, request_id=request_id)
             if operation in (FollowupWebOperation.SET, FollowupWebOperation.FEEDBACK, FollowupWebOperation.STOP):
+                changes = ()
                 if operation is FollowupWebOperation.SET:
                     plain = value
                     detail = await service.set(plain, source, f"web-followup:{request_id}")
                 elif operation is FollowupWebOperation.FEEDBACK:
                     plain = value
-                    detail = await service.record_feedback(plain, source, f"web-followup:{request_id}")
+                    detail, changes = await service.record_feedback_with_changes(plain, source, f"web-followup:{request_id}")
                 else:
                     plain = value
                     detail = await service.stop(plain, source, f"web-followup:{request_id}")
-                return self._result(error_operation, data=FollowupDetailData(kind="followup_detail", detail=detail))
+                return self._result(error_operation, data=FollowupDetailData(kind="followup_detail", detail=detail),
+                                    changes=self._changes(changes))
             if operation is FollowupWebOperation.RETRY:
                 check = await service.retry_latest(value.task_id, value.expected_task_version, value.expected_followup_version, now)
                 return self._result("followups.retry", data=FollowupCheckData(kind="followup_check", check=check))
@@ -1529,11 +1538,11 @@ class AssistantService:
                 planning = self._planning_value(TaskPlanningInput.model_validate(command.patch.planning), current.task.planning)
             view = await task_service.update(command.task_id, title=title, description=description, deadline=deadline, expected_version=command.expected_version, planning=planning)
             _, reminders = await task_service.get_detail(command.task_id)
-            return self._result("tasks.update", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view))
+            return self._result("tasks.update", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view.reminder_changes))
         if isinstance(command, TaskStatusAction):
             view = await task_service.change_status(command.task_id, status=PersonalTaskStatus(command.status), expected_version=command.expected_version)
             _, reminders = await task_service.get_detail(command.task_id)
-            return self._result("tasks.status", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view))
+            return self._result("tasks.status", task_refs=[self._task_ref(view)], reminder_refs=[self._reminder_ref(item) for item in reminders], changes=self._changes(view.reminder_changes))
         if isinstance(command, ReminderUpdateAction):
             reminder = await reminder_service.update(command.task_id, command.reminder_id, rule=command.rule.model_dump(mode="python", exclude_unset=True), expected_version=command.expected_version, expected_task_version=command.expected_task_version)
             task = await task_service.get(command.task_id)
