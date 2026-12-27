@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -9,6 +10,7 @@ import pytest
 
 from dotclaw.awareness.schema import migrate_v11
 from dotclaw.personal_tasks import calendar_schema
+from dotclaw.personal_tasks.models import InvalidPersonalTaskInput
 from dotclaw.personal_tasks.repository import PersonalTaskStorageError
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
@@ -65,3 +67,24 @@ async def test_v12_does_not_repair_corruption(legacy_calendar, damage):
         db.execute(damage)
     with pytest.raises(PersonalTaskStorageError, match="v12|不支持"):
         await legacy_calendar.initialize()
+
+
+async def test_g04_g22_legacy_preparation_after_event_is_preserved_but_cannot_be_added(legacy_calendar):
+    repo = legacy_calendar
+    # 旧版本允许在事件之后排准备。升级保留原事实，不能把它当作新的合法排期。
+    with closing(repo._connect()) as db:
+        db.execute("""INSERT INTO personal_tasks VALUES('prep','准备材料','','pending',NULL,NULL,
+            '2030-01-01T10:00:00Z','2030-01-01T10:00:00Z',NULL,1,
+            '{"kind":"task","event_time":null,"scheduled_time":{"kind":"date","value":"2030-01-06"},"time_text":"周日","related_task_id":"old"}')""")
+        before = db.execute("SELECT * FROM personal_tasks WHERE id='prep'").fetchone()
+    await repo.initialize()
+    with closing(repo._connect()) as db:
+        assert tuple(db.execute("SELECT * FROM personal_tasks WHERE id='prep'").fetchone()) == tuple(before)
+    prep = await repo.get("prep")
+    assert prep.planning.related_task_id == "old" and prep.planning.start.value.isoformat() == "2030-01-06"
+    await repo.replace(replace(prep, title="补齐材料", version=2), expected_version=1)
+    await repo.initialize()
+    assert (await repo.get("prep")).planning == prep.planning
+    with pytest.raises(InvalidPersonalTaskInput, match="关联事件"):
+        await repo.create(replace(prep, id="new"))
+    assert await repo.get("new") is None
