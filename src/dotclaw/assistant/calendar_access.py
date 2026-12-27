@@ -378,7 +378,18 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             spoken.parse_clocks(text)[0], reselect_from, target.planning.start, snapshot.timezone):
         raise CalendarFailure("invalid_time", "改选只指定了钟点，须保留已展示的日期或明确指定新日期")
     existing = {task.id: task for task in snapshot.tasks}
-    today = caller.current.created_at.astimezone(snapshot.timezone).date()
+    local_input = caller.current.created_at.astimezone(snapshot.timezone)
+    today = local_input.date()
+    if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
+        deadlines = _deadline_clauses(text)
+        for task in prepared.targets:
+            related = [part for part in deadlines if task.title in part or len(prepared.targets) == 1]
+            if related:
+                if len(related) != 1 or sum(t.title in related[0] for t in prepared.targets) > 1:
+                    raise CalendarFailure("needs_preview", "请逐项核对计划的截止时间")
+                _check_deadline(text if len(prepared.targets) == 1 else related[0], task.deadline, local_input)
+            elif task.deadline:
+                raise CalendarFailure("needs_preview", "计划中增加了未明确委托的截止时间，请先核对")
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)
         name = before.title if before else target.title

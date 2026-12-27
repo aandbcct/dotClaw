@@ -450,6 +450,9 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
             before_version=before.version if before else None, after_version=task.version, reason=reason))
         if before:
             result.versions[task.id] = before.version
+        if task.deadline != (before.deadline if before else None):
+            due = _visible_time(task.deadline, zone)
+            result.impacts.append(f"“{task.title}”截止于 {due.value}" if due else f"“{task.title}”将清除截止时间")
         rule = (per_task or {}).get(task.id, constraints)
         changed = time_changed(before, task)
         new_relation = bool(plan.related_task_id and (not before or before.planning.related_task_id != plan.related_task_id))

@@ -1210,3 +1210,36 @@ async def test_g12_g32_a_shared_reminder_applies_once_to_every_named_row(chat, m
     for ref, fire in zip(saved["task_refs"], ("09:30", "10:30"), strict=True):
         reminder, = (await chat.tasks.get_detail(ref["id"]))[1]
         assert reminder.next_fire_at.isoformat() == at(fire).replace("Z", "+00:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 2])
+async def test_g12_g32_only_a_visible_proposal_can_add_an_unrequested_deadline(chat, size):
+    words = "请直接安排复习" if size == 1 else "请把复习和写作直接排进本周"
+    args = plan_args(chat.turn(words), mode="direct")
+    args["items"] = args["items"][:size]
+    args["items"][-1]["deadline"] = at("18:00")
+    draft = await chat.call("plans.save", args)
+    card = draft["calendar_review"]
+    assert card and any(args["items"][-1]["title"] in line and "2032-04-06T18:00" in line for line in card["impacts"])
+    await chat.call("plans.apply", apply_args(draft), error="review_not_presented")
+    assert not await chat.tasks.list(None)
+    await chat.show(card)
+    chat.turn("确认执行")
+    result = await chat.call("plans.apply", apply_args(draft))
+    assert await chat.call("plans.apply", apply_args(draft), replay=True) == result
+    assert result["task_refs"][-1]["deadline"] == {"kind": "datetime", "value": at("18:00")}
+
+
+@pytest.mark.asyncio
+async def test_g12_g32_one_row_plan_respects_an_explicit_deadline_in_direct_mode(chat):
+    args = plan_args(chat.turn("请直接安排复习明天10点，15点截止"), mode="direct")
+    args["items"] = args["items"][:1]
+    args["items"][0]["deadline"] = at("18:00")
+    await chat.call("plans.save", args, error="forbidden")
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    args["items"][0]["deadline"] = at("15:00")
+    draft = await chat.call("plans.save", args)
+    assert not draft["calendar_review"]
+    saved = await chat.call("plans.apply", apply_args(draft))
+    assert saved["task_refs"][0]["deadline"] == {"kind": "datetime", "value": at("15:00")}
