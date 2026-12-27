@@ -179,6 +179,11 @@ def require_coverage(text: str, sources: list[str]) -> None:
 def _auxiliary_only(part: str) -> bool:
     """仅略过独立的提醒、联系分句。另一件事后面有“提醒”，也不能省掉那件事。"""
     action = AUXILIARY.search(part)
+    # “把联系下限改到 9 点”中的改到只作用于联系，不覆盖前面已指定的事项时间。
+    if action and re.fullmatch(
+            rf"(?:请|再|把|将|并)*(?:联系下限|最早联系时间|联系时间限制)(?:改到|改为|调整到|设为)"
+            rf"(?:(?:{WEEKDAY.pattern})|(?:{DATE.pattern}))?{TIME.pattern}", part):
+        return True
     if not action or CREATE.search(part) or MOVE.search(part):
         return False
     prefix = re.sub(r"每月\d{1,2}[日号]|每年(?=\d{1,2}月)", "", part[:action.start()])
@@ -210,8 +215,16 @@ def parse_clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Mat
     return timing, exact, bounds
 
 
+def verify_commit_scope(text: str) -> None:
+    """查阅、暂缓和仅预览的范围是整条前台输入，不能按工具摘录或选中的字段缩小。"""
+    if (NO_COMMIT.search(text) or PREVIEW.search(text) or QUERY.search(text)
+            or re.search(r"暂缓|先暂停|暂时不(?:要)?(?:执行|记录|保存|修改|更新|安排)", text)):
+        raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
+
+
 def verify_unscheduled(text: str) -> None:
     """即使工具没有提供任何排程字段，也不能将已说明日期或时段的事项降为普通待办。"""
+    verify_commit_scope(text)
     timing, _, _ = parse_clocks(text)
     for clause in re.split(r"[，,。；;]|并且|并|然后", timing):
         if "全天" in clause or (not re.search(r"截止|期限|到期", clause)

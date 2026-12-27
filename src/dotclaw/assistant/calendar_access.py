@@ -198,6 +198,7 @@ def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: date
             if (_DECLINE.search(request) or _CLEAR_CONTACT.search(request) or spoken.NO_COMMIT.search(request)
                     or not spoken.matches_auxiliary_time(clause, value.astimezone(now.tzinfo), now)):
                 raise CalendarFailure("forbidden", "实际联系时间与原约定不符")
+    spoken.verify_commit_scope(_BEFORE_CONTACT.sub("", text) if feedback.contact_after else text)
 
 
 def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
@@ -402,9 +403,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         fact = prefix != statement and re.fullmatch(
             r"我?(?:当天|今天|明天|后天)(?:时(?:[到至-]时)?)?我?(?:有(?:一场|一个|个)?)?", scope)
     action = spoken.CREATE if isinstance(prepared.intent, RequestCreateIntent) and not reselect else spoken.ACTION
-    if (spoken.NO_COMMIT.search(text) or spoken.PREVIEW.search(text) or spoken.QUERY.search(text)
-            or spoken.EXCLUDED.search(text)
-            or not (action.search(text) or reported or candidate or fact)):
+    spoken.verify_commit_scope(text)
+    if spoken.EXCLUDED.search(text) or not (action.search(text) or reported or candidate or fact):
         raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
     if reported:
         if not spoken.REPORTED.search(text):

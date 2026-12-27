@@ -1885,3 +1885,47 @@ async def test_g10_g30_relink_checks_the_event_inside_the_write_lock(chat, monke
     row = (await chat.tasks.get_detail(item["id"]))[0]
     assert row.version == 2 and row.planning.related_task_id == later["id"]
     assert row.planning.start.value == datetime.fromisoformat(at("16:00"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["请查一下复习的安排", "先别安排复习", "请先预览复习", "暂缓安排复习"])
+async def test_g06_g12_title_only_cannot_turn_an_inquiry_or_hold_into_a_commit(chat, words):
+    chat.turn(words)
+    result = await chat.call("tasks.create", {"title": "复习"}, error="needs_confirmation")
+    assert not result["receipt_id"] and not await chat.tasks.list(None)
+    assert not await chat.service.calendar.reviews("tool")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["before", "after", "quote", "summary", "reschedule", "hold"])
+async def test_g18_g28_a_hold_applies_to_the_full_feedback_even_outside_the_excerpt(chat, where):
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    key = created["task_refs"][0]["id"]
+    instruction = "材料交了一半"
+    fields = ["summary"]
+    args = {"task_id": key, "expected_task_version": 1, "expected_followup_version": 1, "report": "updated",
+            "update_fields": fields, "summary": "交了一半"}
+    if where == "reschedule":
+        instruction += "，改到明天15点"
+        fields.append("scheduled_time")
+        args["scheduled_time"] = {"kind": "datetime", "value": at("15:00")}
+    if where != "summary":
+        instruction += "，把联系下限改到明天9点"
+        fields.append("contact_after")
+        args["contact_after"] = at("09:00")
+    hold = "暂缓执行" if where == "hold" else "先别执行"
+    words = chat.turn(hold + "，" + instruction if where == "before" else instruction + "，" + hold)
+    args["source_quote"] = instruction if where == "quote" else words
+    failed = await chat.call("followups.feedback", args, error="needs_confirmation")
+    assert not failed["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    assert (await chat.tasks.get_detail(key))[0].version == 1
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT version,contact_after FROM attentions WHERE task_id=?", (key,)).fetchone() == (1, None)
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    args["source_quote"] = chat.turn(instruction)
+    saved = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == saved
+    assert saved["data"]["detail"]["arrangement"]["contact_after"] == args.get("contact_after")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
