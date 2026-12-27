@@ -26,7 +26,7 @@ from .calendar_inputs import (
 from .calendar_approvals import reconcile
 from .calendar_groups import save_group
 from .calendar_planning import PreparedCalendar, check_proposal, combine_constraints, derive_planning, prepare
-from .calendar_reviews import CalendarFailure, allocated, display, load_review, presented_at, receipts
+from .calendar_reviews import CalendarFailure, allocated, display, load_review, presented_at, receipts, require_independent
 from .calendar_service import CalendarCaller
 from .models import (
     AssistantOperationName, AssistantOperationResult, AssistantRequest, RequestCreateIntent, RequestFollowupIntent,
@@ -314,6 +314,8 @@ class CalendarTools:
                         elif isinstance(value, TaskUpdateInput) and value.patch.model_fields_set != {"planning"}:
                             raise CalendarFailure("forbidden", "改选时段只能调整安排")
                 if isinstance(value, TaskCreateInput) and not previous:
+                    # 已有草案时先引导回到原方案，不能提示用户另建一份整组预览。
+                    require_independent(db, title=command.intent.title, current=command.review_id)
                     verify_initial(caller.text, command.intent)
                 prepared = prepare(snapshot, command, ids)
                 if not submission.undo_of and command.mode == "direct":
