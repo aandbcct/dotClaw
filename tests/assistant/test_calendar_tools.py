@@ -1778,3 +1778,46 @@ async def test_g09_g10_g30_reselect_creation_checks_the_original_event_version(c
     task, = selected["task_refs"]
     assert task["planning"]["related_task_id"] == interview["id"]
     assert task["planning"]["scheduled_time"]["value"] == at("11:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase", [
+    "别把联系下限改到明天9点", "联系下限不改到明天9点", "我没有要求把联系下限设为明天9点",
+    "请不要解除联系下限", "明天9点后不要联系",
+])
+async def test_g18_g28_refusing_a_contact_change_does_not_set_or_remove_a_lower_bound(chat, phrase):
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    task_id = created["task_refs"][0]["id"]
+    args = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+            "source_quote": chat.turn("材料交了一半，" + phrase), "report": "updated", "summary": "交了一半",
+            "update_fields": ["summary", "contact_after"], "contact_after": None if "解除" in phrase else at("09:00")}
+    refused = await chat.call("followups.feedback", args, error="forbidden")
+    assert not refused["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        assert db.execute("SELECT version,contact_after FROM attentions WHERE task_id=?", (task_id,)).fetchone() == (1, None)
+    args.update(source_quote=chat.turn("材料交了一半，明天9点前不要联系"), contact_after=at("09:00"))
+    saved = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == saved
+    current = saved["data"]["detail"]["arrangement"]
+    assert current["version"] == 2 and current["contact_after"] == at("09:00")
+
+
+@pytest.mark.asyncio
+async def test_g18_g28_contact_bound_is_not_a_time_limit_on_the_rescheduled_task(chat):
+    created = await chat.call("tasks.create", {"title": "材料", "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "planning": plan("10:00", "11:00"), "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    task_id = created["task_refs"][0]["id"]
+    args = {"task_id": task_id, "expected_task_version": 1, "expected_followup_version": 1,
+            "source_quote": chat.turn("材料交了一半，改到明天15点，别把联系下限改到明天9点"),
+            "report": "updated", "summary": "交了一半", "scheduled_time": {"kind": "datetime", "value": at("15:00")},
+            "update_fields": ["summary", "scheduled_time", "contact_after"], "contact_after": at("09:00")}
+    await chat.call("followups.feedback", args, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    args["source_quote"] = chat.turn("材料交了一半，改到明天15点，明天9点前别联系")
+    result = await chat.call("followups.feedback", args)
+    assert await chat.call("followups.feedback", args, replay=True) == result
+    assert result["data"]["detail"]["arrangement"]["contact_after"] == at("09:00")
+    task = (await chat.tasks.get_detail(task_id))[0]
+    assert task.version == 2 and task.planning.start.value == datetime.fromisoformat(at("15:00"))

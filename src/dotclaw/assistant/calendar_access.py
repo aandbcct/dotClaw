@@ -144,6 +144,8 @@ _SHARED_REMINDER = re.compile(rf"(?:这)?(?:{spoken.NUMBER}项)?(?:都|均|全�
 _DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
 _LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前(?:请)?(?:别|不)|后再联系|联系时间限制")
 _CLEAR_CONTACT = re.compile(r"取消|清除|解除|去掉|撤销|删除|移除")
+# 只把截止到某时刻前不联系视为下限，不能去掉对“改下限”这个动作的否定。
+_BEFORE_CONTACT = re.compile(r"(?<=前)(?:请)?(?:不要|别|不准|不)(?=(?:再)?(?:联系|问我|跟进))")
 _AUX_SPLIT = re.compile(r"[，,。；;]|并且|并|然后|还要|同时|以及")
 
 
@@ -177,9 +179,11 @@ def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: date
             if (not _CLEAR_CONTACT.search(clause) or spoken.NO_COMMIT.search(clause)
                     or _contact_times(clauses) or re.search(r"提醒|通知|闹钟", clause)):
                 raise CalendarFailure("forbidden", "本轮没有明确取消原有联系约定")
-        elif (field == "next_contact" and _DECLINE.search(clause)
-              or not spoken.matches_auxiliary_time(clause, value.astimezone(now.tzinfo), now)):
-            raise CalendarFailure("forbidden", "实际联系时间与原约定不符")
+        else:
+            request = _BEFORE_CONTACT.sub("", clause) if field == "contact_after" else clause
+            if (_DECLINE.search(request) or _CLEAR_CONTACT.search(request) or spoken.NO_COMMIT.search(request)
+                    or not spoken.matches_auxiliary_time(clause, value.astimezone(now.tzinfo), now)):
+                raise CalendarFailure("forbidden", "实际联系时间与原约定不符")
 
 
 def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
@@ -346,6 +350,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     reselect = reselect_from is not None
     if isinstance(prepared.intent, RequestCreateIntent) and not reselect:
         caller = replace(caller, text=spoken.creation_scope(caller, prepared, snapshot))
+    if isinstance(prepared.intent, RequestFollowupIntent) and prepared.intent.feedback.contact_after:
+        caller = replace(caller, text=_BEFORE_CONTACT.sub("", caller.text))
     text = caller.text
     target = prepared.targets[0]
     fact = False

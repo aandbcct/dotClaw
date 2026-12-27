@@ -183,7 +183,7 @@ def _auxiliary_only(part: str) -> bool:
         return False
     prefix = re.sub(r"每月\d{1,2}[日号]|每年(?=\d{1,2}月)", "", part[:action.start()])
     prefix = DURATION.sub("", TIME.sub("", DATE.sub("", WEEKDAY.sub("", prefix))))
-    return bool(re.fullmatch(r"(?:并|还|也|请|要|给我|帮我|记得|不|用|需要|再|额外|顺便|主动|设置|提前|半小时|"
+    return bool(re.fullmatch(r"(?:并|还|也|请|要|给我|帮我|记得|不|别|用|需要|再|额外|顺便|主动|设置|提前|半小时|"
                              r"截止|开始|到期|执行|之|前|后|在|每天|每日|每个工作日|每|明早|明晚|今晚|早上|上午|下午|晚上|\s)*", prefix))
 
 
