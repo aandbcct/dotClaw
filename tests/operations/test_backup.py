@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from dotclaw.bootstrap.storage_lock import StorageInUseError, acquire_storage
+from dotclaw.channel.mobile.devices import Devices
 from dotclaw.operations import backup, restore
 from dotclaw.operations.admission import admit
 from dotclaw.operations.inventory import Installation, MaintenanceError, digest, group
@@ -28,6 +29,25 @@ def _stage(install: Installation, tmp_path: Path) -> Path:
     _create(install, source)
     backup.stage(install, source, staged)
     return staged
+
+
+def test_sandbox_cleanup_precedes_backup_and_switch(current, installation, tmp_path):
+    staged = _stage(installation, tmp_path)
+    sandbox = installation.runtime / "sandbox" / ("dotclaw-sbx-" + "a" * 32)
+    (sandbox / "input").mkdir(parents=True)
+    (sandbox / "owner").write_text('["run","box"]', encoding="utf-8")
+    secret = sandbox / "input" / "test.txt"
+    secret.write_bytes(b"synthetic-private-input")
+    with pytest.raises(MaintenanceError, match="sandbox_cleanup_required"):
+        _create(installation, tmp_path / "blocked")
+    assert not (tmp_path / "blocked").exists()
+    with acquire_storage(installation.database) as owner:
+        with pytest.raises(MaintenanceError, match="sandbox_cleanup_required"):
+            restore.review(installation, owner, staged=staged)
+    assert secret.read_bytes() == b"synthetic-private-input"
+    shutil.copytree(sandbox, staged / "data" / "runtime" / "sandbox" / sandbox.name)
+    with pytest.raises(MaintenanceError, match="sandbox_cleanup_required"):
+        backup.verify(staged)
 
 
 def _write(v12, number: int) -> None:
@@ -548,6 +568,36 @@ def test_review_binds_both_sides_and_rollback_preserves_new_writes(current, inst
         restore.switch(installation, owner, back["confirm"], rollback=change)
         with closing(current._connect()) as db:
             assert db.execute("SELECT id FROM notifications").fetchone()[0] == 12
+
+
+@pytest.mark.parametrize("change", ["bind", "revoke", "replace"])
+def test_mobile_binding_changes_invalidate_confirmation(current, installation, tmp_path, change):
+    directory = installation.root / "data"
+
+    def bind(devices, credential):
+        invitation = devices.invite("https://127.0.0.1:8766")
+        applicant = devices.apply(json.loads(invitation["payload"])["invite"], "测试手机", credential)
+        devices.confirm(invitation["id"], applicant["device_id"])
+
+    if change != "bind":
+        with closing(Devices(directory)) as devices:
+            devices.configure("a" * 64, "127.0.0.1")
+            bind(devices, "dc" * 32)
+    staged = _stage(installation, tmp_path)
+    assert not any("mobile" in name for name in backup.verify(staged)["members"])
+    with acquire_storage(installation.database) as owner:
+        report = restore.review(installation, owner, staged=staged)
+    with closing(Devices(directory)) as devices:
+        if change == "bind":
+            devices.configure("a" * 64, "127.0.0.1")
+        else:
+            devices.load()
+            devices.revoke(devices.active.id)
+        if change != "revoke":
+            bind(devices, "ab" * 32)
+    with acquire_storage(installation.database) as owner:
+        with pytest.raises(MaintenanceError, match="binding_changed"):
+            restore.switch(installation, owner, report["confirm"], staged=staged)
 
 
 def test_restage_and_config_changes_invalidate_confirmation(current, installation, tmp_path):

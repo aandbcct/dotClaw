@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -78,6 +78,14 @@ def _excluded(relative: Path) -> bool:
                     .intersection(relative.parts)))
 
 
+def _backup_member(name: str) -> PurePosixPath:
+    """沙箱的临时输入与清理记录由原宿主回收，不能随运行树复制或回滚。"""
+    path = member(name)
+    if name.casefold().startswith("runtime/sandbox/"):
+        raise MaintenanceError("sandbox_cleanup_required")
+    return path
+
+
 def files(install: Installation) -> Iterator[tuple[str, Path]]:
     """按受管逻辑根取文件，不递归扫描整个用户工作区或项目。"""
     for key, path in {**install.mutable, **install.reference}.items():
@@ -105,8 +113,9 @@ def files(install: Installation) -> Iterator[tuple[str, Path]]:
                 if (key == "sessions" and relative.name in {"media.sqlite3" + ext for ext in SIDECARS}
                         and not item.with_name("media.sqlite3").is_file()):
                     raise MaintenanceError("media_missing")
+                name = _backup_member(key + "/" + relative.as_posix())
                 if item != install.log_file and not _excluded(relative):
-                    yield str(member(key + "/" + relative.as_posix())), item
+                    yield str(name), item
 
 
 def usage_expected(install: Installation) -> bool:
@@ -134,14 +143,23 @@ def source_state(install: Installation) -> dict:
         names.add(name.casefold())
         identities.add(identity)
         contents[name] = _record(path)
-    return {"binding": install.credentials_boundary(), "files": contents}
+    binding = install.credentials_boundary()
+    # 手机绑定独立于业务库和桌面索引。只比较本机文件组的摘要，不复制设备记录或打开私钥。
+    mobile = {p.name: digest(p) for p in group(install.root / "data/mobile.sqlite3") if trusted_path(p).is_file()}
+    key = trusted_path(install.root / "data/mobile.key")
+    if key.exists():
+        info = key.stat()
+        mobile[key.name] = fingerprint([info.st_ino, info.st_size, info.st_mtime_ns])
+    if mobile:
+        binding = fingerprint([binding, mobile])
+    return {"binding": binding, "files": contents}
 
 
 def _bundle_members(data: Path) -> dict[str, dict]:
     members: dict[str, dict] = {}
     names: set[str] = set()
     for path in checked_files(data):
-        rel = member(path.relative_to(data).as_posix())
+        rel = _backup_member(path.relative_to(data).as_posix())
         key = rel.parts[0]
         if (key not in (*DATABASES, *TREES, "settings.json", "cards", "web", "prices")
                 and not (key.startswith("skills_") and key[7:].isdigit())):
