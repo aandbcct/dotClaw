@@ -1598,3 +1598,25 @@ async def test_g30_relink_only_preview_shows_the_new_event_time_and_requires_con
     assert await chat.call("calendar.resolve", decision(card, "accept_change"), replay=True) == accepted
     after = (await chat.tasks.get_detail(item["id"]))[0]
     assert after.version == 2 and after.planning == replace(before.planning, related_task_id=later["id"])
+
+
+@pytest.mark.asyncio
+async def test_g05_moving_a_window_preserves_existing_rules_on_the_destination_day(chat):
+    chat.turn("我的可排时间")
+    initial = (await chat.call("calendar.preferences.get", {}))["data"]
+    monday = {"weekday": 1, "start": "19:00", "end": "22:00", "mode": "block"}
+    tuesday = {**monday, "weekday": 2}
+    saved = (await chat.call("calendar.preferences.set", {
+        "expected_version": initial["version"], "timezone": initial["timezone"], "windows": [monday, tuesday],
+        "source_quote": chat.turn("每周一到周二19点到22点设为禁排时间")}))["data"]
+    request = {"expected_version": saved["version"], "timezone": saved["timezone"],
+               "source_quote": chat.turn("把每周一的禁排时间改到周二20点到22点")}
+    moved = {**tuesday, "start": "20:00"}
+    for bad in ([{**monday, "start": "20:00"}, moved], [moved]):
+        await chat.call("calendar.preferences.set", {**request, "windows": bad}, error="forbidden")
+        assert (await chat.call("calendar.preferences.get", {}))["data"] == saved
+    update = {**request, "windows": [tuesday, moved]}
+    result = await chat.call("calendar.preferences.set", update)
+    assert result["data"]["windows"] == [tuesday, moved]
+    assert result["data"]["version"] == saved["version"] + 1
+    assert await chat.call("calendar.preferences.set", update, replay=True) == result

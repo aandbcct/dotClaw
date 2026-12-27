@@ -100,6 +100,19 @@ def _weekly_windows(text: str, days: set[int], mode: str) -> set[tuple[int, str,
     return result
 
 
+def _weekdays(text: str) -> set[int]:
+    weekdays = "一二三四五六日"
+    days = {weekdays.index(m[2].replace("天", "日")) + 1 for m in WEEKDAY.finditer(text)}
+    for span in re.finditer(r"周([一二三四五六日])(?:到|至|-)(?:周)?([一二三四五六日])", text.replace("周天", "周日")):
+        first, last = weekdays.index(span[1]), weekdays.index(span[2])
+        days.update((first + offset) % 7 + 1 for offset in range((last - first) % 7 + 1))
+    if "每天" in text or "工作日" in text:
+        days.update(range(1, 6))
+    if "每天" in text or "周末" in text:
+        days.update((6, 7))
+    return days
+
+
 def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPreferencesSet) -> None:
     """整周替换保留未委托的规则，逐项删除和重置整周分别核对。"""
     text = re.sub(r"不(?:可(?:以)?排|能排|允许安排|允许排)", "禁排", text)
@@ -118,15 +131,6 @@ def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPr
     if not (re.search(r"以后|每周|每天|工作日|周末|长期|从今|默认|始终|记住", text)
             and re.search(r"设为|设置|改为|改成|改到|保存|记住|新增|增加|添加|删除|移除|禁止安排|只排|只许|只允许", text)):
         raise CalendarFailure("forbidden", "请明确要求长期设置可排时间")
-    weekdays = "一二三四五六日"
-    days = {weekdays.index(m[2].replace("天", "日")) + 1 for m in WEEKDAY.finditer(text)}
-    for span in re.finditer(r"周([一二三四五六日])(?:到|至|-)(?:周)?([一二三四五六日])", text.replace("周天", "周日")):
-        first, last = weekdays.index(span[1]), weekdays.index(span[2])
-        days.update((first + offset) % 7 + 1 for offset in range((last - first) % 7 + 1))
-    if "每天" in text or "工作日" in text:
-        days.update(range(1, 6))
-    if "每天" in text or "周末" in text:
-        days.update((6, 7))
     modes = {"allow": r"可排|只排|只许|只允许", "block": r"禁排|禁止安排",
              "prefer": r"优先|偏好", "avoid": r"尽量避开|尽量不排"}
     # 先从原规则和本轮指令算出完整结果，再与工具提交的整周集合比对。
@@ -139,12 +143,13 @@ def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPr
     if len(old_modes) > 1 or len(new_modes) != 1:
         raise CalendarFailure("forbidden", "请明确可排、禁排或偏好的规则类型")
     mode = next(iter(new_modes))
-    replacing = len(split) == 2 and old_modes and not re.search(r"新增|增加|添加", text)
+    replacing = len(split) == 2 and (old_modes or "改" in text) and not re.search(r"新增|增加|添加", text)
+    days = _weekdays(source if replacing else text)
     if deleting:
         removed = _weekly_windows(text, days, mode)
         expected = prior - removed
     elif replacing:
-        previous_mode = next(iter(old_modes))
+        previous_mode = next(iter(old_modes or new_modes))
         if TIME.search(WEEKDAY.sub("", source)):
             removed = _weekly_windows(source, days, previous_mode)
         else:
@@ -152,7 +157,7 @@ def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPr
             if len(removed) != len(days) or {w[0] for w in removed} != days:
                 raise CalendarFailure("forbidden", "请明确要替换的原时段")
         new_times = target if TIME.search(WEEKDAY.sub("", target)) else source
-        expected = (prior - removed) | _weekly_windows(new_times, days, mode)
+        expected = (prior - removed) | _weekly_windows(new_times, _weekdays(target) or days, mode)
     else:
         removed = set()
         expected = prior | _weekly_windows(text, days, mode)
