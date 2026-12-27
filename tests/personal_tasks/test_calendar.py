@@ -125,8 +125,11 @@ def test_alternative_avoids_target_and_preparation_time_is_bounded():
     assert check_changes(snapshot(new), [task("准备", at(14), at(15, 1), related=new.id)]).violations
     earlier = check_changes(snapshot(new, prep), [task(new.id, at(9), at(10), event=True)])
     assert not earlier.violations and earlier.versions[prep.id] == 1
-    assert any("准备" in line and "未自动改期" in line and "2026-12-28T09:00" in line
-               and "2026-12-28T10:00" in line for line in earlier.impacts)
+    # 当前整点仍是空闲事实。真正可接受的候选从下一个整分钟开始，不能在确认时已经过期。
+    available = find_slots(snapshot(new, prep), Constraints(duration_minutes=60))
+    assert available.free[0].start == NOW and available.candidates[0].start == NOW + timedelta(minutes=1)
+    assert any("准备" in line and "未自动改期" in line and "2026-12-28T09:01:00+08:00" in line
+               and "2026-12-28T10:01:00+08:00" in line for line in earlier.impacts)
     assert prep.planning.start.value == at(14)
     assert check_changes(snapshot(), [new], Constraints(deadline=at(15, 59))).violations
 
