@@ -10,7 +10,7 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
-from .calendar_access import preflight, require_direct, spoken_window, verified_inverse, verify_quote
+from .calendar_access import preflight, require_coverage, require_direct, spoken_window, verified_inverse, verify_quote
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import combine_constraints, prepare
@@ -130,6 +130,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
                         constraints = combine_constraints(constraints, old.constraints)
             submission = CalendarSubmission(intent=intent, mode="preview", source_quote=quote,
                 constraints=constraints or {}, locked_task_ids=locks, undo_of=undo_of)
+            if not undo_of:
+                require_coverage(caller.text, submission.constraints.sources)
             if not undo_of and (single or plan and len(value.items) == 1):
                 limits = spoken_window(caller, submission, tools.calendar.zone)
                 submission = submission.model_copy(update={"constraints": combine_constraints(submission.constraints, limits)})

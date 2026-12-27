@@ -16,7 +16,7 @@ from ..personal_tasks.models import InvalidPersonalTaskInput, validate_planning_
 from ..personal_tasks.repository import PersonalTaskNotFound, PersonalTaskVersionConflict
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    decision_matches, matches_choice, matches_group, preflight, require_direct, spoken_window, tool_caller,
+    decision_matches, matches_choice, matches_group, preflight, require_coverage, require_direct, spoken_window, tool_caller,
     verified_inverse, verify_initial, verify_input, verify_preferences, verify_quote,
 )
 from .calendar_inputs import (
@@ -87,6 +87,8 @@ class CalendarTools:
                 elif isinstance(value, CalendarReceiptInput):
                     data = CalendarReceipts(items=receipts(db, caller.origin, value.receipt_id))
                 else:
+                    scope = value.constraints if isinstance(value, CalendarCheckInput) else value
+                    require_coverage(caller.text, scope.sources)
                     snapshot = await asyncio.to_thread(read_snapshot, db, self.calendar.zone, now)
                     if isinstance(value, CalendarQuery):
                         data = query_calendar(snapshot, value)
@@ -331,6 +333,8 @@ class CalendarTools:
                     # 已有草案时先引导回到原方案，不能提示用户另建一份整组预览。
                     require_independent(db, title=command.intent.title, current=command.review_id)
                     verify_initial(caller.text, command.intent)
+                if not submission.undo_of:
+                    require_coverage(caller.text, command.constraints.sources)
                 prepared = prepare(snapshot, command, ids)
                 if not submission.undo_of and command.mode == "direct":
                     if previous:
@@ -344,7 +348,7 @@ class CalendarTools:
                         candidate = self.candidate(db, caller, prepared)
                     try:
                         require_direct(caller, prepared, snapshot, reported=command.change_origin == "reported",
-                                       candidate=candidate)
+                                       candidate=candidate, reselect=previous is not None)
                     except CalendarFailure as error:
                         if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput) or previous:
                             raise

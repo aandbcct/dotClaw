@@ -33,6 +33,10 @@ _NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不�
                         r"没(?:有)?(?:让|要求|叫|打算|准备|取消)|不(?:打算|准备|同意|允许|去|应该|取消|撤销|撤掉)|未取消|不再|怎么|如何|为什么|能否|可否|吗|"
                         r"假如|如果|假设|举例|比如|是否|能不能|有空吗|何时|什么时候|哪(?:段|天)|先看|先给|[?？]|[“”「」\"]")
 _PREVIEW = re.compile(r"规划|建议|推荐|方案|草案|预览|看看|可不可以")
+_QUERY = re.compile(r"查询|查一下|查查|查阅|查看|看一下|看下|有哪些|有没有|有无|想知道|想了解|告诉我|列出|什么时候|多少|几时|几点|什么安排")
+_CREATE = re.compile(r"(?<!的)安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增")
+_AUXILIARY = re.compile(r"提醒|通知|叫我|闹钟|跟进|追踪|督促|联系|再问|问我|确认.*进度|检查.*进展")
+_EXTERNAL = re.compile(r"(?:外部|其他|其它|第三方|公司|工作|共享|谷歌|苹果|钉钉|飞书)(?:的)?(?:日历|日程|忙闲)|google\s*(?:calendar|日历)|outlook|icloud", re.I)
 _DO = re.compile(r"安排|排进|排到|排好|排入|排上|约在|约到|定在|定到|放到|加到|记下|记到|记录|登记|创建|新增|改到|改成|改为|挪到|调整到|改期|提前到|推迟到|延长到|取消|清除|清空|撤销|撤掉|完成|做完|办完|保留")
 _REPORTED = re.compile(r"(?:对方|通知|刚刚|已经|已|临时).*(?:改|调整|提前|推迟|挪|延)")
 _OPTIMIZE = re.compile(r"重排|重新(?:帮我)?(?:安)?排|优化|帮我选|找(?:个|一段|时间|空档)|另找|挪一挪")
@@ -40,7 +44,7 @@ _NUMBER = r"(?:\d{1,3}|[零一二两三四五六七八九十]{1,3})"
 _TIME = re.compile(rf"(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*(?P<h>{_NUMBER})"
                    rf"(?:[:：](?P<m>[0-5]\d)|点(?P<cn>半|{_NUMBER}分?)?)")
 _WEEKDAY = re.compile(r"(本|这|下)?周([一二三四五六日天])")
-_MOVE = re.compile(r"改到|改为|改成|挪到|调整到|推迟到|提前到")
+_MOVE = re.compile(r"改期(?:到|至|为)?|改到|改为|改成|挪到|调整到|推迟到|提前到")
 _DURATION = re.compile(rf"({_NUMBER})(?:个)?(小时|分钟)")
 _DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
 _DIGITS["两"] = 2
@@ -133,9 +137,16 @@ def verify_preferences(text: str, before: CalendarPreferences, after: CalendarPr
             raise CalendarFailure("forbidden", "提交的整周窗口与明确指定的日期、时段或类型不一致")
 
 
+def require_coverage(text: str, sources: list[str]) -> None:
+    if _EXTERNAL.search(text) and not any(source != "local" for source in sources):
+        raise CalendarFailure("needs_confirmation", "本轮要求核对外部日历，请补充来源或明确改为仅按本地日程办理")
+
+
 def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
     """只看要办理的时间，原时刻、提醒和联系约定不算新安排的指定时刻。"""
-    timing = re.split(r"[，,。；;](?:并|再|请|记得|还要|提前|跟进|提醒)", text, maxsplit=1)[0]
+    clauses = re.split(r"[，,。；;]", text)
+    timing = "，".join(part for index, part in enumerate(clauses)
+                      if not index or not _AUXILIARY.search(part) or _CREATE.search(part) or _MOVE.search(part))
     timing = _MOVE.split(timing)[-1]
     clocks = list(_TIME.finditer(_WEEKDAY.sub("", timing)))
     exact, bounds = [], []
@@ -155,7 +166,9 @@ def _clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]
 
 def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: ZoneInfo) -> Constraints | None:
     timing, _, bounds = _clocks(caller.text)
-    if not bounds:
+    # “下午三点”已指定时刻；只有单独的“下午”“晚上”才采用委托窗口。
+    period = re.search(r"下午(?!茶)|晚上", _TIME.sub("", timing))
+    if not bounds and not period:
         return None
     today = caller.current.created_at.astimezone(zone).date()
     day = next((today + timedelta(days=n) for n, label in enumerate(("今天", "明天", "后天")) if label in timing), None)
@@ -172,13 +185,17 @@ def spoken_window(caller: CalendarCaller, command: CalendarSubmission, zone: Zon
         if not isinstance(hint, datetime):
             raise CalendarFailure("needs_confirmation", "请明确可排时间所属的日期")
         day = hint.astimezone(zone).date()
-    start = datetime.combine(day, datetime.min.time(), zone)
-    end = start + timedelta(days=1)
+    midnight = datetime.combine(day, datetime.min.time(), zone)
+    if period:
+        lower, upper = (13, 18) if period[0] == "下午" else (19, 21)
+        start, end = midnight.replace(hour=lower), midnight.replace(hour=upper)
+    else:
+        start, end = midnight, midnight + timedelta(days=1)
     for edge, match in bounds:
         hour, minute = _clock_parts(match)
         if not 0 <= hour < 24 or not 0 <= minute < 60:
             raise CalendarFailure("invalid_time", "委托时刻无效")
-        bound = start.replace(hour=hour, minute=minute)
+        bound = midnight.replace(hour=hour, minute=minute)
         if bound.utcoffset() != bound.replace(fold=1).utcoffset():
             raise CalendarFailure("needs_confirmation", "时限落在当地跳时或回拨，请明确实际时刻")
         if edge == "from_":
@@ -388,12 +405,16 @@ def verified_inverse(db: sqlite3.Connection, caller: CalendarCaller, receipt_id:
 
 
 def verify_initial(text: str, intent: RequestCreateIntent) -> None:
-    if any(item.reminders for item in intent.plan_items or [intent]) and not re.search(r"提醒|通知|叫我|闹钟", text):
+    negative = r"(?:不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭)(?:给我|再|任何|主动|自动|额外|设置|提前)*"
+    reminder = r"(?:提醒|通知|叫我|闹钟)"
+    contact = r"(?:跟进|追踪|盯|督促|再问|问我|确认.*进度|检查.*进展)"
+    if any(item.reminders for item in intent.plan_items or [intent]) and (
+            not re.search(reminder, text) or re.search(negative + reminder, text)):
         raise CalendarFailure("forbidden", "本轮未明确委托添加提醒")
     if intent.initial_followup:
         quote = intent.initial_followup.source_quote
         verify_quote(text, quote)
-        if not re.search(r"跟进|追踪|盯|督促|再问|问我|确认.*进度|检查.*进展", quote):
+        if not re.search(contact, quote) or re.search(negative + contact, text):
             raise CalendarFailure("forbidden", "原文中没有明确的跟进约定")
 
 
@@ -486,8 +507,26 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
         raise CalendarFailure("forbidden", "请明确每项已排事项的完成、取消或释放操作")
 
 
+def _single_item_scope(text: str, name: str) -> None:
+    """只允许本项与其时间限制、提醒和跟进分句。无法对应的并列事项先走整组预览。"""
+    masked = text.replace("◆", "").replace(name, "◆")
+    count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", masked)
+    if count and _number(count[1]) > 1:
+        raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
+    for part in re.split(r"[，,。；;、]|以及|还有|和|与", masked):
+        if not part or "◆" in part or _AUXILIARY.search(part):
+            continue
+        scope = _TIME.sub("", _WEEKDAY.sub("", part))
+        scope = _DURATION.sub("", _MOVE.sub("", scope))
+        if re.fullmatch(r"(?:明天|今天|后天|本周|这周|下周|上午|下午|晚上|中午|凌晨|给我|帮我|请|在|从|到|至|改|前|后|之|以|"
+                        r"最早|最晚|最迟|截止|不得晚于|不晚于|不早于|开始|结束|之间|时段内|要|只|需|连续|"
+                        r"就|那|还|你|来|自己|定|时长|估计|估时|保留重叠|允许重叠|直接|安排|[！!\s])*", scope):
+            continue
+        raise CalendarFailure("needs_preview", "有分句无法归入本项，请先核对完整安排")
+
+
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
-                   *, reported: bool = False, candidate: bool = False) -> None:
+                   *, reported: bool = False, candidate: bool = False, reselect: bool = False) -> None:
     text = caller.text
     target = prepared.targets[0]
     fact = False
@@ -501,7 +540,9 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             r"我?(?:当天|今天|明天|后天)(?:时(?:[到至-]时)?)?我?(?:有(?:一场|一个|个)?)?", scope)
             and (target.planning.start.kind == "datetime") == bool(count)
             and bool(target.planning.end_time) == (count == 2))
-    if _NO_COMMIT.search(text) or _PREVIEW.search(text) or not (_DO.search(text) or reported or candidate or fact):
+    action = _CREATE if isinstance(prepared.intent, RequestCreateIntent) and not reselect else _DO
+    if (_NO_COMMIT.search(text) or _PREVIEW.search(text) or _QUERY.search(text)
+            or not (action.search(text) or reported or candidate or fact)):
         raise CalendarFailure("needs_confirmation", "当前输入未明确委托执行，请先展示方案或澄清")
     if reported and not _REPORTED.search(text):
         raise CalendarFailure("forbidden", "未核实对方已改期的事实，不能以报告登记")
@@ -517,11 +558,7 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         if before and not candidate:
             _same_name_target(text, snapshot, caller, target.id, name)
         if len(prepared.targets) == 1 and not candidate and target.status in ACTIVE:
-            masked = text.replace(name, "◆")
-            count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", masked)
-            if (count and _number(count[1]) > 1 or re.search(
-                    r"(?:、|和|与|以及|还有)◆|◆(?:、|和|与|以及|还有)(?!提醒|跟进|通知)", masked)):
-                raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
+            _single_item_scope(text, name)
         if before and isinstance(prepared.intent, RequestUpdateIntent) and (
                 target.title != before.title and target.title not in text
                 or target.description != before.description and not re.search(r"说明|描述|备注", text)

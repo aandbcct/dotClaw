@@ -795,3 +795,29 @@ async def test_g26_an_hour_is_not_an_acceptance_of_every_change_in_the_group(cha
     chat.turn("确认复习和写作")
     all_items = await chat.call("plans.apply", apply_args(draft))
     assert [ref["title"] for ref in all_items["task_refs"]] == ["复习", "写作"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "请直接安排复习明天10点，写作明天11点",
+    "请直接安排复习明天10点；写作明天11点",
+    "请把复习明天10点和写作明天11点都排好",
+    "安排复习明天10点，写作也要排进本周",
+])
+async def test_g12_separate_clauses_do_not_authorize_one_row_from_a_list(chat, text):
+    quote = chat.turn(text)
+    await chat.call("tasks.create", {"title": "复习", "source_quote": quote,
+                    "planning": plan("10:00", "11:00")}, error="needs_preview")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+async def test_g21_group_or_slot_lookup_cannot_ignore_external_scope(chat):
+    quote = chat.turn("先核对外部日历，再把复习和写作都直接排进本周")
+    await chat.call("plans.save", plan_args(quote, mode="direct"), error="needs_confirmation")
+    chat.turn("核对外部日历，明天健身什么时候有空")
+    await chat.call("calendar.freebusy", {"from": at("10:00"), "until": at("12:00"),
+                    "duration_minutes": 60, "subject": "健身"}, error="needs_confirmation")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM assistant_requests").fetchone()[0] == 0
+    assert not await chat.tasks.list(None)

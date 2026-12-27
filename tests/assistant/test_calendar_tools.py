@@ -931,3 +931,75 @@ async def test_g02_g09_another_activity_cannot_take_a_displayed_conflict_alterna
     assert len(await chat.tasks.list(None)) == 1
     await chat.call("tasks.create", {**alternative, "source_quote": chat.turn("那就改到三点半")})
     assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "查一下明天健身的安排", "帮我查询明天安排了哪些健身活动", "让我看下明天健身的安排",
+    "我想知道明天健身的安排", "取消健身", "健身已经完成", "把健身改到明天10点",
+])
+async def test_g06_a_request_to_read_or_change_something_does_not_authorize_a_new_task(chat, text):
+    quote = chat.turn(text)
+    await chat.call("tasks.create", {"title": "健身", "planning": plan("10:00", "11:00"),
+                    "source_quote": quote}, error="needs_confirmation")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,first", [
+    ("明天，请在18点后安排健身一小时", "18:00"),
+    ("明天下午安排健身一小时", "13:00"),
+    ("明天晚上安排健身一小时，提前半小时提醒", "19:00"),
+])
+async def test_g06_an_introductory_date_and_part_of_day_both_constrain_allocation(chat, text, first):
+    quote = chat.turn(text)
+    base = {"title": "健身", "source_quote": quote, "constraints": {"duration_minutes": 60}}
+    await chat.call("tasks.create", {**base, "planning": plan("10:00", "11:00")}, error="invalid_time")
+    assert not await chat.tasks.list(None)
+    if "提醒" in quote:
+        base["reminders"] = [{"kind": "before_scheduled", "offset_minutes": 30}]
+    saved = await chat.call("tasks.create", {**base, "planning": {"kind": "task"}})
+    assert saved["task_refs"][0]["planning"]["scheduled_time"]["value"] == at(first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["外部日历", "公司日历", "Google Calendar"])
+async def test_g21_external_check_cannot_be_dropped_when_assigning_time(chat, source):
+    quote = chat.turn(f"先核对{source}再安排明天10点健身一小时")
+    base = {"title": "健身", "source_quote": quote, "planning": plan("10:00", "11:00")}
+    for constraint in ({}, {"sources": ["local"]}):
+        error = await chat.call("tasks.create", {**base, "constraints": constraint}, error="needs_confirmation")
+        assert "外部" in error["error"]["message"]
+    await chat.call("tasks.create", {**base, "constraints": {"sources": ["work"]}}, error="invalid_time")
+    assert not await chat.tasks.list(None)
+    local = chat.turn("那就按本地日历安排明天10点健身一小时")
+    await chat.call("tasks.create", {**base, "source_quote": local})
+    assert len(await chat.tasks.list(None)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["把10点的面试改期", "把周二10点的面试改期到周三", "给10点面试改期"])
+async def test_g31_an_old_clock_before_the_move_is_not_the_selected_time(chat, words):
+    original = (await chat.create("面试", "10:00", "11:00", event=True))["task_refs"][0]
+    proposal = await chat.call("tasks.update", {"task_id": original["id"], "expected_version": 1,
+        "patch": {"planning": plan("10:00", "11:00", day=7, event=True)}, "source_quote": chat.turn(words)})
+    assert proposal["calendar_review"]["decisions"] == ["accept_change", "abandon"]
+    assert (await chat.tasks.get_detail(original["id"]))[0].version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reminder", "followup", "both"])
+async def test_g32_declined_addons_are_not_authorized_by_words_in_the_negative_clause(chat, action):
+    quote = chat.turn("安排明天10点到11点的面试，不提醒也不跟进")
+    base = {"title": "面试", "source_quote": quote, "planning": plan("10:00", "11:00", event=True)}
+    args = dict(base)
+    if action != "followup":
+        args["reminders"] = [{"kind": "before_event", "offset_minutes": 30}]
+    if action != "reminder":
+        args["followup"] = {"agreement": "跟进", "source_quote": "跟进"}
+    await chat.call("tasks.create", args, error="forbidden")
+    assert not await chat.tasks.list(None)
+    result = await chat.call("tasks.create", base)
+    assert not result["reminder_refs"] and result["data"] is None
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM attentions").fetchone()[0] == 0
