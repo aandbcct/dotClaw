@@ -1157,6 +1157,12 @@ async def test_g13_g27_ordinary_batch_checks_unplaced_target_before_releasing_ei
 @pytest.mark.parametrize("words", [
     "请直接安排复习，取消写作",
     "请直接安排复习，写作已完成",
+    "请直接安排复习，写作完成了",
+    "请直接安排复习，写作已经做完了",
+    "请直接安排复习，写作另议",
+    "请直接安排复习或写作",
+    "请直接安排复习或者写作",
+    "请直接安排复习/写作",
     "请把复习跟写作跟运动直接排进本周",
     "请把复习跟写作直接排进本周",
 ])
@@ -1243,3 +1249,96 @@ async def test_g12_g32_one_row_plan_respects_an_explicit_deadline_in_direct_mode
     assert not draft["calendar_review"]
     saved = await chat.call("plans.apply", apply_args(draft))
     assert saved["task_refs"][0]["deadline"] == {"kind": "datetime", "value": at("15:00")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["hour", "extended", "compound", "exact"])
+async def test_g06_g12_every_all_day_fact_keeps_its_date_and_next_day_boundary(chat, mode):
+    first = "调研和测试" if mode == "compound" else "休假"
+    quote = chat.turn(f"请直接记下明天全天{first}、后天全天出差")
+    args = plan_args(quote, mode="direct")
+    for day, row, title in zip((6, 7), args["items"], (first, "出差"), strict=True):
+        row["title"] = title
+        if mode == "hour" or mode == "compound" and day == 6:
+            row["planning"] = plan("10:00", "11:00", day=day)
+        else:
+            end = day + (2 if mode == "extended" and day == 7 else 1)
+            row["planning"] = {"kind": "task", "scheduled_time": {"kind": "date", "value": f"2032-04-{day:02}"},
+                               "end_time": {"kind": "date", "value": f"2032-04-{end:02}"}}
+    if mode != "exact":
+        refused = await chat.call("plans.save", args, error="invalid_time")
+        assert not refused["receipt_id"] and not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+        return
+    draft = await chat.call("plans.save", args)
+    assert not draft["calendar_review"]
+    result = await chat.call("plans.apply", apply_args(draft))
+    assert await chat.call("plans.apply", apply_args(draft), replay=True) == result
+    for row, created in zip(args["items"], result["task_refs"], strict=True):
+        assert created["planning"]["scheduled_time"] == row["planning"]["scheduled_time"]
+        assert created["planning"]["end_time"] == row["planning"]["end_time"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["omitted", "wrong_day", "swapped"])
+async def test_g06_g12_inline_deadline_stays_with_its_original_row(chat, bad):
+    args = plan_args(chat.turn("请直接安排复习并明天截止，写作后天"), mode="direct")
+    first, second = args["items"]
+    second["planning"] = plan("11:00", "12:00", day=7)
+    if bad == "wrong_day":
+        first["deadline"] = "2032-04-07"
+    if bad == "swapped":
+        second["deadline"] = "2032-04-07"
+    failed = await chat.call("plans.save", args, error="forbidden")
+    assert not failed["receipt_id"] and not await chat.tasks.list(None)
+    assert not await chat.service.calendar.reviews("tool")
+    first["deadline"] = "2032-04-06"
+    second.pop("deadline", None)
+    draft = await chat.call("plans.save", args)
+    assert not draft["calendar_review"]
+    saved = await chat.call("plans.apply", apply_args(draft))
+    assert await chat.call("plans.apply", apply_args(draft), replay=True) == saved
+    first, second = saved["task_refs"]
+    assert first["deadline"] == {"kind": "date", "value": "2032-04-06"}
+    assert second["deadline"] is None and second["planning"]["scheduled_time"]["value"] == at("11:00", 7)
+
+
+@pytest.mark.asyncio
+async def test_g12_inline_deadline_cannot_disappear_on_existing_task_batch(chat):
+    originals = []
+    for title in ("复习", "写作"):
+        chat.turn("记下" + title)
+        originals.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+    changes = [move(originals[0], "10:00", "11:00"), move(originals[1], "11:00", "12:00")]
+    changes[1]["patch"]["planning"] = plan("11:00", "12:00", day=7)
+    quote = chat.turn("请直接安排复习并明天截止，写作后天")
+    failed = await chat.call("batch.prepare", batch_args(quote, changes, direct=True), error="forbidden")
+    assert not failed["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    assert all(t.version == 1 and not t.planning.start and not t.deadline for t in await chat.tasks.list(None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["preview", "direct"])
+@pytest.mark.parametrize("fact", ["deadline", "all_day"])
+async def test_g06_g12_conflict_does_not_replace_an_explicit_date_or_deadline_check(chat, mode, fact):
+    await chat.create("组会", "10:00", "11:00")
+    words = "请直接安排复习并明天截止，写作后天" if fact == "deadline" else "请直接记下明天全天复习、后天全天写作"
+    args = plan_args(chat.turn(words), mode=mode)
+    args["items"][1]["planning"] = plan("10:00", "11:00", day=7)
+    result = await chat.call("plans.save", args, error="forbidden" if fact == "deadline" else "invalid_time")
+    assert not result["receipt_id"] and not await chat.service.calendar.reviews("tool")
+    existing, = await chat.tasks.list(None)
+    assert existing.version == 1 and existing.title == "组会"
+
+
+@pytest.mark.asyncio
+async def test_g12_g32_existing_task_batch_cannot_silently_drop_a_shared_reminder(chat):
+    originals = []
+    for title in ("复习", "写作"):
+        chat.turn("记下" + title)
+        originals.append((await chat.call("tasks.create", {"title": title}))["task_refs"][0])
+    changes = [move(originals[0], "10:00", "11:00"), move(originals[1], "11:00", "12:00")]
+    quote = chat.turn("请直接安排复习、写作都提前半小时提醒")
+    draft = await chat.call("batch.prepare", batch_args(quote, changes, direct=True))
+    assert draft["calendar_review"] and not draft["receipt_id"]
+    await chat.call("batch.apply", apply_args(draft), error="review_not_presented")
+    assert all(t.version == 1 and not t.planning.start for t in await chat.tasks.list(None))

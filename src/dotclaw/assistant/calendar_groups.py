@@ -13,7 +13,7 @@ from ..personal_tasks.calendar_store import read_snapshot
 from ..personal_tasks.models import InvalidPersonalTaskInput, PersonalTaskKind
 from ..tools.base import ToolExecutionContext
 from .calendar_access import (
-    preflight, require_direct, verified_inverse, verify_initial, verify_quote, verify_task_fields,
+    preflight, require_direct, verified_inverse, verify_group_facts, verify_initial, verify_quote, verify_task_fields,
 )
 from .calendar_approvals import reconcile
 from .calendar_inputs import CalendarSubmission
@@ -23,7 +23,7 @@ from .calendar_reviews import (
     require_independent, retire, save_review,
 )
 from .calendar_service import CalendarCaller, _has_conflict, _review_result
-from .calendar_text import ITEM_SEPARATOR, require_coverage, spoken_window
+from .calendar_text import group_clauses, require_coverage, spoken_window
 from .models import (
     AssistantOperationResult, AssistantRequest,
     PlanItem, RequestBatchIntent, RequestCreateIntent, RequestDetailData,
@@ -121,12 +121,11 @@ def _bind_row_windows(caller: CalendarCaller, command: CalendarSubmission, snaps
         return
     if len(rows) < 2:
         return
-    parts = ITEM_SEPARATOR.split(caller.text)
+    clauses = group_clauses(caller.text, {title for title, _ in rows})
     for title, row in rows:
-        clauses = [part for part in parts if title in part]
-        if len(clauses) != 1 or sum(name in clauses[0] for name, _ in rows) != 1:
+        if title not in clauses:
             continue
-        limits = spoken_window(replace(caller, text=clauses[0]), command, snapshot.timezone)
+        limits = spoken_window(replace(caller, text=clauses[title]), command, snapshot.timezone)
         if limits:
             row.constraints = combine_constraints(limits, row.constraints)
 
@@ -186,6 +185,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             ids = allocated(caller.key, len(intent.plan_items)) if plan else []
             prepared = prepare(snapshot, submission, ids, db)
             if not undo_of:
+                if not single:
+                    verify_group_facts(caller.text, prepared, caller.current.created_at.astimezone(snapshot.timezone))
                 if not plan:
                     verify_task_fields(caller, prepared, snapshot)
                 for target in prepared.targets:

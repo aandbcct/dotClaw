@@ -11,7 +11,7 @@ from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_models import (
     CalendarPreferences, CalendarPreferencesSet, CalendarSnapshot, Constraints, Interval,
 )
-from ..personal_tasks.models import TaskDeadline
+from ..personal_tasks.models import TaskDeadline, TaskPlanning
 from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .calendar_reviews import CalendarFailure
@@ -550,11 +550,50 @@ def release_matches(text: str, title: str, action: str, start: TaskDeadline | No
     return bool(re.fullmatch(rf"{words}(?:◆{words}{verb}|{verb}{words}◆){words}", clause))
 
 
+def group_clauses(text: str, names: set[str], *, direct: bool = False,
+                  allow_shared_reminder: bool = False) -> dict[str, str]:
+    """先遮住完整标题再分句。约束只绑定确定的行，同轮直办还要求每条指令都能对应。"""
+    pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
+    text = text.replace("◆", "")
+    terms = pattern.findall(text)
+    masked = pattern.sub("◆", text)
+    if direct:
+        counts = re.findall(rf"({NUMBER})(?:项|件事|个任务)", masked)
+        if len(terms) != len(names) or set(terms) != names or any(number(n) != len(names) for n in counts):
+            raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
+    labels = iter(terms)
+    rows = {}
+    for clause in ITEM_SEPARATOR.split(masked.strip("。！!")):
+        keys = [next(labels) for _ in range(clause.count("◆"))]
+        if len(keys) == 1 and terms.count(keys[0]) == 1:
+            rows[keys[0]] = clause
+            continue
+        if not direct:
+            continue
+        if allow_shared_reminder and re.fullmatch(
+                rf"(?:这)?(?:{NUMBER}项)?(?:都|均|全部|每项|各自)(?:提醒|通知|叫我|闹钟)我?", LEAD.sub("", clause)):
+            continue
+        raise CalendarFailure("needs_preview", "请逐项核对委托对象和办理方式")
+    return rows
+
+
+def scheduling_clause(clause: str) -> bool:
+    """整组直办只接受可辨认的排期和时间修饰语。其余意图须先展示，不靠枚举否定词放行。"""
+    scope = LEAD.sub("", clause)
+    scope = DURATION.sub("", TIME.sub("", DATE.sub("", WEEKDAY.sub("", scope))))
+    scope = re.sub(rf"{NUMBER}(?:项|件事|个任务)", "", scope)
+    scope = MOVE.sub("", CREATE.sub("", scope))
+    return bool(re.fullmatch(
+        r"(?:◆|我|请|帮我|替我|给我|先|把|将|在|也|要|的|已|直接|都|全部|这|一起|同时|并|"
+        r"从|到|至|前|后|之前|之后|开始|连续|时长|共|本周|这周|下周|上午|下午|晚上|中午|凌晨|早上|"
+        r"全天|次日|截止|到期|期限|提醒|通知|叫我|闹钟|不占用|透明|标为空闲|[！!\s–—-])*", scope))
+
+
 def verify_single_item(text: str, name: str) -> None:
     """只允许本项与其时间限制、提醒和跟进分句。无法对应的并列事项先走整组预览。"""
     masked = text.replace("◆", "").replace(name, "◆")
     count = re.search(rf"({NUMBER})(?:项|件事|个任务)", masked)
-    if count and number(count[1]) > 1:
+    if (count and number(count[1]) > 1) or re.search(r"或|二选一|选其一|还是|[/／]", masked):
         raise CalendarFailure("needs_preview", "请先展示整组安排，不能只办理其中一项")
     for part in ITEM_SEPARATOR.split(masked):
         if not part or "◆" in part or _auxiliary_only(part):
@@ -598,6 +637,13 @@ def matches_span(timing: str, times: list[re.Match], start: datetime, end: datet
     return end.date() == start.date() + timedelta(days=int(overnight))
 
 
+def verify_all_day(text: str, plan: TaskPlanning, today: date) -> None:
+    if (not plan.start or plan.start.kind != "date" or not plan.end_time
+            or plan.end_time.value != plan.start.value + timedelta(days=1)
+            or not DATE.search(text) or not _matches_day(text, plan.start.value, today)):
+        raise CalendarFailure("invalid_time", "全天须使用指定日期和当地次日边界")
+
+
 def verify_times(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneInfo) -> None:
     """只核对能从委托明确提取的期限；相对日期以原输入日为准。"""
     text = caller.text
@@ -619,9 +665,8 @@ def verify_times(caller: CalendarCaller, prepared: PreparedCalendar, zone: ZoneI
                 raise CalendarFailure("invalid_time", "安排不在本周委托范围")
         if len(prepared.targets) == 1:
             timing, times, _ = parse_clocks(text)
-            if "全天" in timing and (target.planning.start.kind != "date" or not target.planning.end_time
-                    or target.planning.end_time.value != target.planning.start.value + timedelta(days=1)):
-                raise CalendarFailure("invalid_time", "单日全天安排须以当地次日为结束边界")
+            if "全天" in timing:
+                verify_all_day(timing, target.planning, today)
             if (times and target.planning.start.kind != "datetime"
                     or not matches_span(timing, times, start, end if change.after else None, today)):
                 raise CalendarFailure("invalid_time", "安排日期或起止与指定时间不一致")

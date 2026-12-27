@@ -140,7 +140,6 @@ def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> 
 
 _CONTACT = re.compile(r"跟进|追踪|督促|再问|问我|联系|盯进度|确认.*进度|检查.*进展")
 _REMINDER = re.compile(r"提醒|通知|叫我|闹钟")
-_SHARED_REMINDER = re.compile(rf"(?:这)?(?:{spoken.NUMBER}项)?(?:都|均|全部|每项|各自)(?:提醒|通知|叫我|闹钟)我?")
 _DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
 _LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前(?:请)?(?:别|不)|后再联系|联系时间限制")
 _CLEAR_CONTACT = re.compile(r"取消|清除|解除|去掉|撤销|删除|移除")
@@ -345,6 +344,21 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
         raise CalendarFailure("forbidden", "请明确每项已排事项的完成、取消或释放操作")
 
 
+def verify_group_facts(text: str, prepared: PreparedCalendar, now: datetime) -> None:
+    """先核明确指定的整日和截止。即使有重叠，也不能用重叠确认来批准另一个日期。"""
+    if "全天" not in text and not _deadline_clauses(text):
+        return
+    clauses = spoken.group_clauses(text, {task.title for task in prepared.targets})
+    for task in prepared.targets:
+        if task.status not in ACTIVE:
+            continue
+        scope = text.replace(task.title, "◆") if len(prepared.targets) == 1 else clauses.get(task.title, "")
+        if _deadline_clauses(scope):
+            _check_deadline(scope, task.deadline, now)
+        if "全天" in scope:
+            spoken.verify_all_day(scope, task.planning, now.date())
+
+
 def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot,
                    *, reported: bool = False, candidate: bool = False, reselect_from: TaskDeadline | None = None) -> None:
     reselect = reselect_from is not None
@@ -389,15 +403,17 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     existing = {task.id: task for task in snapshot.tasks}
     local_input = caller.current.created_at.astimezone(snapshot.timezone)
     today = local_input.date()
+    clauses = {}
+    if len(prepared.targets) > 1 and not candidate:
+        names = {existing[t.id].title if t.id in existing else t.title for t in prepared.targets}
+        if len(names) != len(prepared.targets):
+            raise CalendarFailure("needs_preview", "整组有同名事项，请先核对每项的安排")
+        clauses = spoken.group_clauses(text, names, direct=True,
+                                      allow_shared_reminder=isinstance(prepared.intent, RequestCreateIntent))
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
-        deadlines = _deadline_clauses(text)
         for task in prepared.targets:
-            related = [part for part in deadlines if task.title in part or len(prepared.targets) == 1]
-            if related:
-                if len(related) != 1 or sum(t.title in related[0] for t in prepared.targets) > 1:
-                    raise CalendarFailure("needs_preview", "请逐项核对计划的截止时间")
-                _check_deadline(text if len(prepared.targets) == 1 else related[0], task.deadline, local_input)
-            elif task.deadline:
+            scope = clauses.get(task.title, text)
+            if task.deadline and not _deadline_clauses(scope):
                 raise CalendarFailure("needs_preview", "计划中增加了未明确委托的截止时间，请先核对")
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)
@@ -415,10 +431,10 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
         moving = before and target.planning.start != before.planning.start
         if (not before or moving or reselect) and target.status in ACTIVE and target.planning.start and not candidate:
             # 同一句可以要求安排甲、取消乙。乙被点名并不表示它也要排入。
-            clauses = spoken.ITEM_SEPARATOR.split(text.replace("◆", "").replace(name, "◆"))
+            parts = spoken.ITEM_SEPARATOR.split(text.replace("◆", "").replace(name, "◆"))
             if any("◆" in part and re.search(
                     r"取消|撤掉|撤销|删除|放弃|已(?:经)?(?:结束|完成|做完|办完)|(?:完成|做完|办完)(?:了)?◆", part)
-                    for part in clauses):
+                    for part in parts):
                 raise CalendarFailure("needs_confirmation", "请先核对要排入和要结束的事项")
         if (moving or reselect) and target.status in ACTIVE and not candidate:
             if len(prepared.targets) == 1 and target.planning.start and not (
@@ -452,34 +468,21 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if len(prepared.targets) > 1:
         if spoken.OPTIMIZE.search(text) or not re.search(r"直接|都|全部|一起|把|请|同时", text):
             raise CalendarFailure("needs_preview", "没有明确的整组执行委托")
-        if not candidate:
-            names = {existing[t.id].title if t.id in existing else t.title for t in prepared.targets}
-            count = re.search(rf"({spoken.NUMBER})(?:项|件事|个任务)", text)
-            # 先遮住完整标题，避免标题自带连接词。列表中未匹配的事项不能被静默略过。
-            pattern = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
-            terms = pattern.findall(text)
-            masked = pattern.sub("◆", text.replace("◆", ""))
-            clauses = spoken.ITEM_SEPARATOR.split(masked.strip("。！!"))
-            if (len(set(terms)) != len(prepared.targets) or count and spoken.number(count[1]) != len(names)
-                    or re.search(r"或者|或是|二选一|选其一", masked)
-                    or any("◆" not in clause and not (isinstance(prepared.intent, RequestCreateIntent)
-                           and _SHARED_REMINDER.fullmatch(spoken.LEAD.sub("", clause))) for clause in clauses)):
-                raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
-        # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。
-        parts = re.split(r"[，,；;。、]", text)
+        if not candidate and any(t.status in ACTIVE for t in prepared.targets) and not any(
+                spoken.CREATE.search(part) or spoken.MOVE.search(part) for part in clauses.values()):
+            raise CalendarFailure("needs_preview", "没有明确的整组排期动作")
         for task, change in zip(prepared.targets, prepared.check.changes, strict=True):
+            if candidate or task.status == "cancelled":
+                continue
             prior = existing.get(task.id)
-            title = prior.title if prior else task.title
-            clauses = [s for s in parts if title in s]
-            if task.status == "cancelled":
-                if len(clauses) != 1 or not re.search(r"取消|撤掉|撤销", clauses[0]):
-                    raise CalendarFailure("needs_preview", "须逐项明确取消对象")
-                continue
-            if candidate:
-                continue
-            if len(clauses) != 1 or not task.planning.start or task.planning.start.kind != "datetime":
-                raise CalendarFailure("needs_preview", "须逐项核对安排时间，请先展示差异")
-            clause, stated, bounds = spoken.parse_clocks(clauses[0])
+            part = clauses[prior.title if prior else task.title]
+            if not task.planning.start or not spoken.scheduling_clause(part):
+                raise CalendarFailure("needs_preview", "须逐项核对排期动作，请先展示差异")
+            clause, stated, bounds = spoken.parse_clocks(part)
+            if "全天" in clause:
+                continue  # 在生成冲突或预览之前已按当地日期核对。
+            if task.planning.start.kind != "datetime" or (re.search(r"(?<!已)记下|记录|登记", text) and not stated):
+                raise CalendarFailure("needs_preview", "请逐项保留原日期和钟点精度")
             if bounds:
                 raise CalendarFailure("needs_preview", "多项时间窗口须先展示整组安排")
             start = task.planning.start.value.astimezone(snapshot.timezone)
