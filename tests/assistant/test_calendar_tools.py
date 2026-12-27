@@ -1651,7 +1651,9 @@ async def test_g06_omitting_planning_cannot_turn_a_dated_fact_into_an_unschedule
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("incorrect", ["clear", "omit", "replace", "wrong_time", "other_contact"])
+@pytest.mark.parametrize("incorrect", [
+    "clear", "omit", "replace", "wrong_time", "other_contact", "decline_clear", "refuse_clear",
+])
 async def test_g18_g28_progress_without_rescheduling_must_preserve_the_stated_contact_bound(chat, incorrect):
     created = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"),
         "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
@@ -1667,6 +1669,9 @@ async def test_g18_g28_progress_without_rescheduling_must_preserve_the_stated_co
     wrong = dict(args)
     if incorrect == "clear":
         wrong["contact_after"] = None
+    elif incorrect in ("decline_clear", "refuse_clear"):
+        decline = "联系下限不解除" if incorrect == "decline_clear" else "我拒绝解除联系下限"
+        wrong.update(source_quote=chat.turn("材料交了一半，" + decline), contact_after=None)
     elif incorrect == "omit":
         wrong["update_fields"] = ["summary"]
     elif incorrect == "replace":
@@ -1681,6 +1686,8 @@ async def test_g18_g28_progress_without_rescheduling_must_preserve_the_stated_co
         version, bound = db.execute("SELECT version,contact_after FROM attentions WHERE task_id=?", (key,)).fetchone()
         assert version == first["version"] and datetime.fromisoformat(bound) == datetime.fromisoformat(at("08:00"))
         assert db.execute("SELECT count(*) FROM task_progress WHERE task_id=?", (key,)).fetchone()[0] == 1
+    if wrong["source_quote"] != args["source_quote"]:
+        chat.turn(args["source_quote"])
     saved = await chat.call("followups.feedback", args)
     assert await chat.call("followups.feedback", args, replay=True) == saved
     current = saved["data"]["detail"]["arrangement"]

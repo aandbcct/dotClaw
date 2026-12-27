@@ -140,7 +140,7 @@ def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> 
 
 _CONTACT = re.compile(r"跟进|追踪|督促|再问|问我|联系|盯进度|确认.*进度|检查.*进展")
 _REMINDER = re.compile(r"提醒|通知|叫我|闹钟")
-_DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
+_DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|拒绝|反对|取消|关闭|清除|删除")
 _LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前(?:请)?(?:别|不)|后再联系|联系时间限制")
 _CLEAR_CONTACT = re.compile(r"取消|清除|解除|去掉|撤销|删除|移除")
 # 只把截止到某时刻前不联系视为下限，不能去掉对“改下限”这个动作的否定。
@@ -175,7 +175,8 @@ def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: date
         clause = clauses[0]
         if value is None:
             # “九点前别联系”要求设置下限，不能把局部否定视为清空联系时间的委托。
-            if (not _CLEAR_CONTACT.search(clause) or spoken.NO_COMMIT.search(clause)
+            remaining, actions = _CLEAR_CONTACT.subn("", clause)
+            if (actions != 1 or spoken.NO_COMMIT.search(clause) or _DECLINE.search(remaining)
                     or _contact_times(clauses) or re.search(r"提醒|通知|闹钟", clause)):
                 raise CalendarFailure("forbidden", "本轮没有明确取消原有联系约定")
         else:
