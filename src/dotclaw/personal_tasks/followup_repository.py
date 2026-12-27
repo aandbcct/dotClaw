@@ -1273,6 +1273,46 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
             checkpoints.extend(node for node in generated_json if node["kind"] in replaced_kinds)
     else:
         checkpoints=prior
+    # 用被替换的原时间依据定位已消费的旧节点，保留同一事务的其他联系和仍成立的汇报。
+    stale_bases = set()
+    if event_changed and row["discovery_basis"]:
+        stale_bases.add(row["discovery_basis"])
+    if deadline_changed and before.deadline:
+        stale_bases.add(f"task:{after.id}:deadline:{before.deadline.value.isoformat()}")
+    if plan_changed and before_plan:
+        origin = "scheduled" if before.planning.scheduled_time else "event"
+        basis = f"task:{after.id}:{origin}:{before_plan.value.isoformat()}"
+        stale_bases.add(normalize_event_contact_key("planned_result", basis, after.id)[1])
+    if stale_bases:
+        for notification in connection.execute("""SELECT n.id,n.contact_keys_json,
+                json_extract(fc.contact_meta_json,'$.node_ids') AS contacted,
+                json_extract(fc.input_json,'$.due_checkpoints') AS due
+                FROM notifications n
+                JOIN followup_checks fc ON fc.id=n.followup_check_id
+                WHERE fc.strategy='task' AND fc.task_id=? AND n.kind='followup' AND n.superseded_at IS NULL
+                AND n.read_at IS NULL AND coalesce(json_extract(fc.contact_meta_json,'$.purpose'),'question')='question'
+                AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id
+                    AND d.status='accepted')""", (after.id,)).fetchall():
+            if any(normalize_event_contact_key(item["kind"], item["basis_ref"], after.id)[1] in stale_bases
+                   for item in json.loads(notification["contact_keys_json"])):
+                connection.execute("UPDATE notifications SET superseded_at=? WHERE id=?",
+                                   (SqliteFollowupRepository._stamp(now), notification["id"]))
+                # 消息整条失效，但其中与原时间无关的约定并未送达。按实际联系过的节点重排，
+                # 不复用已提交检查的节点号，也不让已替换的下次联系或回顾覆盖新约定。
+                contacted = set(json.loads(notification["contacted"] or "[]"))
+                if len(contacted) < 2:
+                    continue
+                for node in json.loads(notification["due"]):
+                    if (node["id"] not in contacted or
+                            normalize_event_contact_key(node["kind"], node["basis_ref"], after.id)[1] in stale_bases):
+                        continue
+                    if node["basis_ref"].startswith("next-contact:") and any(
+                            n["basis_ref"].startswith("next-contact:") for n in checkpoints):
+                        continue
+                    if node["kind"] == FollowupNodeKind.REVIEW.value and any(
+                            n["kind"] == node["kind"] for n in checkpoints):
+                        continue
+                    checkpoints.append(node)
     active_due=set()
     for check in connection.execute("SELECT due_node_ids_json FROM followup_checks WHERE strategy='task' AND task_id=?",(after.id,)).fetchall():
         active_due.update(json.loads(check[0]))
@@ -1290,24 +1330,3 @@ def apply_task_change_sync(connection, before: PersonalTask, after: PersonalTask
     next_at = min((node["at"] for node in checkpoints), default=None)
     connection.execute("UPDATE attentions SET source_json=?,checkpoints_json=?,next_check_at=?,waiting=?,version=version+1,updated_at=?,discovery_basis=?,review_basis=?,review_count=?,next_action_reason=? WHERE kind='task_progress' AND task_id=?", (json.dumps(asdict(source), default=lambda value: value.value if hasattr(value, "value") else value.isoformat()), json.dumps(checkpoints), next_at, "checkpoint" if checkpoints else "user", SqliteFollowupRepository._stamp(now), discovery_basis, review_basis, review_count, next_action_reason, after.id))
     connection.execute("UPDATE followup_checks SET state='stale',error_code='task_changed',updated_at=? WHERE strategy='task' AND task_id=? AND state IN ('pending','running','failed')", (SqliteFollowupRepository._stamp(now), after.id))
-    # 用被替换的原时间依据定位已消费的旧节点，保留同一事务的其他联系和仍成立的汇报。
-    stale_bases = set()
-    if event_changed and row["discovery_basis"]:
-        stale_bases.add(row["discovery_basis"])
-    if deadline_changed and before.deadline:
-        stale_bases.add(f"task:{after.id}:deadline:{before.deadline.value.isoformat()}")
-    if plan_changed and before_plan:
-        origin = "scheduled" if before.planning.scheduled_time else "event"
-        basis = f"task:{after.id}:{origin}:{before_plan.value.isoformat()}"
-        stale_bases.add(normalize_event_contact_key("planned_result", basis, after.id)[1])
-    if stale_bases:
-        for notification in connection.execute("""SELECT n.id,n.contact_keys_json FROM notifications n
-                JOIN followup_checks fc ON fc.id=n.followup_check_id
-                WHERE fc.strategy='task' AND fc.task_id=? AND n.kind='followup' AND n.superseded_at IS NULL
-                AND n.read_at IS NULL AND coalesce(json_extract(fc.contact_meta_json,'$.purpose'),'question')='question'
-                AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id
-                    AND d.status='accepted')""", (after.id,)).fetchall():
-            if any(normalize_event_contact_key(item["kind"], item["basis_ref"], after.id)[1] in stale_bases
-                   for item in json.loads(notification["contact_keys_json"])):
-                connection.execute("UPDATE notifications SET superseded_at=? WHERE id=?",
-                                   (SqliteFollowupRepository._stamp(now), notification["id"]))
