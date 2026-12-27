@@ -93,6 +93,7 @@ export function PersonalTaskEditor({ task, timezone, pending, onSave, onReload, 
     if (initialReminderKind === "before_start") rule = { kind: planKind === "event" ? "before_event" : "before_scheduled", offset_minutes: Number(offset) };
     const input = {
       title: title.trim(), description, deadline: due, planning,
+      ...(selected?.kind === "datetime" && interval?.constraints ? { constraints: interval.constraints } : {}),
       ...(reported && planKind === "event" ? { change_origin: "reported" as const } : {}),
       ...(review ? { review_id: review.request_id, review_version: review.version } : {}),
     };
@@ -190,6 +191,8 @@ export function PersonalTaskEditor({ task, timezone, pending, onSave, onReload, 
       {!isEvent && estimated && endMode === "keep" && <p>时长为助理估计。<button type="button" disabled={pending} onClick={() => setEstimated(false)}>确认实际时长</button></p>}
       {isEvent && base?.planning.kind === "event" && <label className="calendar-check"><input type="checkbox" disabled={pending} checked={reported} onChange={(event) => setReported(event.target.checked)} />对方已改期，登记实际变更</label>}
     </>}
+    {precision === "datetime" && interval?.constraints && <p className="reminder-note">沿用查询范围 {showTime(interval.constraints.from, timezone)} 至 {showTime(interval.constraints.until, timezone)}
+      {interval.constraints.duration_minutes ? `，连续 ${interval.constraints.duration_minutes} 分钟` : ""}。如需扩大范围，请重新查空闲。</p>}
     {interval?.verifyWallTime && <p className="reminder-note">拖选区间遇到夏令时切换，请核对起止时刻与偏移。</p>}
     <label className="calendar-check"><input type="checkbox" disabled={pending} checked={busy} onChange={(event) => setBusy(event.target.checked)} />占用时间</label>
     <label>时间原文<input disabled={pending} value={timeText} onChange={(event) => setTimeText(event.target.value)} /></label>

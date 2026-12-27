@@ -185,6 +185,50 @@ it("G02/G19/G24 网页写成功后显示实际影响，使用写回执 ID 刷新
 });
 
 
+it.each([
+  ["tasks.create", "POST", "/api/v1/personal-tasks"],
+  ["tasks.update", "PUT", "/api/v1/personal-tasks/item"],
+  ["followups.feedback", "POST", "/api/v1/personal-tasks/item/followup/feedback"],
+] as const)("G23 重载后通过 %s 仅改开始，遇抢占重显，断流原键重试", async (action, method, path) => {
+  const shown = { ...review, reselect: action, changes: [{ ...review.changes[0], task_id: "item" }] };
+  const changed = { ...shown, version: 4, display_digest: "digest-4", summary: "备选时段又被占用" };
+  const writes: Record<string, unknown>[] = [];
+  const resolved = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (url.endsWith("/reviews?origin=web")) return json({ items: [shown] });
+    if (url.endsWith("/reviews/review-1")) return json(shown);
+    if (url.endsWith("/presented")) return json({ presented: true });
+    if (url === path && init.method === method) {
+      writes.push(JSON.parse(String(init.body)));
+      if (writes.length === 1) return conflict(changed);
+      if (writes.length === 2) throw new Error("连接已中断");
+      return json({ ...ok, receipt_id: "saved" });
+    }
+    throw new Error("未预期请求 " + url);
+  }));
+  render(<CalendarHistory timezone={timezone} revision={1} onOpen={vi.fn()} onResolved={resolved} />);
+  fireEvent.click(await screen.findByText("待确认 · " + review.summary));
+  fireEvent.click(await screen.findByText("改选此时段"));
+  expect((screen.getByLabelText("改选时刻") as HTMLInputElement).value).toBe("15:30");
+  fireEvent.click(screen.getByText("保存新时段"));
+  await screen.findByText(/备选时段又被占用 · v4/);
+  expect(writes[0]).toEqual({ task_id: action === "tasks.create" ? null : "item",
+    review_id: "review-1", review_version: 3, display_digest: "digest-3",
+    start: { kind: "datetime", value: alternative.start },
+    [action === "followups.feedback" ? "request_id" : "operation_id"]: expect.any(String) });
+  await waitFor(() => expect((screen.getByText("改选时间") as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByText("改选时间"));
+  fireEvent.change(screen.getByLabelText("改选时刻"), { target: { value: "16:00" } });
+  fireEvent.click(screen.getByText("保存新时段"));
+  await screen.findByText("连接已中断");
+  expect(resolved).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("保存新时段"));
+  await waitFor(() => expect(resolved).toHaveBeenCalledWith(expect.objectContaining({ receipt_id: "saved" }), "reselect"));
+  expect(writes[1]).toMatchObject({ review_version: 4, display_digest: "digest-4", start: { value: new Date(period.end).toISOString() } });
+  expect(writes[2]).toEqual(writes[1]);
+});
+
+
 it("G07 对话中的 UTC 快照按业务时区展示，与事务页一致", async () => {
   const post = vi.fn(async () => json({ presented: true }));
   vi.stubGlobal("fetch", post);

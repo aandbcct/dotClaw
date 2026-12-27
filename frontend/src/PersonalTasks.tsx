@@ -101,11 +101,11 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
     catch (reason) { setActionError(reason instanceof Error ? reason.message : "读取日程详情失败"); }
     finally { setOpening(false); }
   }
-  function resolved(result: AssistantOperationResult, decision?: CalendarDecision) {
+  function resolved(result: AssistantOperationResult | PersonalTask, decision?: CalendarDecision | "reselect") {
     closeEditor(); setStatusReview(null); setActionError("");
     setTaskSuccess({
       text: decision === "abandon" ? "已放弃本次请求，原安排不变" : decision ? "日程操作已完成" : "已撤销这次安排",
-      effects: result.changes, impacts: result.impacts, receipt_id: result.receipt_id,
+      effects: "changes" in result ? result.changes : result.reminder_changes, impacts: result.impacts, receipt_id: result.receipt_id,
     });
     void tasks.reload(true);
   }

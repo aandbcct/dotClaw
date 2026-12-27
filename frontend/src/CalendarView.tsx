@@ -11,7 +11,7 @@ import { CalendarNotes, Coverage, SlotResults, calendarItemState, type ItemActio
 import { draftTime, showInterval, timeDraft } from "./calendarTime";
 import { Dialog } from "./Dialog";
 import { possibleTimes } from "./reminderTime";
-import type { CalendarItem, CalendarRange, CalendarSlots } from "./types";
+import type { CalendarItem, CalendarRange, CalendarSearch, CalendarSlots } from "./types";
 import "./calendar.css";
 
 const plugins = [timeGridPlugin, interactionPlugin, luxonPlugin];
@@ -20,22 +20,23 @@ function FreeBusy({ timezone, from, until, onOpen, onSelect, onClose }: ItemActi
   const [start, setStart] = useState(() => timeDraft({ kind: "datetime", value: from }, timezone));
   const [end, setEnd] = useState(() => timeDraft({ kind: "datetime", value: until }, timezone));
   const [duration, setDuration] = useState("");
-  const [slots, setSlots] = useState<CalendarSlots | null>(null);
+  const [result, setResult] = useState<{ slots: CalendarSlots; constraints: CalendarSearch } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   async function query() {
-    setLoading(true); setError(""); setSlots(null);
+    setLoading(true); setError(""); setResult(null);
     try {
       const lower = draftTime(start, timezone), upper = draftTime(end, timezone);
       if (Date.parse(lower) >= Date.parse(upper)) throw new Error("请选择非空时间范围");
       const limit = DateTime.fromISO(lower, { zone: timezone }).startOf("day").plus({ days: 31 });
       if (Date.parse(upper) > limit.toMillis()) throw new Error("单次最多查询 31 个当地日");
-      setSlots(await getCalendarSlots(lower, upper, duration ? Number(duration) : undefined));
+      const constraints = { from: lower, until: upper, duration_minutes: duration ? Number(duration) : undefined };
+      setResult({ slots: await getCalendarSlots(lower, upper, constraints.duration_minutes), constraints });
     } catch (reason) { setError(reason instanceof Error ? reason.message : "查询忙闲失败"); }
     finally { setLoading(false); }
   }
   return <Dialog title="查找空闲时间" onClose={onClose}>
-    <form className="calendar-form" onSubmit={(event) => { event.preventDefault(); void query(); }} onChange={() => { setSlots(null); setError(""); }}>
+    <form className="calendar-form" onSubmit={(event) => { event.preventDefault(); void query(); }} onChange={() => { setResult(null); setError(""); }}>
       <small>{timezone} · 最多 31 个当地日</small>
       <CalendarTimeFields label="开始" dateLabel="查询开始日期" timeLabel="查询开始时刻" timezone={timezone} value={start} onChange={setStart} disabled={loading} />
       <CalendarTimeFields label="结束（不含）" dateLabel="查询结束日期" timeLabel="查询结束时刻" timezone={timezone} value={end} onChange={setEnd} disabled={loading} />
@@ -43,7 +44,8 @@ function FreeBusy({ timezone, from, until, onOpen, onSelect, onClose }: ItemActi
       <button type="submit" disabled={loading} className="primary-button">{loading ? "正在查询…" : "查询空闲"}</button>
     </form>
     {error && <p role="alert">{error}</p>}
-    {slots && <SlotResults slots={slots} onOpen={(id) => { onClose(); onOpen(id); }} onSelect={(slot) => { onClose(); onSelect(slot); }} />}
+    {result && <SlotResults slots={result.slots} onOpen={(id) => { onClose(); onOpen(id); }}
+      onSelect={(slot) => { onClose(); onSelect({ ...slot, constraints: result.constraints }); }} />}
   </Dialog>;
 }
 

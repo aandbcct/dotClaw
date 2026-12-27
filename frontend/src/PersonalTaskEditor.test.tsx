@@ -160,3 +160,18 @@ it("G30 已结束的旧事件可改绑另一活动事件，保留时间原文与
   fireEvent.click(screen.getByText("保存事务"));
   expect(save.mock.calls[0][0].planning).toEqual({ ...task.planning, related_task_id: "ev2" });
 });
+
+
+it("G09 从空闲候选切回未安排后，不再携带自动选时约束", async () => {
+  const save = vi.fn();
+  const interval = { start: "2026-12-29T16:00:00+08:00", end: "2026-12-29T17:30:00+08:00",
+    constraints: { from: "2026-12-29T13:00:00+08:00", until: "2026-12-29T18:00:00+08:00", duration_minutes: 90 } };
+  render(<PersonalTaskEditor task={null} interval={interval} timezone="Asia/Shanghai" pending={false}
+    onBusy={vi.fn()} onResolved={vi.fn()} onReload={vi.fn()} onSave={save} onClose={vi.fn()} />);
+  change("标题", "健身"); change("安排类型", "none");
+  expect(screen.queryByText(/沿用查询范围/)).toBeNull();
+  fireEvent.click(screen.getByText("保存事务"));
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  expect(save.mock.calls[0][0].constraints).toBeUndefined();
+  expect(save.mock.calls[0][0].planning.scheduled_time).toBeNull();
+});

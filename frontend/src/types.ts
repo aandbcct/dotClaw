@@ -14,7 +14,7 @@ export interface PersonalTaskList { items: PersonalTaskListItem[]; timezone: str
 export type PlanFilter = "all" | "unscheduled" | "scheduled" | "ended";
 export interface PersonalTaskQuery { filter: PersonalTaskFilter; plan_filter: PlanFilter; keyword: string; deadline_from: string | null; deadline_until: string | null; overdue_only: boolean; offset: number; limit: number; }
 export interface CalendarReviewRef { review_id?: string; review_version?: number; }
-export interface PersonalTaskInput extends CalendarReviewRef { operation_id: string; change_origin?: "reported"; title: string; description: string; deadline: TaskDeadline | null; planning?: PersonalTaskPlanning; }
+export interface PersonalTaskInput extends CalendarReviewRef { operation_id: string; constraints?: CalendarSearch; change_origin?: "reported"; title: string; description: string; deadline: TaskDeadline | null; planning?: PersonalTaskPlanning; }
 export type ReminderRule = { kind: "at"; at: string } | { kind: "before_deadline"; offset_minutes: number } | { kind: "before_event" | "before_scheduled"; offset_minutes: number } | { kind: "before_date"; days_before: number; local_time: string } | { kind: "daily"; local_time: string } | { kind: "weekly"; weekdays: number[]; local_time: string } | { kind: "monthly"; day: number; local_time: string } | { kind: "yearly"; month: number; day: number; local_time: string };
 export interface Reminder { id: string; task_id: string; rule: ReminderRule; timezone: string; status: string; reason: string | null; next_fire_at: string | null; version: number; created_at: string; updated_at: string; }
 export interface ReminderList { items: Reminder[]; timezone: string; scheduler_enabled: boolean; last_scan_at: string | null; scan_lag_seconds: number | null; }
@@ -193,7 +193,8 @@ export interface AssistantBatchItemResult {
   error: AssistantOperationError | null;
 }
 export interface CalendarInterval { start: string; end: string; }
-export interface CalendarSelection extends CalendarInterval { verifyWallTime?: boolean; }
+export interface CalendarSearch { from: string; until: string; duration_minutes?: number; }
+export interface CalendarSelection extends CalendarInterval { verifyWallTime?: boolean; constraints?: CalendarSearch; }
 export interface CalendarItem {
   task_id: string; version: number; title: string; kind: PersonalTaskKind; status: PersonalTaskStatus;
   start: TaskDeadline | null; end: TaskDeadline | null; deadline: TaskDeadline | null;
@@ -223,6 +224,7 @@ export interface CalendarCheck {
   risks: string[]; alternatives: CalendarInterval[]; violations: string[]; impacts: string[];
 }
 export interface CalendarReview {
+  reselect?: "tasks.create" | "tasks.update" | "followups.feedback" | null;
   timezone?: string;
   request_id: string; version: number; display_digest: string; origin: "web" | "tool"; run_id?: string | null;
   summary: string; changes: CalendarChange[]; conflicts: Array<CalendarInterval & { task_id: string; title: string; target_id?: string }>;

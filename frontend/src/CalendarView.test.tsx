@@ -76,6 +76,7 @@ it("G02/G05 查空闲只读，选择推荐才进入原编辑器且保存完整�
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
     if (init.body) bodies.push({ url, body: JSON.parse(String(init.body)) });
     if (url.endsWith("/calendar/freebusy")) return response(slots);
+    if (url.endsWith("/calendar/check")) return response({ kind: "calendar_check", changes: [], risks: [], impacts: [], violations: [], conflicts: [], alternatives: [] });
     if (url.endsWith("/personal-tasks")) return response({ id: "created" });
     return standardRead(url);
   }));
@@ -90,10 +91,14 @@ it("G02/G05 查空闲只读，选择推荐才进入原编辑器且保存完整�
   fireEvent.click(screen.getByText("用这个时段新建"));
   expect((screen.getByLabelText("计划时刻") as HTMLInputElement).value).toBe("16:00");
   fireEvent.change(screen.getByLabelText("标题"), { target: { value: "健身" } });
+  expect(screen.getByText(/沿用查询范围/)).toBeTruthy();
+  fireEvent.click(screen.getByText("检查影响"));
+  await screen.findByLabelText("日程影响预览");
+  expect(bodies[1]).toMatchObject({ url: "/api/v1/calendar/check", body: { constraints: bodies[0].body } });
   fireEvent.click(screen.getByText("保存事务"));
   await screen.findByText("事务已创建");
-  expect(bodies[1]).toMatchObject({ url: "/api/v1/personal-tasks", body: {
-    operation_id: expect.any(String), planning: { scheduled_time: time(candidate.start), end_time: time(candidate.end), estimated: false, busy: true },
+  expect(bodies[2]).toMatchObject({ url: "/api/v1/personal-tasks", body: {
+    constraints: bodies[0].body, operation_id: expect.any(String), planning: { scheduled_time: time(candidate.start), end_time: time(candidate.end), estimated: false, busy: true },
   } });
 });
 

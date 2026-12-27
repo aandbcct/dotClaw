@@ -124,7 +124,7 @@ export function checkCalendarTask(input: Omit<PersonalTaskInput, "operation_id">
   const change = base
     ? { action: "update", task_id: base.id, expected_version: base.version, patch: fields }
     : { action: "create", row: 1, ...fields };
-  return calendarWrite("check", { changes: [change] });
+  return calendarWrite("check", { changes: [change], constraints: input.constraints });
 }
 export function getCalendarPreferences(): Promise<CalendarPreferences> { return requestJson(`${calendarRoot}/preferences`); }
 export function updateCalendarPreferences({ version, timezone, windows }: CalendarPreferences, operation_id: string): Promise<CalendarPreferences> {
@@ -139,6 +139,18 @@ export function presentCalendarReview({ request_id, version, display_digest }: C
 }
 export function resolveCalendarReview({ request_id, version, display_digest }: CalendarReview, decision: CalendarDecision, operation_id: string): Promise<AssistantOperationResult> {
   return calendarWrite("resolve", { request_id, expected_version: version, display_digest, decision, operation_id });
+}
+export function reselectCalendarTime(review: CalendarReview, start: string, key: string): Promise<AssistantOperationResult | PersonalTask> {
+  const create = review.reselect === "tasks.create", feedback = review.reselect === "followups.feedback";
+  const task_id = create ? null : review.changes[0].task_id;
+  if (!review.reselect || review.origin !== "web" || (!create && !task_id)) throw new Error("请从当前事项的原入口改选。");
+  const path = task_id ? "/" + encodeURIComponent(task_id) : "";
+  return requestJson(`${API_ROOT}/personal-tasks${path}${feedback ? "/followup/feedback" : ""}`, {
+    method: create || feedback ? "POST" : "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task_id, review_id: review.request_id, review_version: review.version,
+      display_digest: review.display_digest, start: { kind: "datetime", value: start },
+      ...(feedback ? { request_id: key } : { operation_id: key }) }),
+  });
 }
 export function listCalendarReceipts(): Promise<{ items: CalendarReceipt[] }> { return requestJson(`${calendarRoot}/receipts`); }
 export function getCalendarReceipt(id: string, origin: "web" | "tool" = "web"): Promise<CalendarReceipt> {

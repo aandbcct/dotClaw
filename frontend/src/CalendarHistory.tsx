@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, getCalendarReceipt, getCalendarReview, listCalendarReceipts, listCalendarReviews, undoCalendarReceipt } from "./api";
+import { ApiError, getCalendarReceipt, getCalendarReview, listCalendarReceipts, listCalendarReviews, reselectCalendarTime, undoCalendarReceipt } from "./api";
 import { CalendarChanges, CalendarReviewCard, webReviewFromError } from "./CalendarReviewCard";
+import { CalendarTimeFields } from "./CalendarTimeFields";
+import { draftTime, showDuration, timeDraft, type TimeDraft } from "./calendarTime";
 import { Dialog } from "./Dialog";
-import type { AssistantOperationResult, CalendarDecision, CalendarReceipt, CalendarReview } from "./types";
+import type { AssistantOperationResult, CalendarDecision, CalendarReceipt, CalendarReview, PersonalTask } from "./types";
 
 export function CalendarHistory({ revision, timezone, onOpen, onResolved, receiptId }: {
   receiptId?: string | null; revision: number; timezone: string; onOpen: (id: string) => void;
-  onResolved: (result: AssistantOperationResult, decision?: CalendarDecision) => void;
+  onResolved: (result: AssistantOperationResult | PersonalTask, decision?: CalendarDecision | "reselect") => void;
 }) {
   const [reviews, setReviews] = useState<CalendarReview[]>([]);
   const [review, setReview] = useState<CalendarReview | null>(null);
@@ -17,6 +19,8 @@ export function CalendarHistory({ revision, timezone, onOpen, onResolved, receip
   const [listError, setListError] = useState("");
   const [retry, setRetry] = useState(0);
   const operation = useRef("");
+  const [start, setStart] = useState<TimeDraft | null>(null);
+  const selection = useRef<{ value: string; key: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -28,7 +32,7 @@ export function CalendarHistory({ revision, timezone, onOpen, onResolved, receip
   }, [revision, retry]);
 
   function close() {
-    setReview(null); setReceipts(null); setReceipt(null); setError(""); setRetry((n) => n + 1);
+    setStart(null); setReview(null); setReceipts(null); setReceipt(null); setError(""); setRetry((n) => n + 1);
   }
 
   async function openReview(id: string) {
@@ -44,6 +48,20 @@ export function CalendarHistory({ revision, timezone, onOpen, onResolved, receip
       setError(reason instanceof Error ? reason.message : "读取待决失败");
     }
     finally { setBusy(false); }
+  }
+
+  async function reselect(current: CalendarReview, time: TimeDraft) {
+    setBusy(true); setError("");
+    try {
+      const value = draftTime(time, timezone);
+      if (selection.current?.value !== value) selection.current = { value, key: crypto.randomUUID() };
+      const result = await reselectCalendarTime(current, value, selection.current.key);
+      close(); onResolved(result, "reselect");
+    } catch (reason) {
+      const next = webReviewFromError(reason);
+      if (next && next.request_id === current.request_id) { setStart(null); setReview(next); }
+      else setError(reason instanceof Error ? reason.message : "改选结果未知，请按原操作重试。");
+    } finally { setBusy(false); }
   }
 
   async function openReceipts(id?: string) {
@@ -86,9 +104,24 @@ export function CalendarHistory({ revision, timezone, onOpen, onResolved, receip
     <button type="button" disabled={busy} onClick={() => void openReceipts()}>日程回执与撤销</button>
     {reviews.map((item) => <button type="button" className="calendar-warning" disabled={busy} key={item.request_id} onClick={() => void openReview(item.request_id)}>待确认 · {item.summary}</button>)}
     {listError && <p role="alert">读取待决日程失败 · {listError} <button type="button" onClick={() => setRetry((n) => n + 1)}>重试读取待决</button></p>}
-    {!receipts && !receipt && error && <p role="alert">{error}</p>}
+    {!review && !receipts && !receipt && error && <p role="alert">{error}</p>}
     {review && <Dialog title="核对日程" onClose={() => { if (!busy) close(); }}>
-      <CalendarReviewCard origin="web" timezone={timezone} review={review} onBusy={setBusy} onResolved={(result, decision) => { close(); onResolved(result, decision); }} />
+      {start ? <form className="calendar-form" onSubmit={(event) => { event.preventDefault(); void reselect(review, start); }}>
+        <strong>{review.changes[0].title} · 改选时间</strong>
+        <p>仅更改开始时刻，保持原时长 {showDuration(review.changes[0].after!)}。保存时重新检查冲突。</p>
+        <CalendarTimeFields label="开始" dateLabel="改选日期" timeLabel="改选时刻" timezone={timezone}
+          value={start} onChange={setStart} disabled={busy} />
+        {error && <p role="alert">{error}</p>}
+        <div className="calendar-actions">
+          <button type="button" disabled={busy} onClick={() => { setStart(null); setError(""); }}>返回原请求</button>
+          <button type="submit" disabled={busy} className="primary-button">保存新时段</button>
+        </div>
+      </form> : <CalendarReviewCard origin="web" timezone={timezone} review={review} onBusy={setBusy}
+        onEdit={review.reselect ? (current, slot) => {
+          selection.current = null; setReview(current);
+          setStart(timeDraft({ kind: "datetime", value: (slot || current.changes[0].after!).start }, timezone));
+        } : undefined}
+        onResolved={(result, decision) => { close(); onResolved(result, decision); }} />}
     </Dialog>}
     {(receipts || receipt) && <Dialog title="日程回执与撤销" onClose={() => { if (!busy) close(); }}>
       {receipts?.length === 0 && <p>暂无可查看的日程回执。</p>}
