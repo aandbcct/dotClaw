@@ -211,12 +211,15 @@ def verify_feedback_target(caller: CalendarCaller, feedback: FollowupFeedbackInp
         names, _ = spoken.mask_titles(caller.text, set(matches.values()))
         if set(names) != {matches.get(feedback.task_id)}:
             raise CalendarFailure("forbidden", "本轮点名的事项与提交的反馈目标不一致")
-        if not bound and list(matches.values()).count(names[0]) > 1:
-            # 新截止、下次联系和改期目标不能用来猜测原事项。
-            prefix = caller.text.partition(names[0])[0]
-            subject = re.sub(r"^(?:请|帮我|把|给|将|关于|我)*", "", prefix) + names[0]
-            hint = spoken.subject_hint(subject, names[0])
-            spoken.verify_same_name_target(hint, snapshot, caller, feedback.task_id, names[0])
+        # 标题前的原日期或时刻优先于旧询问。新截止、联系和改期目标不能用来猜测原事项。
+        title = names[0]
+        prefix = _DEADLINE_SPLIT.split(caller.text.partition(title)[0])[-1]
+        if spoken.DATE.search(prefix) or spoken.TIME.search(prefix):
+            subject = re.sub(r"^(?:请|帮我|把|给|将|关于|我)*", "", prefix) + title
+            hint = spoken.subject_hint(subject, title)
+            spoken.verify_same_name_target(hint, snapshot, caller, feedback.task_id, title, explicit=True)
+        elif not bound and list(matches.values()).count(title) > 1:
+            raise CalendarFailure("needs_confirmation", "有多个同名事项，请明确原日期或时刻")
     elif not bound and feedback.model_fields_set.intersection({"scheduled_time", "deadline", "contact_after", "next_contact"}):
         raise CalendarFailure("needs_confirmation", "请先明确要调整安排的反馈事项")
 

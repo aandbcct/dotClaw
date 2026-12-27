@@ -2133,3 +2133,45 @@ async def test_g04_g19_a_move_cannot_clear_a_start_only_task_without_explicit_re
     assert await chat.call("tasks.update", args, replay=True) == saved
     task = (await chat.tasks.get_detail(key))[0]
     assert task.version == 2 and task.planning.start is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_name", [True, False])
+async def test_g18_g28_old_followup_request_cannot_override_an_explicit_original_time(chat, same_name):
+    ids = []
+    slots = [(6, "明天10点", "10:00")] if same_name else []
+    for day, when, start in [*slots, (7, "后天11点", "11:00")]:
+        created = await chat.call("tasks.create", {"title": "材料", "planning": plan(start, day=day),
+            "source_quote": chat.turn(f"安排{when}的材料，跟进进度"),
+            "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+        ids.append(created["task_refs"][0]["id"])
+    chat.turn("后天11点的材料还要反馈")
+    pending = (await chat.call("requests.save", {"kind": "followup", "summary": "材料待反馈", "source_refs": [],
+        "payload": {"intent_args": {"action": "followup", "task_id": ids[-1]}, "missing_fields": ["进展"],
+                    "selected_task_ids": [ids[-1]], "candidate_task_ids": [], "temporal_values": []}}))["data"]["request"]
+    before = await chat.tasks.list(None)
+    args = {"task_id": ids[-1], "expected_task_version": 1, "expected_followup_version": 1, "report": "updated",
+            "source_quote": chat.turn("明天10点的材料交了一半，后天截止"), "summary": "交了一半",
+            "update_fields": ["summary", "deadline"], "deadline": {"kind": "date", "value": "2032-04-07"}}
+    binding = {"request_id": pending["id"], "expected_request_version": pending["version"]}
+    denied = await chat.call("followups.feedback", {**args, **binding}, error="needs_confirmation")
+    assert not denied["receipt_id"] and not denied["task_refs"] and await chat.tasks.list(None) == before
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+        assert db.execute("SELECT version FROM attentions").fetchall() == [(1,)] * len(ids)
+    if same_name:
+        correct = {**args, "task_id": ids[0]}
+        saved = await chat.call("followups.feedback", correct)
+        assert await chat.call("followups.feedback", correct, replay=True) == saved
+        assert (await chat.tasks.get_detail(ids[0]))[0].version == 2
+    assert (await chat.tasks.get_detail(ids[-1]))[0].version == 1
+    assert (await chat.call("requests.get", {"id": pending["id"]}))["data"]["request"] == pending
+    # 本轮没有另指对象时，仍能接续原询问，且重送不会重复结案或记进展。
+    reply = {**args, **binding, "source_quote": chat.turn("材料交了一半，后天截止")}
+    saved = await chat.call("followups.feedback", reply)
+    assert await chat.call("followups.feedback", reply, replay=True) == saved
+    resolved = (await chat.call("requests.get", {"id": pending["id"]}))["data"]["request"]
+    assert (resolved["status"], resolved["version"], resolved["result_refs"]) == ("resolved", 2, [ids[-1]])
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == len(ids)
+        assert db.execute("SELECT version FROM attentions").fetchall() == [(2,)] * len(ids)
