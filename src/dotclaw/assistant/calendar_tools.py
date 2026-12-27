@@ -360,6 +360,8 @@ class CalendarTools:
                         require_direct(caller, prepared, snapshot, reported=command.change_origin == "reported",
                                        candidate=candidate, reselect_from=reselect_from)
                     except CalendarFailure as error:
+                        if error.code == "needs_preview" and command.change_origin == "reported":
+                            raise CalendarFailure("needs_confirmation", "请核实对方明确改到的起止，再登记改期事实") from error
                         if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput) or previous:
                             raise
                         command = command.model_copy(update={"mode": "preview"})

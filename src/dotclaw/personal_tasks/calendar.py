@@ -300,7 +300,11 @@ def find_slots(snapshot: CalendarSnapshot, constraints: Constraints, *, split_da
         reasons.append("空档已排除待补时间与已报告的改期")
     candidates = []
     if constraints.duration_minutes and complete:
-        defaults = not constraints.windows and constraints.from_ is None
+        # 只说某天的自动排程仍按默认时段选时。明确的钟点窗口和用户长期可排规则优先。
+        local_start = start.astimezone(zone)
+        whole_day = (split_days and local_start.time() == time.min
+                     and end == _day_start(local_start.date() + DAY, zone))
+        defaults = not constraints.windows and (constraints.from_ is None or whole_day)
         allowed, prefer, avoid = _preferences(snapshot, window, defaults=defaults)
         if constraints.windows:
             allowed = _intersect(allowed, constraints.windows)

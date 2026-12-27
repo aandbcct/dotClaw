@@ -1025,3 +1025,21 @@ async def test_g27_named_ordinary_batch_completes_only_the_entire_stated_list(ch
     for row in (first, second):
         current = (await chat.tasks.get_detail(row["id"]))[0]
         assert (current.version, current.status.value) == ((2, "completed") if allowed else (1, "pending"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [9, 19])
+async def test_g05_g12_whole_day_auto_plan_uses_daytime_unless_a_long_term_window_is_given(chat, start):
+    if start == 19:
+        quote = chat.turn("把每周二19点到22点设为可排时间")
+        current = (await chat.call("calendar.preferences.get", {}))["data"]
+        await chat.call("calendar.preferences.set", {"source_quote": quote, "timezone": current["timezone"],
+            "expected_version": current["version"],
+            "windows": [{"weekday": 2, "start": "19:00", "end": "22:00", "mode": "allow"}]})
+    args = plan_args(chat.turn("把复习和写作直接安排在明天"), mode="direct")
+    for row in args["items"]:
+        row.update(planning={"scheduled_time": None}, constraints={"duration_minutes": 60})
+    draft = await chat.call("plans.save", args)
+    saved = await chat.call("plans.apply", apply_args(draft))
+    assert [r["planning"]["scheduled_time"]["value"] for r in saved["task_refs"]] == [
+        at(f"{hour:02}:00") for hour in (start, start + 1)]

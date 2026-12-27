@@ -1271,3 +1271,40 @@ async def test_g31_a_start_without_end_still_has_a_day_to_preserve(chat):
     moved = await chat.call("tasks.update", {**args, "source_quote": chat.turn("把面试改到后天11点")})
     assert moved["task_refs"][0]["planning"]["event_time"]["value"] == at("11:00", 7)
     assert moved["task_refs"][0]["planning"]["end_time"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when,day,hour", [("明天", 6, "09:00"), ("周三", 7, "09:00"), ("下周三下午", 14, "13:00")])
+async def test_g06_auto_selection_uses_the_spoken_day_before_ranking(chat, when, day, hour):
+    quote = chat.turn(f"帮我在{when}安排阅读一小时")
+    result = await chat.call("tasks.create", {"title": "阅读", "source_quote": quote,
+        "planning": {"kind": "task"}, "constraints": {"duration_minutes": 60}})
+    assert result["task_refs"][0]["planning"]["scheduled_time"]["value"] == at(hour, day)
+    assert not result["calendar_review"] and len(await chat.tasks.list(None)) == 1
+
+
+@pytest.mark.asyncio
+async def test_g06_a_fact_cannot_be_scheduled_as_a_task_to_invent_its_time(chat):
+    await chat.call("tasks.create", {"title": "面试", "source_quote": chat.turn("记下明天的面试"),
+                    "planning": plan("10:00", "11:00")}, error="needs_confirmation")
+    assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["kind", "unknown_end", "reported_end", "reported_day"])
+async def test_g19_g20_move_keeps_the_existing_kind_and_unstated_event_precision(chat, change):
+    quote = chat.turn("安排明天10点的面试，提前半小时提醒")
+    result = await chat.call("tasks.create", {"title": "面试", "source_quote": quote,
+        "planning": plan("10:00", event=True), "reminders": [{"kind": "before_event", "offset_minutes": 30}]})
+    task_id = result["task_refs"][0]["id"]
+    before = await chat.tasks.get_detail(task_id)
+    reported = change.startswith("reported")
+    quote = chat.turn(("对方通知" if reported else "把") + "面试改到16点")
+    args = {"task_id": task_id, "expected_version": 1, "source_quote": quote, "patch": {"planning":
+        plan("16:00", None if change == "reported_day" else "17:00", day=7 if change == "reported_day" else 6,
+             event=change != "kind")}, "change_origin": "reported" if reported else "requested"}
+    await chat.call("tasks.update", args, error="forbidden" if change == "kind" else "needs_confirmation")
+    assert await chat.tasks.get_detail(task_id) == before and not await chat.service.calendar.reviews("tool")
+    result = await chat.call("tasks.update", {**args, "patch": {"planning": plan("16:00", event=True)}})
+    assert result["task_refs"][0]["planning"]["end_time"] is None
+    assert (await chat.tasks.get_detail(task_id))[1][0].next_fire_at.isoformat() == at("15:30").replace("Z", "+00:00")
