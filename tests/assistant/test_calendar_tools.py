@@ -687,6 +687,19 @@ async def test_g20_bare_status_needs_user_authority_for_the_scheduled_item(chat)
 
 
 @pytest.mark.asyncio
+async def test_g20_end_only_the_occurrence_named_in_the_request(chat):
+    task_id = (await chat.create("组会", "10:00", "11:00"))["task_refs"][0]["id"]
+    args = {"task_id": task_id, "expected_version": 1, "status": "cancelled"}
+    for words in ("取消后天10点的组会", "取消明天11点的组会"):
+        chat.turn(words)
+        await chat.call("tasks.status", args, error="forbidden")
+    assert (await chat.tasks.get_detail(task_id))[0].version == 1
+    chat.turn("请把明天10点的组会取消了")
+    result = await chat.call("tasks.status", args)
+    assert result["task_refs"][0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("words,status", [("请取消面试，组会照常", "cancelled"), ("面试已完成，组会照常", "completed")])
 async def test_g20_terminal_action_must_belong_to_the_named_target_clause(chat, words, status):
     task_id = (await chat.create("组会", "10:00", "11:00"))["task_refs"][0]["id"]
@@ -824,3 +837,22 @@ async def test_g28_feedback_reselection_changes_only_the_time_and_keeps_original
         assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM attention_inputs WHERE input_message_id=?",
                           (detail["progress"]["source"]["input_message_id"],)).fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words,status", [
+    ("撤销组会改期", "cancelled"), ("请取消组会的提醒", "cancelled"), ("把组会的跟进取消", "cancelled"),
+    ("取消组会的安排时间", "cancelled"), ("跟进组会的完成进度", "completed"), ("安排在组会结束前提醒我", "completed"),
+])
+async def test_g19_g20_a_reference_to_a_task_is_not_authority_to_end_it(chat, words, status):
+    quote = chat.turn("安排明天10点到11点的组会，提前半小时提醒，跟进进展")
+    created = await chat.call("tasks.create", {"title": "组会", "source_quote": quote,
+        "planning": plan("10:00", "11:00", event=True), "reminders": [{"kind": "before_event", "offset_minutes": 30}],
+        "followup": {"agreement": "跟进进展", "source_quote": "跟进进展"}})
+    task_id = created["task_refs"][0]["id"]
+    chat.turn(words)
+    await chat.call("tasks.status", {"task_id": task_id, "expected_version": 1, "status": status}, error="forbidden")
+    task, reminders = await chat.tasks.get_detail(task_id)
+    assert task.version == 1 and reminders[0].status == "active"
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT status FROM attentions WHERE task_id=?", (task_id,)).fetchone()[0] != "stopped"

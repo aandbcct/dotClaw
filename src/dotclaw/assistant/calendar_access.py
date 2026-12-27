@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from ..personal_tasks.calendar import ACTIVE
 from ..personal_tasks.calendar_models import CalendarSnapshot, Constraints, Interval
-from ..personal_tasks.models import PersonalTaskKind
+from ..personal_tasks.models import PersonalTaskKind, TaskDeadline
 from ..runtime.domain.facts import MessageRole, RunMessageKind
 from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..tools.base import ToolExecutionContext
@@ -338,23 +338,34 @@ def _same_name_target(text: str, snapshot: CalendarSnapshot, caller: CalendarCal
         raise CalendarFailure("needs_confirmation", "有同名事项，请提供原日期或时刻以明确目标")
 
 
-def _release_matches(text: str, title: str, action: str) -> bool:
-    # 操作与对象必须在同一分句。不把“取消面试，组会照常”解释成取消组会。
-    clauses = [part for part in re.split(r"[，,。；;]|然后|但是|另外", text) if title in part]
+def _release_matches(text: str, title: str, action: str, start: TaskDeadline | None,
+                     zone: ZoneInfo, today: date) -> bool:
+    # 对象须为终止动作的宾语或已结束的主体。“取消组会的提醒”不能结束组会。
+    masked = text.replace("◆", "").replace(title, "◆")
+    clauses = [part for part in re.split(r"[，,。；;]|然后|但是|另外", masked) if "◆" in part]
     if len(clauses) != 1:
         return False
-    clause = clauses[0]
-    if action == "completed":
-        return bool(re.search(r"完成|做完|办完|结束", clause) and not re.search(
-            r"未完成|没(?:有)?(?:完成|做完|办完)|还没|没结束", clause))
-    if action == "cancelled":
-        return bool(re.search(r"取消|撤掉|撤销", clause))
-    return bool(re.search(r"清除|清空|取消.*(?:时间|安排)|暂不定|不占|透明|标为空闲", clause))
+    clause = re.sub(r"[\s！!]", "", clauses[0])
+    if start:
+        local = start.value.astimezone(zone) if start.kind == "datetime" else None
+        if not _matches_day(clause, local.date() if local else start.value, today):
+            return False
+        clause = _WEEKDAY.sub("", clause)
+        for stamp in _TIME.finditer(clause):
+            if not local or not _matches_time(stamp, local):
+                return False
+        clause = re.sub(r"今天|明天|后天|\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]", "", _TIME.sub("", clause))
+    if action == "release":
+        return not re.search(r"提醒|跟进|联系|截止|通知", clause) and bool(
+            re.search(r"清除|清空|取消.*(?:时间|安排)|暂不定|不占|透明|标为空闲", clause))
+    # 撤销必须凭原回执走反向操作，不能退化成逐项取消。
+    verb = r"(?:完成|做完|办完|结束)" if action == "completed" else "取消"
+    words = r"(?:请|帮我|替我|我|把|将|就|这|那|项|已经|已|刚刚|刚|现在|直接|都|一起|全部|也|的|了|吧|标记为|标为|设为|确认)*"
+    return bool(re.fullmatch(rf"{words}(?:◆{words}{verb}|{verb}{words}◆){words}", clause))
 
 
 async def require_release_batch(assistant: "AssistantService", context: ToolExecutionContext,
                                 request: AssistantRequest) -> None:
-    current, text = await foreground_input(assistant, context)
     releases = []
     for item in request.proposal.items:
         if not isinstance(item.target, AssistantTaskRef):
@@ -364,13 +375,14 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
             continue
         command = item.command
         if isinstance(command, TaskStatusAction) and command.status in ("completed", "cancelled"):
-            releases.append((item.target.title, command.status))
+            releases.append((item.target.title, command.status, before.start))
         elif isinstance(command, TaskUpdateAction) and command.patch.planning:
             after = command.patch.planning.to_domain(before)
             if not after.start or before.busy and not after.busy:
-                releases.append((item.target.title, "release"))
+                releases.append((item.target.title, "release", before.start))
     if not releases:
         return
+    current, text = await foreground_input(assistant, context)
     # 已有普通提案的确认或断点续办仍须能回查原委托，不能将无关输入视作整组同意。
     approval = re.fullmatch(rf"(?:{_DECISIONS['accept_change']}|继续(?:刚才的)?(?:这)?({_NUMBER})(?:项|个任务))[。！!]*",
                             text.strip())
@@ -378,16 +390,18 @@ async def require_release_batch(assistant: "AssistantService", context: ToolExec
         ref = next((ref for ref in request.source_refs if ref.run_id == request.proposal_run_id), None)
         if not ref or approval[1] and _number(approval[1]) != len(request.proposal.items):
             raise CalendarFailure("forbidden", "请按完整待办范围重新确认批量操作")
-        _, text = await verify_input(assistant, ref.run_id, ref.message_id)
+        current, text = await verify_input(assistant, ref.run_id, ref.message_id)
+    zone = assistant.calendar.zone
+    today = current.created_at.astimezone(zone).date()
     if _NO_COMMIT.search(text) or _PREVIEW.search(text):
         raise CalendarFailure("forbidden", "未明确委托变更这组已排事项")
     count = re.search(rf"({_NUMBER})(?:项|件事|个任务)", text)
     if (count and _number(count[1]) == len(releases) == len(request.proposal.items)
-            and len({kind for _, kind in releases}) == 1 and re.search(r"都|全部|一起", text)
-            and _release_matches(text, count[0], releases[0][1])):
+            and len({kind for _, kind, _ in releases}) == 1 and re.search(r"都|全部|一起", text)
+            and _release_matches(text, count[0], releases[0][1], None, zone, today)):
         return
-    if len({title for title, _ in releases}) != len(releases) or any(
-            not _release_matches(text, title, action) for title, action in releases):
+    if len({title for title, _, _ in releases}) != len(releases) or any(
+            not _release_matches(text, title, action, start, zone, today) for title, action, start in releases):
         raise CalendarFailure("forbidden", "请明确每项已排事项的完成、取消或释放操作")
 
 
@@ -413,6 +427,7 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
     if isinstance(prepared.intent, RequestCreateIntent) and prepared.intent.plan_items:
         verify_initial(text, prepared.intent)
     existing = {task.id: task for task in snapshot.tasks}
+    today = caller.current.created_at.astimezone(snapshot.timezone).date()
     for target, change in zip(prepared.targets, prepared.check.changes, strict=True):
         before = existing.get(target.id)
         name = before.title if before else target.title
@@ -433,7 +448,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
             raise CalendarFailure("forbidden", "改期不能附带未委托的标题、说明或截止变更")
         if before and before.planning.start and target.status in ACTIVE and (
                 before.planning.start != target.planning.start or before.planning.end_time != target.planning.end_time):
-            releasing = not target.planning.start and re.search(r"清空|清除|取消.*(?:时间|安排)|暂不定", text)
+            releasing = not target.planning.start and _release_matches(
+                text, name, "release", before.planning.start, snapshot.timezone, today)
             _, exact, bounds = _clocks(text)
             if not releasing and (_OPTIMIZE.search(text) or not exact and (bounds or not reported)):
                 raise CalendarFailure("needs_preview", "由助理重新选择已有时段时，须先展示差异")
@@ -443,7 +459,8 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 if duration_changed and not (_DURATION.search(text) or len(exact) >= 2
                                              or re.search(r"结束|延长|缩短|时长", text)):
                     raise CalendarFailure("needs_preview", "原时长发生变化，请先核对起止")
-        if target.status in ("completed", "cancelled") and not _release_matches(text, name, target.status):
+        if target.status in ("completed", "cancelled") and not _release_matches(
+                text, name, target.status, before.planning.start, snapshot.timezone, today):
             raise CalendarFailure("needs_preview" if len(prepared.targets) > 1 else "forbidden",
                                   "未明确说明该事项已经完成或授权取消该事项")
         if not target.planning.busy and (not before or before.planning.busy) and not re.search(r"不占|透明|标为空闲", text):
@@ -464,7 +481,6 @@ def require_direct(caller: CalendarCaller, prepared: PreparedCalendar, snapshot:
                 raise CalendarFailure("needs_preview", "提交项与本轮完整清单不一致，请先检查范围")
         # 数量相同并不说明每个时刻都属于正确的事项。无法逐项定位时保留预览。
         parts = re.split(r"[，,；;。、]", text)
-        today = caller.current.created_at.astimezone(snapshot.timezone).date()
         for task, change in zip(prepared.targets, prepared.check.changes, strict=True):
             prior = existing.get(task.id)
             title = prior.title if prior else task.title

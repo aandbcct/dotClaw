@@ -1692,10 +1692,11 @@ class AssistantService:
         if isinstance(request_or_failure, AssistantOperationResult):
             return request_or_failure
         request = request_or_failure
-        if any(isinstance(item.target, AssistantTaskRef) and (
-                item.target.planning.event_time or item.target.planning.scheduled_time or self._requires_calendar_batch(item))
-                for item in request.proposal.items):
-            # 已排事项的纯释放和旧提案续办也要先核对全部未执行子动作。已提交项只读回执。
+        # 运行时的每个未执行子动作均须独立核权，提醒引用本身没有事务的时间字段。
+        # 旧内部调用没有执行器，只允许沿用不涉及提醒或日程的普通事务提案。
+        if self.calendar_tools.executor is not None or context.scope is not None or any(
+                not isinstance(item.target, AssistantTaskRef) or item.target.planning.event_time
+                or item.target.planning.scheduled_time for item in request.proposal.items):
             try:
                 await require_release_batch(self, context, request)
                 pending = []

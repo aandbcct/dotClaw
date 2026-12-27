@@ -721,3 +721,64 @@ async def test_g25_explicit_empty_revision_keeps_original_hard_window(chat, scop
     chat.turn("同意")
     await chat.call("plans.apply", apply_args(updated), error="request_conflict")
     assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["status", "update"])
+@pytest.mark.parametrize("match", ["disabled", "ask"])
+async def test_g27_reminder_only_batch_checks_original_policy_before_every_write(chat, change, match):
+    items = []
+    for name, start, end in [("阅读", "10:00", "11:00"), ("跑步", "11:00", "12:00")]:
+        task = await chat.create(name, start, end)
+        task_id = task["task_refs"][0]["id"]
+        chat.turn(f"{name}提前半小时提醒")
+        saved = await chat.call("reminders.create", {"task_id": task_id, "expected_task_version": 1,
+                                                     "rule": {"kind": "before_scheduled", "offset_minutes": 30}})
+        item = {"task_id": task_id, "reminder_id": saved["reminder_refs"][0]["id"],
+                "expected_task_version": 1, "expected_version": 1}
+        if change == "status":
+            item.update(action="change_reminder_status", status="cancel")
+        else:
+            item.update(action="reminder_update", rule={"kind": "before_scheduled", "offset_minutes": 15})
+        items.append(item)
+    chat.turn("取消阅读和跑步的提醒" if change == "status" else "阅读和跑步都提前15分钟提醒")
+    args = apply_args(await chat.call("batch.prepare", {"summary": "修改提醒", "items": items}))
+    chat.turn("确认执行")
+    if match == "ask":
+        policy = default_policy_scope()
+        policy.global_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ASK
+        policy.agent_rules[ToolPolicy.ASSISTANT_WRITE.value] = PolicyDecision.ALLOW
+        chat.service.calendar_tools.executor = ToolExecutor(chat.registry, policy_engine=PolicyEngine(policy))
+        chat.context.approved = True
+    else:
+        chat.context.available_tool_names = tuple(
+            name for name in chat.context.available_tool_names if not name.endswith("reminders." + change))
+    await chat.call("batch.apply", args, error="approval_required" if match == "ask" else "forbidden")
+    for item in items:
+        task, reminders = await chat.tasks.get_detail(item["task_id"])
+        assert task.version == reminders[0].version == 1 and reminders[0].status == "active"
+    chat.service.calendar_tools.executor = chat.executor
+    chat.turn("确认执行")
+    done = await chat.call("batch.apply", args)
+    assert [r["outcome"] for r in done["items"]] == ["succeeded", "succeeded"]
+    for item in items:
+        task, reminders = await chat.tasks.get_detail(item["task_id"])
+        assert task.version == 1 and reminders[0].version == 2
+
+
+@pytest.mark.asyncio
+async def test_g33_undo_cannot_be_split_into_an_ordinary_cancel_batch(chat):
+    saved = await chat.call("plans.save", plan_args(chat.turn("把复习和写作都直接排进本周"), mode="direct"))
+    group = await chat.call("plans.apply", apply_args(saved))
+    first, second = group["task_refs"]
+    chat.turn("把刚才两项安排都撤销")
+    proposal = await chat.call("batch.prepare", {"summary": "撤销两项", "items": [
+        {"action": "status", "task_id": item["id"], "expected_version": 1, "status": "cancelled"}
+        for item in (first, second)]})
+    chat.turn("写作加一个提醒")
+    await chat.call("reminders.create", {"task_id": second["id"], "expected_task_version": 1,
+        "rule": {"kind": "before_scheduled", "offset_minutes": 30}})
+    chat.turn("确认执行")
+    await chat.call("batch.apply", apply_args(proposal), error="forbidden")
+    assert [(t.version, t.status.value) for t in await chat.tasks.list(None)] == [(1, "pending"), (1, "pending")]
+    assert (await chat.tasks.get_detail(second["id"]))[1][0].status == "active"
