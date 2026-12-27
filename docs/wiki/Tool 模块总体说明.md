@@ -444,6 +444,7 @@ Builtin 采用：
 | `builtin.files.write_text` | `builtin/file_tool.py` | `workspace.write` | 是 |
 | `builtin.files.list_directory` | `builtin/file_tool.py` | `workspace.read` | 否 |
 | `builtin.process.execute` | `builtin/exec_tool.py` | `process.exec` | 是 |
+| `builtin.sandbox.inspect/import/execute/export` | `sandbox/tools.py` | 独立运行绑定，输入和产物叠加文件策略 | 导入时核准本次资源范围，保留强制逐次审批 |
 | `builtin.memory.read` | `builtin/memory_tool.py` | `workspace.read` | 否 |
 | `builtin.memory.write` | `builtin/memory_tool.py` | `workspace.write` | 是 |
 | `builtin.system.get_info` | `builtin/system_tool.py` | 无 | 否 |
@@ -451,6 +452,8 @@ Builtin 采用：
 | `builtin.web.search` | `builtin/web_tool.py` | `network.http` | 由 Policy 决定 |
 | `builtin.weather.get_forecast` | `builtin/weather_tool.py` | `network.http` | 由 Policy 决定 |
 | `builtin.math.calculate` | `builtin/math_tool.py` | 无 | 否 |
+
+隔离执行通过宿主装配到同一工具注册表，复用预检、审批账本和进程监管。只有明确提交的隔离任务能看到这四个入口。环境、只读快照、回收和取回规则见[本地离线沙箱](../sandbox.md)。
 
 #### 4.3.3 MCP 来源
 

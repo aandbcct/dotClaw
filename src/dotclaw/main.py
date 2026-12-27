@@ -17,6 +17,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from dotclaw.channel.cli import CLIChannel
 from dotclaw.channel.runtime_llm_output import ChannelLLMOutputAdapter
+from dotclaw.runtime.application.sandbox import requests_sandbox
 from dotclaw.eval.draft_service import EvalCaseDraftService
 from dotclaw.session import Session, SessionManager
 from dotclaw.bootstrap import ApplicationHost
@@ -74,7 +75,7 @@ async def _run_cli(show_reasoning: bool = True) -> None:
 
                 # 每次交互按当前 Session 绑定的 Identity 路由，提交严格由 Session 权威驱动。
 
-                if user_input.startswith("/"):
+                if user_input.startswith("/") and not requests_sandbox(user_input):
                     cmd: str = user_input.split()[0].lower()
                     args: str = user_input[len(cmd):].strip()
 
@@ -193,6 +194,7 @@ dotClaw 命令:
   /switch <id>     切换到指定对话
   /delete <id>     删除对话
   /tools           列出可用工具
+  /sandbox <任务>  在独立离线环境内处理本次任务
   /mcp             查看 MCP servers 状态
   /skills          列出已加载技能
   /cancel <run_id>  取消指定运行

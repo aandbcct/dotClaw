@@ -43,6 +43,7 @@ from ..runtime.application.ports import ContextPort
 from ..session.session import SessionManager
 from ..llm.proxy import LLMProxy
 from ..tools.executor import ToolExecutor
+from ..tools.sandbox.service import SandboxService
 from ..skills.registry import SkillRegistry
 from ..orchestration.registry import AgentRegistry
 from ..orchestration.dispatcher import AgentDispatcher
@@ -85,6 +86,7 @@ def build_runtime_services(
     preferred_model: str,
     knowledge_base: KnowledgeSearchPort | None = None,
     memory_use: MemoryUse | None = None,
+    sandbox: SandboxService | None = None,
 ) -> RuntimeServices:
     """按 Port 边界装配 RuntimeEngine 与 RunCoordinator。"""
     if tool_executor is None:
@@ -96,6 +98,8 @@ def build_runtime_services(
         SessionConversationProjector(session_manager),
         approval_repository=approval_repository,
     )
+    if sandbox is not None:
+        sandbox.run_repository = run_repository
     tool_port = ToolExecutorAdapter(tool_executor, agent_registry=agent_registry, run_repository=run_repository)
     context_port = build_context_provider(ContextDependencies(
         skill_registry=skill_registry,
@@ -146,6 +150,10 @@ def build_runtime_services(
         history_compactor=LLMContextCompactor(llm_proxy),
         tool_recovery=tool_recovery,
         repeat_policy=ConsecutiveFailurePolicy(),
+        release_sandbox=sandbox.release if sandbox is not None else None,
+        confirm_sandbox=sandbox.confirm_cleanup if sandbox is not None else None,
+        sandbox_commit_guard=sandbox.commit_guard if sandbox is not None else None,
+        recovered_sandboxes=frozenset(sandbox.recovered) if sandbox is not None else frozenset(),
     )
     coordinator: RunCoordinator = RunCoordinator(engine, run_change_notifier=notifier)
     watch_service = RunWatchService(run_repository, cancellation_service, notifier, uuid4().hex,

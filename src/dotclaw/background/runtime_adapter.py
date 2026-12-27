@@ -18,6 +18,7 @@ from ..runtime.application.dto import ConversationMessage, InputSnapshot, RunReq
 from ..runtime.adapters.checkpoint_repository import CheckpointRepositoryAdapter
 from ..runtime.adapters.approval_repository import ApprovalRepositoryAdapter
 from ..runtime.application.run_coordinator import RunCoordinator
+from ..runtime.application.sandbox import requests_sandbox, sandbox_binding
 from ..runtime.application.tool_permissions import NON_BUSINESS_TOOLS, can_delegate_to
 from ..runtime.application.tool_recovery import ToolRecoveryService
 from ..runtime.adapters.run_repository import RunRepositoryAdapter
@@ -185,6 +186,13 @@ class BackgroundRuntimeAdapter:
             slots.append("available_agents")
         else:
             grants = tuple(name for name in grants if name != "delegate")
+        binding = ExecutionBinding(
+            str(self._workspace_root),
+            str(self._workspace_root / "jobs" / job.id / "executions" / execution.id / "artifacts"),
+            grants, (), True,
+        )
+        if requests_sandbox(job.objective):
+            binding = sandbox_binding(binding, execution_id=execution.id)
         return RunRequest(
             scope=scope,
             lease_id=f"background:{execution.id}",
@@ -193,11 +201,7 @@ class BackgroundRuntimeAdapter:
             input_snapshot=InputSnapshot((), job.context_epoch),
             profile=RunProfile(tuple(slots), self._identity.resolve_system_prompt(), self._identity.max_loop_steps, False),
             projection_session_id=None,
-            execution_binding=ExecutionBinding(
-                str(self._workspace_root),
-                str(self._workspace_root / "jobs" / job.id / "executions" / execution.id / "artifacts"),
-                grants, (), True,
-            ),
+            execution_binding=binding,
             run_id=execution.run_id,
             model_id=self._model_id,
             origin=RunOrigin(RunOriginKind.SCHEDULED, execution.id),
