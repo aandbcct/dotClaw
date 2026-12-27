@@ -169,11 +169,20 @@ def verify_initial(text: str, intent: RequestCreateIntent, previous: RequestCrea
             prior = previous.plan_items[index]
             if (prior.title, prior.reminders) == (item.title, item.reminders):
                 continue
-        scope = text
+        scope = text.replace(item.title, "")
         if len(rows) > 1:
-            clauses = [part for part in re.split(r"[，,。；;、]", text) if item.title in part]
-            if len(clauses) != 1 or (sum(r.title in clauses[0] for r in rows) > 1
-                                     and not re.search(r"都|全部|每项|各自", clauses[0])):
+            clauses = []
+            for part in re.split(r"[，,。；;、]", text):
+                if not re.search(reminder, part):
+                    continue
+                named = {i for i, row in enumerate(rows) if row.title in part}
+                positions = {spoken.number(n) - 1 for n in re.findall(rf"第({spoken.NUMBER})项", part)}
+                if (named and positions and named != positions
+                        or len(named or positions) > 1 and not re.search(r"都|全部|每项|各自", part)):
+                    raise CalendarFailure("forbidden", "请明确提醒对应的事项")
+                if index in (named or positions):
+                    clauses.append(part.replace(item.title, ""))
+            if len(clauses) != 1:
                 raise CalendarFailure("forbidden", "请明确提醒对应的事项")
             scope = clauses[0]
         if not re.search(reminder, scope) or re.search(negative + reminder, scope):

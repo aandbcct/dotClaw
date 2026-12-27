@@ -87,7 +87,7 @@ async def test_plan_apply_rolls_back_all_items_and_keeps_failure_receipt(chat):
     service, task_repository = chat.service, chat.tasks
     saved = await service.save_plan(
         PlanSaveInput(
-            summary="含无效关联的计划", stage="proposed", items=[
+            summary="第二项提醒已过期的计划", stage="proposed", items=[
                 {"title": "先创建的事务", "planning": {"kind": "task", "scheduled_time": None}},
                 {"title": "提醒时间无效", "planning": {"kind": "task", "scheduled_time": None},
                  "reminders": [{"kind": "at", "at": "2032-04-05T11:00:00Z"}]},
@@ -101,7 +101,7 @@ async def test_plan_apply_rolls_back_all_items_and_keeps_failure_receipt(chat):
     context = chat.begin("同意按计划办")
     failed = await service.apply_plan(apply_input, context)
     replay = await service.apply_plan(apply_input, context)
-    assert failed.outcome == "failed"
+    assert failed.outcome == "failed" and failed.error.code == "invalid_time"
     assert replay.model_dump(mode="json") == failed.model_dump(mode="json")
     assert await task_repository.list(None) == ()
 

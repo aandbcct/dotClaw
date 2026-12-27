@@ -151,9 +151,9 @@ def _auxiliary_only(part: str) -> bool:
     action = AUXILIARY.search(part)
     if not action or CREATE.search(part) or MOVE.search(part):
         return False
-    prefix = DURATION.sub("", TIME.sub("", WEEKDAY.sub("", part[:action.start()])))
+    prefix = DURATION.sub("", TIME.sub("", DATE.sub("", WEEKDAY.sub("", part[:action.start()]))))
     return bool(re.fullmatch(r"(?:并|还|也|请|要|给我|帮我|记得|不|用|需要|再|额外|顺便|主动|设置|提前|半小时|"
-                             r"截止|开始|到期|执行|之|前|后|在|今天|明天|后天|明早|明晚|今晚|早上|上午|下午|晚上|\s)*", prefix))
+                             r"截止|开始|到期|执行|之|前|后|在|每天|每日|每个工作日|每|明早|明晚|今晚|早上|上午|下午|晚上|\s)*", prefix))
 
 
 def parse_clocks(text: str) -> tuple[str, list[re.Match], list[tuple[str, re.Match]]]:
@@ -307,7 +307,7 @@ DECISIONS = {
     "accept_risk": r"接受所列时间风险|接受(?:这个|该)?风险|(?:知道|明白)(?:了|这个)?风险，?(?:仍然?|还是)?(?:安排|保留)|仍然安排|确认风险",
     "accept_change": (r"(?:同意|接受|确认|执行|应用|保存|照办|可以|好的?|确定|安排)"
                       r"(?:(?:之前的|当前|这份|这个|这一|这版|最新|本|新|原)?(?:计划|安排|版本|版|提案|方案|改期|修改|变更|执行))?"
-                      r"|(?:就)?按(?:之前的|当前|这份|这个|最新|本|新|原)?(?:计划|安排|版本|版|提案|方案|时间|这个)(?:来|办|排|执行|安排)?"),
+                      r"|(?:就|同意)?按(?:之前的|当前|这份|这个|最新|本|新|原)?(?:计划|安排|版本|版|提案|方案|时间|这个)(?:来|办|排|执行|安排)?"),
     "abandon": r"算了|放弃本次请求|放弃|不要了|不办了|撤回|作废|取消(?:这次|本次|提案|计划|修改|申请)",
 }
 

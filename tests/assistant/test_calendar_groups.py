@@ -1043,3 +1043,22 @@ async def test_g05_g12_whole_day_auto_plan_uses_daytime_unless_a_long_term_windo
     saved = await chat.call("plans.apply", apply_args(draft))
     assert [r["planning"]["scheduled_time"]["value"] for r in saved["task_refs"]] == [
         at(f"{hour:02}:00") for hour in (start, start + 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["第二项", "第2项"])
+async def test_g11_g32_ordinal_reminder_cannot_be_transferred_to_a_different_item(chat, row):
+    quote = chat.turn(f"规划两项工作，{row}提前半小时提醒")
+    bad = plan_args(quote)
+    bad["items"][0]["reminders"] = [{"kind": "before_scheduled", "offset_minutes": 30}]
+    await chat.call("plans.save", bad, error="forbidden")
+    assert not await chat.service.calendar.reviews("tool")
+    args = plan_args(quote)
+    args["items"][1]["reminders"] = bad["items"][0]["reminders"]
+    draft = await chat.call("plans.save", args)
+    await chat.show(draft["calendar_review"])
+    chat.turn("同意按计划办")
+    first, second = (await chat.call("plans.apply", apply_args(draft)))["task_refs"]
+    assert not (await chat.tasks.get_detail(first["id"]))[1]
+    reminders = (await chat.tasks.get_detail(second["id"]))[1]
+    assert len(reminders) == 1 and reminders[0].next_fire_at.isoformat() == at("10:30").replace("Z", "+00:00")
