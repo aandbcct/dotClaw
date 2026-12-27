@@ -307,7 +307,9 @@ def find_slots(snapshot: CalendarSnapshot, constraints: Constraints, *, split_da
         limit = min(end, constraints.deadline or end)
         if constraints.related_task_id:
             limit = min(limit, _related_limit({t.id: t for t in snapshot.tasks}, constraints.related_task_id, zone))
-        start = max(start, snapshot.as_of)
+        # 空闲事实保留当前秒。若从现在起选时，首个候选从下一个整分钟开始，留给写入复核。
+        if start <= snapshot.as_of:
+            start = snapshot.as_of.replace(second=0, microsecond=0) + timedelta(minutes=1)
         available = _intersect(free, allowed)
         available = _intersect(available, [Interval(start=start, end=limit)]) if start < limit else []
         candidates = _rank(available, timedelta(minutes=constraints.duration_minutes),
@@ -472,12 +474,15 @@ def check_changes(snapshot: CalendarSnapshot, changes: Iterable[PersonalTask],
             # 未知结束只能用于相交风险判断，不能生成确定冲突、建议时长或正式结束值。
             period = span(plan, zone, include_unknown=True)
         _validate_period(snapshot, task, final, period, rule, result)
-        if not changed or not plan.busy:
+        if not changed:
             continue
         coverage, external_busy, versions = _source_data(snapshot, period, rule.sources)
         result.source_versions.update(versions)
         if any(c.status != "complete" for c in coverage):
             result.violations.append(f"{task.title}：所需外部范围未完整核对")
+        # 不占用只免除重叠判断，不能省略用户要求核对的来源。
+        if not plan.busy:
+            continue
         for source_id, interval in external_busy:
             result.conflicts.append(Conflict(task_id=source_id, title="外部忙碌", version=None,
                 target_id=task.id, target_version=before.version if before else None,

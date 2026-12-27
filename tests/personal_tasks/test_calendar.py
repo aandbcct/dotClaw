@@ -139,6 +139,10 @@ def test_external_busy_is_opaque_and_partial_never_free(status):
     query = Constraints(from_=at(9), until=at(12), duration_minutes=60, sources=["外部"])
     found = find_slots(state, query)
     result = check_changes(state, [task("健身", at(10), at(11))], query)
+    transparent = check_changes(state, [task("纪念日", at(10), at(11), busy=False)], query)
+    assert not transparent.conflicts
+    assert bool(transparent.violations) == (status != "complete")
+    assert transparent.source_versions == result.source_versions
     if status == "complete":
         assert found.free == [period(at(9), at(10)), period(at(11), at(12))]
         assert result.conflicts[0].title == "外部忙碌"

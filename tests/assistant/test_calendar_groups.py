@@ -821,3 +821,39 @@ async def test_g21_group_or_slot_lookup_cannot_ignore_external_scope(chat):
     with sqlite3.connect(chat.service._db_path) as db:
         assert db.execute("SELECT count(*) FROM assistant_requests").fetchone()[0] == 0
     assert not await chat.tasks.list(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [0, 45])
+async def test_g25_first_slot_at_workday_start_remains_executable_in_same_turn(chat, second):
+    chat.now = chat.now.replace(hour=8, minute=59, second=second)
+    args = plan_args(chat.turn("把复习和写作直接排进本周"), mode="direct")
+    for item in args["items"]:
+        item.update(planning={"scheduled_time": None}, constraints={"duration_minutes": 60})
+    saved = await chat.call("plans.save", args)
+    assert saved["calendar_review"] is None
+    result = await chat.call("plans.apply", apply_args(saved))
+    changes = result["calendar_receipt"]["changes"]
+    assert [c["after"] for c in changes] == [
+        {"start": at("09:01", 5), "end": at("10:01", 5)}, {"start": at("10:01", 5), "end": at("11:01", 5)}]
+    assert await chat.call("plans.apply", apply_args(saved), replay=True) == result
+    assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+async def test_g25_repeated_plan_title_does_not_collapse_distinct_time_limits(chat):
+    quote = chat.turn("上午下午各规划一小时复习")
+    args = plan_args(quote)
+    args["items"] = [{"title": "复习", "planning": {"scheduled_time": None},
+                      "constraints": {"duration_minutes": 60, "from": at(start), "until": at(end)}}
+                     for start, end in (("10:00", "11:00"), ("15:00", "16:00"))]
+    first = await chat.call("plans.save", args)
+    card = first["calendar_review"]
+    await chat.show(card)
+    changed = {**args, **apply_args(first), "source_quote": chat.turn("两段复习各缩短十分钟")}
+    for row in changed["items"]:
+        row["constraints"] = {"duration_minutes": 50}
+    later = await chat.call("plans.save", changed)
+    assert [c["after"] for c in later["calendar_review"]["changes"]] == [
+        {"start": at("10:00"), "end": at("10:50")}, {"start": at("15:00"), "end": at("15:50")}]
+    assert not await chat.tasks.list(None)

@@ -35,11 +35,19 @@ def _intent(tools: "CalendarTools", value: PlanSaveInput | BatchPrepareInput | T
             previous: AssistantRequest | None):
     old = previous.payload.intent_args if previous else None
     if isinstance(value, PlanSaveInput):
-        prior = {item.title: item.constraints for item in (old.plan_items or []) if item.constraints} if old else {}
         rows = [PlanItem.model_validate(item.model_dump(exclude_unset=True)) for item in value.items]
-        for row in rows:
-            if row.title in prior:
-                row.constraints = combine_constraints(prior[row.title], row.constraints)
+        if old and old.plan_items:
+            # 未保存的计划行没有事务 ID。同名行按原展示次序逐条继承，数量不匹配不能猜测。
+            for title in {item.title for item in old.plan_items if item.constraints}:
+                prior = [item for item in old.plan_items if item.title == title]
+                revised = [item for item in rows if item.title == title]
+                if not revised:
+                    continue
+                if len(prior) != len(revised):
+                    raise InvalidPersonalTaskInput("同名计划项数量变化，请逐项区分标题后重新规划")
+                for before, row in zip(prior, revised, strict=True):
+                    if before.constraints:
+                        row.constraints = combine_constraints(before.constraints, row.constraints)
         return RequestCreateIntent(action="create_task", plan_items=rows)
     if isinstance(value, TaskUpdateInput):
         return tools._command(value).intent

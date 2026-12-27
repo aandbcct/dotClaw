@@ -92,6 +92,7 @@ class CalendarSubmission(StrictModel):
     review_version: int | None = Field(default=None, ge=1)
     associated: bool = False
     selections: list[str] = Field(default_factory=list)
+    from_suggestion: bool = Field(default=False, exclude=True)
     mode: Literal["direct", "preview"] = "direct"
     locked_task_ids: list[str] = Field(default_factory=list, max_length=20)
     undo_of: str | None = None

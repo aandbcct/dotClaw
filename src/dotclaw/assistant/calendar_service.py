@@ -333,7 +333,7 @@ class CalendarService:
             ids = (prior.allocated_ids if prior else
                    allocated(caller.key, len(submission.intent.plan_items or [submission.intent])))
         prepared = prepare(snapshot, submission, ids, db)
-        if prior:
+        if prior or submission.from_suggestion or submission.selections or prepared.selections:
             self._check_pending_times(prepared, snapshot)
         if prepared.unplaced and submission.mode != "preview":
             raise CalendarFailure("no_slot", "；".join(prepared.unplaced))
@@ -389,7 +389,7 @@ class CalendarService:
 
     @staticmethod
     def _check_pending_times(prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
-        """确认和所有改选入口都以获得写锁后的时刻为准，保留直接补录历史事实的能力。"""
+        """候选、自动选时、确认和改选都在获得写锁后核时，保留直接补录历史事实的能力。"""
         for target in prepared.targets:
             start = target.planning.start
             if target.status not in ACTIVE or not start:

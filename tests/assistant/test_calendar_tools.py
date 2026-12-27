@@ -1075,3 +1075,34 @@ async def test_g06_g09_spoken_deadline_survives_the_pending_request(chat):
     await chat.call("tasks.create", {**args, "source_quote": chat.turn("把健身改到周四16点"),
         "planning": plan("16:00", "17:00", day=8)})
     assert len(await chat.tasks.list(None)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", ["before_reply", "before_commit"])
+async def test_g02_displayed_slot_expired_before_save_cannot_be_backfilled(chat, delay):
+    chat.now = chat.now.replace(hour=15, minute=49)
+    chat.turn("今天16点到18点健身，有90分钟的空闲吗？")
+    result = await chat.call("calendar.freebusy", {"from": at("16:00", 5), "until": at("18:00", 5),
+        "duration_minutes": 90, "subject": "健身"})
+    assert result["calendar_suggestion"]["alternatives"] == [{"start": at("16:00", 5), "end": at("17:30", 5)}]
+    await chat.show(result["calendar_suggestion"])
+    if delay == "before_reply":
+        chat.now = chat.now.replace(hour=16, minute=9)
+    quote = chat.turn("那就四点去")
+    if delay == "before_commit":
+        chat.now = chat.now.replace(hour=16, minute=0, second=0)
+    args = {"title": "健身", "planning": plan("16:00", "17:30", day=5), "source_quote": quote}
+    failed = await chat.call("tasks.create", args, error="invalid_time")
+    assert await chat.call("tasks.create", args, error="invalid_time", replay=True) == failed
+    assert not await chat.tasks.list(None) and not failed["receipt_id"]
+
+
+@pytest.mark.asyncio
+async def test_g21_transparent_event_requires_requested_calendar_coverage(chat):
+    quote = chat.turn("先核对公司日历再安排明天14点到15点不占用时间的纪念日")
+    args = {"title": "纪念日", "source_quote": quote, "planning": {**plan("14:00", "15:00", event=True), "busy": False}}
+    failed = await chat.call("tasks.create", {**args, "constraints": {"sources": ["work"]}}, error="invalid_time")
+    assert "外部" in failed["error"]["message"] and not await chat.tasks.list(None)
+    args["source_quote"] = chat.turn("只按本地安排明天14点到15点不占用时间的纪念日")
+    saved = await chat.call("tasks.create", args)
+    assert not saved["task_refs"][0]["planning"]["busy"]

@@ -336,6 +336,7 @@ class CalendarTools:
                 if not submission.undo_of:
                     require_coverage(caller.text, command.constraints.sources)
                 prepared = prepare(snapshot, command, ids)
+                candidate = False
                 if not submission.undo_of and command.mode == "direct":
                     if previous:
                         pending = db.execute("""SELECT count(*) FROM assistant_requests WHERE assistant_id='personal'
@@ -359,7 +360,7 @@ class CalendarTools:
             if command.mode == "direct":
                 await preflight(self.executor, caller, prepared.intent, ids, include_original=False)
             frozen = command.model_copy(update={"intent": prepared.intent, "selections": prepared.selections,
-                                                "constraints": limits})
+                                                "constraints": limits, "from_suggestion": candidate})
             if command.undo_of:
                 async def undo_action(db, tasks, reminders, now):
                     verified = verified_inverse(db, caller, command.undo_of)
