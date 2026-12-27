@@ -39,6 +39,21 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def embedding_plan(connection: sqlite3.Connection, assistant_id: str, model_key: str,
+                   dimensions: int) -> list[tuple[str, int, bool, str]]:
+    """按当前概要和路由推演索引状态，供启动配置与离线恢复共用。"""
+    rows = connection.execute("""SELECT t.id,t.summary_version,e.summary_version,e.model_key,e.dimensions,e.state
+        FROM assistant_topics t LEFT JOIN assistant_topic_embeddings e ON e.topic_id=t.id
+        WHERE t.assistant_id=? AND t.summary_state='ready' ORDER BY t.id""", (assistant_id,))
+    result = []
+    for topic, version, old_version, old_model, old_dims, state in rows:
+        replace = (old_version, old_model, old_dims) != (version, model_key, dimensions)
+        if replace:
+            state = "pending" if model_key else "disabled"
+        result.append((topic, version, replace, state))
+    return result
+
+
 class SqliteAssistantHistoryRepository:
     """持有共享数据库地址并原子维护历史事实和派生索引。"""
 
@@ -718,13 +733,11 @@ class SqliteAssistantHistoryRepository:
             if (model_key is None and dimensions != 0) or (model_key is not None and dimensions < 1):
                 raise ValueError("模型配置与维度不一致")
             with self.connection_scope(write=True) as connection:
-                for topic in connection.execute("SELECT * FROM assistant_topics WHERE assistant_id=? AND summary_state='ready'", (assistant_id,)).fetchall():
-                    old = connection.execute("SELECT * FROM assistant_topic_embeddings WHERE topic_id=?", (topic["id"],)).fetchone()
-                    key = model_key or ""
-                    state = "pending" if model_key else "disabled"
-                    if old and (old["summary_version"], old["model_key"], old["dimensions"]) == (topic["summary_version"], key, dimensions):
+                key = model_key or ""
+                for topic, version, replace, state in embedding_plan(connection, assistant_id, key, dimensions):
+                    if not replace:
                         continue
-                    connection.execute("INSERT INTO assistant_topic_embeddings VALUES(?,?,?,?,NULL,?,NULL,?) ON CONFLICT(topic_id) DO UPDATE SET summary_version=excluded.summary_version,model_key=excluded.model_key,dimensions=excluded.dimensions,vector_blob=NULL,state=excluded.state,error=NULL,updated_at=excluded.updated_at", (topic["id"], topic["summary_version"], key, dimensions, state, now))
+                    connection.execute("INSERT INTO assistant_topic_embeddings VALUES(?,?,?,?,NULL,?,NULL,?) ON CONFLICT(topic_id) DO UPDATE SET summary_version=excluded.summary_version,model_key=excluded.model_key,dimensions=excluded.dimensions,vector_blob=NULL,state=excluded.state,error=NULL,updated_at=excluded.updated_at", (topic, version, key, dimensions, state, now))
         await self._run(write)
 
     async def save_embedding(self, assistant_id: str, embedding: TopicEmbedding) -> bool:

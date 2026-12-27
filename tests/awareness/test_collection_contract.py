@@ -62,7 +62,7 @@ def source_template(source):
 @pytest.fixture
 async def store(tmp_path):
     path = tmp_path / "collection.sqlite3"
-    await SqlitePersonalTaskRepository(path).initialize()
+    await SqlitePersonalTaskRepository(path).initialize(new_standalone=True)
     reader = Mock(spec=AwarenessReader)
     reader.actor_for.return_value = "assistant"
     bindings = {}

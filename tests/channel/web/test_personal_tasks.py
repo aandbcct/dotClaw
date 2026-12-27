@@ -46,7 +46,7 @@ async def test_real_task_http_lifecycle_and_persistence(tmp_path, deadline):
     # 使用真实服务与临时数据库，覆盖请求到持久化再到响应的完整链路。
     path = tmp_path / "tasks.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     host = SimpleNamespace(personal_task_service=PersonalTaskService(repository, timezone=ZoneInfo("Asia/Shanghai")),
         project_root=None, shutdown=AsyncMock())
 
@@ -102,7 +102,7 @@ async def test_real_task_http_lifecycle_and_persistence(tmp_path, deadline):
 async def test_create_task_with_initial_reminder_is_atomic_and_keeps_task_response(tmp_path):
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "task-reminder-create.sqlite3")
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     zone = ZoneInfo("UTC")
     host = SimpleNamespace(personal_task_service=PersonalTaskService(repository, timezone=zone, clock=lambda: now),
         reminder_service=ReminderService(repository, timezone=zone, clock=lambda: now),
@@ -142,7 +142,7 @@ async def test_create_task_with_initial_reminder_is_atomic_and_keeps_task_respon
 async def test_event_planning_http_roundtrip_old_put_and_plan_filters(tmp_path):
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "planning-http.sqlite3")
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     host = SimpleNamespace(personal_task_service=PersonalTaskService(repository, timezone=ZoneInfo("UTC"), clock=lambda: now),
         project_root=None, shutdown=AsyncMock())
 
@@ -176,7 +176,7 @@ async def test_event_planning_http_roundtrip_old_put_and_plan_filters(tmp_path):
 async def test_status_response_contains_committed_reminder_effects(tmp_path):
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "task-effects.sqlite3")
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     zone = ZoneInfo("UTC")
     host = SimpleNamespace(personal_task_service=PersonalTaskService(repository, timezone=zone, clock=lambda: now),
         reminder_service=ReminderService(repository, timezone=zone, clock=lambda: now), scheduler_enabled=True,

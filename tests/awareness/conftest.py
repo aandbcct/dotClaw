@@ -5,6 +5,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+
+from tests.upgrade_support import prepare_upgrade
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -189,9 +191,9 @@ async def v10_history(tmp_path):
     repository = SqlitePersonalTaskRepository(path, ZONE)
     repository._initialize_to_v10_sync()
     # 先走真实 PA4 服务生成合法快照，再按旧列投影到真实 v10 表，保留 v10 的外键动作。
-    seed = tmp_path / "pa4.sqlite3"
+    seed = tmp_path / "seed" / "pa4.sqlite3"
     current = SqlitePersonalTaskRepository(seed, ZONE)
-    await current.initialize()
+    await current.initialize(new_standalone=True)
     ids = await populate_tasks(seed, current)
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
@@ -218,4 +220,5 @@ async def v10_history(tmp_path):
         assert set(db.execute("SELECT mode,status FROM task_followups")) >= {
             ("explicit", "active"), ("explicit", "stopped"), ("observed", "active")}
         assert db.execute("SELECT input_json FROM followup_checks WHERE id='legacy-check'").fetchone() == (frozen,)
+    prepare_upgrade(path)
     return path, ids, jobs

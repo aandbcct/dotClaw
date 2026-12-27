@@ -449,6 +449,7 @@ class SessionInteractionService:
         if self._run_repository is not None:
             for run in runs:
                 await self._run_repository.delete_projected_run(session_id, run.run_id)
+            await self._run_repository.finish_migrated_deletions(session_id)
 
         # 3) 删除 Session 目录；重复删除保持幂等。
         await self._session_manager.delete(session_id)

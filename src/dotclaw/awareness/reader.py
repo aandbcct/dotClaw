@@ -12,6 +12,15 @@ from ..tools.base import StructuredToolResult
 from ..tools.executor import ToolExecutor
 
 
+def read_allowed(config: Config, grant: ReadGrant, *, managed: bool) -> bool:
+    """仅核对本机明确的授权策略，不探测服务，也不把连接失败当作撤权。"""
+    tools = config.tools
+    name = mcp_tool_name(grant.server, grant.original_tool)
+    return (grant.agent_id in config.rbac.bindings and tools.mcp_enabled
+            and name not in tools.disabled_tools and name not in tools.approval_commands
+            and (managed or grant.server in tools.policy.allowed_mcp_servers))
+
+
 class SourceReadError(Exception):
     """只传固定分类，不把协议错误正文带到回执或业务库。"""
 
@@ -81,9 +90,7 @@ class AwarenessReader:
         tools = config.tools
         name = mcp_tool_name(grant.server, grant.original_tool)
         managed = self._executor.connectors.servers.get(grant.server)
-        if (actor != grant.agent_id or actor not in config.rbac.bindings or not tools.mcp_enabled
-                or name in tools.disabled_tools or name in tools.approval_commands
-                or (managed is None and grant.server not in tools.policy.allowed_mcp_servers)):
+        if actor != grant.agent_id or not read_allowed(config, grant, managed=managed is not None):
             raise SourceReadError("grant_unavailable")
         server = managed or next((item for item in tools.mcp_servers if item.name == grant.server), None)
         handler = self._executor.granted_mcp_handler(grant)

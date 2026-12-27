@@ -594,7 +594,7 @@ Web 工作区提供固定的“个人助理”入口。助理会话不能重命�
 
 从通知或助理“事务跟进”栏查看原话、当时依据和最新进展，也可以直接追问“你上次说报销有什么进展，依据是什么？”旧消息被更正后仍保留原文，当前授权决定可见范围。“后台任务”页面可查来源采集、持续关注和后台委托，分别停止采集、停止某项关注或停止任务安排。
 
-自动采集和判断依赖 `scheduler.enabled`。关闭 `personal_tasks.followup_enabled` 只关闭事务进度判断。升级前请先[离线备份并确认 v12 回退条件](docs/background-tasks.md#个人助理数据库升级和回退)。以下旧阶段的验证记录不覆盖此次升级。
+自动采集和判断依赖 `scheduler.enabled`。关闭 `personal_tasks.followup_enabled` 只关闭事务进度判断。升级前请先[离线备份并确认 v13 回退条件](docs/background-tasks.md#个人助理数据库升级和回退)。以下旧阶段的验证记录不覆盖此次升级。
 
 已在独立数据中动态验证真实模型的授权跟进、主动联系、引用反馈、延后联系、改期与完成停止；Windows 通知的实际显示与点击由用户确认。第一阶段收尾重新核对了此前 31 项 Runtime 失败，维护当前接口测试并修复委派未知结果恢复，相关 Runtime 回归已通过；不据此宣称全仓库测试全绿。详细范围见 [第一阶段收尾验收](docs/Development/personal-assistant/phase-one-closing-verification.md)、[PA-04 规格](docs/Development/personal-assistant/pa4-TaskFollowup/spec.md) 和 [原验收记录](docs/Development/personal-assistant/pa4-TaskFollowup/verification.md)。
 
@@ -769,6 +769,12 @@ mcp.<server>.<tool>
 
 ---
 
+## 运行维护
+
+从本机工作区进入「运行维护」，查看调度、模型、重要来源和存储的最近证据，按用途和币种核对模型开销。持续影响使用的故障才发站内通知，恢复时更新原通知。宿主退出后不会继续巡检。遇到失败可从运行详情预览诊断摘要，保存时会重新检查权限和内容。
+
+**旧库首次升级前先停写并创建验证过的备份。** 本版按 v11 → v12 → v13 顺序升级，旧回执与当前数据不一致时停止启动。服务无法启动也可以离线检查。详见[本机检查、价格表、备份和恢复指引](docs/wiki/运行维护.md)。
+
 ## 数据与运行事实
 
 默认运行与评测数据保存在本地 `data/` 下。Session 只保存真实会话元数据和成功投影；运行事实按 Run 独立存放，后台产物归属后台任务：
@@ -778,6 +784,8 @@ data/
 ├── personal-assistant.sqlite3
 ├── mobile.sqlite3        # 开启手机访问后生成，保存主机身份和设备绑定
 ├── mobile.key            # 主机私钥，Windows 上由当前系统用户保护
+├── personal-assistant.sqlite3.operations.sqlite3
+├── personal-assistant.sqlite3.maintenance/
 ├── sessions/
 │   └── {session_id}/session.json
 ├── runtime/

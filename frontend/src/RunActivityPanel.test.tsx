@@ -2,6 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { RunActivityPanel } from "./RunActivityPanel";
+import { OpenRunDiagnostic } from "./OperationsLink";
 import type { DisplayMessage, RunActivity } from "./types";
 
 const message: DisplayMessage = { id: "m", role: "assistant", content: "", created_at: "", run_ids: ["r"], execution: { stage: "processing", error: null, statusError: "", submittedText: "原问题" } };
@@ -80,6 +81,17 @@ it("工具事件紧凑显示，参数和结果默认折叠，更新结果不自�
   expect(screen.getByText(/"path": "demo"/)).toBeTruthy();
   await user.click(screen.getByText("结果"));
   expect(screen.getByText("新结果")).toBeTruthy();
+});
+
+it("同一条消息的诊断定位实际失败的运行，不沿用首个运行号", async () => {
+  const open = vi.fn();
+  const child = { ...activity, run_id: "child", status: "failed", error: { code: "tool_failure", message: "子任务执行失败" } };
+  render(<OpenRunDiagnostic.Provider value={open}>
+    <RunActivityPanel {...actions()} message={{ ...message, execution: undefined, run_ids: ["r", "child"] }}
+      activities={[activity, child]} canControl={false} />
+  </OpenRunDiagnostic.Provider>);
+  await userEvent.setup().click(screen.getByRole("button", { name: "查看运行诊断" }));
+  expect(open).toHaveBeenCalledWith("child");
 });
 
 it("多个运行独立分组，旧 tools 可降级；历史审批禁用，当前审批携带原运行 ID", async () => {

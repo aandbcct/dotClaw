@@ -97,7 +97,8 @@ async def test_broken_references_are_isolated(broken_history, v10_history):
                              WHERE n.followup_check_id IS NOT c.id""").fetchall() == [(key,)]
     before = snapshot(path)
     with pytest.raises(PersonalTaskStorageError, match=rf"主键 {key}|关联 {key}"):
-        await SqlitePersonalTaskRepository(path, ZONE).initialize()
+        # 断链样本不能通过备份校验，此处独立验证历史迁移的原主键诊断。
+        SqlitePersonalTaskRepository(path, ZONE)._migrate_sync()
     assert snapshot(path) == before
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (10,)

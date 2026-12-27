@@ -26,7 +26,7 @@ async def test_v2_rejects_plan_that_falls_inside_commit_minimum_without_writes(t
     now = datetime(2030, 1, 2, 10, tzinfo=UTC)
     path = tmp_path / "attention.sqlite3"
     tasks_repo = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await tasks_repo.initialize()
+    await tasks_repo.initialize(new_standalone=True)
     tasks = PersonalTaskService(tasks_repo, timezone=ZoneInfo("UTC"), clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=ZoneInfo("UTC"), clock=lambda: now)
     task = await tasks.create(title="准备面试", deadline=TaskDeadline("date", date(2030, 1, 2)))
@@ -57,7 +57,7 @@ async def _observed_review(tmp_path, initial_now):
     path = tmp_path / "review.sqlite3"
     zone = ZoneInfo("UTC")
     task_repo = SqlitePersonalTaskRepository(path, zone)
-    await task_repo.initialize()
+    await task_repo.initialize(new_standalone=True)
     now = {"value": initial_now}
     tasks = PersonalTaskService(task_repo, timezone=zone, clock=lambda: now["value"])
     repo = SqliteFollowupRepository(path)
@@ -144,7 +144,7 @@ async def test_contact_window_is_rechecked_at_submission_time(tmp_path):
     path = tmp_path / "window-race.sqlite3"
     zone = ZoneInfo("UTC")
     task_repo = SqlitePersonalTaskRepository(path, zone)
-    await task_repo.initialize()
+    await task_repo.initialize(new_standalone=True)
     tasks = PersonalTaskService(task_repo, timezone=zone, clock=lambda: prepare_at)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=lambda: prepare_at)
     task = await tasks.create(title="检查材料", deadline=TaskDeadline("date", date(2030, 1, 10)))
@@ -168,7 +168,7 @@ async def test_deadline_reminder_created_during_model_run_blocks_risk_contact(tm
     path = tmp_path / "reminder-race.sqlite3"
     zone = ZoneInfo("UTC")
     task_repo = SqlitePersonalTaskRepository(path, zone)
-    await task_repo.initialize()
+    await task_repo.initialize(new_standalone=True)
     tasks = PersonalTaskService(task_repo, timezone=zone, clock=lambda: now)
     followups = FollowupService(SqliteFollowupRepository(path), timezone=zone, clock=lambda: now)
     task = await tasks.create(title="交付材料", deadline=TaskDeadline("datetime", datetime(2030, 1, 3, 19, 5, tzinfo=UTC)))

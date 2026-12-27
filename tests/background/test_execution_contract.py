@@ -54,7 +54,7 @@ def _request(execution, *, scope=None):
 
 async def _claim_immediate(tmp_path, notification_mode="each"):
     tasks = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     service = BackgroundService(repository, workspace_root=tmp_path)
     command = CreateJobInput.model_validate({
@@ -406,7 +406,7 @@ async def test_missing_or_changed_artifact_settles_preparing_input_failure(tmp_p
 @pytest.mark.asyncio
 async def test_tick_caps_recovered_preparing_runs_and_disabled_mode_does_not_start(tmp_path):
     tasks = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     service = BackgroundService(repository, workspace_root=tmp_path)
     command = CreateJobInput.model_validate({
@@ -438,7 +438,7 @@ async def test_tick_caps_recovered_preparing_runs_and_disabled_mode_does_not_sta
 @pytest.mark.asyncio
 async def test_cancelling_queued_one_time_execution_finishes_job(tmp_path):
     tasks = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     service = BackgroundService(repository, workspace_root=tmp_path)
     command = CreateJobInput.model_validate({
@@ -457,7 +457,7 @@ async def test_cancelling_queued_one_time_execution_finishes_job(tmp_path):
 @pytest.mark.asyncio
 async def test_expired_schedule_records_one_coalesced_missed_execution(tmp_path):
     tasks = SqlitePersonalTaskRepository(tmp_path / "tasks.sqlite3")
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     service = BackgroundService(repository, workspace_root=tmp_path)
     now = datetime.now(UTC)

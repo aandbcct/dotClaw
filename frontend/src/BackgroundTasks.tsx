@@ -13,7 +13,8 @@ const groupLabels = { source: "来源采集", attention: "持续关注", job: "�
 const groupIcons = { source: Database, attention: Eye, job: Workflow };
 const tabs = { all: "全部工作", collection: "来源采集", task_review: "事务判断", event_review: "感知判断", delegation: "后台委托" };
 
-export function BackgroundTasks({ jobId, executionId, target, backLabel, onSelect, onWork, onBack, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
+export function BackgroundTasks({ initialType, jobId, executionId, target, backLabel, onSelect, onWork, onBack, onOpenTask, onOpenNavigation, onOpenSourceSession }: {
+  initialType?: WorkKind;
   backLabel?: string;
   jobId: string | null; executionId: string | null; target: WorkTarget | null;
   onSelect: (jobId: string | null, executionId: string | null) => void; onWork: (ref: WorkTarget) => void;
@@ -22,7 +23,7 @@ export function BackgroundTasks({ jobId, executionId, target, backLabel, onSelec
   const desktop = desktopConnected();
   const listVisible = !jobId && !executionId && !target;
   const opener = useRef<HTMLButtonElement>(null);
-  const [filter, setFilter] = useState<WorkFilter>({});
+  const [filter, setFilter] = useState<WorkFilter>(initialType ? { type: initialType } : {});
   const [ownerName, setOwnerName] = useState("");
   const page = useBackgroundTasks(listVisible, filter);
   const [lookupError, setLookupError] = useState("");

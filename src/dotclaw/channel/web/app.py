@@ -73,6 +73,7 @@ from .personal_task_routes import router as personal_task_router
 from .calendar_routes import router as calendar_router
 from .reminder_routes import router as reminder_router
 from .notification_routes import router as notification_router
+from .operations_routes import router as operations_router
 from .assistant_routes import router as assistant_router
 from .followup_routes import router as followup_router
 from .awareness_routes import router as awareness_router
@@ -705,6 +706,7 @@ def create_app(
     app.include_router(calendar_router)
     app.include_router(reminder_router)
     app.include_router(notification_router)
+    app.include_router(operations_router)
     if (static_directory / "index.html").is_file():
         # API 路由必须先注册；根挂载只负责构建后的前端文件。
         app.mount(

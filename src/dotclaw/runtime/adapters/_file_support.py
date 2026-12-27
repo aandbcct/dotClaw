@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 from enum import IntEnum, StrEnum
+from hashlib import sha256
 from pathlib import Path
 
 from ...common.utils import validate_path_segment
@@ -46,6 +47,26 @@ class SessionStorageFileName(StrEnum):
     """Session 目录中由新仓储负责的固定文件名。"""
 
     CONVERSATION = "conversation.json"
+
+
+def migration_ready(sessions: Path, runtime: Path, *, original: tuple[Path, Path] | None = None) -> bool:
+    """宿主和离线副本共用迁移准入。仅比对清单里的路径文本，绝不跟随它打开文件。"""
+    manifest = runtime / "migration_manifest.json"
+    if not manifest.is_file():
+        return not sessions.is_dir() or not any(
+            folder.is_dir() and (folder / "agent_runs").exists() for folder in sessions.iterdir()
+        )
+    value = json.loads(manifest.read_text(encoding="utf-8"))
+    return (isinstance(value, dict) and value.get("schema_version") == 1 and value.get("status") == "complete"
+            and isinstance(value.get("run_hashes"), dict) and isinstance(value.get("approval_hashes"), dict)
+            and all(isinstance(value.get(key), str) and value[key] for key in ("source_root", "target_root"))
+            and (original is None or (value["source_root"], value["target_root"]) == tuple(map(str, original))))
+
+
+def migration_deletion(manifest_digest: str, session_id: str, run_id: str) -> JSONMap:
+    """将一次终态删除与原迁移清单、会话和运行绑定，不复制会话内容。"""
+    binding = json.dumps([manifest_digest, session_id, run_id]).encode()
+    return {"session_id": session_id, "run_id": run_id, "binding": sha256(binding).hexdigest()}
 
 
 def load_json_map(path: Path) -> JSONMap:

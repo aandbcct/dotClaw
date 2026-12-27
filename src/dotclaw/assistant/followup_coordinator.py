@@ -20,6 +20,7 @@ from .followup_prompt import parse_followup_decision
 
 if TYPE_CHECKING:
     from ..awareness.review_store import ReviewStore
+    from ..operations.signals import Signals
 
 
 logger = logging.getLogger(__name__)
@@ -37,8 +38,10 @@ class FollowupCoordinator:
         monotonic_clock: Callable[[], float] | None = None,
         review_store: ReviewStore | None = None,
         task_enabled: bool = True,
+        signals: Signals | None = None,
     ) -> None:
         self._service = service
+        self._signals = signals
         self._review_store = review_store
         self._task_enabled = task_enabled
         self._runner = runner
@@ -116,6 +119,10 @@ class FollowupCoordinator:
 
     async def _run_cycle(self) -> None:
         current = asyncio.current_task()
+        signals = self._signals
+        completed = True
+        if signals:
+            signals.followup_cycle.started = signals.clock()
         try:
             if self._startup_recoverable:
                 check = self._startup_recoverable[0]
@@ -159,10 +166,16 @@ class FollowupCoordinator:
                         self._prefer_task = self._task_enabled
                         return
         except asyncio.CancelledError:
+            completed = False
             raise
         except Exception:
+            completed = False
+            if signals:
+                signals.followup_cycle.failure = signals.clock()
             logger.exception("事务跟进检查轮次失败")
         finally:
+            if signals and completed:
+                signals.followup_cycle.success = signals.clock()
             if self._driver_task is current:
                 self._driver_task = None
                 should_continue = self._startup_recoverable or self._continue_after_discovery
@@ -191,12 +204,18 @@ class FollowupCoordinator:
         store = self._review_store if awareness else self._service
         assert store is not None
         attempt = {"attempt": check.attempt} if awareness else {}
+
+        async def fail(code: str, message: str) -> None:
+            await store.fail_check(check.id, code, message, self._now(), **attempt)
+            if self._signals:
+                self._signals.followup_decision.failure = self._signals.clock()
+
         if check.input is None and check.state is FollowupCheckState.PENDING:
             # v10 的人工重试只登记节点，恢复时沿原检查号首次冻结输入。
             await self._prepare_and_process(check.task_id, self._now())
             return
         if check.input is None or check.run_id is None:
-            await store.fail_check(check.id, "invalid_check", "检查缺少冻结输入或 Runtime run_id", self._now(), **attempt)
+            await fail("invalid_check", "检查缺少冻结输入或 Runtime run_id")
             return
         try:
             result = await self._runner.run(check.input, check.run_id)
@@ -207,7 +226,7 @@ class FollowupCoordinator:
             current = await store.load_check(check.id)
             if current.state in (FollowupCheckState.PENDING, FollowupCheckState.RUNNING) and current.attempt == check.attempt:
                 code = "binding_mismatch" if isinstance(error, FollowupBindingMismatch) else "runtime_error"
-                await store.fail_check(check.id, code, "判断运行失败", self._now(), **attempt)
+                await fail(code, "判断运行失败")
             return
         if result.status in (FollowupRunStatus.BUSY, FollowupRunStatus.RECOVERABLE):
             return
@@ -215,11 +234,10 @@ class FollowupCoordinator:
         if current.state is not FollowupCheckState.RUNNING or current.attempt != check.attempt:
             return
         if result.check_id != check.id or result.run_id != check.run_id:
-            await store.fail_check(check.id, "binding_mismatch", "判断结果归属不匹配", self._now(), **attempt)
+            await fail("binding_mismatch", "判断结果归属不匹配")
             return
         if result.status is not FollowupRunStatus.COMPLETED:
-            await store.fail_check(check.id, result.error_code or result.status.value,
-                                   "后台判断未成功完成", self._now(), **attempt)
+            await fail(result.error_code or result.status.value, "后台判断未成功完成")
             return
         if current.attempts and current.attempts[-1].outcome == "running":
             await store.mark_run_completed(check.id, check.attempt, self._now())
@@ -234,15 +252,18 @@ class FollowupCoordinator:
                 decision = parse_followup_decision(result.final_text, check.input)
                 commit = self._service.apply_check(check.id, decision, self._now())
         except ValueError:
-            await store.fail_check(check.id, "invalid_decision", "判断输出格式或证据无效", self._now(), **attempt)
+            await fail("invalid_decision", "判断输出格式或证据无效")
             return
         try:
             await commit
         except ValueError:
-            await store.fail_check(check.id, "invalid_decision", "判断不满足提交条件", self._now(), **attempt)
+            await fail("invalid_decision", "判断不满足提交条件")
         except Exception as error:
             logger.error("判断提交失败 check_id=%s type=%s", check.id, type(error).__name__)
-            await store.fail_check(check.id, "apply_failed", "判断提交失败", self._now(), **attempt)
+            await fail("apply_failed", "判断提交失败")
+        else:
+            if self._signals:
+                self._signals.followup_decision.success = self._signals.clock()
 
     def _now(self) -> datetime:
         return self._clock().astimezone(UTC)

@@ -9,16 +9,17 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import sqlite3
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
 from ..common.logging_setup import configure_logging
+from ..runtime.adapters._file_support import migration_ready
 
 from ._host_components import (
     CRITICAL,
@@ -66,6 +67,14 @@ from ..personal_tasks.followup_repository import SqliteFollowupRepository
 from ..personal_tasks.followup_service import FollowupService
 from ..personal_tasks.native_notification_dispatcher import NativeNotificationDispatcher
 from ..scheduler.reminder_scheduler import ReminderScheduler
+from ..operations.admission import admit, while_locked
+from ..operations.inventory import Installation, checked_database
+from ..operations.restore import verify_index_route
+from ..operations.service import Operations, dependency_health, open_usage
+from ..operations.signals import Phase, Signals
+from ..operations.usage import UsageLedger
+from ..operations.usage_context import usage_suspended
+from ..llm.proxy import LLMProxy
 from ..agent.identity import AgentIdentity, load_agent_config
 from ..background.coordinator import BackgroundCoordinator
 from ..background.runtime_adapter import BackgroundRuntimeAdapter
@@ -85,7 +94,6 @@ if TYPE_CHECKING:
     from dotclaw.awareness.work_service import WorkService
     from dotclaw.config.settings import Config, RouterConfig
     from dotclaw.context.ports import ContextPort
-    from dotclaw.llm.proxy import LLMProxy
     from dotclaw.mcp.provider import MCPToolProvider
     from dotclaw.memory.manager import KnowledgeBase
     from dotclaw.shared_memory.port import SharedMemoryPort
@@ -109,6 +117,9 @@ class ApplicationHost:
         """绑定配置与项目根；实际资源在 ``initialize()`` 中装配。"""
         self._config: Config = config
         self._project_root: Path = project_root
+        self.operations: Operations | None = None
+        self._usage: UsageLedger | None = None
+        self._signals: Signals
         self._channel: Channel | None = channel
         self._router_config = router_config
         self._desktop_activation = desktop_activation
@@ -168,11 +179,10 @@ class ApplicationHost:
         config = get_config()
         project_root = _find_project_root()
         host = cls(config, project_root, channel=channel)
-        try:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(host.shutdown)
             await host.initialize()
-        except Exception:
-            await host.shutdown()
-            raise
+            cleanup.pop_all()
         return host
 
     async def _connect_shared_memory(self) -> MemoryUse:
@@ -196,34 +206,28 @@ class ApplicationHost:
 
     async def initialize(self, *, prepare_storage: Callable[[], None] | None = None) -> None:
         """按关键/可降级策略装配全部基础设施与 Runtime（总体设计 §5.3）。"""
+
         config = self._config
         root = self._project_root
-        task_path = root / config.personal_tasks.database_path
-        self._storage_lock = acquire_storage(task_path)
-        if prepare_storage is not None:
-            await asyncio.to_thread(prepare_storage)
+        installation = Installation.from_config(config, root, binding="desktop" if self._desktop_activation else "")
+        task_path = installation.database
+        self._storage_lock = acquire_storage(checked_database(task_path))
+        admission = await while_locked(admit, task_path, self._storage_lock, installation, prepare_storage)
         configure_logging(config.debug.level, config.debug.log_file, root)
         # 即使本次关闭所有工具，旧容器和文件仍由宿主负责回收。
         await self._sandbox.recover()
 
         # ── 关键组件 ──
         self._llm_proxy = _create_llm(self._router_config) if self._router_config else _build_llm(config, root)
-        self._session_manager = SessionManager(config.session.directory)
-        session_root = _storage_root(root, config.session.directory).resolve()
-        runtime_root = _storage_root(root, config.runtime.directory).resolve()
-        legacy_run_dirs = tuple(path for path in session_root.iterdir() if path.is_dir() and (path / "agent_runs").exists())
-        if legacy_run_dirs:
-            manifest_path = runtime_root / "migration_manifest.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else None
-            if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("status") != "complete"
-                    or not isinstance(manifest.get("run_hashes"), dict)
-                    or not isinstance(manifest.get("approval_hashes"), dict)
-                    or manifest.get("source_root") != str(session_root)
-                    or manifest.get("target_root") != str(runtime_root)):
-                raise RuntimeError(
-                    "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
-                    ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
-                )
+        pending_index = verify_index_route(installation, self._storage_lock, self._llm_proxy.models_for_purpose)
+        session_root = installation.sessions
+        runtime_root = installation.runtime
+        self._session_manager = SessionManager(session_root)
+        if not migration_ready(session_root, runtime_root, original=(session_root, runtime_root)):
+            raise RuntimeError(
+                "旧 Session 根仍含运行目录，且缺少匹配的 Runtime 迁移完成记录；请先停用应用并运行 "
+                ".venv\\Scripts\\python.exe -m dotclaw.runtime.migrate_storage --config config.yaml --check，核对后再运行 --apply。"
+            )
         # 迁移/会话补写之前，只读核对旧前台已收尾；不能在升级后才发现仍有活动工作。
         await preflight_history_upgrade(task_path, RunRepositoryAdapter(runtime_root))
         chat_models = self._llm_proxy.models_for_purpose("chat")
@@ -255,7 +259,11 @@ class ApplicationHost:
 
         task_timezone = ZoneInfo(config.personal_tasks.timezone)
         task_repository = SqlitePersonalTaskRepository(task_path, task_timezone)
-        await task_repository.initialize()
+        await task_repository.initialize(admission=admission)
+        if not usage_suspended.get():
+            self._usage = await while_locked(open_usage, installation)
+            if isinstance(self._llm_proxy, LLMProxy):
+                self._llm_proxy.bind_usage(self._usage)
         from ..background.service import BackgroundService
         from ..background.sqlite_repository import SqliteBackgroundRepository
         background_repository = SqliteBackgroundRepository(task_repository)
@@ -585,6 +593,9 @@ class ApplicationHost:
             admission_lock=self._assistant_entry_service.admission_lock,
         )
         await self._assistant_history_organizer.recover()
+        if pending_index is not None:
+            pending_index.unlink()
+        self._signals = Signals()
         self._assistant_tick_task = asyncio.create_task(self._run_assistant_ticks())
         self._assistant_history_tick_task = asyncio.create_task(self._run_assistant_history_ticks())
         # ── 评测 Draft 服务（PR5：TraceToEvalCaseDraft 与目录 Dataset）──
@@ -610,6 +621,7 @@ class ApplicationHost:
         # 是否判断事务进度由协调器独立控制，来源和独立关注仍由同一个驱动处理。
         self._followup_coordinator = FollowupCoordinator(
             self._followup_service, runner, review_store=review_store, task_enabled=followup_enabled,
+            signals=self._signals,
         )
         if native_enabled:
             from ..channel.windows_notifications import WindowsNotificationDelivery
@@ -627,11 +639,21 @@ class ApplicationHost:
             followup_coordinator=self._followup_coordinator,
             background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,
+            signals=self._signals,
         )
 
         if config.scheduler.enabled:
             await self._reminder_scheduler.start()
 
+        if not usage_suspended.get():
+            services = self._runtime_services
+            self.operations = Operations(
+                installation, config, self._report_service, services.run_repository, services.run_watch_service,
+                self._trace_service, self._signals, self._usage, lambda key: services.cancellation_service.has_driver(key),
+                self.connectors.binding_health,
+                lambda: dependency_health(self._mcp_provider, self.connectors, self._shared_memory),
+            )
+            self.operations.start()
         logger.info("ApplicationHost 就绪：%d 个 Identity 已注册", len(self._agent_registry.list_all()))
 
     def _resolve_default_agent_id(self):
@@ -837,9 +859,10 @@ class ApplicationHost:
         while True:
             await asyncio.sleep(15)
             try:
-                if self._memory_dispatch:
-                    self._memory_dispatch.tick()
-                await self.assistant_entry_service.tick()
+                with self._signals.observe(Phase.ASSISTANT):
+                    if self._memory_dispatch:
+                        self._memory_dispatch.tick()
+                    await self.assistant_entry_service.tick()
             except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
                 logger.exception("助理接入补偿失败")
 
@@ -848,18 +871,26 @@ class ApplicationHost:
         while True:
             await asyncio.sleep(15)
             try:
-                await self.assistant_history_organizer.tick()
+                with self._signals.observe(Phase.HISTORY):
+                    await self.assistant_history_organizer.tick()
             except (OSError, RuntimeError, ValueError, sqlite3.Error, PersonalTaskStorageError):
                 logger.exception("助理历史整理推进失败")
 
     async def shutdown(self) -> None:
-        """所有资源收尾后释放独占锁，初始化失败也走同一条关闭链。"""
+        """结束所有写入后关闭计量和宿主锁。半初始化和重复退出共用此路径。"""
         try:
             await self._shutdown_resources()
         finally:
-            if self._storage_lock is not None:
-                self._storage_lock.close()
-                self._storage_lock = None
+            try:
+                if self._usage is not None:
+                    if isinstance(self._llm_proxy, LLMProxy):
+                        self._llm_proxy.bind_usage(None)
+                    self._usage.close()
+                    self._usage = None
+            finally:
+                if self._storage_lock is not None:
+                    self._storage_lock.close()
+                    self._storage_lock = None
 
     async def _shutdown_resources(self) -> None:
         """按依赖逆序关闭资源（总体设计 §5.3，启动就绪语义）。
@@ -873,6 +904,9 @@ class ApplicationHost:
             self._assistant_entry_service.stop_accepting()
         if self._assistant_history_organizer is not None:
             self._assistant_history_organizer.stop_accepting()
+        if self.operations is not None:
+            await self.operations.stop()
+            self.operations = None
         if self._assistant_history_tick_task is not None:
             self._assistant_history_tick_task.cancel()
             try:

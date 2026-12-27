@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import shutil
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
 from ..bootstrap.application_host import AGENT_CONFIG_DIRNAME, ApplicationHost
 from ..bootstrap.storage_lock import acquire_storage
+from ..operations.backup import create, write_record
+from ..operations.inventory import OWNER_SUFFIX, Installation, checked_database, reserve_resources, trusted_path
 from ..config.settings import (
     DefaultsConfig, LLMDriver, ModelConfig, ProviderConfig, PurposeConfig,
     PurposePriority, RouterConfig, _raw_to_config,
@@ -57,16 +60,18 @@ def _router(profile: Profile) -> RouterConfig:
 def _snapshot(root: Path, workspace: Path) -> Path:
     """只在独占业务库时复制，最后写入完整标志，避免恢复半份快照。"""
     backup = root / "backups" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    shutil.copytree(root / "data", backup / "data", ignore=shutil.ignore_patterns("*.host.lock"))
+    # 归属标记和宿主锁记录的是现场路径，不能在快照内形成另一份有效占用。
+    ignore = shutil.ignore_patterns("*.host.lock", "*" + OWNER_SUFFIX)
+    shutil.copytree(root / "data", backup / "data", ignore=ignore)
     for name in (".dotclaw", "skills"):
         if (root / name).exists():
-            shutil.copytree(root / name, backup / name)
+            shutil.copytree(root / name, backup / name, ignore=ignore)
     # 用户选择的文件夹可能含有其他资料，只备份本应用管理的产物子目录。
     artifacts = workspace / ARTIFACTS
     if artifacts.is_symlink() or artifacts.is_junction():
         raise ProfileError("后台产物目录不能指向其他位置。")
     if artifacts.is_dir():
-        shutil.copytree(artifacts, backup / ARTIFACTS, symlinks=True)
+        shutil.copytree(artifacts, backup / ARTIFACTS, symlinks=True, ignore=ignore)
     for name in ("version", "profile.bin", "workspace.txt"):
         if (root / name).is_file():
             shutil.copy2(root / name, backup / name)
@@ -74,15 +79,33 @@ def _snapshot(root: Path, workspace: Path) -> Path:
     return backup
 
 
+def record_index_route(host: ApplicationHost) -> None:
+    """仅在本机宿主已就绪、仍持锁且配置落盘后，绑定非秘密的索引别名与维度。"""
+    install = Installation.from_config(host.config, host.project_root, binding="desktop")
+    routes = host.llm_proxy.models_for_purpose("embedding")
+    write_record(install.state / "desktop-index.json", {
+        "binding": install.credentials_boundary(), "key": routes[0] if routes else "",
+        "dimensions": install.embedding_dimensions if routes else 0,
+    })
+
+
 def prepare_update(host: ApplicationHost) -> None:
     """业务宿主有序关闭后重新取锁。失败时父进程必须中止更新。"""
     root = host.project_root
-    with acquire_storage(root / host.config.personal_tasks.database_path):
+    database = checked_database(root / host.config.personal_tasks.database_path)
+    with acquire_storage(database) as owner, ExitStack() as held:
+        # 已验签更新的停写窗口。独立生成不含凭据的业务备份，下一次启动仍需重新核对源数据。
+        backup_root = trusted_path(root / "operations-backups")
+        reserve_resources(database, {"desktop-updates": backup_root, "desktop-private": trusted_path(root / "backups")},
+                          release=held)
+        backup_root.mkdir(mode=0o700, exist_ok=True)
+        install = Installation.from_config(host.config, root, binding="desktop")
+        create(install, backup_root / uuid4().hex, owner)
         backup = _snapshot(root, Path(host.config.tools.policy.workspace_root))
         (root / "pending-update").write_text(backup.name, encoding="ascii")
 
 
-def _prepare(root: Path, resources: Path, workspace: Path, version: str) -> None:
+def _prepare(root: Path, resources: Path, workspace: Path, version: str, database: Path) -> None:
     """在宿主独占且尚未迁移数据库时备份，保留用户已有的角色卡。"""
     artifacts = workspace / ARTIFACTS
     if artifacts.is_symlink() or artifacts.is_junction():
@@ -99,7 +122,9 @@ def _prepare(root: Path, resources: Path, workspace: Path, version: str) -> None
         # 安装失败并重新运行旧版时也要消耗标志，避免下次升级复用过期快照。
         pending.unlink()
     if not prepared and recorded != version and any(p for p in data.iterdir() if not p.name.endswith(".host.lock")):
-        _snapshot(root, workspace)
+        with ExitStack() as held:
+            reserve_resources(database, {"desktop-private": trusted_path(root / "backups")}, release=held)
+            _snapshot(root, workspace)
     workspace.mkdir(parents=True, exist_ok=True)
     (root / "skills").mkdir(exist_ok=True)
     cards = root / AGENT_CONFIG_DIRNAME
@@ -134,7 +159,8 @@ async def start_local(profile: Profile, root: Path, resources: Path, version: st
     )
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(host.shutdown)
-        await host.initialize(prepare_storage=lambda: _prepare(root, resources, workspace, version))
+        database = checked_database(root / host.config.personal_tasks.database_path)
+        await host.initialize(prepare_storage=lambda: _prepare(root, resources, workspace, version, database))
         binding.write_text(str(workspace), encoding="utf-8")
         (root / "version").write_text(version, encoding="utf-8")
         cleanup.pop_all()

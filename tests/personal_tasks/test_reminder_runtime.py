@@ -1,5 +1,7 @@
 import asyncio
 import sqlite3
+
+from tests.upgrade_support import prepare_upgrade
 from datetime import UTC, datetime
 
 import pytest
@@ -31,6 +33,7 @@ async def test_version_one_database_migrates_without_losing_tasks(tmp_path):
     connection.close()
 
     repository = SqlitePersonalTaskRepository(path)
+    prepare_upgrade(path)
     await repository.initialize()
     task = await repository.get("legacy-task")
     connection = sqlite3.connect(path)
@@ -38,7 +41,7 @@ async def test_version_one_database_migrates_without_losing_tasks(tmp_path):
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     connection.close()
 
-    assert version == 12
+    assert version == 13
     assert task is not None
     assert task.title == "迁移保留"
     assert task.version == 4
@@ -139,6 +142,7 @@ async def test_version_four_migration_preserves_assistant_requests_and_receipts(
         assert "followup" not in connection.execute("SELECT sql FROM sqlite_master WHERE name='assistant_requests'").fetchone()[0]
         assert "origin" not in {row[1] for row in connection.execute("PRAGMA table_info(assistant_operations)")}
 
+    prepare_upgrade(path)
     await repository.initialize()
     persisted = await PersonalTaskService(repository, timezone=ZoneInfo("UTC")).get("v4-task")
     assert persisted.task.title == "迁移历史"
@@ -146,7 +150,7 @@ async def test_version_four_migration_preserves_assistant_requests_and_receipts(
     assert persisted.task.planning.kind.value == "event"
     assert persisted.task.planning.event_time.value.isoformat() == "2030-01-08T10:00:00+00:00"
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
         assert connection.execute("SELECT id,summary,payload_json FROM assistant_requests").fetchone() == (
             "request-1", "保存中的请求", "{}")
         assert connection.execute("SELECT operation_key,result_json FROM assistant_operations").fetchone() == (

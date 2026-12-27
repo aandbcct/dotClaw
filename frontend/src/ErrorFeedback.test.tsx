@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { ApiError, getRunActivity, resumeRun, submitMessage } from "./api";
 import { useSessionWorkspace } from "./useSessionWorkspace";
+import { health, run } from "./test/operations";
 import type { SessionSummary } from "./types";
 
 const a: SessionSummary = { id: "a", title: "会话 A", model: "chat-model", agent_id: "default", created_at: "2026-10-28T00:00:00Z", updated_at: "2026-10-28T00:00:00Z" };
@@ -25,6 +26,29 @@ function setup(operation: (url: string, init?: RequestInit) => Response | Promis
   vi.stubGlobal("fetch", mock); return mock;
 }
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+
+it("失败消息直接打开本次运行的只读诊断，切换连接清除旧工作区", async () => {
+  const mock = setup((url) => {
+    if (url.endsWith("/messages")) return sse(event("run.accepted", { session_id: "a", run_id: "child" })
+      + event("run.failed", { run_id: "child", error: emptyError }));
+    if (url.endsWith("/operations/health")) return json(health);
+    if (url.endsWith("/operations/runs/child")) return json({ ...run, state: "failed", reason_code: emptyError.code });
+  });
+  const user = userEvent.setup();
+  const { rerender } = render(<App connectionKey="a" />);
+  await screen.findByRole("button", { name: "当前会话更多操作" });
+  expect(screen.getByRole("button", { name: "运行维护" })).toBeTruthy();
+  expect(mock.mock.calls.some(([url]) => String(url).includes("/operations/"))).toBe(false);
+  await user.type(screen.getByRole("textbox", { name: "输入消息" }), "离线问题");
+  await user.click(screen.getByRole("button", { name: "发送消息" }));
+  await user.click(await screen.findByRole("button", { name: "查看运行诊断" }));
+  await screen.findByText("运行诊断 · 失败");
+  expect(screen.getByText("运行错误码 empty_model_response")).toBeTruthy();
+  expect(mock.mock.calls.filter(([url]) => String(url).endsWith("/messages"))).toHaveLength(1);
+  expect(window.location.href).not.toContain("child");
+  rerender(<App connectionKey="b" />);
+  expect(screen.queryByText("运行诊断 · 失败")).toBeNull();
+});
 
 it("空输出显示结构化错误、运行入口，恢复问题追加而不覆盖草稿", async () => {
   const mock = setup((url) => url.endsWith("/messages") ? sse(event("run.accepted", { session_id: "a", run_id: "empty-run" }) + event("run.failed", { run_id: "empty-run", error: emptyError })) : undefined);

@@ -541,15 +541,17 @@ async def _eval_ci(dataset_name: str) -> int:
     """CI 模式：创建最小 Host，运行 Playback Gate，退出码 0=PASS / 1=非 PASS。"""
     from dotclaw.config import _find_project_root, get_config
     from dotclaw.bootstrap import ApplicationHost
+    from dotclaw.operations.usage_context import suspend_usage
 
     config = get_config()
     project_root = _find_project_root()
     host = ApplicationHost(config, project_root)
-    await host.initialize()
 
     try:
-        root = host.eval_draft_service.datasets_root
-        report = await host.playback_runner.run_and_gate(root, dataset_name)
+        with suspend_usage():
+            await host.initialize()
+            root = host.eval_draft_service.datasets_root
+            report = await host.playback_runner.run_and_gate(root, dataset_name)
         print(f"Gate: {report.overall_status}  ({sum(1 for c in report.case_results if c.passed)}/{len(report.case_results)} Case 通过)")
         for c in report.case_results:
             mark = "✓" if c.passed else "✗"

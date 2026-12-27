@@ -81,7 +81,7 @@ async def serve(launch: Launch, profile: Profile) -> None:
         if profile.settings.mode == ConnectionMode.LOCAL:
             from ..bootstrap.storage_lock import StorageInUseError
             from ..channel.web.app import create_app
-            from .local import start_local
+            from .local import record_index_route, start_local
 
             async def factory() -> ApplicationHost:
                 try:
@@ -113,6 +113,8 @@ async def serve(launch: Launch, profile: Profile) -> None:
                     raise ProfileError("本机连接未能启动。")
                 if launch.connection is not None:
                     profile.save(root / "profile.bin")
+                if profile.settings.mode == ConnectionMode.LOCAL:
+                    record_index_route(app.state.host)
                 threading.Thread(target=_wait_for_close, args=(server, update), daemon=True).start()
                 Reply(
                     state="ready", settings=profile.settings, hasSecret=bool(profile.secret),

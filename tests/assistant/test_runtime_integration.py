@@ -204,7 +204,7 @@ async def test_batch_runs_without_runtime_approval_and_keeps_user_input(tmp_path
     database = tmp_path / "personal-assistant.sqlite3"
     timezone = ZoneInfo("UTC")
     task_repository = SqlitePersonalTaskRepository(database, timezone)
-    await task_repository.initialize()
+    await task_repository.initialize(new_standalone=True)
     task_service = PersonalTaskService(task_repository, timezone=timezone)
     first = await task_service.create(title="事务一")
     second = await task_service.create(title="事务二")

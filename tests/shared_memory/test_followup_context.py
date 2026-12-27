@@ -22,7 +22,8 @@ from tests.awareness.test_runtime_review import DUE, ZONE, _seed
 from tests.shared_memory.live import LOOKUP
 
 
-async def _check(path, scenario):
+async def _check(root, scenario):
+    path = root / "review-data" / "review.db"
     store, service, task_id, _, _ = await _seed(path, task=scenario == "fixed")
     if scenario == "fixed":
         return store, service, await service.prepare_check(task_id, DUE)
@@ -51,8 +52,7 @@ async def _check(path, scenario):
 @pytest.mark.parametrize("online", [True, False])
 async def test_frozen_review_replay(live, hub_examples, scenario, online):
     live.config.scheduler.enabled = False
-    path = live.root / "review.db"
-    store, service, check = await _check(path, scenario)
+    store, service, check = await _check(live.root, scenario)
     if scenario == "event":
         decision = dict(schema="awareness_v1", summary="无须联系", evidence=["e1"],
                         relation=dict(kind="new", prior=None), changes=[], contact=None, suggestion=None)
@@ -106,7 +106,7 @@ async def test_skip_unneeded_or_ungranted_review(live, scenario):
     live.config.scheduler.enabled = False
     if scenario in ("task", "event"):
         live.config.tools.approval_commands = [LOOKUP]
-    store, service, check = await _check(live.root / "review.db", scenario)
+    store, service, check = await _check(live.root, scenario)
     async with live.open() as host:
         if scenario == "disabled":
             host.tool_executor.registry.set_enabled(LOOKUP, False)
@@ -125,7 +125,7 @@ async def test_skip_unneeded_or_ungranted_review(live, scenario):
 @pytest.mark.parametrize("before", [True, False])
 async def test_event_source_revoked_before_or_during_lookup(live, hub_examples, before):
     live.config.scheduler.enabled = False
-    store, service, check = await _check(live.root / "review.db", "event")
+    store, service, check = await _check(live.root, "event")
 
     def revoke(_):
         store._reader.describe.side_effect = SourceReadError("grant_unavailable")

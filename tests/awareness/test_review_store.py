@@ -22,7 +22,7 @@ from .test_collection_contract import source_template
 async def reviews(tmp_path):
     path = tmp_path / "reviews.db"
     db = SqlitePersonalTaskRepository(path)
-    await db.initialize()
+    await db.initialize(new_standalone=True)
     reader = Mock(spec=AwarenessReader)
     config, binding = source_template("mail")
     reader.actor_for.return_value = "assistant"

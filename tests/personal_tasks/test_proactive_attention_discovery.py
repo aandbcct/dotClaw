@@ -32,7 +32,7 @@ def _source(now: datetime, task_version: int = 1) -> FollowupSource:
 async def _setup(tmp_path, now: datetime, timezone: ZoneInfo):
     path = tmp_path / "attention.sqlite3"
     task_repository = SqlitePersonalTaskRepository(path, timezone)
-    await task_repository.initialize()
+    await task_repository.initialize(new_standalone=True)
     tasks = PersonalTaskService(task_repository, timezone=timezone, clock=lambda: now)
     followup_repository = SqliteFollowupRepository(path)
     followups = FollowupService(followup_repository, timezone=timezone, clock=lambda: now)

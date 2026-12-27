@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, backgroundArtifactDownloadUrl, cancelBackgroundExecution, decideBackgroundApproval, getBackgroundExecution, resumeBackgroundExecution } from "./api";
+import { RunDiagnosticLink } from "./OperationsLink";
 import { desktopConnected } from "./desktop/transport";
 import { FileDown } from "lucide-react";
 import { Dialog } from "./Dialog";
@@ -44,7 +45,7 @@ export function BackgroundExecutionDialog({ executionId, onClose }: { executionI
   return <Dialog title="后台执行" className="background-control-dialog" onClose={onClose}>
     {error && <p role="alert">{error}<button type="button" onClick={() => void refresh()}>重新读取</button></p>}
     {!error && !execution && <p role="status">正在读取最新执行…</p>}
-    {execution && <BackgroundExecutionControls execution={execution} disabled={Boolean(error)} refresh={refresh} />}
+    {execution && <BackgroundExecutionControls execution={execution} disabled={Boolean(error)} refresh={refresh} onLeave={onClose} />}
   </Dialog>;
 }
 
@@ -62,8 +63,8 @@ export function executionStatus(execution: BackgroundExecution): string {
   return "运行中";
 }
 
-export function BackgroundExecutionControls({ execution, disabled, refresh }: {
-  execution: BackgroundExecution; disabled: boolean; refresh: () => Promise<void>;
+export function BackgroundExecutionControls({ execution, disabled, refresh, onLeave }: {
+  execution: BackgroundExecution; disabled: boolean; refresh: () => Promise<void>; onLeave?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -122,6 +123,7 @@ export function BackgroundExecutionControls({ execution, disabled, refresh }: {
     {desktop ? <time dateTime={at}>{new Date(at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time> : info}
     {!desktop || !confirmed ? completion : null}
     {execution.error_message && <p className="background-detail__error">{execution.error_code ? `${execution.error_code}：` : ""}{execution.error_message}</p>}
+    {execution.run_id && !disabled && <RunDiagnosticLink runId={execution.run_id} onLeave={onLeave} />}
     {execution.result && <div className="background-execution__result">{!desktop && <h3>结果</h3>}<MessageContent content={execution.result.answer} />{execution.result.completed_items.length > 0 && <ListSection title="已完成" items={execution.result.completed_items} />}{execution.result.remaining_items.length > 0 && <ListSection title="待完成" items={execution.result.remaining_items} />}{execution.result.conclusions.length > 0 && <ListSection title="结论" items={execution.result.conclusions} />}</div>}
     {desktop && artifacts}
     {execution.control_reason && execution.control_reason !== execution.error_message && <p>{execution.control_reason}</p>}

@@ -57,24 +57,27 @@ def migrate_assistant_schema(connection: sqlite3.Connection) -> None:
         raise AssistantStorageError("助理数据库迁移失败") from error
 
 
-def validate_assistant_schema(connection: sqlite3.Connection) -> None:
-    """核对v3助理表结构；不对已标记v3的数据库做修补。"""
+def validate_assistant_schema(connection: sqlite3.Connection, *, schema_version: int = 3) -> None:
+    """只读核对助理业务表。v8 后沿用原表，但归属列和索引均改名。"""
+    owner = "assistant_id" if schema_version >= 8 else "session_id"
+    scope = "owner" if schema_version >= 8 else "session"
     for query in (
-        "SELECT id,session_id,kind,summary,status,payload_json,source_refs_json,proposal_json,proposal_hash,proposal_run_id,result_refs_json,version,created_at,updated_at FROM assistant_requests LIMIT 0",
-        "SELECT operation_key,session_id,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations LIMIT 0",
-        "SELECT id,session_id,run_id,call_id,items_json,created_at FROM assistant_result_sets LIMIT 0",
+        f"SELECT id,{owner},kind,summary,status,payload_json,source_refs_json,proposal_json,proposal_hash,proposal_run_id,result_refs_json,version,created_at,updated_at FROM assistant_requests LIMIT 0",
+        f"SELECT operation_key,{owner},run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations LIMIT 0",
+        f"SELECT id,{owner},run_id,call_id,items_json,created_at FROM assistant_result_sets LIMIT 0",
     ):
         try:
             connection.execute(query)
         except sqlite3.Error as error:
             raise AssistantStorageError("v3助理数据库结构缺失或不兼容") from error
     indexes = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    if not {"idx_assistant_requests_session_status_updated", "idx_assistant_operations_session_run_created", "idx_assistant_result_sets_session_created"}.issubset(indexes):
+    if not {f"idx_assistant_requests_{scope}_status_updated", f"idx_assistant_operations_{scope}_run_created",
+            f"idx_assistant_result_sets_{scope}_created"}.issubset(indexes):
         raise AssistantStorageError("v3助理数据库索引缺失")
     operation_columns = {row[1] for row in connection.execute("PRAGMA table_info(assistant_operations)")}
-    if "origin" in operation_columns:
+    if schema_version >= 5 or "origin" in operation_columns:
         try:
-            connection.execute("SELECT operation_key,session_id,origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations LIMIT 0")
+            connection.execute(f"SELECT operation_key,{owner},origin,run_id,call_id,tool_name,arguments_hash,request_id,result_json,created_at FROM assistant_operations LIMIT 0")
         except sqlite3.Error as error:
             raise AssistantStorageError("v5助理操作回执结构不兼容") from error
         operation_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_operations'").fetchone()[0]

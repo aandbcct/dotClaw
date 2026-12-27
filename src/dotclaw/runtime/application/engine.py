@@ -21,6 +21,7 @@ from ...common.tool_replay import ToolExecutionEvidence
 from .sandbox import SANDBOX_TOOLS, approval_preview
 from ...trace.tool_redaction import FULL_ARGUMENT_APPROVALS, clean_tool_value, display_tool_arguments
 from .tool_permissions import checked_approval_preview, needs_approval_preview, supports_result_reference, writes_reference
+from ...operations.usage_context import UsageScope, usage_scope
 
 logger = logging.getLogger(__name__)
 
@@ -2286,7 +2287,11 @@ class RuntimeEngine:
         """
         await self._tool_recovery.recover_projection(run.scope, run.run_id)
         try:
-            prepared: _PreparedContext = await self._cancellation_service.run_operation(execution.run_id, RunOperationKind.CONTEXT, lambda: self._prepare_context(execution, run, messages))
+            # 只有上下文构建期间的知识检索、重建和压缩继承本次运行。
+            with usage_scope(UsageScope.from_run(run)):
+                prepared: _PreparedContext = await self._cancellation_service.run_operation(
+                    execution.run_id, RunOperationKind.CONTEXT, lambda: self._prepare_context(execution, run, messages)
+                )
         except RunOperationCancelled:
             return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
         except RunOperationCleanupError as error:

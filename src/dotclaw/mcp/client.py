@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
 import logging
 from dataclasses import dataclass, field
 from contextlib import AsyncExitStack
@@ -15,6 +16,13 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult, ReadResourceResult, GetPromptResult
 
 logger = logging.getLogger("dotclaw.mcp.client")
+
+
+def _transport_failure(error: BaseException) -> bool:
+    """只识别明确的超时、网络或进程中断。认证失败与混合错误不能视作失联。"""
+    if isinstance(error, BaseExceptionGroup):
+        return all(_transport_failure(child) for child in error.exceptions)
+    return isinstance(error, (TimeoutError, ConnectionError, FileNotFoundError, httpx.TransportError))
 
 
 class McpError(Exception):
@@ -175,6 +183,7 @@ class McpClient:
         self._connection_ready: asyncio.Future[bool] | None = None
         self._connection_lock = asyncio.Lock()
         self._state = McpClientState.STARTING
+        self.transport_interrupted = False
         self._failure_count = 0
         self._tools: list[McpToolInfo] = []
         self._resources: list[McpResourceInfo] = []
@@ -219,6 +228,7 @@ class McpClient:
         async with self._connection_lock:
             await self._cleanup_old_connection()
             self._state = McpClientState.STARTING
+            self.transport_interrupted = False
             self._connection_stop = asyncio.Event()
             self._connection_ready = asyncio.get_running_loop().create_future()
             self._connection_task = asyncio.create_task(self._serve_connection())
@@ -229,6 +239,7 @@ class McpClient:
                 raise
             except Exception as error:
                 await self._cleanup_old_connection()
+                self.transport_interrupted = _transport_failure(error)
                 self._state = McpClientState.FAILED
                 logger.error("MCP server %s 启动失败: %s", self._config.name, type(error).__name__)
                 return False
@@ -275,6 +286,7 @@ class McpClient:
             if not self._connection_ready.done():
                 self._connection_ready.set_exception(error)
             elif not isinstance(error, asyncio.CancelledError):
+                self.transport_interrupted = _transport_failure(error)
                 self._state = McpClientState.CRASHED
                 logger.error("MCP server %s 连接退出: %s", self._config.name, type(error).__name__)
                 raise ResourceCleanupError("mcp_connection", "mcp_connection_close_failed", "MCP连接清理失败") from error
@@ -370,6 +382,7 @@ class McpClient:
 
     async def _handle_execution_error(self, error: Exception):
         """处理执行错误：重连逻辑"""
+        self.transport_interrupted = _transport_failure(error)
         if not self._config.get_restart_on_crash(self._global):
             self._state = McpClientState.CRASHED
             return

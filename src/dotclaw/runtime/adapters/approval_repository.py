@@ -57,12 +57,7 @@ class ApprovalRepositoryAdapter:
             return
         if current == record:
             return
-        if (
-            (current.approval_id, current.run_id, current.scope) != (record.approval_id, record.run_id, record.scope)
-            or current.call_id not in {None, record.call_id}
-            or (current.created_at, current.metadata) != (record.created_at, record.metadata)
-        ):
-            raise ValueError("审批投影身份或不可变字段冲突")
+        check_approval_identity(current, record)
         if current.decision is not None and record.decision is not None:
             if current.status is record.status and current.decision is record.decision:
                 return
@@ -127,6 +122,16 @@ class ApprovalRepositoryAdapter:
         if not path.is_file():
             raise ValueError("旧审批缺少对应运行的 legacy_binding")
         return LegacyBinding.from_dict(load_json_map(path))
+
+
+def check_approval_identity(current: ApprovalRecord, record: ApprovalRecord) -> None:
+    """在线写入和离线核验共用同一组不可变字段。"""
+    if (
+        (current.approval_id, current.run_id, current.scope) != (record.approval_id, record.run_id, record.scope)
+        or current.call_id not in {None, record.call_id}
+        or (current.created_at, current.metadata) != (record.created_at, record.metadata)
+    ):
+        raise ValueError("审批投影身份或不可变字段冲突")
 
 
 def _approval_from_dict(data: JSONMap, binding: LegacyBinding | None = None) -> ApprovalRecord:

@@ -49,6 +49,8 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     let wasDisconnected = false;
     const controller = new AbortController();
     async function deliverNew(item: NotificationItem) {
+      // 维护告警只留在站内，连投递认领也不能发起。
+      if (disposed || item.kind === "operations") return;
       if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled) return;
       if (delivery.permission() !== "granted") return;
       const claim = await claimNotificationDelivery(item.id);
@@ -80,6 +82,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
         let changed = now - lastRevision >= 15000;
         if (restart) {
           const page = await listNotifications({ limit: 1 }, controller.signal);
+          if (disposed) return;
           changed = started.current;
           cursor.current = page.watermark;
           setUnreadCount(page.unread_count);
@@ -89,6 +92,7 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
         let more = !restart;
         while (more && !disposed) {
           const page = await getNotificationChanges(cursor.current, controller.signal);
+          if (disposed) return;
           // 同一后台执行的新提示沿用通知 ID，更新水位时也要重读站内列表。
           if (page.items.length || page.watermark !== cursor.current) {
             changed = true;

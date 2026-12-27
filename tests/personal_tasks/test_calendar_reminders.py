@@ -30,7 +30,7 @@ def planning(kind, start):
 @pytest.fixture
 async def calendar(tmp_path):
     repository = SqlitePersonalTaskRepository(tmp_path / "calendar.sqlite3", ZONE)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     return repository, PersonalTaskService(repository, timezone=ZONE, clock=lambda: NOW)
 
 

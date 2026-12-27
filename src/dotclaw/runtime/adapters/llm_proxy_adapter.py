@@ -15,6 +15,7 @@ from ...llm.base import Message as LegacyMessage
 from ...llm.base import ToolCall as LegacyToolCall
 from ...llm.base import ToolDefinition as LegacyToolDefinition
 from ...llm.proxy import LLMProxy
+from ...operations.usage_context import UsageScope, current_usage
 from ..application.dto import ContextBundle, LLMOutputEvent, LLMOutputKind
 from ..application.ports import InvalidLLMResponseError, LLMPort, LLMOutputPort, LLMUnavailableError
 from dotclaw.runtime.application.execution import RunExecutionView
@@ -74,8 +75,10 @@ class LLMProxyAdapter(LLMPort):
             stream=True,
             **proxy_options,
         )
+        usage = UsageScope.from_run(execution)
         log_context = bind_log_context(execution.projection_session_id, execution.run_id)
         log_context.__enter__()
+        usage_token = current_usage.set(usage)
         try:
             async for chunk in response:
                 for delta in chunk.text_deltas:
@@ -128,6 +131,7 @@ class LLMProxyAdapter(LLMPort):
                     except Exception as error:
                         raise ResourceCleanupError("llm_stream", "llm_proxy_close_failed", "模型请求生成器关闭失败") from error
             finally:
+                current_usage.reset(usage_token)
                 log_context.__exit__(None, None, None)
         return RunMessage(
             message_id=f"llm-{execution.run_id}",

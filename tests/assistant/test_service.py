@@ -87,7 +87,7 @@ def add_user_run(repository, *, run_id="run-1", message_id="msg-1", session_id=N
 
 async def make_service(path: Path):
     task_repository = SqlitePersonalTaskRepository(path, ZoneInfo("UTC"))
-    await task_repository.initialize()
+    await task_repository.initialize(new_standalone=True)
     run_repository = RunRepository()
     add_user_run(run_repository)
     service = AssistantService(
@@ -176,7 +176,7 @@ async def test_planning_receipts_render_local_offset_without_turning_date_into_m
     path = tmp_path / "assistant.sqlite3"
     timezone = ZoneInfo("Asia/Shanghai")
     task_repository = SqlitePersonalTaskRepository(path, timezone)
-    await task_repository.initialize()
+    await task_repository.initialize(new_standalone=True)
     service = AssistantService(
         path, timezone=timezone, repository=SqliteAssistantRepository(path), clock=lambda: NOW,
     )

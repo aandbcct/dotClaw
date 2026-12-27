@@ -46,7 +46,7 @@ ZONE = ZoneInfo("UTC")
 
 async def _seed(path, *, task):
     db = SqlitePersonalTaskRepository(path, ZONE)
-    await db.initialize()
+    await db.initialize(new_standalone=True)
     reader = Mock(spec=AwarenessReader)
     reader.actor_for.return_value = "personal"
     reader.describe.return_value = SimpleNamespace(scope_key="scope", definition_hash="def", grant_fingerprint="fp")

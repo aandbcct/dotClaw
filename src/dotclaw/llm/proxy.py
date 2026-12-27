@@ -11,15 +11,18 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
 from .base import ChatChunk, EmptyModelResponseError, LLMClient, Message, TextDeltaKind, ToolDefinition
 from .media import MediaError, call_media, transcription_model
+from .metering import ModelCall, invalid_request
 from ..common.logging_setup import exception_diagnostic
 from ..common.resource_errors import ResourceCleanupError
 
 if TYPE_CHECKING:
     from dotclaw.config.settings import RouterConfig
+    from ..operations.usage import UsageLedger
     from .model_router import ModelRouter
 
 logger = logging.getLogger("dotclaw.llm")
@@ -72,6 +75,35 @@ class LLMProxy:
 
     def __init__(self, model_router: "ModelRouter"):
         self._router = model_router
+        self._usage: UsageLedger | None = None
+
+    def bind_usage(self, ledger: UsageLedger | None) -> None:
+        """宿主持锁后绑定本安装的旁库，默认不记账。"""
+        self._usage = ledger
+
+    def _mark_unroutable(self, call: ModelCall, reason: str, *, fallback_purpose: str | None = None) -> None:
+        if call.ledger is None:
+            return
+        # 仅在真实选路失败后看静态配置，不能额外探测熔断器或消耗限流配额。
+        model = call.requested_model
+        disabled = (self._router.is_purpose_disabled(fallback_purpose, model)
+                    if fallback_purpose is not None else model is not None and self._router.is_model_disabled(model))
+        if disabled:
+            call.outcome, call.reason = "error", "model_disabled"
+        else:
+            call.outcome, call.reason = "unavailable", reason
+
+    def _mark_available(
+        self, call: ModelCall, purpose: str, selected: str, provider: str, first_candidate: str,
+    ) -> None:
+        if call.ledger is None:
+            return
+        # 熔断或限流可能已在 select 中排除首选，不能只看动态候选的下标。
+        preferred = call.requested_model or self._router.preferred_model(purpose)
+        if selected != first_candidate or preferred not in (selected, provider):
+            call.outcome, call.reason = "degraded", "fallback"
+        else:
+            call.outcome, call.reason = "available", "success"
 
     @property
     def available_models(self) -> list[str]:
@@ -101,8 +133,8 @@ class LLMProxy:
             raise MediaError(409, "model_unavailable", "所选模型未启用对话能力。")
         if image is not None and "vision" not in selected.capabilities:
             raise MediaError(409, "vision_unavailable", "所选模型未启用图片识别。")
-        return await call_media(
-            self._router, "chat", model,
+        return await self._media(
+            "chat", model,
             lambda client: client.ask_media(question, history, text, image, media_type),
         )
 
@@ -110,10 +142,35 @@ class LLMProxy:
         """仅向已确认的首选转写模型提交一次录音。"""
         if model != transcription_model(self.router_config):
             raise MediaError(409, "model_conflict", "转写模型不可用或已变更，请重新确认。")
-        return await call_media(
-            self._router, "transcription", model,
+        return await self._media(
+            "transcription", model,
             lambda client: client.transcribe_media(audio, media_type),
         )
+
+    async def _media(self, route: str, model: str, send: Callable[[Any], Awaitable[str | None]]) -> str:
+        """材料没有运行号，不借用当前会话。模型固定，驱动仅在实际请求前记一次尝试。"""
+        call = ModelCall(self._usage, route, model, False)
+        try:
+            with call.sending(self._router.get_provider_name(model)):
+                result = await call_media(self._router, route, model, send)
+        except MediaError as error:
+            if error.code == "model_unavailable":
+                self._mark_unroutable(call, error.code)
+            else:
+                call.outcome = "unavailable" if error.code in {"rate_limited", "media_timeout", "media_failed"} else "error"
+                call.reason = error.code
+            call.settle(error)
+            raise
+        except asyncio.CancelledError as error:
+            call.outcome, call.reason = "cancelled", "cancelled"
+            call.settle(error)
+            raise
+        else:
+            call.outcome, call.reason = "available", "success"
+            call.settle()
+            return result
+        finally:
+            call.finish()
 
     # todo 目前chat方法应该是llm调用总入口，但方法内部写死了chat()，不能进行emb或其他功能，需要解耦
     async def chat(
@@ -135,28 +192,28 @@ class LLMProxy:
         from .model_router import CircuitUnavailableError
         from .rate_limiter import RateLimitTimeout
 
-        # 1. 路由选出候选列表
-        candidates = self._router.select(purpose, model)
-        if not allow_fallback:
-            if model is None:
-                raise ValueError("禁止降级的调用必须指定冻结模型")
-            candidates = [model] if model in candidates else []
-        if not candidates:
-            raise RuntimeError(f"用途 {purpose!r} 没有可调用模型（候选均限流、熔断或未启用）")
-
-        # ── Journal：LLM 调用开始 ──
-        if journal:
-            journal.llm_call_start()
-
-        first_chunk_ts: float | None = None
-        output_token_count = 0
-        input_tokens = 0
-        output_tokens = 0
-        ttft_ms = 0.0
-        call_start = time.perf_counter()
-        last_error: Exception | None = None
-
+        call = ModelCall(self._usage, purpose, model, allow_fallback)
         try:
+            candidates = self._router.select(purpose, model)
+            if not allow_fallback:
+                if model is None:
+                    raise ValueError("禁止降级的调用必须指定冻结模型")
+                candidates = [model] if model in candidates else []
+            if not candidates:
+                self._mark_unroutable(call, "no_candidates", fallback_purpose=purpose if allow_fallback else None)
+                raise RuntimeError(f"用途 {purpose!r} 没有可调用模型（候选均限流、熔断或未启用）")
+
+            if journal:
+                journal.llm_call_start()
+
+            first_chunk_ts: float | None = None
+            output_token_count = 0
+            input_tokens = 0
+            output_tokens = 0
+            ttft_ms = 0.0
+            call_start = time.perf_counter()
+            last_error: Exception | None = None
+
             for model_name in candidates:
                 provider = self._router.get_provider_name(model_name)
                 client = self._router.get_client(model_name)
@@ -214,7 +271,8 @@ class LLMProxy:
                                 # 尝取第一个 chunk（区分 CallSetupError vs 流式异常）
                                 has_response_text = False
                                 has_tool_calls = False
-                                first_chunk = await anext(chat_iter, None)
+                                with call.sending(provider):
+                                    first_chunk = await anext(chat_iter, None)
                                 if first_chunk is None:
                                     raise EmptyModelResponseError()
 
@@ -274,6 +332,7 @@ class LLMProxy:
                                     raise EmptyModelResponseError()
                                 # 有效输出完成后才能记成功。
                                 self._router.report_success(model_name)
+                                self._mark_available(call, purpose, model_name, provider, candidates[0])
                                 return
 
                             finally:
@@ -348,6 +407,8 @@ class LLMProxy:
                                     _format_exception(e),
                                     delay,
                                 )
+                                # 结算时间不包含退避，等待时取消也不能抹去已经失败的尝试。
+                                call.settle(e)
                                 await asyncio.sleep(delay)
                             else:
                                 logger.error(
@@ -361,6 +422,7 @@ class LLMProxy:
                                     f"{_format_exception(e)}"
                                 ) from e
                         finally:
+                            call.settle(call_error)
                             if attempt_start is not None:
                                 fields: dict[str, str | int | float | None] = {
                                     "provider": provider, "model": model_name, "attempt": attempt + 1,
@@ -396,13 +458,37 @@ class LLMProxy:
                     continue
 
             # 全部候选失败
+            call.outcome = "unavailable"
+            if invalid_request(last_error):
+                call.outcome, call.reason = "error", "invalid_request"
+            elif isinstance(last_error, RateLimitTimeout):
+                call.reason = "rate_limited"
+            elif isinstance(last_error, CircuitUnavailableError):
+                call.reason = "circuit_open"
+            else:
+                call.reason = "candidates_exhausted"
             raise RuntimeError(
                 f"所有候选模型 ({', '.join(candidates)}) 均调用失败。最后错误: "
                 f"{_format_exception(last_error) if last_error else 'unknown'}"
             )
 
+        except (asyncio.CancelledError, GeneratorExit):
+            call.outcome, call.reason = "cancelled", "cancelled"
+            raise
+        except EmptyModelResponseError:
+            call.outcome, call.reason = "error", "empty_response"
+            raise
+        except NonRetryableStreamError:
+            call.outcome, call.reason = "unavailable", "stream_interrupted"
+            raise
+        except ResourceCleanupError:
+            call.outcome, call.reason = "unknown", "cleanup_failed"
+            raise
+        except ValueError:
+            call.outcome, call.reason = "error", "invalid_request"
+            raise
         finally:
-            pass
+            call.finish()
 
     async def embed(
         self,
@@ -417,15 +503,34 @@ class LLMProxy:
         通过 ModelRouter.select(purpose) 查找嵌入模型，
         取第一个候选调用 client.embed()。
         """
-        candidates: list[str] = self._router.select(purpose, model)
-        if not candidates:
-            raise RuntimeError("无可用 embedding 模型")
+        call = ModelCall(self._usage, purpose, model, model is None)
+        try:
+            candidates: list[str] = self._router.select(purpose, model)
+            if not candidates:
+                self._mark_unroutable(call, "no_candidates", fallback_purpose=purpose if model is None else None)
+                raise RuntimeError("无可用 embedding 模型")
 
-        if model is not None and model not in candidates:
-            raise RuntimeError(f"指定 embedding 模型不可用：{model}")
-        model_name: str = model if model is not None else candidates[0]
-        client: LLMClient = self._router.get_client(model_name)
-        return await client.embed(texts, dimensions=dimensions)
+            if model is not None and model not in candidates:
+                self._mark_unroutable(call, "model_unavailable")
+                raise RuntimeError(f"指定 embedding 模型不可用：{model}")
+            model_name: str = model if model is not None else candidates[0]
+            client: LLMClient = self._router.get_client(model_name)
+            provider = self._router.get_provider_name(model_name) if call.ledger is not None else ""
+            with call.sending(provider):
+                values = await client.embed(texts, dimensions=dimensions)
+            if texts:
+                self._mark_available(call, purpose, model_name, provider, model_name)
+            return values
+        except asyncio.CancelledError:
+            call.outcome, call.reason = "cancelled", "cancelled"
+            raise
+        except ValueError:
+            call.outcome, call.reason = "error", "invalid_request"
+            raise
+        finally:
+            if call.ordinal and call.outcome == "unknown":
+                call.outcome, call.reason = "unavailable", "embedding_failed"
+            call.finish()
 
     def _get_retry_config(self, model_name: str) -> int:
         """获取 model 的重试次数（从 Router 门面获取）。"""

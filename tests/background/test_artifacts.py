@@ -19,7 +19,7 @@ from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepositor
 async def test_artifact_index_is_idempotent_while_active_and_frozen_after_settlement(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     tasks = SqlitePersonalTaskRepository(path)
-    await tasks.initialize()
+    await tasks.initialize(new_standalone=True)
     repository = SqliteBackgroundRepository(tasks)
     service = BackgroundService(repository, workspace_root=tmp_path)
     job = await service.create_job(CreateJobInput.model_validate({

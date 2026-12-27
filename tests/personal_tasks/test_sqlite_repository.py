@@ -23,7 +23,7 @@ async def test_reopen_persists_and_compare_and_swap_allows_one_writer(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     first = SqlitePersonalTaskRepository(path)
     second = SqlitePersonalTaskRepository(path)
-    await first.initialize()
+    await first.initialize(new_standalone=True)
     await first.create(task())
     reopened = SqlitePersonalTaskRepository(path)
     await reopened.initialize()
@@ -41,7 +41,7 @@ async def test_reopen_persists_and_compare_and_swap_allows_one_writer(tmp_path):
 async def test_planning_json_survives_reopen_and_old_style_update(tmp_path):
     path = tmp_path / "planning.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     now = datetime(2030, 1, 1, tzinfo=UTC)
     event = PersonalTask("event", "事件", "", PersonalTaskStatus.PENDING, None, now, now, None, 1,
         TaskPlanning(PersonalTaskKind.EVENT, event_time=TaskDeadline("datetime", now.replace(day=3, hour=14)), time_text="下午两点"))
@@ -61,7 +61,7 @@ async def test_planning_json_survives_reopen_and_old_style_update(tmp_path):
 async def test_reply_notification_projection_reads_only_live_linked_notifications(tmp_path):
     path = tmp_path / "reply-links.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     with sqlite3.connect(path) as connection:
         connection.execute(
             "INSERT INTO notifications(kind,occurrence_id,followup_check_id,contact_keys_json,superseded_at,created_at,title,body) "
@@ -84,7 +84,7 @@ async def test_reply_notification_projection_reads_only_live_linked_notification
 async def test_before_event_reminder_reschedules_pauses_and_cancels(tmp_path):
     path = tmp_path / "event-reminder.sqlite3"
     repository = SqlitePersonalTaskRepository(path)
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     zone = ZoneInfo("UTC")
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     tasks = PersonalTaskService(repository, timezone=zone, clock=lambda: now)
@@ -135,7 +135,7 @@ def test_connect_maps_pragma_failure_and_closes_connection(tmp_path, monkeypatch
 async def test_create_task_and_reminders_roll_back_as_one_transaction(tmp_path):
     now = datetime(2030, 1, 1, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "atomic-create.sqlite3")
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     new_task = PersonalTask("task-1", "事务", "", PersonalTaskStatus.PENDING, None, now, now, None, 1)
     reminder = Reminder("reminder-1", new_task.id, {"kind": "daily", "local_time": "09:00"}, "UTC",
                         ReminderStatus.ACTIVE, None, now.replace(hour=9), 1, now, now)
@@ -152,7 +152,7 @@ async def test_query_snapshot_summaries_and_detail(tmp_path):
 
     now = datetime(2030, 1, 1, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "query.sqlite3")
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     first = PersonalTask("first", "含 % 字符", "说明 _ 字符", PersonalTaskStatus.PENDING,
         TaskDeadline("date", date(2030, 1, 2)), now, now, None, 1)
     second = PersonalTask("second", "另一个", "", PersonalTaskStatus.PENDING,
@@ -179,7 +179,7 @@ async def test_replace_with_effects_reports_changes_inside_update(tmp_path):
 
     now = datetime(2030, 1, 1, 12, tzinfo=UTC)
     repository = SqlitePersonalTaskRepository(tmp_path / "effects.sqlite3", ZoneInfo("UTC"))
-    await repository.initialize()
+    await repository.initialize(new_standalone=True)
     task_value = PersonalTask("effects", "事务", "", PersonalTaskStatus.PENDING,
         TaskDeadline("datetime", datetime(2030, 1, 5, 12, tzinfo=UTC)), now, now, None, 1)
     await repository.create(task_value)

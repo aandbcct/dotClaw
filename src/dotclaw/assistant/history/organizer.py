@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from ...operations.usage_context import UsageScope, usage_scope
 from ...personal_tasks.repository import PersonalTaskStorageError
 from ...runtime.application.dto import ConversationMessage, InputSnapshot, RunRequest, run_request_from_dict
 from ...runtime.application.ports import RunRepository
@@ -281,8 +282,10 @@ class AssistantHistoryOrganizer:
         if not sources:
             return None, None
         selected_sources = list(sources)
-        topic_ids, backfill = ([rebuild.topic_id], []) if rebuild else await self._retrieve(sources, overlap, cutoff, encoding)
         batch_id, run_id = str(uuid4()), str(uuid4())
+        # 冻结前的检索属于本批次，此时运行尚未创建。
+        with usage_scope(UsageScope("assistant", "assistant_history", business_ref=batch_id)):
+            topic_ids, backfill = ([rebuild.topic_id], []) if rebuild else await self._retrieve(sources, overlap, cutoff, encoding)
         error = None
         while True:
             frozen = await self._repository._run(self._input, sources, overlap, backfill, topic_ids, cutoff, model, encoding, rebuild)

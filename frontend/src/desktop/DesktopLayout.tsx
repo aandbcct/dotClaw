@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Archive, Bell, Blocks, Check, ChevronDown, CircleAlert, Ellipsis, FolderClock, Globe, ListChecks,
+  Activity, Archive, Bell, Blocks, Check, ChevronDown, CircleAlert, Ellipsis, FolderClock, Globe, ListChecks,
   MessageCircle, Monitor, PanelLeft, PanelsTopLeft, Search, Settings2, Sparkles, SquarePen, X,
 } from "lucide-react";
 import { Dialog } from "../Dialog";
@@ -13,12 +13,14 @@ const sections = {
   tasks: { title: "事务", icon: ListChecks },
   background: { title: "后台任务", icon: Blocks },
   notifications: { title: "通知", icon: Bell },
+  operations: { title: "运行维护", icon: Activity },
 };
 type Section = keyof typeof sections;
 type Tab = Section | "new" | `chat:${string}`;
 
 export interface LayoutProps {
   children: ReactNode;
+  operationsEnabled?: boolean;
   theme: "dark" | "light";
   active: Section | "chat";
   selectedId: string | null;
@@ -51,25 +53,28 @@ function sessionTime(value: string) {
 /** 已打开的页面只记录导航历史，关闭入口不删除数据或中断运行。 */
 export function DesktopLayout({ children, theme, active, selectedId, sessions, preview, pinned, activeIds,
   unread, syncError, loading, sessionError, onRetrySessions, onNew, onOpen, onMenu, onSelectHit, onNavigate, onSettings,
-  local, host, notice, clearNotice,
+  local, host, notice, clearNotice, operationsEnabled,
 }: LayoutProps & { local: boolean; host: string; notice: string; clearNotice: () => void }) {
   const [compact, setCompact] = useState(() => readPreference("dotclaw.desktop.compact", false));
   const [narrow, setNarrow] = useState(() => window.innerWidth < 920);
   const [drawer, setDrawer] = useState(false);
   const [search, setSearch] = useState(false);
   const [archived, setArchived] = useState(false);
-  const current: Tab = active === "chat" ? selectedId ? `chat:${selectedId}` : "new" : active;
+  const maintenance = local && operationsEnabled;
+  const current: Tab = active === "operations" && !maintenance ? "assistant"
+    : active === "chat" ? selectedId ? `chat:${selectedId}` : "new" : active;
   const [opened, setOpened] = useState<Tab[]>(["assistant"]);
   const switcher = useRef<HTMLDivElement>(null);
   const rail = narrow || compact;
   const tabs = opened.filter((tab) => {
+    if (tab === "operations") return maintenance;
     if (tab === "new") return active !== "chat" || !selectedId;
     return !tab.startsWith("chat:") || sessions.some((s) => s.id === tab.slice(5));
   });
   if (!tabs.includes(current)) tabs.push(current);
   useLayoutEffect(() => {
     if (opened.length !== tabs.length || opened.some((tab, i) => tab !== tabs[i])) setOpened(tabs);
-  }, [current, sessions]);
+  }, [current, sessions, maintenance]);
   useLayoutEffect(() => { switcher.current?.hidePopover?.(); }, [current]);
   useEffect(() => {
     const size = () => { setNarrow(window.innerWidth < 920); setDrawer(false); };
@@ -82,7 +87,8 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
     setDrawer(false);
     setSearch(false);
     if (tab === "new") { onNew(); return; }
-    if (tab === "assistant" || tab === "tasks" || tab === "notifications" || tab === "background") {
+    if (tab === "operations" && !maintenance) return;
+    if (tab === "assistant" || tab === "tasks" || tab === "notifications" || tab === "background" || tab === "operations") {
       onNavigate(tab);
       return;
     }
@@ -120,7 +126,7 @@ export function DesktopLayout({ children, theme, active, selectedId, sessions, p
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const pages = Object.keys(sections) as Section[];
+  const pages = (Object.keys(sections) as Section[]).filter((id) => id !== "operations" || maintenance);
   const visible = sessions.filter((session) => Boolean(session.archived) === archived);
   const grouped = archived ? [["已归档", visible] as const] : [
     ["置顶", visible.filter((s) => pinned.includes(s.id))] as const,

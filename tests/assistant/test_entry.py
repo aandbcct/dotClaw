@@ -10,7 +10,7 @@ from tests.assistant.history.entry_support import entry_case
 @pytest.mark.asyncio
 async def test_assistant_entry_needs_no_session_files(tmp_path):
     path = tmp_path / "isolated.sqlite3"
-    await SqlitePersonalTaskRepository(path).initialize()
+    await SqlitePersonalTaskRepository(path).initialize(new_standalone=True)
     case = entry_case(SqliteAssistantHistoryRepository(path))
     accepted = await case.entry.accept("直接开始讨论", "request")
     result = await case.entry.drive(accepted.run_id)

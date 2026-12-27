@@ -21,7 +21,7 @@ from tests.assistant.history.entry_support import entry_case
 async def mobile(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     database = SqlitePersonalTaskRepository(path)
-    await database.initialize()
+    await database.initialize(new_standalone=True)
     history = SqliteAssistantHistoryRepository(path)
     case = entry_case(history)
     service = AssistantHistoryService(history, clock=lambda: case.clock.now)

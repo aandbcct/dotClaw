@@ -31,7 +31,7 @@ class NotificationDelivery:
 @dataclass(frozen=True)
 class Notification:
     id: int
-    kind: Literal["reminder", "recovery_summary", "followup", "background"]
+    kind: Literal["reminder", "recovery_summary", "followup", "background", "operations"]
     occurrence_id: str | None
     created_at: datetime
     read_at: datetime | None

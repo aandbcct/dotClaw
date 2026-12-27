@@ -469,8 +469,8 @@ async def test_default_template_requires_matching_parent_and_unchanged_workspace
 async def test_special_source_grant_revocation_blocks_replay_and_generic_references(tmp_path):
     reader = Reader()
     reader.binding = replace(reader.binding, grant=reader.binding.grant.model_copy(update={"agent_id": AGENT}))
-    db = tmp_path / "synthetic.sqlite3"
-    await SqlitePersonalTaskRepository(db).initialize()
+    db = tmp_path / "business" / "synthetic.sqlite3"
+    await SqlitePersonalTaskRepository(db).initialize(new_standalone=True)
     service = SourceService(db, reader)
     listing = "builtin.awareness.sources.list"
     names = (*TOOLS, listing)

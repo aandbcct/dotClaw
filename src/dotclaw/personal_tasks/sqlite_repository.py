@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 import json
 import re
+from typing import TYPE_CHECKING
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,64 @@ from .reminder_rules import ONE_SHOT, START_REASONS, next_fire_at, reminder_chan
 from .calendar_schema import migrate_v12
 from .calendar_store import before_task_write, release_report
 from .models import is_overdue, PersonalTaskStatus
+from ..operations.schema import migrate_v13
+
+if TYPE_CHECKING:
+    from ..operations.admission import Admission
+
+
+# 旧迁移、同版开库和隔离备份共用读取契约，只在已有数据库上准备语句。
+_TASK_FIELDS = "id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version"
+TASK_COLUMNS = f"SELECT {_TASK_FIELDS} FROM personal_tasks LIMIT 0"
+PLANNING_COLUMNS = f"SELECT {_TASK_FIELDS},planning_json FROM personal_tasks LIMIT 0"
+REMINDER_COLUMNS = (
+    "SELECT id,task_id,rule_json,timezone,status,reason,next_fire_at,version,created_at,updated_at FROM task_reminders LIMIT 0",
+    "SELECT id,reminder_id,task_id,reminder_version,scheduled_at,processed_at,outcome,missed_until FROM reminder_occurrences LIMIT 0",
+    "SELECT id,kind,occurrence_id,created_at,read_at,title,body FROM notifications LIMIT 0",
+    "SELECT notification_id,task_id,title_snapshot,missed,overdue FROM notification_members LIMIT 0",
+    "SELECT notification_id,channel,claim_id,status,attempted_at,reported_at,error FROM notification_deliveries LIMIT 0",
+    "SELECT id,last_scan_at,timezone FROM reminder_scan_state LIMIT 0",
+)
+BACKGROUND_COLUMNS = (
+    "SELECT id,version,created_at,updated_at,title,objective,instructions,expected_output,constraints_json,"
+    "input_refs_json,source_json,task_id,schedule_json,valid_until,occurrence_ttl_seconds,continuity,context_epoch,"
+    "notification_mode,lifecycle,next_fire_at,blocked_execution_id FROM background_jobs LIMIT 0",
+    "SELECT id,job_id,job_version,context_epoch,created_at,updated_at,trigger_kind,scheduled_first_at,scheduled_last_at,"
+    "state,run_id,request_json,request_hash,job_snapshot_json,previous_execution_id,effective_deadline,timeout_at,"
+    "started_at,settled_at,outcome,stop_reason,result_json,error_code,error_message,cancel_requested_at "
+    "FROM background_executions LIMIT 0",
+    "SELECT operation_key,action,payload_hash,response_json,created_at FROM background_operations LIMIT 0",
+    "SELECT id,execution_id,relative_path,display_name,mime_type,size_bytes,sha256,created_at FROM background_artifacts LIMIT 0",
+    "SELECT id,kind,background_execution_id,deliver_after FROM notifications LIMIT 0",
+)
+CONTROL_COLUMNS = (
+    "SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0",
+    "SELECT background_event_key FROM notifications LIMIT 0",
+    "SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0",
+)
+
+# 创建、升级和运维复查共用原始定义，同名不足以证明唯一约束或部分索引已恢复。
+_NOTIFICATION_READ_INDEX = "CREATE INDEX idx_notifications_read ON notifications(read_at,id)"
+REMINDER_INDEXES = (
+    "CREATE INDEX idx_reminders_due ON task_reminders(status,next_fire_at)",
+    "CREATE INDEX idx_reminders_task ON task_reminders(task_id)",
+    "CREATE INDEX idx_occurrences_task ON reminder_occurrences(task_id,processed_at)",
+    "CREATE INDEX idx_members_task ON notification_members(task_id)",
+    _NOTIFICATION_READ_INDEX,
+)
+BACKGROUND_INDEXES = (
+    "CREATE INDEX idx_background_jobs_due ON background_jobs(lifecycle,next_fire_at,id)",
+    "CREATE INDEX idx_background_jobs_task ON background_jobs(task_id,created_at)",
+    "CREATE INDEX idx_background_executions_job ON background_executions(job_id,created_at,id)",
+    "CREATE INDEX idx_background_executions_deadline ON background_executions(state,effective_deadline)",
+    "CREATE UNIQUE INDEX idx_background_one_active ON background_executions(job_id) WHERE state IN ('preparing','dispatched')",
+    "CREATE UNIQUE INDEX idx_background_one_queued ON background_executions(job_id) WHERE state='queued'",
+)
+CONTROL_INDEXES = (
+    "CREATE UNIQUE INDEX idx_background_control_approval ON background_control_requests(approval_id) WHERE approval_id IS NOT NULL",
+    "CREATE UNIQUE INDEX idx_background_control_active ON background_control_requests(execution_id,target_version) WHERE status IN ('pending','claimed')",
+    "CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)",
+)
 
 
 class SqlitePersonalTaskRepository:
@@ -32,6 +91,7 @@ class SqlitePersonalTaskRepository:
         self._db_path = db_path
         self._timezone = timezone
         self._connection = connection
+        self._initializing = asyncio.Lock()
         self._visible: Visibility | None = None
 
     def bind_visibility(self, visible: Visibility) -> None:
@@ -149,6 +209,8 @@ class SqlitePersonalTaskRepository:
                        event_ids=events, basis_status="available", superseded_by_id=successor, can_reply=True)
 
     def _delivery_due(self, connection: sqlite3.Connection, notification: sqlite3.Row, now: datetime) -> bool:
+        if notification["kind"] == "operations":
+            return False
         if notification["kind"] == "followup":
             return can_deliver_followup(connection, notification, now, self._visible, self._timezone)
         if notification["kind"] != "background":
@@ -217,10 +279,28 @@ class SqlitePersonalTaskRepository:
                             datetime.fromisoformat(row["completed_at"].replace("Z", "+00:00")).astimezone(UTC) if row["completed_at"] else None,
                             row["version"], SqlitePersonalTaskRepository._decode_planning(row["planning_json"]))
 
-    async def initialize(self) -> None:
-        await asyncio.to_thread(self._initialize_sync)
+    async def initialize(self, *, admission: "Admission | None" = None, new_standalone: bool = False) -> None:
+        """独立调用必须能定位原安装。仅专用空目录可由调用者明确声明新建独立库。"""
+        from ..operations.admission import while_locked
 
-    def _initialize_sync(self) -> None:
+        async with self._initializing:
+            await while_locked(self._initialize_sync, admission, new_standalone)
+
+    def _initialize_sync(self, admission: "Admission | None" = None, new_standalone: bool = False) -> None:
+        # 组合根导入本仓储，在初始化入口再加载宿主的同库锁以避免循环依赖。
+        from ..bootstrap.storage_lock import acquire_storage
+        from ..operations.admission import admit
+        from ..operations.inventory import checked_database
+
+        if admission is not None:
+            admission.require(self._db_path)
+            self._migrate_sync()
+            return
+        with acquire_storage(checked_database(self._db_path)) as owner:
+            admit(self._db_path, owner, new_standalone=new_standalone)
+            self._migrate_sync()
+
+    def _migrate_sync(self) -> None:
         from ..awareness.schema import migrate_v11
 
         self._initialize_to_v10_sync()
@@ -229,6 +309,7 @@ class SqlitePersonalTaskRepository:
             if connection.execute("PRAGMA user_version").fetchone()[0] == 10:
                 migrate_v11(connection, self._db_path)
             migrate_v12(connection, self._timezone)
+            migrate_v13(connection)
         except sqlite3.Error as error:
             raise PersonalTaskStorageError(f"初始化个人事务数据库失败：{error}") from error
         finally:
@@ -261,7 +342,7 @@ class SqlitePersonalTaskRepository:
                     CHECK((status = 'completed') = (completed_at IS NOT NULL)))""")
                 version = 1
             if version == 1:
-                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version FROM personal_tasks LIMIT 0")
+                connection.execute(TASK_COLUMNS)
                 schema = """
                     CREATE TABLE task_reminders(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES personal_tasks(id) ON DELETE CASCADE,rule_json TEXT NOT NULL,timezone TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('active','paused','cancelled','fired','missed')),reason TEXT,next_fire_at TEXT,version INTEGER NOT NULL CHECK(version>=1),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,CHECK((status='active')=(next_fire_at IS NOT NULL)));
                     CREATE TABLE reminder_occurrences(id TEXT PRIMARY KEY,reminder_id TEXT NOT NULL REFERENCES task_reminders(id) ON DELETE CASCADE,task_id TEXT NOT NULL REFERENCES personal_tasks(id) ON DELETE CASCADE,reminder_version INTEGER NOT NULL,scheduled_at TEXT NOT NULL,processed_at TEXT NOT NULL,outcome TEXT NOT NULL CHECK(outcome IN ('fired','missed')),missed_until TEXT,UNIQUE(reminder_id,reminder_version,scheduled_at));
@@ -269,37 +350,21 @@ class SqlitePersonalTaskRepository:
                     CREATE TABLE notification_members(notification_id INTEGER NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,task_id TEXT NOT NULL REFERENCES personal_tasks(id) ON DELETE CASCADE,title_snapshot TEXT NOT NULL,missed INTEGER NOT NULL CHECK(missed IN (0,1)),overdue INTEGER NOT NULL CHECK(overdue IN (0,1)),PRIMARY KEY(notification_id,task_id));
                     CREATE TABLE notification_deliveries(notification_id INTEGER NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,channel TEXT NOT NULL,claim_id TEXT NOT NULL UNIQUE,status TEXT NOT NULL CHECK(status IN ('attempted','accepted','failed')),attempted_at TEXT NOT NULL,reported_at TEXT,error TEXT,PRIMARY KEY(notification_id,channel));
                     CREATE TABLE reminder_scan_state(id INTEGER PRIMARY KEY CHECK(id=1),last_scan_at TEXT NOT NULL,timezone TEXT NOT NULL);
-                    CREATE INDEX idx_reminders_due ON task_reminders(status,next_fire_at); CREATE INDEX idx_reminders_task ON task_reminders(task_id); CREATE INDEX idx_occurrences_task ON reminder_occurrences(task_id,processed_at); CREATE INDEX idx_members_task ON notification_members(task_id); CREATE INDEX idx_notifications_read ON notifications(read_at,id);
                 """
-                for statement in schema.split(";"):
+                for statement in (*schema.split(";"), *REMINDER_INDEXES):
                     if statement.strip():
                         connection.execute(statement)
                 connection.execute("PRAGMA user_version=2")
                 version = 2
             if version == 2:
-                for query in (
-                    "SELECT id,task_id,rule_json,timezone,status,reason,next_fire_at,version,created_at,updated_at FROM task_reminders LIMIT 0",
-                    "SELECT id,reminder_id,task_id,reminder_version,scheduled_at,processed_at,outcome,missed_until FROM reminder_occurrences LIMIT 0",
-                    "SELECT id,kind,occurrence_id,created_at,read_at,title,body FROM notifications LIMIT 0",
-                    "SELECT notification_id,task_id,title_snapshot,missed,overdue FROM notification_members LIMIT 0",
-                    "SELECT notification_id,channel,claim_id,status,attempted_at,reported_at,error FROM notification_deliveries LIMIT 0",
-                    "SELECT id,last_scan_at,timezone FROM reminder_scan_state LIMIT 0",
-                ):
+                for query in REMINDER_COLUMNS:
                     connection.execute(query)
                 from ..assistant.sqlite_repository import migrate_assistant_schema
                 migrate_assistant_schema(connection)
                 connection.execute("PRAGMA user_version=3")
                 version = 3
             if version == 3:
-                for query in (
-                    "SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version FROM personal_tasks LIMIT 0",
-                    "SELECT id,task_id,rule_json,timezone,status,reason,next_fire_at,version,created_at,updated_at FROM task_reminders LIMIT 0",
-                    "SELECT id,reminder_id,task_id,reminder_version,scheduled_at,processed_at,outcome,missed_until FROM reminder_occurrences LIMIT 0",
-                    "SELECT id,kind,occurrence_id,created_at,read_at,title,body FROM notifications LIMIT 0",
-                    "SELECT notification_id,task_id,title_snapshot,missed,overdue FROM notification_members LIMIT 0",
-                    "SELECT notification_id,channel,claim_id,status,attempted_at,reported_at,error FROM notification_deliveries LIMIT 0",
-                    "SELECT id,last_scan_at,timezone FROM reminder_scan_state LIMIT 0",
-                ):
+                for query in (TASK_COLUMNS, *REMINDER_COLUMNS):
                     connection.execute(query)
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
@@ -307,7 +372,7 @@ class SqlitePersonalTaskRepository:
                 connection.execute("PRAGMA user_version=4")
                 version = 4
             if version == 4:
-                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                connection.execute(PLANNING_COLUMNS)
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
                 from .followup_repository import migrate_followup_schema, validate_followup_schema
@@ -318,7 +383,7 @@ class SqlitePersonalTaskRepository:
             if version == 5:
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
-                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                connection.execute(PLANNING_COLUMNS)
                 for statement in (
                     "ALTER TABLE task_followups ADD COLUMN mode TEXT NOT NULL DEFAULT 'explicit' CHECK(mode IN ('explicit','observed'))",
                     "ALTER TABLE task_followups ADD COLUMN discovery_basis TEXT",
@@ -334,7 +399,7 @@ class SqlitePersonalTaskRepository:
                 validate_followup_schema(connection)
                 from ..assistant.sqlite_repository import validate_assistant_schema
                 validate_assistant_schema(connection)
-                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
+                connection.execute(PLANNING_COLUMNS)
                 if initial_version != 6:
                     connection.execute("COMMIT")
                     connection.execute("PRAGMA foreign_keys=OFF")
@@ -352,14 +417,8 @@ class SqlitePersonalTaskRepository:
 
                 validate_followup_schema(connection)
                 validate_assistant_schema(connection)
-                connection.execute("SELECT id,title,description,status,deadline_kind,deadline_value,created_at,updated_at,completed_at,version,planning_json FROM personal_tasks LIMIT 0")
-                for query in (
-                    "SELECT id,version,context_epoch,source_json,schedule_json FROM background_jobs LIMIT 0",
-                    "SELECT id,job_id,job_version,run_id,state,request_json,result_json FROM background_executions LIMIT 0",
-                    "SELECT operation_key,action,payload_hash,response_json,created_at FROM background_operations LIMIT 0",
-                    "SELECT id,execution_id,relative_path,sha256 FROM background_artifacts LIMIT 0",
-                    "SELECT id,kind,background_execution_id,deliver_after FROM notifications LIMIT 0",
-                ):
+                connection.execute(PLANNING_COLUMNS)
+                for query in BACKGROUND_COLUMNS:
                     connection.execute(query)
                 required_schema = {
                     "background_jobs": ("check(version>=1)", "check(length(title) between 1 and 200)", "check(context_epoch>=1)", "on delete set null", "references background_executions(id) on delete restrict"),
@@ -372,12 +431,12 @@ class SqlitePersonalTaskRepository:
                     definition = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0].lower()
                     if any(fragment not in definition for fragment in fragments):
                         raise PersonalTaskStorageError(f"版本 7 数据表约束不完整：{table}")
-                index_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
-                if not {"idx_background_jobs_due", "idx_background_jobs_task", "idx_background_executions_job", "idx_background_executions_deadline", "idx_background_one_active", "idx_background_one_queued", "idx_notifications_read"} <= index_names:
+                indexes = {row[0] for row in connection.execute("SELECT sql FROM sqlite_master WHERE type='index'")}
+                if not indexes.issuperset((*BACKGROUND_INDEXES, _NOTIFICATION_READ_INDEX)):
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9, 10, 11, 12):
+            elif version not in (8, 9, 10, 11, 12, 13):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -401,15 +460,13 @@ class SqlitePersonalTaskRepository:
                     reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     CHECK((action='approval' AND approval_id IS NOT NULL AND approved IS NOT NULL)
                        OR (action='resume' AND approval_id IS NULL AND approved IS NULL)))""")
-                connection.execute("CREATE UNIQUE INDEX idx_background_control_approval ON background_control_requests(approval_id) WHERE approval_id IS NOT NULL")
-                connection.execute("CREATE UNIQUE INDEX idx_background_control_active ON background_control_requests(execution_id,target_version) WHERE status IN ('pending','claimed')")
-                connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
+                for statement in CONTROL_INDEXES:
+                    connection.execute(statement)
                 connection.execute("PRAGMA user_version=10")
                 version = 10
-            if version in (10, 11, 12):
-                connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
-                connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
-                connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")
+            if version in (10, 11, 12, 13):
+                for query in CONTROL_COLUMNS:
+                    connection.execute(query)
                 from ..assistant.history.schema import validate_history_schema
                 validate_history_schema(connection)
                 if initial_version < 10 and connection.execute("PRAGMA foreign_key_check").fetchone():
@@ -462,12 +519,7 @@ class SqlitePersonalTaskRepository:
                 result_json TEXT,error_code TEXT,error_message TEXT,cancel_requested_at TEXT,
                 CHECK((state='settled')=(settled_at IS NOT NULL)),CHECK((state='settled')=(outcome IS NOT NULL)),
                 CHECK((request_json IS NULL)=(request_hash IS NULL)))""",
-            "CREATE INDEX idx_background_jobs_due ON background_jobs(lifecycle,next_fire_at,id)",
-            "CREATE INDEX idx_background_jobs_task ON background_jobs(task_id,created_at)",
-            "CREATE INDEX idx_background_executions_job ON background_executions(job_id,created_at,id)",
-            "CREATE INDEX idx_background_executions_deadline ON background_executions(state,effective_deadline)",
-            "CREATE UNIQUE INDEX idx_background_one_active ON background_executions(job_id) WHERE state IN ('preparing','dispatched')",
-            "CREATE UNIQUE INDEX idx_background_one_queued ON background_executions(job_id) WHERE state='queued'",
+            *BACKGROUND_INDEXES,
             "CREATE TABLE background_operations(operation_key TEXT PRIMARY KEY NOT NULL,action TEXT NOT NULL,payload_hash TEXT NOT NULL,response_json TEXT NOT NULL,created_at TEXT NOT NULL)",
             """CREATE TABLE background_artifacts(
                 id TEXT PRIMARY KEY NOT NULL,execution_id TEXT NOT NULL REFERENCES background_executions(id) ON DELETE RESTRICT,
@@ -482,7 +534,7 @@ class SqlitePersonalTaskRepository:
         connection.execute("ALTER TABLE notifications_v7 RENAME TO notifications")
         connection.execute("DELETE FROM sqlite_sequence WHERE name='notifications'")
         connection.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('notifications',?)", (notification_sequence,))
-        connection.execute("CREATE INDEX idx_notifications_read ON notifications(read_at,id)")
+        connection.execute(_NOTIFICATION_READ_INDEX)
 
     async def create(self, task: PersonalTask) -> PersonalTask:
         return await asyncio.to_thread(self._create_sync, task)
@@ -787,19 +839,20 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
-    async def list_notifications(self, *, unread_only: bool, before_id: int | None, limit: int) -> NotificationPage:
-        return await asyncio.to_thread(self._list_notifications_sync, unread_only, before_id, limit)
+    async def list_notifications(self, *, unread_only: bool, before_id: int | None, limit: int, operations: bool = False) -> NotificationPage:
+        return await asyncio.to_thread(self._list_notifications_sync, unread_only, before_id, limit, operations)
 
-    def _list_notifications_sync(self, unread_only: bool, before_id: int | None, limit: int) -> NotificationPage:
+    def _list_notifications_sync(self, unread_only: bool, before_id: int | None, limit: int, operations: bool = False) -> NotificationPage:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
             clauses, params = [], []
+            if not operations: clauses.append("kind!='operations'")
             if unread_only: clauses.append("read_at IS NULL")
             if before_id is not None: clauses.append("id<?"); params.append(before_id)
             where = " WHERE " + " AND ".join(clauses) if clauses else ""
             rows = connection.execute(f"SELECT * FROM notifications{where} ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
-            unread = connection.execute("SELECT count(*) FROM notifications WHERE read_at IS NULL").fetchone()[0]
+            unread = self._unread_count(connection, operations)
             watermark = connection.execute("SELECT coalesce(seq,0) FROM sqlite_sequence WHERE name='notifications'").fetchone()
             items = tuple(self._row_to_notification(connection, row) for row in rows)
             connection.execute("COMMIT")
@@ -807,14 +860,18 @@ class SqlitePersonalTaskRepository:
         finally:
             connection.close()
 
-    async def get_notification(self, notification_id: int) -> Notification:
-        return await asyncio.to_thread(self._get_notification_sync, notification_id)
+    @staticmethod
+    def _unread_count(connection: sqlite3.Connection, operations: bool) -> int:
+        return connection.execute("SELECT count(*) FROM notifications WHERE read_at IS NULL AND (? OR kind!='operations')", (operations,)).fetchone()[0]
 
-    def _get_notification_sync(self, notification_id: int) -> Notification:
+    async def get_notification(self, notification_id: int, *, operations: bool = False) -> Notification:
+        return await asyncio.to_thread(self._get_notification_sync, notification_id, operations)
+
+    def _get_notification_sync(self, notification_id: int, operations: bool = False) -> Notification:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
-            row = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            row = connection.execute("SELECT * FROM notifications WHERE id=? AND (? OR kind!='operations')", (notification_id, operations)).fetchone()
             if row is None:
                 connection.rollback()
                 raise NotificationNotFound(notification_id)
@@ -823,8 +880,8 @@ class SqlitePersonalTaskRepository:
             return result
         finally: connection.close()
 
-    async def notification_changes(self, *, after_id: int, limit: int) -> NotificationChanges:
-        return await asyncio.to_thread(self._notification_changes_sync, after_id, limit)
+    async def notification_changes(self, *, after_id: int, limit: int, operations: bool = False) -> NotificationChanges:
+        return await asyncio.to_thread(self._notification_changes_sync, after_id, limit, operations)
 
     async def list_background_pending(self, *, now: datetime, limit: int) -> tuple[Notification, ...]:
         return await asyncio.to_thread(self._list_background_pending_sync, now, limit)
@@ -840,24 +897,24 @@ class SqlitePersonalTaskRepository:
             ).fetchall()
             return tuple(self._row_to_notification(connection, row) for row in rows)
 
-    def _notification_changes_sync(self, after_id: int, limit: int) -> NotificationChanges:
+    def _notification_changes_sync(self, after_id: int, limit: int, operations: bool = False) -> NotificationChanges:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
-            rows = connection.execute("SELECT * FROM notifications WHERE id>? ORDER BY id ASC LIMIT ?", (after_id, limit + 1)).fetchall()
+            rows = connection.execute("SELECT * FROM notifications WHERE id>? AND (? OR kind!='operations') ORDER BY id ASC LIMIT ?", (after_id, operations, limit + 1)).fetchall()
             has_more = len(rows) > limit
             rows = rows[:limit]
             watermark_row = connection.execute("SELECT coalesce(seq,0) FROM sqlite_sequence WHERE name='notifications'").fetchone()
             watermark = watermark_row[0] if watermark_row else 0
-            unread = connection.execute("SELECT count(*) FROM notifications WHERE read_at IS NULL").fetchone()[0]
+            unread = self._unread_count(connection, operations)
             items = tuple(self._row_to_notification(connection, row) for row in rows)
             next_id = items[-1].id if has_more and items else watermark
             connection.execute("COMMIT")
             return NotificationChanges(items, next_id, has_more, unread, watermark)
         finally: connection.close()
 
-    async def mark_notification_read(self, notification_id: int, *, now: datetime) -> Notification:
-        return await asyncio.to_thread(self._mark_notification_read_sync, notification_id, now)
+    async def mark_notification_read(self, notification_id: int, *, now: datetime, operations: bool = False) -> Notification:
+        return await asyncio.to_thread(self._mark_notification_read_sync, notification_id, now, operations)
 
     @classmethod
     def mark_read_in_connection(cls, connection: sqlite3.Connection, notification_id: int, now: datetime) -> str:
@@ -868,12 +925,13 @@ class SqlitePersonalTaskRepository:
             raise NotificationNotFound(notification_id)
         return row[0]
 
-    def _mark_notification_read_sync(self, notification_id: int, now: datetime) -> Notification:
+    def _mark_notification_read_sync(self, notification_id: int, now: datetime, operations: bool = False) -> Notification:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self.mark_read_in_connection(connection, notification_id, now)
-            row = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            connection.execute("UPDATE notifications SET read_at=coalesce(read_at,?) WHERE id=? AND (? OR kind!='operations')", (self._stamp(now), notification_id, operations))
+            row = connection.execute("SELECT * FROM notifications WHERE id=? AND (? OR kind!='operations')", (notification_id, operations)).fetchone()
+            if row is None: raise NotificationNotFound(notification_id)
             item = self._row_to_notification(connection, row)
             connection.execute("COMMIT")
             return item
@@ -889,7 +947,8 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            notification = connection.execute("SELECT * FROM notifications WHERE id=? AND kind!='operations'",
+                                              (notification_id,)).fetchone()
             if notification is None: raise NotificationNotFound(notification_id)
             if (not self._delivery_due(connection, notification, now)
                     or (notification["kind"] == "followup" and connection.execute(
@@ -914,7 +973,7 @@ class SqlitePersonalTaskRepository:
 
     def _list_pending_sync(self, channel: str, now: datetime, limit: int) -> tuple[Notification, ...]:
         with self._connection_scope(write=channel == "windows", snapshot=True) as c:
-            rows = c.execute("""SELECT n.* FROM notifications n WHERE (?='windows' OR n.kind='followup')
+            rows = c.execute("""SELECT n.* FROM notifications n WHERE n.kind!='operations' AND (?='windows' OR n.kind='followup')
                 AND (n.kind!='followup' OR (n.read_at IS NULL AND n.superseded_at IS NULL
                     AND n.followup_check_id IS NOT NULL AND (n.deliver_after IS NULL OR n.deliver_after<=?)))
                 AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id
@@ -960,7 +1019,7 @@ class SqlitePersonalTaskRepository:
         try:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                "SELECT n.* FROM notifications n WHERE n.created_at<? AND (n.kind!='followup' OR coalesce(n.deliver_after,n.created_at)<?) "
+                "SELECT n.* FROM notifications n WHERE n.kind!='operations' AND n.created_at<? AND (n.kind!='followup' OR coalesce(n.deliver_after,n.created_at)<?) "
                 "AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.notification_id=n.id "
                 "AND (d.channel='windows' OR n.kind='followup'))",
                 (self._stamp(expired_before), self._stamp(expired_before)),
@@ -1059,7 +1118,7 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            notification = connection.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+            notification = connection.execute("SELECT * FROM notifications WHERE id=? AND kind!='operations'", (notification_id,)).fetchone()
             if notification is None:
                 raise NotificationNotFound(notification_id)
             row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND channel='windows'", (notification_id,)).fetchone()
@@ -1268,12 +1327,14 @@ class SqlitePersonalTaskRepository:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if not connection.execute("SELECT 1 FROM notifications WHERE id=? AND kind!='operations'",
+                                      (notification_id,)).fetchone():
+                raise NotificationNotFound(notification_id)
             if expected_channel is None:
                 row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=?", (notification_id, claim_id)).fetchone()
             else:
                 row = connection.execute("SELECT * FROM notification_deliveries WHERE notification_id=? AND claim_id=? AND channel=?", (notification_id, claim_id, expected_channel)).fetchone()
             if row is None:
-                if not connection.execute("SELECT 1 FROM notifications WHERE id=?", (notification_id,)).fetchone(): raise NotificationNotFound(notification_id)
                 raise NotificationDeliveryConflict(claim_id)
             if row["status"] != "attempted" and (row["status"] != status or row["error"] != error): raise NotificationDeliveryConflict(claim_id)
             if row["status"] != "attempted":

@@ -22,6 +22,7 @@ import yaml
 from dotclaw.bootstrap.application_host import ApplicationHost
 from dotclaw.config import _find_project_root, load_config, load_router_config
 from dotclaw.config.settings import Config
+from dotclaw.operations.usage_context import suspend_usage
 from dotclaw.runtime.domain.state import RunOutcome
 from dotclaw.session.session import Session
 
@@ -223,15 +224,16 @@ async def _run(args: argparse.Namespace) -> int:
     profile_root, config = _write_isolated_profile(sandbox, workspace, args.model)
     prompt = prompt_file.read_text(encoding="utf-8")
 
-    host = ApplicationHost(config, profile_root)
-    await host.initialize()
-    try:
-        session = await _load_or_create_session(host, profile_root, args.session_id)
-        result = await host.session_interaction.submit(session, prompt)
-        print(json.dumps(result.to_dict(), ensure_ascii=False))
-        return 0 if result.state.outcome() is RunOutcome.COMPLETED else 1
-    finally:
-        await host.shutdown()
+    with suspend_usage():
+        host = ApplicationHost(config, profile_root)
+        try:
+            await host.initialize()
+            session = await _load_or_create_session(host, profile_root, args.session_id)
+            result = await host.session_interaction.submit(session, prompt)
+            print(json.dumps(result.to_dict(), ensure_ascii=False))
+            return 0 if result.state.outcome() is RunOutcome.COMPLETED else 1
+        finally:
+            await host.shutdown()
 
 
 def main(args: Sequence[str] | None = None) -> None:
