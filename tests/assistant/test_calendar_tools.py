@@ -1472,3 +1472,104 @@ async def test_g30_mentioning_the_preparation_title_does_not_rebind_the_event(ch
     words = chat.turn("把面试准备关联到明天18点的面试，改到明天16点")
     saved = await chat.call("tasks.update", {**args, "mode": "direct", "source_quote": words})
     assert saved["task_refs"][0]["planning"]["related_task_id"] == later["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["day", "period", "omitted", "changed_kind"])
+async def test_g28_contact_uses_the_original_clause_and_displays_the_actual_instant(chat, bad):
+    await chat.create("组会", "14:30", "15:30")
+    created = await chat.call("tasks.create", {"title": "材料", "planning": plan("10:00", "11:00"),
+        "source_quote": chat.turn("安排明天10点到11点的材料，跟进进度"),
+        "followup": {"agreement": "跟进进度", "source_quote": "跟进进度"}})
+    key = created["task_refs"][0]["id"]
+    fields = ["summary", "scheduled_time"]
+    args = {"task_id": key, "expected_task_version": 1, "expected_followup_version": 1, "report": "updated",
+            "source_quote": chat.turn("材料交了一半，改到三点，明早再问"),
+            "scheduled_time": {"kind": "datetime", "value": at("15:00")}, "summary": "交了一半"}
+    invalid = {**args, "update_fields": fields}
+    if bad in ("day", "period"):
+        when = at("18:00") if bad == "period" else at("09:00", 7)
+        invalid.update(update_fields=[*fields, "next_contact"], next_contact={"at": when, "purpose": "再问进度"})
+    if bad == "changed_kind":
+        invalid.update(update_fields=[*fields, "contact_after"], contact_after=at("09:00"))
+    await chat.call("followups.feedback", invalid, error="forbidden")
+    assert (await chat.tasks.get_detail(key))[0].version == 1 and not await chat.service.calendar.reviews("tool")
+    with sqlite3.connect(chat.service._db_path) as db:
+        assert db.execute("SELECT count(*) FROM task_progress").fetchone()[0] == 0
+    valid = {**args, "update_fields": [*fields, "next_contact"], "next_contact": {"at": at("09:00"), "purpose": "再问进度"}}
+    conflict = await chat.call("followups.feedback", valid, error="calendar_conflict")
+    card = conflict["calendar_review"]
+    assert any("2032-04-06T09:00" in line and "再问进度" in line for line in card["impacts"])
+    await chat.show(card)
+    # 跨过午夜后“明早”仍锚定首轮日期，不能按确认当天重新解释。
+    chat.now += timedelta(hours=12)
+    chat.turn("保留重叠")
+    accepted = await chat.call("calendar.resolve", decision(card))
+    assert await chat.call("calendar.resolve", decision(card), replay=True) == accepted
+    nodes = accepted["data"]["detail"]["arrangement"]["checkpoints"]
+    assert [n["at"] for n in nodes if n["purpose"] == "再问进度"] == [at("09:00")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [
+    [{"kind": "daily", "local_time": "05:00"}],
+    [{"kind": "daily", "local_time": "09:00"}],
+    [{"kind": "at", "at": at("09:00", day=7)}],
+    [{"kind": "at", "at": at("21:00")}],
+    [{"kind": "before_event", "offset_minutes": 60}],
+    [],
+])
+async def test_g32_one_time_reminder_is_not_recurring_relative_missing_or_on_another_day(chat, bad):
+    args = {"title": "面试", "source_quote": chat.turn("安排明天10点到11点的面试，明天9点提醒我"),
+            "planning": plan("10:00", "11:00", event=True)}
+    await chat.call("tasks.create", {**args, "reminders": bad}, error="forbidden")
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    correct = {**args, "reminders": [{"kind": "at", "at": at("09:00")}]}
+    saved = await chat.call("tasks.create", correct)
+    assert await chat.call("tasks.create", correct, replay=True) == saved
+    reminder, = (await chat.tasks.get_detail(saved["task_refs"][0]["id"]))[1]
+    assert reminder.rule["kind"] == "at" and reminder.next_fire_at.isoformat() == at("09:00").replace("Z", "+00:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["no_lead", "no_followup", "no_checkpoint", "other_time", "extra_interval"])
+async def test_g32_every_requested_action_matches_its_own_time_in_the_original_message(chat, bad):
+    args = {"title": "面试", "planning": plan("10:00", "11:00", event=True),
+            "source_quote": chat.turn("安排明天10点到11点的面试，提前半小时提醒，今天13点跟进材料"),
+            "reminders": [{"kind": "before_event", "offset_minutes": 30}],
+            "followup": {"agreement": "跟进材料", "source_quote": "今天13点跟进材料", "first_checkpoint": {
+                "kind": "user_time", "at": at("13:00", 5), "purpose": "核对材料", "explicit_time": True}}}
+    wrong = {**args, "followup": {**args["followup"]}}
+    if bad == "no_lead":
+        del wrong["reminders"]
+    if bad == "no_followup":
+        del wrong["followup"]
+    if bad == "no_checkpoint":
+        del wrong["followup"]["first_checkpoint"]
+    if bad == "other_time":
+        wrong["followup"]["first_checkpoint"] = {**args["followup"]["first_checkpoint"], "at": at("15:00")}
+    if bad == "extra_interval":
+        wrong["followup"]["min_contact_interval_minutes"] = 480
+    await chat.call("tasks.create", wrong, error="forbidden")
+    assert not await chat.tasks.list(None) and not await chat.service.calendar.reviews("tool")
+    result = await chat.call("tasks.create", args)
+    assert len(result["reminder_refs"]) == 1
+    assert any(n["purpose"] == "核对材料" for n in result["data"]["detail"]["arrangement"]["checkpoints"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase,rule", [
+    ("每天9点提醒", {"kind": "daily"}),
+    ("每周二9点提醒", {"kind": "weekly", "weekdays": [1]}),
+    ("每月10日9点提醒", {"kind": "monthly", "day": 10}),
+    ("每年5月10日9点提醒", {"kind": "yearly", "month": 5, "day": 10}),
+])
+async def test_g32_explicit_repeating_rule_keeps_its_calendar_and_clock(chat, phrase, rule):
+    args = {"title": "核材料", "source_quote": chat.turn("安排明天10点到11点的核材料，" + phrase),
+            "planning": plan("10:00", "11:00")}
+    await chat.call("tasks.create", {**args, "reminders": [{**rule, "local_time": "09:30"}]}, error="forbidden")
+    assert not await chat.tasks.list(None)
+    correct = {**rule, "local_time": "09:00"}
+    result = await chat.call("tasks.create", {**args, "reminders": [correct]})
+    reminder, = (await chat.tasks.get_detail(result["task_refs"][0]["id"]))[1]
+    assert reminder.rule == correct

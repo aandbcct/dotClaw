@@ -984,7 +984,8 @@ class AssistantService:
         if value.report.value in ("completed", "cancelled") or "scheduled_time" in value.update_fields:
             return await self.calendar_tools.single(value, context)
         # 截止本身不占时间，沿用原反馈的掩码和来源。运行时仍须单独核对事务更新权限。
-        if "deadline" in value.update_fields and (context.scope is not None or self.calendar_tools.executor is not None):
+        if ({"deadline", "next_contact", "contact_after"}.intersection(value.update_fields)
+                and (context.scope is not None or self.calendar_tools.executor is not None)):
             try:
                 caller = await tool_caller(self, context)
                 intent = self.calendar_tools._command(value).intent

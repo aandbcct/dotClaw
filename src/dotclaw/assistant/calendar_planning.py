@@ -289,7 +289,16 @@ def prepare(snapshot: CalendarSnapshot, submission: CalendarSubmission, allocate
                     raise InvalidPersonalTaskInput("首个跟进节点已过，请重新选择时间")
                 check.impacts.append(f"首个节点：{checkpoint.at.astimezone(snapshot.timezone).isoformat()} {checkpoint.purpose}")
     if isinstance(intent, RequestFollowupIntent):
-        check.impacts.append(f"同时记录原反馈：{intent.feedback.source_quote}")
+        feedback = intent.feedback
+        check.impacts.append(f"同时记录原反馈：{feedback.source_quote}")
+        if "next_contact" in feedback.model_fields_set:
+            contact = feedback.next_contact
+            check.impacts.append(f"下次联系：{contact.at.astimezone(snapshot.timezone).isoformat()} {contact.purpose}"
+                                 if contact else "取消原定的下次联系")
+        if "contact_after" in feedback.model_fields_set:
+            earliest = feedback.contact_after
+            check.impacts.append(f"最早可联系：{earliest.astimezone(snapshot.timezone).isoformat()}"
+                                 if earliest else "清除最早联系时间限制")
     frozen = [_freeze(c, target) for c, target in zip(commands, tasks, strict=True)]
     if isinstance(intent, RequestCreateIntent) and intent.plan_items:
         intent = intent.model_copy(update={"plan_items": frozen})

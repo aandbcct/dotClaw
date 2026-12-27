@@ -13,7 +13,9 @@ from .calendar_inputs import CalendarSubmission
 from .calendar_planning import PreparedCalendar
 from .calendar_reviews import CalendarFailure
 from .calendar_service import CalendarCaller
-from .models import AssistantRequest, RequestBatchIntent, RequestCreateIntent, RequestFollowupIntent, RequestUpdateIntent
+from .models import (
+    AssistantRequest, ReminderRule, RequestBatchIntent, RequestCreateIntent, RequestFollowupIntent, RequestUpdateIntent,
+)
 
 
 NO_COMMIT = re.compile(r"不要|不用|不必|别(?!的)|暂不|不执行|不安排|不保存|先不|不想|没说|仅|只(?:想|看|查|需|给|规划|推荐|讨论)|"
@@ -168,7 +170,8 @@ def _auxiliary_only(part: str) -> bool:
     action = AUXILIARY.search(part)
     if not action or CREATE.search(part) or MOVE.search(part):
         return False
-    prefix = DURATION.sub("", TIME.sub("", DATE.sub("", WEEKDAY.sub("", part[:action.start()]))))
+    prefix = re.sub(r"每月\d{1,2}[日号]|每年(?=\d{1,2}月)", "", part[:action.start()])
+    prefix = DURATION.sub("", TIME.sub("", DATE.sub("", WEEKDAY.sub("", prefix))))
     return bool(re.fullmatch(r"(?:并|还|也|请|要|给我|帮我|记得|不|用|需要|再|额外|顺便|主动|设置|提前|半小时|"
                              r"截止|开始|到期|执行|之|前|后|在|每天|每日|每个工作日|每|明早|明晚|今晚|早上|上午|下午|晚上|\s)*", prefix))
 
@@ -317,6 +320,42 @@ def matches_auxiliary_time(text: str, local: date | datetime, now: datetime) -> 
     lower, upper = {"凌晨": (0, 6), "早上": (6, 12), "上午": (6, 12),
                     "中午": (11, 14), "下午": (12, 18), "晚上": (18, 24)}[period[0]]
     return lower <= local.hour < upper
+
+
+def matches_reminder(text: str, rule: ReminderRule, now: datetime, *, event: bool) -> bool:
+    """把提醒分句绑定到一条实际规则。固定钟点、相对提前和周期规则不能互换。"""
+    repeating = re.search(r"每天|每日|天天|每周|每月|每年|每个工作日", text)
+    leads = list(LEAD.finditer(text))
+    if leads:
+        if repeating or len(leads) != 1:
+            return False
+        lead = leads[0]
+        minutes = 30 if lead[2] == "半" else number(lead[2]) * (60 if lead[3] == "小时" else 1)
+        kind = ("before_deadline" if lead["anchor"] in ("截止", "到期") else
+                "before_event" if event else "before_scheduled")
+        return rule.kind == kind and rule.offset_minutes == minutes
+    if rule.kind == "at":
+        return not repeating and matches_auxiliary_time(text, datetime.fromisoformat(rule.at).astimezone(now.tzinfo), now)
+    if rule.kind in ("before_scheduled", "before_event", "before_deadline"):
+        return False
+    clocks = list(TIME.finditer(WEEKDAY.sub("", text)))
+    if len(clocks) != 1 or "%02d:%02d" % _clock_parts(clocks[0]) != rule.local_time:
+        return False
+    if rule.kind == "before_date":
+        offset = re.search(rf"(?:截止|到期)(?:日期)?(?:当天|前({NUMBER})天)", text)
+        return not repeating and bool(offset and number(offset[1] or "0") == rule.days_before)
+    if not repeating:
+        return False
+    if rule.kind == "daily":
+        return repeating[0] in ("每天", "每日", "天天")
+    if rule.kind == "weekly":
+        if repeating[0] == "每个工作日":
+            return rule.weekdays == list(range(5))
+        weekdays = {"一二三四五六日".index(m[2].replace("天", "日")) for m in WEEKDAY.finditer(text)}
+        return repeating[0] == "每周" and sorted(weekdays) == rule.weekdays
+    if rule.kind == "monthly":
+        return bool(re.search(rf"每月0?{rule.day}[日号]", text))
+    return bool(re.search(rf"每年0?{rule.month}月0?{rule.day}[日号]", text))
 
 
 def matches_choice(text: str, choice: Interval | None, alternatives: list[Interval],

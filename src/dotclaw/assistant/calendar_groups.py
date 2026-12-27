@@ -150,7 +150,8 @@ async def save_group(tools: "CalendarTools", value: PlanSaveInput | BatchPrepare
             await reconcile(tools.assistant, [previous], context)
         intent = _intent(tools, value, previous)
         if plan:
-            verify_initial(caller.text, intent, previous.payload.intent_args if previous else None)
+            verify_initial(caller.text, intent, caller.current.created_at.astimezone(tools.calendar.zone),
+                           previous.payload.intent_args if previous else None)
         if single and value.patch.model_fields_set != {"planning"}:
             raise InvalidPersonalTaskInput("重排只修改原安排")
         if undo_of and request_id:

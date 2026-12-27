@@ -129,13 +129,44 @@ def _check_deadline(text: str, deadline: TaskDeadline | None, now: datetime) -> 
             raise CalendarFailure("forbidden", "截止日期或时刻与委托不符")
 
 
+_CONTACT = re.compile(r"跟进|追踪|督促|再问|问我|联系|盯进度|确认.*进度|检查.*进展")
+_REMINDER = re.compile(r"提醒|通知|叫我|闹钟")
+_DECLINE = re.compile(r"不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭|清除|删除")
+_LOWER_BOUND = re.compile(r"最早|下限|之后|以后|前别|前不要|后再联系|之前不")
+_AUX_SPLIT = re.compile(r"[，,。；;]|并且|并|然后|还要|同时|以及")
+
+
+def _contact_clauses(text: str) -> list[str]:
+    return [s for s in _AUX_SPLIT.split(text) if _CONTACT.search(s)]
+
+
+def _contact_times(parts: list[str]) -> list[str]:
+    return [s for s in parts if spoken.TIME.search(s) or spoken.DATE.search(s)
+            or re.search(r"明早|明晚|今晚|早上|上午|中午|下午|晚上", s)]
+
+
 def verify_feedback_fields(text: str, feedback: FollowupFeedbackInput, now: datetime) -> None:
-    """使用实际生效的反馈字段，不能借改期清空截止或替用户增加联系约定。"""
+    """按原输入的联系分句核对实际值，明确区分联系下限与下次约定。"""
     fields = feedback.model_fields_set
     if "deadline" in fields:
         _check_deadline(text, feedback.deadline, now)
-    if fields & {"next_contact", "contact_after"} and not spoken.AUXILIARY.search(text):
-        raise CalendarFailure("forbidden", "改动后续联系约定需要明确说明")
+    parts = _contact_clauses(text)
+    for field, value in (("next_contact", feedback.next_contact.at if feedback.next_contact else None),
+                         ("contact_after", feedback.contact_after)):
+        clauses = [part for part in parts if bool(_LOWER_BOUND.search(part)) == (field == "contact_after")]
+        if field not in fields:
+            if _contact_times(clauses):
+                raise CalendarFailure("forbidden", "本轮还明确约定了联系时间，请一并核对")
+            continue
+        if len(clauses) != 1 or spoken.QUERY.search(text):
+            raise CalendarFailure("forbidden", "改动后续联系约定需要明确说明")
+        clause = clauses[0]
+        if value is None:
+            if not _DECLINE.search(clause):
+                raise CalendarFailure("forbidden", "本轮没有明确取消原有联系约定")
+        elif (field == "next_contact" and _DECLINE.search(clause)
+              or not spoken.matches_auxiliary_time(clause, value.astimezone(now.tzinfo), now)):
+            raise CalendarFailure("forbidden", "实际联系时间与原约定不符")
 
 
 def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snapshot: CalendarSnapshot) -> None:
@@ -170,52 +201,58 @@ def verify_task_fields(caller: CalendarCaller, prepared: PreparedCalendar, snaps
                 raise CalendarFailure("forbidden", "请明确单独修改此项与事件的关联，再重新排程")
 
 
-def verify_initial(text: str, intent: RequestCreateIntent, previous: RequestCreateIntent | None = None) -> None:
-    negative = r"(?:不(?:用|要|必|需要|准|再)?|没让|别|无须|无需|禁止|取消|关闭)(?:给我|再|任何|主动|自动|额外|设置|提前)*"
-    reminder = r"(?:提醒|通知|叫我|闹钟)"
-    contact = r"(?:跟进|追踪|盯|督促|再问|问我|确认.*进度|检查.*进展)"
+def verify_initial(text: str, intent: RequestCreateIntent, now: datetime,
+                   previous: RequestCreateIntent | None = None) -> None:
     rows = intent.plan_items or [intent]
     for index, item in enumerate(rows):
-        if not item.reminders:
+        prior = previous.plan_items[index] if previous and previous.plan_items and index < len(previous.plan_items) else None
+        if prior and prior.title == item.title and prior.reminders == item.reminders:
             continue
-        if previous and previous.plan_items and index < len(previous.plan_items):
-            prior = previous.plan_items[index]
-            if (prior.title, prior.reminders) == (item.title, item.reminders):
+        clauses = []
+        for part in re.split(r"[，,。；;、]", text):
+            scope = part.replace(item.title, "")
+            if not _REMINDER.search(scope):
                 continue
-        scope = text.replace(item.title, "")
-        if len(rows) > 1:
-            clauses = []
-            for part in re.split(r"[，,。；;、]", text):
-                if not re.search(reminder, part):
-                    continue
+            if len(rows) > 1:
                 named = {i for i, row in enumerate(rows) if row.title in part}
                 positions = {spoken.number(n) - 1 for n in re.findall(rf"第({spoken.NUMBER})项", part)}
                 if (named and positions and named != positions
                         or len(named or positions) > 1 and not re.search(r"都|全部|每项|各自", part)):
                     raise CalendarFailure("forbidden", "请明确提醒对应的事项")
-                if index in (named or positions):
-                    clauses.append(part.replace(item.title, ""))
-            if len(clauses) != 1:
-                raise CalendarFailure("forbidden", "请明确提醒对应的事项")
-            scope = clauses[0]
-        if not re.search(reminder, scope) or re.search(negative + reminder, scope):
-            raise CalendarFailure("forbidden", f"本轮未明确委托给“{item.title}”添加提醒")
-        leads = list(spoken.LEAD.finditer(scope))
-        if leads:
-            expected = []
-            for lead in leads:
-                offset = 30 if lead[2] == "半" else spoken.number(lead[2]) * (60 if lead[3] == "小时" else 1)
-                anchor = ("before_deadline" if lead["anchor"] in ("截止", "到期") else
-                          "before_event" if item.planning and item.planning.kind == "event" else "before_scheduled")
-                expected.append((anchor, offset))
-            actual = [(rule.kind, getattr(rule, "offset_minutes", None)) for rule in item.reminders]
-            if sorted(actual) != sorted(expected):
-                raise CalendarFailure("forbidden", "提前提醒的依据和分钟数需要与本项委托一致")
-    if intent.initial_followup:
-        quote = intent.initial_followup.source_quote
-        verify_quote(text, quote)
-        if not re.search(contact, quote) or re.search(negative + contact, text):
-            raise CalendarFailure("forbidden", "原文中没有明确的跟进约定")
+                if index not in (named or positions):
+                    continue
+            clauses.extend(c for c in _AUX_SPLIT.split(scope) if _REMINDER.search(c) and not _DECLINE.search(c))
+        # 每条明示提醒恰好对应一条规则，漏办、扩项或将一次提醒改成重复规则都不能放行。
+        for rule in item.reminders:
+            matched = next((c for c in clauses if spoken.matches_reminder(
+                c, rule, now, event=bool(item.planning and item.planning.kind == "event"))), None)
+            if not matched:
+                raise CalendarFailure("forbidden", f"“{item.title}”的提醒类型或时刻与本轮委托不符")
+            clauses.remove(matched)
+        if clauses:
+            raise CalendarFailure("forbidden", f"请一并核对“{item.title}”已明确要求的提醒")
+    if intent.plan_items:
+        return
+    parts = _contact_clauses(text.replace(intent.title, ""))
+    positive = [part for part in parts if not _DECLINE.search(part)]
+    initial = intent.initial_followup
+    if not initial:
+        if positive:
+            raise CalendarFailure("forbidden", "请一并核对用户要求的跟进约定")
+        return
+    verify_quote(text, initial.source_quote)
+    if not positive or len(positive) != len(parts) or not _CONTACT.search(initial.source_quote):
+        raise CalendarFailure("forbidden", "原文中没有明确的跟进约定")
+    timed = _contact_times(positive)
+    first = initial.first_checkpoint
+    if timed or first and first.explicit_time:
+        if (not first or len(timed) != 1 or not spoken.matches_auxiliary_time(
+                timed[0], first.at.astimezone(now.tzinfo), now)):
+            raise CalendarFailure("forbidden", "首个跟进节点与本人指定的时间不符")
+    if initial.min_contact_interval_minutes is not None:
+        interval = re.search(rf"间隔(?:至少)?({spoken.NUMBER})(小时|分钟)", text)
+        if not interval or spoken.number(interval[1]) * (60 if interval[2] == "小时" else 1) != initial.min_contact_interval_minutes:
+            raise CalendarFailure("forbidden", "未明确指定这个跟进间隔")
 
 
 async def require_release_batch(assistant: "AssistantService", context: ToolExecutionContext,

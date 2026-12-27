@@ -170,15 +170,17 @@ class CalendarTools:
 
     async def _validate_origin(self, request: AssistantRequest) -> None:
         state = request.payload.calendar_review
-        _, text = await verify_input(self.assistant, state.run_id, state.input_id)
+        source, text = await verify_input(self.assistant, state.run_id, state.input_id)
         verify_quote(text, state.source_quote)
         intent = request.payload.intent_args
         if state.initial_source:
-            _, text = await verify_input(self.assistant, state.initial_source.run_id, state.initial_source.message_id)
-        if isinstance(intent, RequestCreateIntent) and intent.initial_followup:
-            verify_initial(text, intent)
+            source, text = await verify_input(self.assistant, state.initial_source.run_id, state.initial_source.message_id)
+        original_time = source.created_at.astimezone(self.calendar.zone)
+        if isinstance(intent, RequestCreateIntent) and not intent.plan_items and intent.initial_followup:
+            verify_initial(text, intent, original_time)
         if isinstance(intent, RequestFollowupIntent):
             verify_quote(text, intent.feedback.source_quote)
+            verify_feedback_fields(text, intent.feedback, original_time)
 
     def _decision(self, db, caller: CalendarCaller, request: AssistantRequest, decision: str) -> None:
         state = request.payload.calendar_review
@@ -342,7 +344,6 @@ class CalendarTools:
                 if isinstance(value, TaskCreateInput) and not previous:
                     # 已有草案时先引导回到原方案，不能提示用户另建一份整组预览。
                     require_independent(db, title=command.intent.title, current=command.review_id)
-                    verify_initial(caller.text, command.intent)
                 if not submission.undo_of:
                     require_coverage(caller.text, command.constraints.sources)
                 prepared = prepare(snapshot, command, ids)
@@ -372,6 +373,11 @@ class CalendarTools:
                         if error.code != "needs_preview" or not isinstance(value, TaskUpdateInput) or previous:
                             raise
                         command = command.model_copy(update={"mode": "preview"})
+                if isinstance(value, TaskCreateInput) and not previous:
+                    # 先定位整份委托与安排，再将提醒、跟进归到本项，避免把下一项的要求套给当前项。
+                    if prepared.check.violations and not prepared.unplaced:
+                        raise CalendarFailure("invalid_time", "；".join(prepared.check.violations))
+                    verify_initial(caller.text, command.intent, caller.current.created_at.astimezone(snapshot.timezone))
             if previous:
                 await reconcile(self.assistant, [previous], context)
                 await self._validate_origin(previous)
