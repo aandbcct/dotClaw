@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, date, datetime
 from enum import Enum
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -1642,7 +1643,7 @@ class AssistantService:
         if replay is not None:
             return replay
 
-        async def read_proposal(connection, task_service, reminder_service, now):
+        async def read_proposal(connection, task_service, reminder_service, now, *, denied: CalendarFailure | None = None):
             existing = await self._repository.get_operation(operation_key, connection=connection)
             if existing is not None:
                 if existing.arguments_hash != arguments_hash:
@@ -1681,7 +1682,7 @@ class AssistantService:
                 )
                 return summary.result
             request = await self._repository.get_request(ASSISTANT_ID, input.request_id, connection=connection)
-            conflict = None
+            conflict = denied
             if (request is None or request.status != "awaiting_confirmation" or request.version != input.expected_version
                     or request.proposal_hash != input.proposal_hash or request.proposal is None):
                 conflict = AssistantRequestConflict(input.request_id)
@@ -1733,7 +1734,8 @@ class AssistantService:
                     pending.append((self._batch_item_tool_name(command), args))
                 await preflight_calls(self.calendar_tools.executor, context, pending)
             except CalendarFailure as error:
-                return self._domain_error_result(tool_name, error)
+                # 核权期间已释放写锁。重新核对原调用及提案，再按原键记录失败，不创建批量成功汇总。
+                return await self._in_transaction(partial(read_proposal, denied=error))
         child_results: list[AssistantBatchItemResult] = []
         final_result: AssistantOperationResult | None = None
 
@@ -1982,6 +1984,11 @@ class AssistantService:
             raise AssistantRequestSourceError("助理运行不存在")
         result_sets, operations = await self._repository.list_run_results(assistant_id, run_id, visible=self._visibility(ASSISTANT_AGENT_ID))
         return AssistantRunResults(run_id=run_id, result_sets=result_sets, operations=operations)
+
+    async def is_current_batch_proposal(self, run_id: str, request_id: str) -> bool:
+        """只读判断本轮能否展示批量入口。读卡和提交仍在事务内核对全部目标。"""
+        request = await self._repository.get_request(ASSISTANT_ID, request_id)
+        return bool(request and request.status == "awaiting_confirmation" and request.proposal_run_id == run_id)
 
     async def get_proposal(
         self,

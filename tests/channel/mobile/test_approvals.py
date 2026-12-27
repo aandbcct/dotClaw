@@ -13,6 +13,7 @@ import pytest
 
 from dotclaw.assistant.context import AssistantContextReader
 from dotclaw.assistant.history.work_refs import AssistantHistoryWorkRefs
+from dotclaw.assistant.schemas import BatchApplyInput
 from dotclaw.assistant.service import AssistantService
 from dotclaw.assistant.sqlite_repository import SqliteAssistantRepository
 from dotclaw.background.sqlite_repository import SqliteBackgroundRepository
@@ -24,6 +25,7 @@ from dotclaw.runtime.application.run_watch_service import RunWatchService
 from dotclaw.runtime.domain.facts import ApprovalStatus
 from dotclaw.runtime.domain.scope import RunProfile
 from dotclaw.tools.assistant_tools import register_assistant_tools
+from dotclaw.tools.base import ToolExecutionContext
 from dotclaw.tools.executor import ToolExecutor
 from dotclaw.tools.registry import ToolRegistry
 from tests.assistant.test_runtime_integration import BatchApprovalModel, _runtime_engine
@@ -263,6 +265,22 @@ async def test_mobile_approval_cannot_restore_revoked_child_permission(mobile, t
     assert (await case.tasks.get(case.second.id)).task.version == 1
     operations = (await mobile.phone.get(case.path + "/results")).json()["operations"]
     assert not any(item["changes"] for item in operations)
+    failed, = [item for item in operations if item["operation"] == "batch.apply"]
+    assert failed["status"] == "failed" and "权限" in failed["summary"]
+    assert "builtin." not in failed["summary"]
+    assert (await mobile.phone.get(case.path + "/results")).json()["operations"] == operations
+    receipts = await mobile.host.assistant_service.get_run_results("personal", case.run)
+    refusal, = [item for item in receipts.operations if item.call_id == card["call_id"]]
+    assert refusal.request_id == card["request_id"] and refusal.result.error.code == "forbidden"
+    # 重新授权不能把已失败的原调用变为一次新的写入。
+    case.grants.add("builtin.assistant.reminders.status")
+    args = BatchApplyInput(**{key: card[key] for key in ("request_id", "expected_version", "proposal_hash")})
+    context = ToolExecutionContext(agentrun_id=case.run, tool_call_id=card["call_id"], scope=run.scope,
+                                   idempotency_key=refusal.operation_key, approved=True)
+    assert await mobile.host.assistant_service.apply_batch(args, context) == refusal.result
+    assert (await mobile.phone.get(case.path + "/results")).json()["operations"] == operations
+    assert (await case.tasks.get_detail(case.first.id))[1][0].version == 1
+    assert (await case.tasks.get(case.second.id)).task.version == 1
 
 
 async def test_desktop_and_mobile_race_after_response_loss(mobile, tmp_path, monkeypatch):

@@ -88,6 +88,9 @@ async def test_real_tls_binding_management_and_reboot(desktop):
         assert (await phone.post(ROOT + "/pair", json=payload)).status_code == 401
         assert (await phone.get(ROOT + "/pair/status", headers=BEARER)).json()["status"] == "active"
         assert (await admin.post(ADMIN + "/invites", json={})).status_code == 409
+        # 不仅检查虚构资源返回 404，还核对实际监听应用没有挂载电脑路由。
+        paths = access._server.config.app.openapi()["paths"]
+        assert ROOT + "/state" in paths and all(path.startswith(ROOT + "/") for path in paths)
         for path in (ADMIN + "/access", "/api/v1/connectors", "/api/v1/sessions", "/api/v1/media/options",
                      "/api/v1/calendar", "/api/v1/sessions/test/runs/test/sandbox/export", "/docs", "/openapi.json"):
             assert (await phone.get(path, headers=BEARER)).status_code == 404

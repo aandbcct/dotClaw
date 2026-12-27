@@ -26,7 +26,7 @@ from ..web.activity import _observation_activity
 from ..web.assistant_routes import AssistantCancelInput
 from ..web.schemas import AssistantMessageRequest, SSEEvent, SSEEventType
 from ..web.sse import encode_sse_event
-from .approval import Decision, card
+from .approval import Decision, card, pending_batch
 from .boundary import check_device
 from .devices import Device, MobileError
 from .work import MobileWork
@@ -141,13 +141,12 @@ async def observe(host: ApplicationHost, run_id: str) -> RunObservation:
     return observation
 
 
-def _activity(observation: RunObservation) -> dict:
+async def _activity(host: ApplicationHost, observation: RunObservation) -> dict:
     value = _observation_activity(observation)
     approval_kind = None
     if value.approval_id:
-        approval_kind = "batch" if any(
-            tool.call_id == value.approval_call_id and tool.name == "builtin.assistant.batch.apply"
-            for tool in value.tools) else "desktop"
+        batch = await pending_batch(host, observation, value.approval_id, value.approval_call_id)
+        approval_kind = "batch" if batch else "desktop"
     return {"run_id": value.run_id, "status": value.status, "event_sequence": observation.cursor.event_sequence,
             "control_revision": observation.cursor.control_revision, "terminal": observation.terminal,
             "committing": observation.committing, "approval_kind": approval_kind}
@@ -155,7 +154,8 @@ def _activity(observation: RunObservation) -> dict:
 
 @router.get("/runs/{run_id}/activity")
 async def activity(run_id: str, request: Request) -> dict:
-    return _activity(await observe(request.app.state.host, run_id))
+    host = request.app.state.host
+    return await _activity(host, await observe(host, run_id))
 
 
 @router.get("/runs/{run_id}/approval")
@@ -201,9 +201,10 @@ async def _events(host: ApplicationHost, device: Device, run_id: str,
                 return
             observation = pending.result()
             await host.assistant_entry_service.reconcile(run_id)
+            snapshot = await _activity(host, observation)
             if device.closed.is_set():
                 return
-            yield encode_sse_event(SSEEvent(SSEEventType.RUN_SNAPSHOT, _activity(observation), str(observation.cursor)))
+            yield encode_sse_event(SSEEvent(SSEEventType.RUN_SNAPSHOT, snapshot, str(observation.cursor)))
             if observation.terminal:
                 return
     except StopAsyncIteration:
@@ -273,15 +274,22 @@ async def results(run_id: str, request: Request) -> dict:
                             "next_fire_at": ref.next_fire_at} for ref in applied.reminder_refs)
         changes.extend({"kind": "reminder", "id": change.id, "status": change.action,
                         "next_fire_at": change.next_fire_at} for change in result.changes)
-        summary = {"succeeded": "操作成功", "partial": "部分完成", "failed": "操作失败"}[result.outcome]
+        status = result.outcome
+        summary = {"succeeded": "操作成功", "partial": "部分完成", "failed": "操作失败"}[status]
+        if result.calendar_review:
+            # 生成提案成功不代表日程已写入。只描述当时的结果，不转交电脑的确认材料。
+            if status == "succeeded":
+                status = "needs_attention"
+            summary = "本次日程提案未应用，请在电脑核对当前状态"
         if result.error:
-            summary += f"（{result.error.code}）"
+            reason = "权限不足" if result.error.code == "forbidden" else result.error.code
+            summary += f"（{reason}）"
         if result.items:
             # 失败子项没有变更引用，沿用审批卡从 1 开始的项次供用户核对。
             failed = [str(sub.index + 1) for sub in result.items if sub.outcome == "failed"]
             summary += f"（{len(result.items) - len(failed)}/{len(result.items)} 项成功）"
             if failed:
                 summary += f"第 {'、'.join(failed)} 项未生效"
-        operations.append({"operation": result.operation, "status": result.outcome,
+        operations.append({"operation": result.operation, "status": status,
                            "summary": summary, "changes": changes})
     return {"run_id": run_id, "operations": operations}

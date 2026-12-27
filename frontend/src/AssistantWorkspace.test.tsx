@@ -46,7 +46,7 @@ function page(items: FollowupMessage[], nextBefore: number | null): FollowupMess
   return { items, next_after_id: null, next_before_id: nextBefore };
 }
 
-it("丢失手机后按原轮次恢复，不重建输入或清除电脑两侧的附件草稿", async () => {
+it("丢失手机后按原轮次恢复，不重建输入或清除电脑两侧的文字草稿", async () => {
   const drafts = { "assistant:personal": "截图核对结果，尚未发送", chat: "普通会话附件引用" };
   localStorage.setItem("dotclaw.drafts", JSON.stringify(drafts));
   const refresh = vi.fn();
