@@ -67,6 +67,8 @@ export function PersonalTasks({ onOpenNavigation, focusTaskId, focusNotification
   useEffect(() => {
     if (!tasks.accessDenied) return;
     setFocusTarget(null); setFocusResult(null); setSelectedId(null);
+    setFocusLoading(false); setFocusError("");
+    if (focusTaskId || focusNotificationId) onFocusHandled?.();
     closeEditor(); setDeleting(null); setReminding(null);
     setTaskSuccess(null); setStatusReview(null); setPreferences(false);
   }, [tasks.accessDenied]);

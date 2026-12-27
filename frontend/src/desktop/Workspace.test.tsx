@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { PersonalTasks } from "../PersonalTasks";
@@ -290,4 +290,30 @@ it.each([false, true])("首次定位事务时详情先到，等列表返回应�
   await screen.findByText("禁止访问事务");
   expect(screen.queryByLabelText("事务详情")).toBeNull();
   expect(screen.queryByText(target.title)).toBeNull();
+});
+
+it("列表先拒权时终止定位，重试恢复后不显示旧加载状态或迟到的详情", async () => {
+  let rejectList!: (response: Response) => void;
+  let finishDetail!: (response: Response) => void;
+  let denied = true;
+  const handled = vi.fn();
+  fixture((path) => {
+    if (path === "/personal-tasks") {
+      if (denied) return new Promise((resolve) => { rejectList = resolve; });
+      return result({ items: [], timezone: "Asia/Shanghai", offset: 0, total: 0, has_more: false });
+    }
+    if (path === "/personal-tasks/late") return new Promise((resolve) => { finishDetail = resolve; });
+    if (path === "/settings") return result({ general: { scheduler_enabled: true } });
+  });
+  render(<PersonalTasks onOpenNavigation={vi.fn()} focusTaskId="late" onFocusHandled={handled} />);
+  await screen.findByText("正在读取关联事务…");
+  rejectList(result({ error: { code: "access_denied", message: "禁止访问事务" } }, 403));
+  await screen.findByText("禁止访问事务");
+  denied = false;
+  fireEvent.click(button("重试"));
+  await waitFor(() => expect(screen.queryByText("禁止访问事务")).toBeNull());
+  await act(async () => { finishDetail(result({ id: "late", title: "已失效的标题", status: "pending" })); });
+  expect(screen.queryByText("正在读取关联事务…")).toBeNull();
+  expect(screen.queryByText("已失效的标题")).toBeNull();
+  expect(handled).toHaveBeenCalledTimes(1);
 });
