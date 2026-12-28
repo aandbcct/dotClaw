@@ -91,10 +91,8 @@ purposes:
         priority: 1
       - model: deepseek-v4-flash
         priority: 2
-      - model: gemini-3.5-flash
-        priority: 3
       - model: gpt-4o-mini
-        priority: 4
+        priority: 3
   embedding:
     description: "向量化"
     priority:
