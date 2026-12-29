@@ -2,6 +2,8 @@
 
 import asyncio
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
 import json
 from pathlib import Path
 import re
@@ -19,7 +21,7 @@ from .access import ACTOR
 from .client import GITHUB, ConnectorTool, ManagedClient, build_client
 from .contracts import ConnectorError, Spec
 from .google_confirmation import GoogleConfirmations
-from .store import Installation, Store
+from .store import Installation, PagePermission, Store
 from .watches import Watches, grant_for
 
 _MODULES = (mail, feeds, desktop, personal, office)
@@ -50,6 +52,23 @@ class ConnectorManager:
         self.pending_disabled: set[str] = set()
         self.migrated: set[str] = set()
         self.previews: dict[str, str] = {}
+        self.access.exploration_page = self.exploration_page
+
+    def exploration_page(self) -> Installation | None:
+        """只核对已授予的固定页面，不将单次许可加入可持续读取的来源列表。"""
+        item = self.records.get("webpage")
+        client = self.clients.get("webpage")
+        if (self.closing or not item or not item.enabled or not item.exploration
+                or not client or not client.active or client.state != McpClientState.CONNECTED
+                or client.server_name != _alias(DIRECTORY["webpage"], item)
+                or item.exploration.url != item.values["url"] or urlsplit(item.values["url"]).query
+                or not self.config.tools.mcp_enabled):
+            return None
+        grant = grant_for(DIRECTORY["webpage"], item, client.server_name)
+        with self.access.preview(grant):
+            if self.executor.granted_mcp_handler(grant) is None:
+                return None
+        return item
 
     async def start(self, preferences: Path | None = None) -> None:
         # 旧版通用工具开关在宿主启动后才装载。先迁移关闭标记，不能让采集器抢跑。
@@ -240,10 +259,14 @@ class ConnectorManager:
                     disabled_tools=list(item.disabled_tools) if item else [],
                     tools=[n for n in self.access.tools.get(client.server_name, ()) if self.executor.registry.is_enabled(n)] if client else [],
                     write_enabled=bool(item and item.write_enabled), watch_enabled=bool(item and item.source_id),
+                    exploration_subject=item.exploration.subject if item and item.exploration else None,
+                    page_binding=item.binding if key == "webpage" and item else None,
+                    page_url=item.values["url"] if key == "webpage" and item and not urlsplit(item.values["url"]).query else None,
                     source=source)
 
     async def change(self, key: str, action: str, *, values: dict[str, str] | None = None,
-                     write_enabled: bool = False, preview_ref: str = "") -> dict:
+                     write_enabled: bool = False, preview_ref: str = "", page_binding: str = "",
+                     subject: str = "") -> dict:
         if key not in DIRECTORY:
             raise ConnectorError("未找到内置服务")
         async with self.locks[key]:
@@ -278,9 +301,20 @@ class ConnectorManager:
                     await self._close(key)
                     self.errors[key] = str(error)
             elif item and action == "disconnect":
-                self._save(key, item.model_copy(update={"enabled": False}))
+                self._save(key, item.model_copy(update={"enabled": False, "exploration": None}))
                 self.errors.pop(key, None)
                 await self._close(key)
+            elif key == "webpage" and item and action in ("explore", "unexplore"):
+                if page_binding != item.binding:
+                    raise ConnectorError("页面已替换，请刷新后重新确认")
+                permission = None
+                if action == "explore":
+                    if (item.exploration or not self.config.scheduler.enabled or key not in self.clients
+                            or urlsplit(item.values["url"]).query or not 2 <= len(subject.strip()) <= 40):
+                        raise ConnectorError("请开启调度、连接不带查询参数的公开页面并填写页面主题")
+                    permission = PagePermission(url=item.values["url"], subject=subject.strip(),
+                                                since=datetime.now(UTC).isoformat())
+                self._save(key, item.model_copy(update={"exploration": permission}))
             elif item and spec.watch:
                 extra = await self._watch(spec, item, action, preview_ref)
             else:

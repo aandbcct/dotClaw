@@ -58,6 +58,8 @@ export interface AwarenessEvent {
   check_id: string | null; notification_id: number | null; current: AwarenessConclusion | null;
 }
 export interface AwarenessReport extends FollowupReference {
+  exploration?: { quote: string; title: string; url: string; observed_at: string; excerpt: string };
+  withdrawn_reason?: string | null;
   notification_id: number; title: string; body: string; created_at: string; read_at: string | null;
   superseded_at: string | null; summary: string | null; suggestion: string | null;
   events: AwarenessEvent[]; current: AwarenessConclusion | null;
@@ -465,7 +467,7 @@ export type RunPhase =
 export interface AssistantEpisode { id: string; title: string; title_kind: "fallback" | "generated"; started_at: string; last_finished_at: string | null; closed_at: string | null; revision: number; turn_count: number; }
 export type AssistantHistoryTarget = { kind: "episode" | "turn" | "topic"; id: string };
 export interface AssistantWorkRef { kind: "personal_task" | "reminder" | "background_job" | "background_execution" | "artifact"; entity_id: string; task_id?: string | null; }
-export interface AssistantTurn { background_execution_id?: string; id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
+export interface AssistantTurn { requires_recheck?: boolean; background_execution_id?: string; id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
 export type AssistantActiveTurn = Omit<AssistantTurn, "user_text" | "assistant_text" | "reply_to_notification" | "work_refs"> & {
   can_retry_mobile?: boolean;
   mobile_continue?: AssistantHistoryTarget & { label?: string; at?: string };

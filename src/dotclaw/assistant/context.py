@@ -18,6 +18,7 @@ from ..personal_tasks.notification_service import NotificationService
 
 if TYPE_CHECKING:
     from ..awareness.reports import ReportService
+    from .history.models import HistoryTarget
 
 
 class AssistantContextReader:
@@ -38,7 +39,8 @@ class AssistantContextReader:
         self._reports = reports
 
     async def read(self, assistant_id: str, run_id: str, message_id: str, created_at: datetime, *,
-                   reply_notification: Notification | None = None, user_text: str = "") -> str:
+                   reply_notification: Notification | None = None, user_text: str = "",
+                   continue_ref: HistoryTarget | None = None) -> str:
         """返回版本化 JSON；数量和页内顺序严格保持有界。"""
         input_ref = AssistantInputRef(run_id=run_id, message_id=message_id, created_at=created_at)
         if assistant_id != ASSISTANT_ID:
@@ -56,7 +58,7 @@ class AssistantContextReader:
         reports = None
         if self._reports:
             explicit = reply_notification.id if reply_notification and reply_notification.kind == "followup" else None
-            reports = await asyncio.to_thread(self._reports.context, user_text, created_at, explicit)
+            reports = await asyncio.to_thread(self._reports.context, user_text, created_at, explicit, continue_ref)
             # 事件汇报和失联的历史原文不能被旧跟进工具当成事务反馈。
             if explicit and reports["explicit"]["strategy"] != "task":
                 input_notification = None

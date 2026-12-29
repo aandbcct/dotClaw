@@ -64,7 +64,8 @@ async def list_background_pending(request: Request, limit: int = Query(default=1
 @router.get("/followup-pending")
 async def list_followup_pending(request: Request, limit: int = Query(default=100, ge=1, le=100)):
     items = await request.app.state.host.notification_service.list_followup_pending(limit=limit)
-    return {"items": [_response(item) for item in items]}
+    return {"items": [{"id": item.id, "kind": item.kind, "check_id": item.check_id,
+                       "purpose": item.purpose} for item in items]}
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)
@@ -90,7 +91,12 @@ async def verify_followup_delivery(request: Request, body: VerifyDeliveryRequest
     allowed = await request.app.state.host.notification_service.verify_followup_delivery(
         notification_id, channel="browser", claim_id=body.claim_id,
     )
-    return {"can_deliver": allowed}
+    if not allowed:
+        return {"can_deliver": False}
+    item = await request.app.state.host.notification_service.get(notification_id)
+    if not item.can_reply or item.superseded_at or item.read_at:
+        return {"can_deliver": False}
+    return {"can_deliver": True, "item": _response(item)}
 
 
 @router.post("/{notification_id}/deliveries/report")

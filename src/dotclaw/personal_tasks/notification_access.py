@@ -6,6 +6,7 @@ import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
+from ..awareness.intention import invalid_reason
 from .followup_models import FollowupContactPreferenceSnapshot
 from .followup_rules import earliest_contact_at
 
@@ -71,7 +72,9 @@ def followup_visible(c: sqlite3.Connection, notification_id: int, visible: Visib
                          (target["attention_id"],)).fetchone():
             return False
     for ref in meta.get("evidence_refs", ()):
-        if ref.startswith("coverage:"):
+        if ref.startswith("exploration:"):
+            source_ids.add(ref)
+        elif ref.startswith("coverage:"):
             source = ref.removeprefix("coverage:")
             # 冻结时已不可见的覆盖仅表达未核实，不包含来源内容。
             if not any(s["id"] == source and not s["visible"] for s in frozen["sources"].values()):
@@ -86,6 +89,24 @@ def followup_visible(c: sqlite3.Connection, notification_id: int, visible: Visib
     return all(visible is not None and visible(c, key) for key in source_ids)
 
 
+def withdrawn(c: sqlite3.Connection, notification_id: int, now: datetime, pending: str = "") -> str | None:
+    """在已核准查看权限后区分可追溯的历史与当前可用的建议。"""
+    row = c.execute("""SELECT x.*,n.superseded_at,EXISTS(SELECT 1 FROM followup_checks newer
+        WHERE newer.prior_check_id=f.id AND newer.state='applied'
+        AND newer.relation_kind IN ('update','correction')) AS revised
+        FROM notifications n JOIN followup_checks f ON f.id=n.followup_check_id
+        JOIN explorations x ON x.id=f.exploration_id WHERE n.id=?""", (notification_id,)).fetchone()
+    if not row:
+        return None
+    if row["superseded_at"] or row["revised"]:
+        return "已有更新或更正"
+    return invalid_reason(c, row, now, pending)
+
+
+def historical_body(reason: str, body: str) -> str:
+    return f"原建议已撤下（{reason}），当前适用性未知。以下仅为当时原文：\n{body}"
+
+
 def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: datetime,
                          visible: Visibility | None, timezone: ZoneInfo) -> bool:
     """候选、认领、重试和发送前复核共用条件；认领状态由各渠道另行核验。"""
@@ -93,7 +114,7 @@ def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: 
 
     if (notification["read_at"] or notification["superseded_at"] or not notification["followup_check_id"]
             or (notification["deliver_after"] and datetime.fromisoformat(notification["deliver_after"]) > now)
-            or not followup_visible(c, notification["id"], visible)):
+            or not followup_visible(c, notification["id"], visible) or withdrawn(c, notification["id"], now)):
         return False
     check = _check(c, notification["id"])
     assert check is not None
@@ -137,7 +158,7 @@ def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: 
             if row["kind"] == "watch" and row["version"] != target["version"]:
                 return False
             sources.update(source_ids(c, row["id"]))
-    refs = [ref for ref in meta.get("evidence_refs", ()) if not ref.startswith(("attention:", "coverage:"))]
+    refs = [ref for ref in meta.get("evidence_refs", ()) if not ref.startswith(("attention:", "coverage:", "exploration:"))]
     for ref in refs:
         if c.execute("""SELECT 1 FROM followup_checks old JOIN followup_checks newer ON newer.prior_check_id=old.id
             WHERE old.event_id=? AND newer.relation_kind='correction' AND newer.state='applied'""", (ref,)).fetchone():

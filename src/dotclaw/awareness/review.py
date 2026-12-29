@@ -80,6 +80,23 @@ def commit_review(connection: sqlite3.Connection, check: AwarenessCheck, decisio
     context = check.input
     validate_decision(decision, context, now)
     contact = decision.contact
+    single = context.trigger_kind == "exploration"
+    if single and decision.valid_until:
+        c.execute("UPDATE explorations SET expires_at=min(expires_at,?) WHERE id=?",
+                  (stamp(decision.valid_until), context.events["e1"]["id"]))
+    if contact and context.trigger_kind in ("event", "exploration"):
+        # 持续采集与单次读取可能交错提交，同一公开摘录不重复联系。
+        text = context.events["e1"]["fields"].get("text", "")
+        if any(old["notification_id"] and (single or old["source_id"].startswith("exploration:"))
+               and (old["summary"] == decision.summary or old["summary"] in text and
+                    old["fields"].get("text") == text) for old in context.related.values()):
+            contact = None
+            decision = decision.model_copy(update={"contact": None})
+    if single and contact:
+        page = context.events["e1"]
+        body = (f"公告原文：「{decision.summary}」\n可能的影响：{contact.message}"
+                f"\n出处：{page['fields']['url']}（读取于 {page['observed_at']}）")
+        contact = contact.model_copy(update={"message": body})
     if context.coverage != "covered":
         # 运行原文仍由运行仓储保留。检查摘要和实际通知均不得把未核实的推测存为事实。
         goal = context.attentions["a1"]["goal"] or "这项等待"
@@ -164,6 +181,8 @@ def commit_review(connection: sqlite3.Connection, check: AwarenessCheck, decisio
     if contact:
         superseded.update(contact.replaces)
         refs = {k: e["id"] for k, e in context.events.items()}
+        if single:
+            refs["e1"] = "exploration:" + context.events["e1"]["id"]
         refs.update({k: "coverage:" + s["id"] for k, s in context.sources.items()})
         refs.update({k: "attention:" + row["id"] for k, row in context.attentions.items()})
         meta = json.dumps({

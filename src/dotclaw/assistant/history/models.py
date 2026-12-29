@@ -136,6 +136,7 @@ class ContextManifest(HistoryModel):
     """接受时实际选用的历史资料版本与裁剪计数。"""
     episode_id: Text
     turns: list[ManifestTurn] = Field(default_factory=list)
+    exploration_reports: list[int] = Field(default_factory=list)
     topics: list[ManifestTopic] = Field(default_factory=list)
     continue_ref: HistoryTarget | None = None
     omitted_turns: int = Field(default=0, ge=0)

@@ -24,12 +24,15 @@ interface Connector {
   can_watch: boolean;
   write_enabled: boolean;
   watch_enabled: boolean;
+  page_url?: string;
+  page_binding?: string;
+  exploration_subject?: string;
   tools: string[];
   disabled_tools?: string[];
   source: { status: string; last_success: string | null; last_error: string | null; interval: number } | null;
 }
 type Preview = { preview_ref: string; count: number; more: boolean };
-type Action = "install" | "disconnect" | "reconnect" | "update" | "uninstall" | "preview" | "watch" | "unwatch";
+type Action = "install" | "disconnect" | "reconnect" | "update" | "uninstall" | "preview" | "watch" | "unwatch" | "explore" | "unexplore";
 
 export function ConnectorsPanel() {
   const [items, setItems] = useState<Connector[]>();
@@ -100,7 +103,10 @@ export function ConnectorsPanel() {
                 </span> : <span aria-hidden="true">{open === item.id ? "−" : "+"}</span>}
               </button>
               {open === item.id && <ConnectorControls item={item} busy={busy} setBusy={setBusy}
-                onChange={(next) => setItems(items.map((entry) => entry.id === item.id ? next : entry))} />}
+                onChange={(next) => {
+                  setItems(items.map((entry) => entry.id === item.id ? next : entry));
+                  window.dispatchEvent(new Event("dotclaw:source-change"));
+                }} />}
             </article>)}
           </div>;
         })}
@@ -117,6 +123,7 @@ function ConnectorControls({ item, busy, setBusy, onChange }: {
   const installed = item.state !== "available";
   const connected = item.state === "connected";
   const source = item.source;
+  const [subject, setSubject] = useState("");
 
   async function run(action: Action, body: object = {}) {
     setBusy(true);
@@ -206,6 +213,20 @@ function ConnectorControls({ item, busy, setBusy, onChange }: {
           <button type="button" className="settings-error" onClick={() => { setPreview(undefined); setMode("remove"); }}>卸载</button>
         </div>
         <p>停止连接会保留本地配置，暂停工具访问和采集。</p>
+        {item.page_binding && <div className="connector-watch">
+          <strong>允许助理主动查一次 · {item.exploration_subject ? "已开启" : "未开启"}</strong>
+          <p>只查这个固定公开页面。每个明确意向七天内至多一次，关闭后停止使用相关材料。不会开启持续读取。</p>
+          <p>{item.page_url ?? "请使用不带查询参数的公开页面"}</p>
+          {item.exploration_subject ? <>
+            <p>页面主题 · {item.exploration_subject}</p>
+            <button type="button" onClick={() => run("unexplore", { page_binding: item.page_binding })}>关闭主动查询</button>
+          </> : <>
+            <label>页面主题（本机匹配）<input value={subject} maxLength={40} placeholder="例如 看海、故宫、Python"
+              onChange={event => setSubject(event.target.value)} /></label>
+            <button type="button" disabled={!connected || !item.page_url || subject.trim().length < 2}
+              onClick={() => run("explore", { page_binding: item.page_binding, subject })}>允许助理主动查一次</button>
+          </>}
+        </div>}
         {(item.can_watch || item.watch_enabled) && <div className="connector-watch">
           <strong>持续读取 · {item.watch_enabled ? "已开启" : "未开启"}</strong>
           {source && <>

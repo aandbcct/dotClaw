@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, Request
 from pydantic import Field
 
-from ...personal_tasks.notification_access import followup_visible
+from ...personal_tasks.notification_access import followup_visible, historical_body, withdrawn
 from ...personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .boundary import MobileInput, check_device
 from .devices import MobileError
@@ -40,6 +40,8 @@ def _item(work: MobileWork, c: sqlite3.Connection, row: sqlite3.Row) -> dict | N
         if kind == "followup" and not followup_visible(c, key, work.visible):
             return None
         title, body = row["title"], row["body"]
+        if kind == "followup" and (reason := withdrawn(c, key, datetime.now(UTC))):
+            title, body = "历史汇报 · 已失效", historical_body(reason, body)
     else:
         # 新增本机通知类别需要先明确其移动可见性。
         return None

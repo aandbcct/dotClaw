@@ -75,10 +75,10 @@ export function listNotifications(options: { unread_only?: boolean; before_id?: 
 export function getNotificationChanges(afterId: number, signal?: AbortSignal): Promise<NotificationChanges> { return requestJson(`${API_ROOT}/notifications/changes?${new URLSearchParams({ after_id: String(afterId) })}`, { signal }); }
 export function getNotification(id: number): Promise<NotificationItem> { return requestJson(`${API_ROOT}/notifications/${id}`); }
 export function listPendingBackgroundNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: NotificationItem[] }> { return requestJson(`${API_ROOT}/notifications/background-pending?${new URLSearchParams({ limit: String(limit) })}`, { signal }); }
-export function listPendingFollowupNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: NotificationItem[] }> {
+export function listPendingFollowupNotifications(limit = 100, signal?: AbortSignal): Promise<{ items: { id: number; kind: "followup" }[] }> {
   return requestJson(`${API_ROOT}/notifications/followup-pending?limit=${limit}`, { signal });
 }
-export function verifyFollowupDelivery(id: number, claimId: string): Promise<{ can_deliver: boolean }> {
+export function verifyFollowupDelivery(id: number, claimId: string): Promise<{ can_deliver: boolean; item?: NotificationItem }> {
   return requestJson(`${API_ROOT}/notifications/${id}/deliveries/verify`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claim_id: claimId }),
   });

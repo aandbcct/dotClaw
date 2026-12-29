@@ -33,7 +33,7 @@ def keywords(text: str) -> set[str]:
     return terms
 
 
-def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row, owner: str, as_of: datetime,
+def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row | dict, owner: str, as_of: datetime,
                         visible: set[str], targets: set[str]) -> tuple[dict[str, dict], bool]:
     """用冻结的时间下界重查。提交后才出现的同义候选也能令旧决定过期。"""
     fields = json.loads(event["selected_fields"])
@@ -52,9 +52,18 @@ def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row, owner: str, a
           AND s.owner=? AND (f.updated_at>=? OR (e.source_id=? AND e.item_key=?) OR EXISTS(
               SELECT 1 FROM check_attentions ca JOIN json_each(?) j ON j.value=ca.attention_id
               WHERE ca.check_id=f.id))
-        ORDER BY f.updated_at DESC,f.id""",
+        UNION ALL
+        SELECT f.id,NULL,f.relation_kind,f.decision_json,f.notification_id,f.updated_at,
+            'exploration:'||x.id,x.url,json_object('title',x.title,'text',x.excerpt,'url',x.url),
+            n.superseded_at,n.body,json_extract(f.contact_meta_json,'$.purpose'),
+            NOT EXISTS(SELECT 1 FROM followup_checks y WHERE y.prior_check_id=f.id AND y.state='applied'
+                       AND y.relation_kind IN ('update','correction'))
+        FROM followup_checks f JOIN explorations x ON x.id=f.exploration_id
+        LEFT JOIN notifications n ON n.id=f.notification_id
+        WHERE f.state='applied' AND x.assistant_id='personal' AND x.id<>?
+        ORDER BY 6 DESC,1""",
         (event["id"], owner, stamp(as_of-timedelta(days=7)), event["source_id"], event["item_key"],
-         json.dumps(sorted(targets))))
+         json.dumps(sorted(targets)), event["id"]))
     for row in rows:
         if row["source_id"] not in visible or not check_visible(c, row["id"], lambda _, key: key in visible):
             continue
@@ -64,7 +73,7 @@ def find_related_checks(c: sqlite3.Connection, event: sqlite3.Row, owner: str, a
         item["current"] = bool(item["current"]) and row["relation_kind"] not in ("same", "older", "conflict")
         item["targets"] = [r[0] for r in c.execute(
             "SELECT attention_id FROM check_attentions WHERE check_id=? ORDER BY attention_id", (row["id"],))]
-        direct = event["previous_event_id"] == row["event_id"]
+        direct = bool(row["event_id"] and event["previous_event_id"] == row["event_id"])
         same = (event["source_id"], event["item_key"]) == (row["source_id"], row["item_key"])
         linked = item["current"] and not targets.isdisjoint(item["targets"])
         url = bool(fields.get("url")) and fields["url"] == prior.get("url")

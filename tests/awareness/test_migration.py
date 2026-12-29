@@ -1,14 +1,45 @@
 """v11 换表、回滚、再次启动及组合外键。"""
 
 import sqlite3
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from dotclaw.awareness import schema
+from dotclaw.personal_tasks.calendar_schema import migrate_v12
 from dotclaw.personal_tasks.repository import PersonalTaskStorageError
 from dotclaw.personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 
 from .conftest import snapshot
+
+
+async def test_v13_failure_preserves_old_checks_then_reopens(v10_history, monkeypatch):
+    path, _, _ = v10_history
+    repository = SqlitePersonalTaskRepository(path)
+    db = repository._connect()
+    try:
+        schema.migrate_v11(db, path)
+        migrate_v12(db, ZoneInfo("UTC"))
+        before = [tuple(row) for row in db.execute("SELECT * FROM followup_checks ORDER BY id")]
+
+        def interrupt(connection):
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
+            raise sqlite3.OperationalError("迁移中断")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(schema, "validate_v11", interrupt)
+            with pytest.raises(sqlite3.OperationalError, match="迁移中断"):
+                schema.migrate_v13(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='explorations'").fetchone()
+        schema.migrate_v13(db)
+        schema.migrate_v13(db)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert [tuple(row)[:-1] for row in db.execute("SELECT * FROM followup_checks ORDER BY id")] == before
+        assert db.execute("SELECT count(*) FROM explorations").fetchone()[0] == 0
+    finally:
+        db.close()
 
 
 async def test_upgrade_maps_all_legacy_columns_and_indexes(v10_history):
@@ -21,7 +52,7 @@ async def test_upgrade_maps_all_legacy_columns_and_indexes(v10_history):
     await repository.initialize()
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        assert db.execute("PRAGMA user_version").fetchone() == (12,)
+        assert db.execute("PRAGMA user_version").fetchone() == (13,)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_followups'").fetchone()

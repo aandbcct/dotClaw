@@ -11,6 +11,7 @@ from ..personal_tasks.followup_rules import earliest_contact_at, normalize_follo
 from ..personal_tasks.notification_access import followup_visible
 from ..background.work_links import attention_visible
 from .reader import AwarenessReader, SourceReadError
+from .intention import invalid_reason
 from .repository import find_related_checks, keywords
 from .review_input import AwarenessInput
 
@@ -162,14 +163,34 @@ def _attention(c: sqlite3.Connection, row: sqlite3.Row, visible: set[str], node_
 
 
 def freeze(c: sqlite3.Connection, reader: AwarenessReader, timezone: ZoneInfo, check_id: str,
-           now: datetime, event_id: str | None, attention_id: str | None, due: datetime | None) -> AwarenessInput | None:
+           now: datetime, event_id: str | None, attention_id: str | None, due: datetime | None,
+           exploration_id: str | None = None) -> AwarenessInput | None:
     sources = {s["id"]: s for s in c.execute("SELECT * FROM awareness_sources WHERE owner='personal' ORDER BY id")}
     visible = {key for key, s in sources.items() if authorized(reader, s)}
+    if event_id or exploration_id:
+        for ref, observed in c.execute("SELECT 'exploration:'||id,observed_at FROM explorations WHERE status='collected'"):
+            if reader.exploration_visible(c, "personal-assistant", ref):
+                visible.add(ref)
+                sources[ref] = dict(id=ref, version=1, status="collected", last_success=observed,
+                                    gap=None, last_error=None, coverage_from=None)
     related = {}
     events = {}
     truncated = False
     state = "covered"
-    if event_id:
+    if exploration_id:
+        ref = "exploration:" + exploration_id
+        row = c.execute("SELECT * FROM explorations WHERE id=?", (exploration_id,)).fetchone()
+        if ref not in visible or invalid_reason(c, row, now):
+            return None
+        fields = dict(title=row["title"], text=row["excerpt"], url=row["url"])
+        page = dict(id=exploration_id, source_id=ref, item_key=row["url"], revision=row["revision"],
+                    fields=fields, observed_at=row["observed_at"], previous_event_id=None,
+                    question=row["question"], occurred_at=None)
+        events["e1"] = page
+        related, truncated = find_related_checks(c, page | {"selected_fields": json.dumps(fields)},
+                                                  "personal", now, visible, set())
+        candidates, event_ids = [], []
+    elif event_id:
         event = c.execute("SELECT * FROM awareness_events WHERE id=?", (event_id,)).fetchone()
         if event["source_id"] not in visible or sources[event["source_id"]]["status"] != "active":
             return None
@@ -226,6 +247,6 @@ def freeze(c: sqlite3.Connection, reader: AwarenessReader, timezone: ZoneInfo, c
         min_contact_interval_minutes=main["min_contact_interval_minutes"] if main else None,
         explicit_user_time_due=bool(main and main["report_at"] and main["report_at"] <= stamp(now)))
     return AwarenessInput(check_id=check_id, now=now, timezone=timezone.key, event_id=event_id,
-        attention_id=attention_id, trigger_kind="event" if event_id else "watch_due", scheduled_at=due,
+        attention_id=attention_id, trigger_kind="exploration" if exploration_id else "event" if event_id else "watch_due", scheduled_at=due,
         preference_version=pref.version, contact_allowed_at=contact, coverage=state, truncated=truncated,
         events=events, sources=selected, tasks=tasks, attentions=attentions, related=related)

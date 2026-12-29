@@ -13,6 +13,7 @@ from ..personal_tasks.followup_models import FollowupCheckAttempt, FollowupCheck
 from ..personal_tasks.repository import PersonalTaskNotFound
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .collector import Collector
+from .intention import invalid_reason
 from .reader import AwarenessReader
 from .review_input import AwarenessCheck, AwarenessInput, ReviewResult
 from .review_queries import authorized, coverage, freeze, source_ids
@@ -68,6 +69,8 @@ class ReviewStore:
             return action(c, *args)
 
     def visible(self, c: sqlite3.Connection, source_id: str) -> bool:
+        if source_id.startswith("exploration:"):
+            return self._reader.exploration_visible(c, "personal-assistant", source_id)
         row = c.execute("SELECT * FROM awareness_sources WHERE id=? AND owner='personal'", (source_id,)).fetchone()
         return bool(row and authorized(self._reader, row))
 
@@ -119,6 +122,12 @@ class ReviewStore:
                     c.execute("UPDATE awareness_events SET status='claimed' WHERE id=?", (check.event_id,))
                 check = _load(c, check.id)
             return check, waiting
+        for row in c.execute("""SELECT x.id FROM explorations x WHERE x.status='collected'
+                AND x.expires_at>? AND NOT EXISTS(SELECT 1 FROM followup_checks f
+                WHERE f.trigger_kind='exploration' AND f.trigger_key=x.id AND f.state!='stale') ORDER BY x.observed_at""", (stamp(now),)):
+            check = self._new(c, now, None, None, None, exploration_id=row["id"])
+            if check:
+                return check, waiting
         # 同一时间轴只排序触发标识。约定时间相同时先检查覆盖，关联事件待判则让出。
         rows = c.execute("""SELECT id AS target,NULL AS event_id,NULL AS source_id,0 AS seq,
                 CASE WHEN report_at IS NULL OR next_check_at<report_at THEN next_check_at ELSE report_at END AS due,
@@ -151,16 +160,16 @@ class ReviewStore:
                 return check, waiting
         return None, waiting
 
-    def _new(self, c, now, event_id, target, due, previous=None):
+    def _new(self, c, now, event_id, target, due, previous=None, exploration_id=None):
         if event_id and not c.execute("SELECT 1 FROM awareness_events WHERE id=? AND status='pending'",
                                       (event_id,)).fetchone():
             return None
         key = uuid4().hex
-        frozen = freeze(c, self._reader, self._timezone, key, now, event_id, target, due)
+        frozen = freeze(c, self._reader, self._timezone, key, now, event_id, target, due, exploration_id)
         if not frozen:
             return None
         frozen = _limit(frozen)
-        trigger_key = event_id or json.dumps([target, frozen.attentions["a1"]["version"], stamp(due)])
+        trigger_key = exploration_id or event_id or json.dumps([target, frozen.attentions["a1"]["version"], stamp(due)])
         if c.execute("""SELECT 1 FROM followup_checks WHERE strategy='awareness' AND trigger_kind=?
                 AND trigger_key=? AND state!='stale'""", (frozen.trigger_kind, trigger_key)).fetchone():
             return None
@@ -191,8 +200,14 @@ class ReviewStore:
             if not c.execute("SELECT 1 FROM awareness_events WHERE id=? AND status=?",
                              (check.event_id, expected)).fetchone():
                 return False
+        key = None
+        if saved.trigger_kind == "exploration":
+            key = saved.events["e1"]["id"]
+            row = c.execute("SELECT * FROM explorations WHERE id=?", (key,)).fetchone()
+            if not row or invalid_reason(c, row, now):
+                return False
         current = freeze(c, self._reader, self._timezone, check.id, saved.now, check.event_id,
-                         check.attention_id, saved.scheduled_at)
+                         check.attention_id, saved.scheduled_at, key)
         if current is None:
             return False
         # 无变化轮询只推进成功时间，不应因此重置失败检查的尝试预算。
@@ -277,7 +292,8 @@ class ReviewStore:
         if prior.state != FollowupCheckState.FAILED or prior.retry_at is not None:
             raise ValueError("只有自动重试已停止的失败检查可人工重试")
         _stale(c, prior, now)
-        check = self._new(c, now, prior.event_id, prior.attention_id, prior.input.scheduled_at, prior.id)
+        check = self._new(c, now, prior.event_id, prior.attention_id, prior.input.scheduled_at, prior.id,
+                          prior.input.events["e1"]["id"] if prior.trigger_kind == "exploration" else None)
         if not check:
             raise ValueError("当前依据不可重试")
         return check

@@ -122,6 +122,8 @@ class AwarenessToolHandler(ToolHandler):
                     result = await asyncio.to_thread(reports.resolve_report, value.notification_id)
                 else:
                     result = await asyncio.to_thread(reports.event, value.event_id)
+                if self.suffix.startswith("reports."):
+                    await asyncio.to_thread(reports.record_usage, context.agentrun_id, result.get("items", [result]))
             elif isinstance(value, SourceList):
                 result = await asyncio.to_thread(self.service.list, context.agent_id, value)
             elif isinstance(value, SourcePreview):

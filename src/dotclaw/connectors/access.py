@@ -2,9 +2,10 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from ..config.settings import McpServerConfig, ReadGrant
+from .store import Installation
 
 
 ACTOR = "personal-assistant"
@@ -14,6 +15,7 @@ class ConnectorAccess:
     """连接和工具按实例绑定，试读授权只在当前异步调用中生效。"""
 
     def __init__(self) -> None:
+        self.exploration_page: Callable[[], Installation | None] = lambda: None
         self.servers: dict[str, McpServerConfig] = {}
         self.tools: dict[str, tuple[str, ...]] = {}
         self.grants: dict[str, ReadGrant] = {}

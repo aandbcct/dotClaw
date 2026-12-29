@@ -4,6 +4,9 @@ from dataclasses import dataclass
 import hashlib
 import json
 import re
+import sqlite3
+
+from .intention import original
 from typing import Any
 
 from ..config.settings import Config, ReadGrant
@@ -50,6 +53,17 @@ class AwarenessReader:
     def __init__(self, config: Config, tool_executor: ToolExecutor):
         self._config = config
         self._executor = tool_executor
+
+    def exploration_visible(self, c: sqlite3.Connection, actor: str, key: str) -> bool:
+        if actor != "personal-assistant":
+            return False
+        page = self._executor.connectors.exploration_page()
+        if not page:
+            return False
+        row = c.execute("""SELECT * FROM explorations WHERE id=? AND status='collected'
+            AND permission=? AND binding=? AND url=?""",
+            (key.removeprefix("exploration:"), page.exploration.version, page.binding, page.values["url"])).fetchone()
+        return bool(row and original(c, row))
 
     def _grant(self, grant_id: str) -> ReadGrant:
         for grant in (*self._config.awareness.read_grants, *self._executor.connectors.reads()):

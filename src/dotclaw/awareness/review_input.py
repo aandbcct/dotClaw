@@ -16,7 +16,7 @@ class AwarenessInput(BaseModel):
     schema_version: Literal["awareness_v1"] = "awareness_v1"
     now: datetime
     timezone: str
-    trigger_kind: Literal["event", "watch_due"]
+    trigger_kind: Literal["event", "watch_due", "exploration"]
     event_id: str | None = None
     attention_id: str | None = None
     scheduled_at: datetime | None = None

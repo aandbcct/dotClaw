@@ -1,6 +1,7 @@
 """助理Web的只读投影与稳定列表分页，不持有运行或业务状态副本。"""
 
 import base64
+from datetime import UTC, datetime
 import json
 import math
 import sqlite3
@@ -8,7 +9,7 @@ import sqlite3
 from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary, episode_idle_deadline
 from .repository import HistoryConflict, HistoryNotFound
 from .service import AssistantHistoryService, decode_cursor, encode_cursor
-from ...personal_tasks.notification_access import followup_visible
+from ...personal_tasks.notification_access import followup_visible, historical_body, withdrawn
 
 
 class AssistantHistoryViews:
@@ -94,6 +95,9 @@ class AssistantHistoryViews:
 
     def _turn(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
         result = {key: row[key] for key in ("id", "seq", "episode_id", "user_message_id", "user_text", "assistant_text", "accepted_at", "finished_at", "run_id", "phase", "outcome", "error_code", "error_message", "fragment_state")}
+        result["assistant_text"] = self._history.project_answer(connection, row)
+        if json.loads(row["context_manifest_json"]).get("exploration_reports"):
+            result["requires_recheck"] = True
         notification = connection.execute(
             "SELECT n.id,n.title,n.body,n.kind FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id WHERE l.assistant_id=? AND l.input_message_id=?",
             (self._assistant_id, row["user_message_id"]),
@@ -101,6 +105,9 @@ class AssistantHistoryViews:
         if notification and notification["kind"] == "followup" and not followup_visible(
                 connection, notification["id"], self._history.source_visible):
             notification = None
+        if notification and (reason := withdrawn(connection, notification["id"], datetime.now(UTC))):
+            notification = dict(notification) | {"title": "历史汇报 · 已失效",
+                                                "body": historical_body(reason, notification["body"])}
         result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
         result["work_refs"] = self._work_links(connection, self._turn_refs(connection, row["id"]))
         if execution_id := self._unique_execution(result["work_refs"]):

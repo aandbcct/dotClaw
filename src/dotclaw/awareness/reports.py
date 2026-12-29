@@ -1,16 +1,18 @@
 """主动消息与外部事件的只读投影。历史原文、后续结论及当前目标分别查询。"""
 
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from heapq import nlargest
 import json
+import re
 from pathlib import Path
 import sqlite3
 
+from ..assistant.history.models import HistoryTarget
 from ..background.work_links import attention_visible
 from ..personal_tasks.attention_repository import stamp
-from ..personal_tasks.notification_access import FollowupAccessDenied, followup_visible
+from ..personal_tasks.notification_access import FollowupAccessDenied, followup_visible, historical_body, withdrawn
 from ..personal_tasks.repository import NotificationNotFound
 from ..personal_tasks.sqlite_repository import SqlitePersonalTaskRepository
 from .reader import AwarenessReader
@@ -28,6 +30,8 @@ class ReportService:
         return self.visible_for(c, self._actor, source_id)
 
     def visible_for(self, c: sqlite3.Connection, actor: str, source_id: str) -> bool:
+        if source_id.startswith("exploration:"):
+            return self._reader.exploration_visible(c, actor, source_id)
         source = c.execute("SELECT * FROM awareness_sources WHERE id=? AND owner='personal'", (source_id,)).fetchone()
         return bool(source and any(_can_read(source, b)
                                    for b in self._reader.list_grants(actor, scope_key=source["scope_key"])))
@@ -92,11 +96,26 @@ class ReportService:
             item["notification_id"] = None
         return item
 
+    def record_usage(self, run_id: str, reports: list[dict]) -> None:
+        """工具可以临时补查未预装的汇报，在释放给模型前登记本轮的派生依据。"""
+        keys = [r["notification_id"] for r in reports if "exploration" in r]
+        if not keys:
+            return
+        with self._db._connection_scope(write=True) as c:
+            row = c.execute("""SELECT context_manifest_json FROM assistant_turns
+                WHERE assistant_id='personal' AND run_id=? AND phase='active'""", (run_id,)).fetchone()
+            if not row or any(not followup_visible(c, key, self.visible) for key in keys):
+                raise FollowupAccessDenied("单次依据仅可在有效的本人对话使用")
+            manifest = json.loads(row[0])
+            manifest["exploration_reports"] = list(dict.fromkeys([*manifest.get("exploration_reports", []), *keys]))
+            c.execute("UPDATE assistant_turns SET context_manifest_json=? WHERE run_id=? AND assistant_id='personal'",
+                      (json.dumps(manifest, ensure_ascii=False), run_id))
+
     def resolve_report(self, notification_id: int) -> dict:
         with self._db._connection_scope(snapshot=True) as c:
             return self._report(c, notification_id)
 
-    def _report(self, c: sqlite3.Connection, key: int) -> dict:
+    def _report(self, c: sqlite3.Connection, key: int, now: datetime | None = None, pending: str = "") -> dict:
         row = c.execute("""SELECT n.id AS notification_id,n.title,n.body,n.created_at,n.read_at,
                 n.superseded_at,n.superseded_by_id,n.followup_check_id AS check_id,f.strategy,f.event_id,
                 f.contact_meta_json,json_extract(f.decision_json,'$.summary') AS summary,
@@ -121,7 +140,7 @@ class ReportService:
         if event_id:
             refs.insert(0, event_id)
         report["events"] = [self._event(c, eid) for eid in dict.fromkeys(refs)
-                            if not eid.startswith(("attention:", "coverage:"))]
+                            if not eid.startswith(("attention:", "coverage:", "exploration:"))]
         report["attentions"] = []
         targets = {target["attention_id"] for target in meta.get("targets", ())}
         for item in c.execute("""SELECT a.id,a.kind,a.goal,a.goal_key,a.version,a.status,a.task_id,
@@ -147,6 +166,19 @@ class ReportService:
         if successor and not followup_visible(c, successor, self.visible):
             report["superseded_by_id"] = None
             report["current"] = None
+        page = c.execute("""SELECT x.id,x.turn_id,x.user_message_id,x.raw_revision,x.quote,x.start_char,
+                x.accepted_at,x.url,x.title,x.revision,x.observed_at,x.excerpt,x.expires_at
+            FROM explorations x JOIN followup_checks f ON f.exploration_id=x.id WHERE f.id=?""", (check,)).fetchone()
+        if page:
+            report["exploration"] = dict(page)
+            reason = withdrawn(c, key, now or datetime.now(UTC), pending)
+            report["withdrawn_reason"] = reason
+            if reason:
+                report["title"] = "历史汇报 · 已失效"
+                report["body"] = historical_body(reason, report["body"])
+                report["suggestion"] = None
+                if reason != "已有更新或更正" or report["current"] and report["current"]["check_id"] == check:
+                    report["current"] = None
         return report
 
     def search(self, *, events: bool, query: str = "", source_id: str | None = None,
@@ -202,24 +234,73 @@ class ReportService:
                 position = (scope, row["at"], row["id"])
             return {"items": items, "next_cursor": None}
 
-    def context(self, user_text: str, now: datetime, explicit: int | None) -> dict:
-        """显式引用单独冻结。近期命中只选三条，并保留按原 ID 展开的入口。"""
+    def _linked(self, c: sqlite3.Connection, target: HistoryTarget | None) -> list[int]:
+        """只用可验证的原轮次、回复或工作链接定位，不按同名合并。"""
+        if not target:
+            return []
+        rows = c.execute("""WITH turns AS (
+            SELECT t.id,t.user_message_id FROM assistant_turns t WHERE t.assistant_id='personal' AND (
+                (:kind='turn' AND t.id=:key) OR (:kind='episode' AND t.episode_id=:key) OR
+                (:kind='topic' AND EXISTS(SELECT 1 FROM assistant_topic_sources s
+                    JOIN assistant_history_fragments a ON a.id=s.fragment_id
+                    WHERE s.topic_id=:key AND a.turn_id=t.id AND a.raw_revision=t.raw_revision))))
+            SELECT f.notification_id FROM followup_checks f WHERE f.notification_id IS NOT NULL AND (
+                f.exploration_id IN (SELECT x.id FROM explorations x JOIN turns t ON t.id=x.turn_id)
+                OR f.notification_id IN (SELECT j.value FROM turns t JOIN assistant_turns a ON a.id=t.id
+                    JOIN json_each(a.context_manifest_json,'$.exploration_reports') j)
+                OR f.notification_id IN (SELECT l.notification_id FROM assistant_input_links l
+                    JOIN turns t ON t.user_message_id=l.input_message_id WHERE l.assistant_id='personal')
+                OR f.id IN (SELECT l.check_id FROM awareness_job_links l JOIN assistant_turn_work_refs w
+                    ON (w.kind='background_job' AND w.entity_id=l.job_id AND l.execution_id IS NULL)
+                    OR (w.kind='background_execution' AND w.entity_id=l.execution_id)
+                    JOIN turns t ON t.id=w.turn_id)) ORDER BY f.notification_id DESC""",
+            {"kind": target.kind, "key": target.id})
+        return [key for key, in rows if followup_visible(c, key, self.visible)]
+
+    def context(self, user_text: str, now: datetime, explicit: int | None,
+                target: HistoryTarget | None = None) -> dict:
+        """显式通知与原讨论优先，近期命中仅作为补充。"""
         terms = keywords(user_text)
         with self._db._connection_scope(snapshot=True) as c:
-            original = self._report(c, explicit) if explicit is not None else None
+            original = self._report(c, explicit, now, user_text) if explicit is not None else None
+            followup = re.search(r"那条|上次你|刚才你|你说的|那[个件]|还适用|^(?:那|还能|能|可以|到底)?(?:少走多少(?:米|步|路)?|有多远|多少|多远|怎么走)[呢呀啊？?。]*$", user_text)
+            if not original and not target and followup:
+                state = c.execute("""SELECT s.current_episode_id, s.focus_topic_id, t.episode_id
+                    FROM assistant_history_state s LEFT JOIN assistant_turns t ON t.seq=s.focus_turn_seq
+                    WHERE s.assistant_id='personal'""").fetchone()
+                if state and state[0]:
+                    target = (HistoryTarget(kind="topic", id=state[1]) if state[1] and state[0] == state[2]
+                              else HistoryTarget(kind="episode", id=state[0]))
+            linked = self._linked(c, target) if not original else []
 
             def candidates():
-                rows = c.execute("""SELECT n.id,n.created_at,n.title,n.body FROM notifications n
+                rows = c.execute("""SELECT n.id,n.created_at,n.title,n.body,f.exploration_id FROM notifications n
                     JOIN followup_checks f ON f.id=n.followup_check_id
                     WHERE f.strategy='awareness' AND f.state='applied' AND n.created_at>=?
                     AND n.created_at<=? AND n.id IS NOT ? ORDER BY n.created_at DESC,n.id DESC""",
                     (stamp(now-timedelta(days=7)), stamp(now), explicit))
                 for row in rows:
-                    if followup_visible(c, row["id"], self.visible):
-                        yield (len(terms & keywords(row["title"] + " " + row["body"])), row["created_at"], row["id"])
+                    if not followup_visible(c, row["id"], self.visible):
+                        continue
+                    score = len(terms & keywords(row["title"] + " " + row["body"]))
+                    if row["exploration_id"] and not score and not followup:
+                        continue
+                    yield score, row["created_at"], row["id"]
 
-            recent = [self._brief(self._report(c, key)) for _, _, key in nlargest(3, candidates())]
-            return {"explicit": self._brief(original, explicit=True) if original else None, "recent": recent}
+            keys = linked or [key for _, _, key in nlargest(3, candidates())]
+            recent = [self._brief(self._report(c, key, now, user_text), explicit=bool(linked)) for key in keys[:3]]
+            result = {"explicit": self._brief(original, explicit=True) if original else None, "recent": recent}
+            if linked or any("exploration" in item for item in recent) or original and "exploration" in original:
+                result["instruction"] = ("显式引用优先。多个可能对象先用可见线索澄清。仅依据公告摘录回答，"
+                    "未写明的距离、原来路线和能否省去一段路都未知，不得补充猜测。失效建议不得沿用。普通追问不可再外查或建立跟进。")
+                result["ambiguous"] = not original and len(keys) > 1
+                if result["ambiguous"]:
+                    # 只有原话或标题可用于点名。未选定时不把候选建议作为回答依据。
+                    result["instruction"] = "对象不唯一。这次只问用户指以下哪一项，不回答内容，不查询，不办理。"
+                    result["recent"] = [{"notification_id": item["notification_id"],
+                        "hint": item["exploration"]["quote"] if "exploration" in item else item["title"],
+                        "created_at": item["created_at"]} for item in recent]
+            return result
 
     @staticmethod
     def _brief(report: dict, *, explicit: bool = False) -> dict:
@@ -229,4 +310,7 @@ class ReportService:
         brief["original"] = report["body"] if explicit else report["body"][:240]
         brief["external_summary"] = report["summary"]
         brief["suggestion"] = report["suggestion"]
+        if "exploration" in report:
+            brief["exploration"] = report["exploration"]
+            brief["withdrawn_reason"] = report["withdrawn_reason"]
         return brief

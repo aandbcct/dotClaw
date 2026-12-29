@@ -101,12 +101,13 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
     const detail = selectedRef.current;
     let readingDetail = false;
     if (showLoading) setLoading(true);
+    if (detail?.kind === "followup" || pages.current > 1) setRestoring(true);
     try {
       let page = await listNotifications({ unread_only: filterRef.current });
       if (id !== requestId.current || filterRef.current !== unreadOnly) return;
       const rows = [...page.items];
       // 标签恢复时重读已经浏览的范围，保留滚动位置，剔除已撤权的旧消息。
-      const revalidate = desktop && showLoading;
+      const revalidate = (desktop && showLoading) || pages.current > 1;
       if (revalidate) {
         for (let index = 1; index < pages.current && page.next_before_id !== null; index++) {
           page = await listNotifications({ unread_only: unreadOnly, before_id: page.next_before_id });
@@ -135,6 +136,8 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
       setError("");
     } catch (reason) {
       if (id !== requestId.current) return;
+      setItems((items) => items.filter((item) => item.kind !== "followup"));
+      setSelected((item) => item?.kind === "followup" ? null : item);
       discardDenied(reason, readingDetail ? detail?.id : undefined);
       setError(reason instanceof Error ? reason.message : "读取通知失败");
     } finally {
@@ -160,6 +163,24 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   }, [desktop, unreadOnly, loadLatest]);
 
   useEffect(() => {
+    const restore = () => {
+      if (document.visibilityState !== "visible") { setRestoring(true); return; }
+      setRestoring(true);
+      void loadLatest(true);
+    };
+    document.addEventListener("visibilitychange", restore);
+    window.addEventListener("online", restore);
+    window.addEventListener("dotclaw:source-change", restore);
+      window.addEventListener("focus", restore);
+    return () => {
+      document.removeEventListener("visibilitychange", restore);
+      window.removeEventListener("online", restore);
+      window.removeEventListener("dotclaw:source-change", restore);
+      window.removeEventListener("focus", restore);
+    };
+  }, [loadLatest]);
+
+  useLayoutEffect(() => {
     if (loading || revision === lastRevision.current) return;
     lastRevision.current = revision;
     if (revision > 0) void loadLatest(false);
@@ -194,7 +215,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
   async function open(notificationId: number) {
     const id = ++selectedRequestId.current;
     const preview = items.find((item) => item.id === notificationId);
-    if (preview && !desktop) setSelected(preview);
+    if (preview && !desktop && preview.kind !== "followup") setSelected(preview);
     setActionPending(notificationId);
     setError("");
     try {
@@ -287,7 +308,7 @@ export function NotificationCenter({ desktopMode, onOpenConnection, onNavigateWo
       {!desktop && permissionError && <span role="alert">{permissionError}</span>}
       {connectionError && <button type="button" onClick={() => void loadLatest(true)}>重试读取</button>}
     </aside>
-    <div className="notification-workspace__body" aria-busy={restoring || undefined}>
+    <div className="notification-workspace__body" aria-busy={restoring || undefined} style={restoring ? { visibility: "hidden" } : undefined}>
       <div className="notification-workspace__list-pane" aria-label="通知列表" ref={listPane} tabIndex={desktop ? -1 : undefined}>
         {!desktop && error && <p className="notification-workspace__error" role="alert">{error}<button type="button" onClick={() => void loadLatest(true)}>重试</button></p>}
         {loading && !items.length && <p role="status">正在读取通知…</p>}

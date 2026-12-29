@@ -418,6 +418,7 @@ class ApplicationHost:
         self._work_service = WorkService(sources, self._report_service, review_store, collector)
         register_awareness_tools(self._tool_executor.registry, sources, set(config.tools.disabled_tools))
         from ..connectors.manager import ConnectorManager
+        from ..awareness.exploration import Exploration
 
         self.connectors = ConnectorManager(config, self._tool_executor, sources, collector)
         await self.connectors.start(root / "data" / "web-settings.json")
@@ -624,6 +625,7 @@ class ApplicationHost:
         self._reminder_scheduler = ReminderScheduler(
             self._reminder_service,
             collector=collector,
+            exploration=Exploration(self.connectors, task_timezone),
             followup_coordinator=self._followup_coordinator,
             background_coordinator=self._background_coordinator,
             native_dispatcher=self._native_dispatcher,

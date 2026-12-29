@@ -42,6 +42,8 @@ class AssistantHistoryContext:
             else:
                 if continue_ref.kind == "episode":
                     target = connection.execute("SELECT * FROM assistant_turns WHERE episode_id=? ORDER BY seq DESC LIMIT 1", (continue_ref.id,)).fetchone()
+                if target and json.loads(target["context_manifest_json"]).get("exploration_reports"):
+                    target = dict(target) | {"assistant_text": None}
                 excerpt = {"read_target": continue_ref.model_dump(), "first": target["user_text"][:80] if target else "", "last": (target["assistant_text"] or target["user_text"])[-80:] if target else ""}
                 data["continue_excerpt"] = excerpt
         elif state:
@@ -131,6 +133,9 @@ class AssistantHistoryContext:
             )
             for row in rows:
                 turn = self._repository._turn(row)
+                # 单次材料每轮由汇报服务重新核对，不能把旧答复无条件带回模型。
+                if turn.context_manifest.exploration_reports:
+                    turn = turn.model_copy(update={"assistant_text": None})
                 tokens = count_tokens(turn.user_text, tokenizer_encoding) + count_tokens(turn.assistant_text or "", tokenizer_encoding)
                 # 有遗漏时给可展开入口预留空间，不能跳过最近长轮再取更旧消息。
                 if omitted is not None or used + tokens > max(0, budget - 256):
@@ -155,8 +160,11 @@ class AssistantHistoryContext:
             messages.append(ConversationMessage(turn.user_message_id, MessageRole.USER, turn.user_text, turn.accepted_at))
             if turn.assistant_text is not None:
                 messages.append(ConversationMessage(f"{turn.id}:assistant", MessageRole.ASSISTANT, turn.assistant_text, turn.finished_at))
+        reports = frozen["business"].get("reports", {})
         manifest = ContextManifest(
             episode_id=episode_id,
+            exploration_reports=[item["notification_id"] for item in
+                [reports.get("explicit"), *reports.get("recent", [])] if item and "exploration" in item],
             turns=[ManifestTurn(turn_id=turn.id, raw_revision=turn.raw_revision) for turn in reversed(selected)],
             topics=manifest_topics,
             continue_ref=continue_ref, omitted_turns=omitted_count,

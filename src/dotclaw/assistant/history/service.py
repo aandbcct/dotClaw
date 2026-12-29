@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from ...llm.proxy import LLMProxy
 from ...memory.embedding import EmbeddingCache
+from ...personal_tasks.notification_access import followup_visible, withdrawn
 from ...runtime.application.ports import RunRepository
 from ...runtime.domain.facts import MessageRole, RunMessageKind
 from ...tools.base import ToolExecutionContext
@@ -78,6 +79,16 @@ class AssistantHistoryService:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._cache = EmbeddingCache()
         self.source_visible: Callable[[sqlite3.Connection, str], bool] | None = None
+
+    def project_answer(self, connection: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+        """原文保留在历史账本，读取派生答复时再次核对所有输入汇报。"""
+        ids = json.loads(row["context_manifest_json"]).get("exploration_reports", [])
+        for key in ids:
+            if not followup_visible(connection, key, self.source_visible):
+                return "此回答的原始依据已不可用。"
+            if withdrawn(connection, key, self._clock()):
+                return "此回答的原始依据已失效，请查看当前汇报。"
+        return row["assistant_text"]
 
     def bind_run_repository(self, repository: RunRepository) -> None:
         self._runs = repository
@@ -153,7 +164,7 @@ class AssistantHistoryService:
 
     def _raw_candidate(self, connection: sqlite3.Connection, turn: sqlite3.Row, *, fragment: sqlite3.Row | None = None, query: str = "") -> HistoryCandidate:
         role = fragment["role"] if fragment else ("user" if query in turn["user_text"] else "assistant")
-        text = turn["user_text"] if role == "user" else (turn["assistant_text"] or "")
+        text = turn["user_text"] if role == "user" else (self.project_answer(connection, turn) or "")
         start = fragment["start_char"] if fragment else max(0, text.find(query))
         end = fragment["end_char"] if fragment else min(len(text), start + 300)
         if end <= start:
@@ -449,7 +460,7 @@ class AssistantHistoryService:
                         row = connection.execute("SELECT t.* FROM assistant_turns t WHERE " + predicate + " AND t.seq=?", params + [cursor.next_seq]).fetchone()
                         if row is None or row["raw_revision"] != cursor.raw_revision or cursor.next_seq > through:
                             raise HistoryConflict("原文游标版本或轮次已变化")
-                        text = row["user_text"] if cursor.role == "user" else row["assistant_text"]
+                        text = row["user_text"] if cursor.role == "user" else self.project_answer(connection, row)
                         if text is None or cursor.char_offset >= len(text):
                             raise HistoryConflict("原文游标字符位置失效")
                     rows = connection.execute("SELECT t.* FROM assistant_turns t WHERE " + predicate + " AND t.seq<=? AND t.seq>=? ORDER BY t.seq", params + [through, cursor.next_seq if cursor else 0])
@@ -457,6 +468,7 @@ class AssistantHistoryService:
                     row = rows.fetchone()
                     while row is not None:
                         following = rows.fetchone()
+                        row = dict(row) | {"assistant_text": self.project_answer(connection, row)}
                         for role in ("user", "assistant"):
                             text = row["user_text"] if role == "user" else row["assistant_text"]
                             if not text:

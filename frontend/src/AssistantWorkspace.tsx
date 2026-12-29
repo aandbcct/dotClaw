@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { changeMobileAdmin } from "./MobileDevices";
 import { ApiError, getAssistantBatch, getAssistantContactPreferences, getAssistantFollowupMessage, getRuntimeSettings, getWorkspaceOptions, listAssistantFollowupMessages, retryAssistantBatch, retryAssistantTurnIndex, updateAssistantContactPreferences } from "./api";
 import { BackgroundExecutionDialog } from "./BackgroundExecutionControls";
@@ -61,13 +61,34 @@ export function AssistantWorkspace({ desktopMode, wakeRevision, locateNotificati
   useEffect(() => {
     if (!replyReference) return;
     const message = followupMessages.find((item) => item.id === replyReference.notificationId);
+    if (message?.can_reply && message.body !== replyReference.body) {
+      setReplyReference({ notificationId: message.id, title: followupTitle(message), body: message.body });
+    }
     if (message?.can_reply === false) {
       setReplyReference(null);
       setFollowupError("这条消息已不可引用，请核对后再发送。");
     }
   }, [followupMessages, replyReference]);
+  const [restore, setRestore] = useState(0);
   useEffect(() => {
+    const refresh = () => setRestore((value) => value + 1);
+    window.addEventListener("dotclaw:source-change", refresh);
+      window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("dotclaw:source-change", refresh);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+  useLayoutEffect(() => {
     let current = true;
+    setFollowupMessages([]);
+    setReplyReference((item) => item && { ...item, title: "正在核实引用", body: "" });
+    followupHistoryLoaded.current = false;
+    if (document.visibilityState === "hidden") return;
     setFollowupLoading(true);
     void listAssistantFollowupMessages({ limit: 50 }).then((page) => {
       if (!current) return;
@@ -82,10 +103,11 @@ export function AssistantWorkspace({ desktopMode, wakeRevision, locateNotificati
     }).catch((error) => { if (current) setFollowupError(error instanceof Error ? error.message : "读取跟进消息失败"); })
       .finally(() => { if (current) setFollowupLoading(false); });
     return () => { current = false; };
-  }, []);
+  }, [enabled, restore, wakeRevision]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!notificationRevision) return;
+    setFollowupMessages((items) => items.filter((item) => item.strategy !== "awareness"));
     let current = true;
     void (async () => {
       try {
@@ -124,7 +146,7 @@ export function AssistantWorkspace({ desktopMode, wakeRevision, locateNotificati
       } catch (error) { if (current) setFollowupError(error instanceof Error ? error.message : "同步跟进消息失败"); }
     })();
     return () => { current = false; };
-  }, [notificationRevision]);
+  }, [notificationRevision, enabled, restore, wakeRevision]);
 
   useEffect(() => {
     if (!targetNotificationId) return;

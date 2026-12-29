@@ -158,7 +158,7 @@ it.each([true, false])("仅到期列表可触发主动联系，发送前再次�
     if (url.endsWith("/2/deliveries/claim")) return json({ claim_id: "claimed" });
     if (url.endsWith("/2/deliveries/verify")) {
       expect(JSON.parse(String(init?.body))).toEqual({ claim_id: "claimed" });
-      return json({ can_deliver: allowed });
+      return json({ can_deliver: allowed, item: allowed ? { ...followup, body: "最新投影" } : undefined });
     }
     if (url.endsWith("/2/deliveries/report")) return json({});
     throw new Error(url);
@@ -172,6 +172,7 @@ it.each([true, false])("仅到期列表可触发主动联系，发送前再次�
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(requests.filter((url) => url.endsWith("/verify"))).toHaveLength(1);
   expect(delivery.deliver).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  if (allowed) expect(delivery.deliver).toHaveBeenCalledWith(expect.objectContaining({ body: "最新投影" }), expect.any(Function));
   expect(requests.filter((url) => url.endsWith("/report"))).toHaveLength(allowed ? 1 : 0);
   expect(screen.getByRole("alert").textContent).toBe("");
 });

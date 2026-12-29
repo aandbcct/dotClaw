@@ -19,7 +19,8 @@ def fragment_turn(turn: HistoryTurn, *, counter: Callable[[str, str], int] = cou
         raise ValueError("只能切分终态原文")
     fragments: list[HistoryFragment] = []
     for role, text in (("user", turn.user_text), ("assistant", turn.assistant_text)):
-        if not text:
+        # 报告派生答复不能进入没有来源权限的全文索引、话题摘要和向量。
+        if not text or role == "assistant" and turn.context_manifest.exploration_reports:
             continue
         start = 0
         while start < len(text):

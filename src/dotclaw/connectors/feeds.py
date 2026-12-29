@@ -27,6 +27,10 @@ _PUBLIC = "请使用公开 HTTPS 地址，不允许内网、重定向或登录�
 _ATOM = "{http://www.w3.org/2005/Atom}"
 
 
+class PageReadInterrupted(ConnectorError):
+    """请求可能已发送，传输结果不明确。"""
+
+
 def _spec(service: str) -> Spec:
     for spec in SPECS:
         if spec.id == service:
@@ -222,5 +226,7 @@ async def call(service: str, values: dict[str, str], name: str, arguments: dict)
     validate(service, values)
     try:
         return await asyncio.to_thread(_read, service, values["url"])
-    except (OSError, HTTPException, ValueError, LookupError, ET.ParseError, AssertionError):
+    except (TimeoutError, ConnectionError, HTTPException) as error:
+        raise PageReadInterrupted("来源传输中断，结果未知") from error
+    except (OSError, ValueError, LookupError, ET.ParseError, AssertionError):
         raise ConnectorError("来源读取失败，请检查网络、地址和内容格式") from None

@@ -16,6 +16,18 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); sessionStorage.clear(); });
 
+it("来源变化先遮蔽旧回答再取回当前权限投影", async () => {
+  api.state.mockResolvedValue(state("first"));
+  const saved = { ...turn("one", "first"), requires_recheck: true };
+  api.turns.mockResolvedValue({ items: [saved], next_cursor: null });
+  const { result } = renderHook(() => useAssistantWorkspace());
+  await waitFor(() => expect(result.current.messages[1]?.content).toBe("已保存原文"));
+  api.turns.mockResolvedValue({ items: [{ ...saved, assistant_text: "不可用" }], next_cursor: null });
+  act(() => { window.dispatchEvent(new Event("dotclaw:source-change")); });
+  expect(result.current.messages[1].content).toBe("正在核实回答依据");
+  await waitFor(() => expect(result.current.messages[1].content).toBe("不可用"));
+});
+
 it("停留页面到达空闲边界时自动回到空白入口，刷新不再读取旧原文", async () => {
   vi.useFakeTimers();
   api.state.mockResolvedValueOnce({ ...state("old"), episode_idle_remaining_ms: 1000 });

@@ -1,5 +1,5 @@
 import { scopedKey } from "./desktop/transport";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { abandonAssistantRun, ApiError, cancelAssistantRun, getAssistantRunActivity, getAssistantState, getAssistantTurns, resolveApproval, resumeDelegation, resumeRun, submitAssistantMessage, updateAssistantModel, watchRunActivity } from "./api";
 import type { AssistantAccepted, AssistantHistoryTarget, AssistantMessageRequest, AssistantState, AssistantTurn, DisplayMessage, MessageExecution, RunActivity, RunPhase, StreamEvent } from "./types";
 
@@ -48,6 +48,7 @@ export function useAssistantWorkspace(active = true) {
   const refreshVersion = useRef(0);
   const runRef = useRef<string | null>(null);
   const settledRuns = useRef(new Set<string>());
+  const releaseVersion = useRef(0);
   const olderRequest = useRef(false);
   const [detached, setDetached] = useState(false);
 
@@ -241,10 +242,11 @@ export function useAssistantWorkspace(active = true) {
   async function older(): Promise<void> {
     const id = stateRef.current?.current_episode?.id;
     if (!id || !before || olderRequest.current) return;
+    const version = releaseVersion.current;
     olderRequest.current = true;
     try {
       const page = await getAssistantTurns(id, before);
-      if (stateRef.current?.current_episode?.id !== id) return;
+      if (version !== releaseVersion.current || stateRef.current?.current_episode?.id !== id) return;
       setTurns((current) => [...new Map([...page.items, ...current].map((turn) => [turn.id, turn])).values()].sort((a, b) => a.seq - b.seq)); setBefore(page.next_cursor);
     } catch (failure) { if (alive.current && stateRef.current?.current_episode?.id === id) setError(textOf(failure)); }
     finally { olderRequest.current = false; }
@@ -256,10 +258,20 @@ export function useAssistantWorkspace(active = true) {
     alive.current = true;
     const refreshOnFocus = () => { if (document.visibilityState === "visible") void refresh(); };
     const timer = window.setInterval(refreshOnFocus, 15000);
-    window.addEventListener("focus", refreshOnFocus); window.addEventListener("online", refreshOnFocus); document.addEventListener("visibilitychange", refreshOnFocus);
-    return () => { alive.current = false; window.clearInterval(timer); stopObservation(); stream.current?.abort(); window.removeEventListener("focus", refreshOnFocus); window.removeEventListener("online", refreshOnFocus); document.removeEventListener("visibilitychange", refreshOnFocus); };
+    const recheck = () => { maskSources(); refreshOnFocus(); };
+    window.addEventListener("dotclaw:source-change", recheck);
+    window.addEventListener("focus", recheck); window.addEventListener("online", recheck); document.addEventListener("visibilitychange", recheck);
+    return () => { window.removeEventListener("dotclaw:source-change", recheck); alive.current = false; window.clearInterval(timer); stopObservation(); stream.current?.abort(); window.removeEventListener("focus", recheck); window.removeEventListener("online", recheck); document.removeEventListener("visibilitychange", recheck); };
   }, []);
-  useEffect(() => {
+  function maskSources() {
+    releaseVersion.current++;
+    refreshVersion.current++;
+    setTurns((items) => items.map((turn) => turn.requires_recheck || turn.reply_to_notification
+      ? { ...turn, reply_to_notification: null, assistant_text: turn.requires_recheck ? "正在核实回答依据" : turn.assistant_text }
+      : turn));
+  }
+  useLayoutEffect(() => {
+    maskSources();
     if (active || !stateRef.current) void refresh();
   }, [active]);
   useEffect(() => {
@@ -275,7 +287,7 @@ export function useAssistantWorkspace(active = true) {
     const stage = turn.phase === "ended" ? turn.outcome || "completed" : activity ? activity.status === "abandoned" ? "abandoned" : activity.status === "waiting_delegation" ? "waiting_delegation" : activity.status === "waiting_approval" ? "waiting_approval" : activity.status === "recoverable" ? "recoverable" : activity.status === "cancelling" ? "stopping" : answer?.stage || "processing" : answer?.stage || "processing";
     return [
       { id: turn.user_message_id, role: "user", content: turn.user_text, created_at: turn.accepted_at, reply_to_notification: turn.reply_to_notification },
-      { id: `answer:${turn.id}`, role: "assistant", background_execution_id: turn.background_execution_id, content: turn.assistant_text ?? answer?.content ?? "", reasoning: answer?.reasoning || "", created_at: turn.finished_at || turn.accepted_at, run_ids: [turn.run_id], pending: turn.phase !== "ended" && streaming, execution: { stage, submittedText: turn.user_text, statusError: "", error: turn.error_message ? { code: turn.error_code || "run_failed", message: turn.error_message } : activity?.error || null } },
+      { id: `answer:${turn.id}`, role: "assistant", background_execution_id: turn.background_execution_id, content: turn.assistant_text ?? answer?.content ?? "", reasoning: turn.requires_recheck ? "" : answer?.reasoning || "", created_at: turn.finished_at || turn.accepted_at, run_ids: [turn.run_id], pending: turn.phase !== "ended" && streaming, execution: { stage, submittedText: turn.user_text, statusError: "", error: turn.error_message ? { code: turn.error_code || "run_failed", message: turn.error_message } : activity?.error || null } },
     ];
   }), [turns, live, activities, streaming]);
   const activeRunId = state?.active_turn?.run_id || runRef.current;

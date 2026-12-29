@@ -34,8 +34,8 @@ if TYPE_CHECKING:
 
 def _prompt(check: FollowupCheckContext | AwarenessInput, *, with_memory: bool = False) -> str:
     if isinstance(check, AwarenessInput):
-        from ..awareness.review import awareness_system_prompt
-        prompt = awareness_system_prompt()
+        from ..awareness.decision import awareness_system_prompt, exploration_prompt
+        prompt = exploration_prompt() if check.trigger_kind == "exploration" else awareness_system_prompt()
     else:
         prompt = followup_system_prompt(check.schema_version)
     if with_memory:

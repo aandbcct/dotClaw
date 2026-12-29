@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from .models import PersonalTask, PersonalTaskStatus, ReminderChange, ReminderSummary, TaskDeadline, TaskPlanning, PersonalTaskKind
 from .repository import PersonalTaskNotFound, PersonalTaskStorageError, PersonalTaskVersionConflict
 from .reminder_models import Reminder, ReminderRule, ReminderStatus
-from .notification_access import FollowupAccessDenied, Visibility, can_deliver_followup, followup_visible
+from .notification_access import FollowupAccessDenied, Visibility, can_deliver_followup, followup_visible, historical_body, withdrawn
 from .notification_models import FollowupNotificationPage, Notification, NotificationMember, NotificationDelivery, NotificationPage, NotificationChanges, NotificationInputLink
 from .followup_models import FollowupNodeKind, FollowupSource, FollowupSourceKind
 from .followup_models import FollowupContactPreferenceSnapshot
@@ -137,11 +137,14 @@ class SqlitePersonalTaskRepository:
         if row["followup_check_id"] is None:
             return replace(item, members=(), contact_keys=(), basis_status="unavailable", can_reply=True)
         check = connection.execute("SELECT * FROM followup_checks WHERE id=?", (row["followup_check_id"],)).fetchone()
+        if reason := withdrawn(connection, row["id"], now):
+            item = replace(item, title="历史汇报 · 已失效", body=historical_body(reason, body),
+                           superseded_at=item.superseded_at or now)
         meta = json.loads(check["contact_meta_json"] or "{}")
         ids = tuple(t["attention_id"] for t in meta.get("targets", ()))
         if not meta and check["strategy"] == "task":
             ids = (check["attention_id"],)
-        events = tuple(ref for ref in meta.get("evidence_refs", ()) if not ref.startswith(("attention:", "coverage:")))
+        events = tuple(ref for ref in meta.get("evidence_refs", ()) if not ref.startswith(("attention:", "coverage:", "exploration:")))
         successor = row["superseded_by_id"]
         if successor and not followup_visible(connection, successor, self._visible):
             successor = None
@@ -221,7 +224,7 @@ class SqlitePersonalTaskRepository:
         await asyncio.to_thread(self._initialize_sync)
 
     def _initialize_sync(self) -> None:
-        from ..awareness.schema import migrate_v11
+        from ..awareness.schema import migrate_v11, migrate_v13
 
         self._initialize_to_v10_sync()
         connection = self._connect()
@@ -229,6 +232,7 @@ class SqlitePersonalTaskRepository:
             if connection.execute("PRAGMA user_version").fetchone()[0] == 10:
                 migrate_v11(connection, self._db_path)
             migrate_v12(connection, self._timezone)
+            migrate_v13(connection)
         except sqlite3.Error as error:
             raise PersonalTaskStorageError(f"初始化个人事务数据库失败：{error}") from error
         finally:
@@ -377,7 +381,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9, 10, 11, 12):
+            elif version not in (8, 9, 10, 11, 12, 13):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -406,7 +410,7 @@ class SqlitePersonalTaskRepository:
                 connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
                 connection.execute("PRAGMA user_version=10")
                 version = 10
-            if version in (10, 11, 12):
+            if version in (10, 11, 12, 13):
                 connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
                 connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
                 connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")
@@ -1144,13 +1148,13 @@ class SqlitePersonalTaskRepository:
     def _list_reply_notifications_sync(self, assistant_id: str) -> dict[str, tuple[int, str, str]]:
         with self._connection_scope(snapshot=True) as connection:
             rows = connection.execute(
-                "SELECT l.input_message_id,n.id,n.title,n.body "
+                "SELECT l.input_message_id,n.* "
                 "FROM assistant_input_links l JOIN notifications n ON n.id=l.notification_id "
                 "WHERE l.assistant_id=? ORDER BY l.created_at,l.input_message_id",
                 (assistant_id,),
             ).fetchall()
-            return {row["input_message_id"]: (row["id"], row["title"], row["body"]) for row in rows
-                    if assistant_id == "personal" and followup_visible(connection, row["id"], self._visible)}
+            return {row["input_message_id"]: (item.id, item.title, item.body) for row in rows
+                    if assistant_id == "personal" and (item := self._row_to_notification(connection, row)).can_reply}
 
     def _input_link_from_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> NotificationInputLink:
         notification_row = connection.execute("SELECT * FROM notifications WHERE id=?", (row["notification_id"],)).fetchone() if row["notification_id"] is not None else None

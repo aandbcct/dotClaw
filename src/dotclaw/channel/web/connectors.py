@@ -18,6 +18,8 @@ class Change(BaseModel):
     values: dict[str, str] | None = Field(default=None, repr=False)
     write_enabled: bool | None = None
     preview_ref: str | None = None
+    page_binding: str | None = None
+    subject: str | None = None
 
 
 def _local(request: Request) -> bool:
@@ -77,11 +79,12 @@ async def decide(request: Request, body: Choice):
 
 @router.post("/{key}/{action}")
 async def change(request: Request, key: str, action: Literal[
-    "install", "disconnect", "reconnect", "update", "uninstall", "preview", "watch", "unwatch"
+    "install", "disconnect", "reconnect", "update", "uninstall", "preview", "watch", "unwatch", "explore", "unexplore"
 ], body: Change):
     if not _local(request) or request.headers.get("content-type", "").split(";")[0] != "application/json":
         return _error("仅允许本机设置页提交 JSON", 403)
-    expected = {"install": {"values", "write_enabled"}, "watch": {"preview_ref"}}.get(action, set())
+    expected = {"install": {"values", "write_enabled"}, "watch": {"preview_ref"},
+                "explore": {"page_binding", "subject"}, "unexplore": {"page_binding"}}.get(action, set())
     if body.model_fields_set != expected or any(getattr(body, name) is None for name in expected):
         return _error("请按操作提供正确的连接参数", 400)
     try:

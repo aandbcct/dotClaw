@@ -48,14 +48,19 @@ export function useNotifications(delivery: NotificationDeliveryPort, onNavigate:
     let lastRevision = previousPoll;
     let wasDisconnected = false;
     const controller = new AbortController();
-    async function deliverNew(item: NotificationItem) {
+    async function deliverNew(item: NotificationItem | { id: number; kind: "followup" }) {
       if (capabilitiesRef.current === null || capabilitiesRef.current.native_enabled) return;
       if (delivery.permission() !== "granted") return;
       const claim = await claimNotificationDelivery(item.id);
       if (!claim || disposed) return;
-      if (item.kind === "followup" && !(await verifyFollowupDelivery(item.id, claim.claim_id)).can_deliver) return;
+      if (item.kind === "followup") {
+        const verified = await verifyFollowupDelivery(item.id, claim.claim_id);
+        if (!verified.can_deliver || !verified.item) return;
+        item = verified.item;
+      }
       if (disposed) return;
-      try { await delivery.deliver(item, () => navigating.current(item)); }
+      const current = item;
+      try { await delivery.deliver(current, () => navigating.current(current)); }
       catch (error) { await reportNotificationDelivery(item.id, claim.claim_id, "failed", error instanceof Error ? error.message : "浏览器通知失败"); return; }
       await reportNotificationDelivery(item.id, claim.claim_id, "accepted", null);
     }

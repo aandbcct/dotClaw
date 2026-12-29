@@ -14,6 +14,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .contracts import ConnectorError
 
 
+class PagePermission(BaseModel):
+    """只允许当前网页按明确意向读取一次，主题仅在本机匹配。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: str = Field(default_factory=lambda: uuid4().hex)
+    since: str
+    subject: str = Field(min_length=2, max_length=40)
+    url: str
+
+
 class Installation(BaseModel):
     """绑定版本用于隔离旧的工具快照、试读和累计证据。"""
 
@@ -24,6 +34,7 @@ class Installation(BaseModel):
     disabled_tools: tuple[str, ...] = ()
     enabled: bool = True
     source_id: str | None = None
+    exploration: PagePermission | None = None
     # 记录授权时的发行包名称，运行版本只由安装器的原子切换记录决定。
     version: str = ""
 

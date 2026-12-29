@@ -35,7 +35,7 @@ async def test_v12_reopen_preserves_rows_and_can_restore(legacy_calendar, tmp_pa
     await asyncio.gather(repo.initialize(), repo.initialize())
     await repo.initialize()
     with closing(repo._connect()) as db, closing(sqlite3.connect(tmp_path / "backup.sqlite3")) as backup:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
         assert tuple(db.execute("SELECT * FROM calendar_preferences").fetchone()) == (1, 1, "Asia/Shanghai", "[]")
         assert tuple(db.execute("SELECT * FROM personal_tasks").fetchone()) == backup.execute("SELECT * FROM personal_tasks").fetchone()
         assert not db.execute("PRAGMA foreign_key_check").fetchall()

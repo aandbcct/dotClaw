@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useLayoutEffect, useEffectEvent, useState } from "react";
 import { ApiError, getAwarenessEvent, getAwarenessReport } from "./api";
 import type { AwarenessEvent, AwarenessReport, FollowupReference, WorkTarget } from "./types";
 import "./followup-evidence.css";
@@ -33,7 +33,8 @@ export function FollowupEvidence({ message, onOpen, onNavigateWork, onDenied, re
   const [error, setError] = useState("");
   const unavailable = message.basis_status === "unavailable" || message.can_reply === false;
   const deny = useEffectEvent((id: number, reason: ApiError) => onDenied?.(id, reason));
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setReport(null); setLatest(null);
     if (!open || unavailable) {
       setReport(null); setLatest(null); setError("");
       return;
@@ -85,6 +86,13 @@ export function FollowupEvidence({ message, onOpen, onNavigateWork, onDenied, re
         {open && <div className="followup-evidence__body">
           {error ? <p role="alert">{error}</p> : !report ? <p role="status">正在读取依据…</p>
             : report.basis_status === "unavailable" ? <p>原始依据不可用。</p> : <>
+              {report.exploration && <section className="followup-evidence__event">
+                {report.withdrawn_reason && <strong>建议已撤下 · {report.withdrawn_reason}</strong>}
+                <p>当时你说「{report.exploration.quote}」</p>
+                <p>{report.exploration.title} · 读取于 {localTime(report.exploration.observed_at)}</p>
+                <p>{report.exploration.excerpt}</p>
+                <a href={report.exploration.url} target="_blank" rel="noopener noreferrer">打开公开原文 ↗</a>
+              </section>}
               {report.summary && <><strong>当时的判断</strong><p>{report.summary}</p></>}
               {report.events.map((event) => <EventText key={event.id} event={event} />)}
               {report.suggestion && <p>当时的建议 · {report.suggestion}</p>}

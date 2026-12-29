@@ -218,12 +218,35 @@ def _index_sql(name: str, definition: str) -> str:
     return f"CREATE {unique}INDEX {name} {definition.removeprefix('UNIQUE ')}"
 
 
+_EXPLORATIONS = """
+    id TEXT PRIMARY KEY NOT NULL, assistant_id TEXT NOT NULL CHECK(assistant_id='personal'),
+    turn_id TEXT NOT NULL UNIQUE REFERENCES assistant_turns(id),
+    user_message_id TEXT NOT NULL REFERENCES assistant_turns(user_message_id), raw_revision INTEGER NOT NULL,
+    quote TEXT NOT NULL, start_char INTEGER NOT NULL, accepted_at TEXT NOT NULL,
+    intent TEXT NOT NULL, question TEXT NOT NULL, binding TEXT NOT NULL, permission TEXT NOT NULL,
+    url TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('candidate','reserved','unknown','failed','invalid','collected')),
+    reason TEXT, observed_at TEXT, revision TEXT, title TEXT, excerpt TEXT,
+    CHECK(status!='collected' OR (observed_at IS NOT NULL AND revision IS NOT NULL AND excerpt IS NOT NULL))"""
+
+# 虚拟外键仅约束单次判断，旧的触发键和列顺序保持不变。
+_CHECKS_V13 = _TABLES["followup_checks"].replace(
+    "UNIQUE(task_id,node_id)",
+    """exploration_id TEXT GENERATED ALWAYS AS (CASE WHEN trigger_kind='exploration' THEN trigger_key END)
+            VIRTUAL REFERENCES explorations(id), UNIQUE(task_id,node_id)""",
+).replace("OR (trigger_kind='watch_due'", """OR (trigger_kind='exploration' AND event_id IS NULL AND attention_id IS NULL)
+               OR (trigger_kind='watch_due'""")
+
+
 def validate_v11(db: sqlite3.Connection) -> None:
     """已发布结构只读核对，缺表、索引或约束时不得补建。"""
     definitions = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type IN ('table','index')"))
     if "task_followups" in definitions:
         raise PersonalTaskStorageError("v11 残留 task_followups")
-    for name, definition in _TABLES.items():
+    tables = _TABLES
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 13:
+        tables = tables | {"explorations": _EXPLORATIONS, "followup_checks": _CHECKS_V13}
+    for name, definition in tables.items():
         # SQLite 改名时只会重写表名的引号，列定义和约束保持原文。
         if definitions.get(name, "").partition("(")[2] != definition + ")":
             raise PersonalTaskStorageError(f"v11 表结构不完整：{name}")
@@ -287,7 +310,7 @@ def migrate_v11(db: sqlite3.Connection, path: Path) -> None:
         if version == 10:
             _replace_tables(db, path)
             db.execute("PRAGMA user_version=11")
-        elif version in (11, 12):
+        elif version in (11, 12, 13):
             # 另一启动者可能在本次等锁期间已经完成日程升级。
             validate_v11(db)
         else:
@@ -299,3 +322,33 @@ def migrate_v11(db: sqlite3.Connection, path: Path) -> None:
         db.execute("PRAGMA foreign_keys=ON")
         if not db.execute("PRAGMA foreign_keys").fetchone()[0]:
             raise PersonalTaskStorageError("无法恢复迁移连接的外键检查")
+
+
+def migrate_v13(db: sqlite3.Connection) -> None:
+    """换表和旧记录核对在同一事务内完成，原判断和通知不重建。"""
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 12:
+            db.execute(f"CREATE TABLE explorations({_EXPLORATIONS})")
+            db.execute(f"CREATE TABLE new_followup_checks({_CHECKS_V13})")
+            db.execute("INSERT INTO new_followup_checks SELECT * FROM followup_checks")
+            columns = ",".join(r[1] for r in db.execute("PRAGMA table_info(followup_checks)"))
+            if db.execute(f"""SELECT * FROM followup_checks EXCEPT
+                    SELECT {columns} FROM new_followup_checks LIMIT 1""").fetchone():
+                raise PersonalTaskStorageError("v13 判断迁移数据不一致")
+            db.execute("DROP TABLE followup_checks")
+            db.execute("ALTER TABLE new_followup_checks RENAME TO followup_checks")
+            for name, definition in _INDEXES.items():
+                if "ON followup_checks(" in definition:
+                    db.execute(_index_sql(name, definition))
+            db.execute("PRAGMA user_version=13")
+            validate_v11(db)
+        elif version != 13:
+            raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
+        db.commit()
+    finally:
+        if db.in_transaction:
+            db.rollback()
+        db.execute("PRAGMA foreign_keys=ON")

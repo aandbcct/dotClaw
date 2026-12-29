@@ -14,6 +14,7 @@ from ..personal_tasks.native_notification_dispatcher import NativeNotificationDi
 if TYPE_CHECKING:
     from ..assistant.followup_coordinator import FollowupCoordinator
     from ..awareness.collector import Collector
+    from ..awareness.exploration import Exploration
     from ..background.coordinator import BackgroundCoordinator
 
 logger = logging.getLogger("dotclaw.scheduler.reminders")
@@ -23,7 +24,8 @@ class ReminderScheduler:
     def __init__(self, service: ReminderService, *, followup_coordinator: FollowupCoordinator | None = None,
                  background_coordinator: BackgroundCoordinator | None = None,
                  native_dispatcher: NativeNotificationDispatcher | None = None, followup_enabled: bool = True,
-                 collector: Collector | None = None) -> None:
+                 collector: Collector | None = None, exploration: Exploration | None = None) -> None:
+        self._exploration = exploration
         self._collector = collector
         self._service = service
         self._followup_coordinator = followup_coordinator
@@ -39,6 +41,10 @@ class ReminderScheduler:
     async def start(self) -> None:
         if self._started:
             return
+        if self._exploration:
+            await asyncio.to_thread(self._exploration.recover)
+            self._scheduler.add_job(self._exploration.tick, "interval", seconds=5, id="assistant-exploration",
+                                    max_instances=1, coalesce=True, misfire_grace_time=None)
         await self._service.scan(startup=True)
         if self._background_coordinator is not None:
             await self._background_coordinator.startup()
