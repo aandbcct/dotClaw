@@ -12,6 +12,7 @@ from typing import Literal
 from ..assistant.models import AssistantOperation, AssistantOperationResult
 from ..assistant.sqlite_repository import SqliteAssistantRepository, SqliteAssistantTransaction
 from ..background.work_links import attention_visible, check_visible
+from .consent import require_deadline
 from ..personal_tasks.notification_access import FollowupAccessDenied
 from ..personal_tasks.attention_repository import (
     AttentionConflict, apply_watch_review, change_watch, close_watch, create_watch, require_attention, stamp,
@@ -176,11 +177,48 @@ class AttentionRepository:
                                     (f"message:{message_id}:{index}",)).fetchone():
                         index += 1
                 key = f"message:{message_id}:{index}"
-            values = command.model_dump(exclude={"basis"})
+            values = command.model_dump(exclude={"basis", "until"})
+            if message_id:
+                user = c.execute("SELECT id,user_text FROM assistant_turns WHERE user_message_id=?", (message_id,)).fetchone()
+                text = user["user_text"]
+                if re.search(r"如果|假设|别盯|不要|不用|[?？]|上次查到哪|有多远", text) or re.fullmatch(
+                        r"(?:继续)?(?:帮我)?(?:盯|看|跟进)(?:一下|着)?[。！]?", text):
+                    raise ValueError("普通追问或范围未定，不能建立持续安排")
+                monitor = command.until or re.search(r"公告|网页|线路|每天|每周|盯|观察|监控", text)
+                if monitor or sources and not ("等结果" in text and command.end_condition == "收到结果"):
+                    monitor = True
+                    if not sources or not all(c.execute("""SELECT 1 FROM awareness_sources
+                            WHERE id=? AND owner='personal' AND status='active'""", (s,)).fetchone() for s in sources):
+                        raise ValueError("须先授权对应的持续来源")
+                    if (not re.search(r"盯|跟进|观察|关注|等|每天|每周|变更|变化", text)
+                            or not keywords(command.goal) & keywords(text)
+                            or not re.search(r"提醒|告诉|通知|汇报|报告|等结果", text)):
+                        raise ValueError("需明确关注对象与何时联系")
+                    if command.until:
+                        require_deadline(c, text, command.until, now)
+                    elif (command.end_condition not in text
+                          or not re.search("收到|发布|结束|完成|出结果|公布", command.end_condition)):
+                        raise ValueError("须明确截止时刻或可核实的结束事件")
+                    frequency = "daily" if re.search("每天|每日", text) else "weekly" if "每周" in text else "event"
+                    if frequency != "event":
+                        interval = timedelta(days=1 if frequency == "daily" else 7)
+                        first = command.next_check_at or now + interval
+                        if first <= now or first > now + interval or command.until and first >= command.until:
+                            raise ValueError("请确认截止前的首次检查时间")
+                        values["next_check_at"] = first
+                    if command.report_at and "变更才" in text:
+                        raise ValueError("仅在有变更时联系，不能添加固定汇报")
+                    key = f"message:{message_id}:watch:{command.goal}"
             if event:
                 values["source_ids"].append(event["source_id"])
             target, reused = create_watch(c, goal_key=key, user=message_id is not None, now=now,
                                           event_id=event_id, **values)
+            if message_id and monitor and not reused:
+                c.execute("""INSERT INTO work_controls(kind,target,state,version,progress_version,generation,steps)
+                    VALUES('attention',?,'assistant',1,1,1,?)""", (target, json.dumps([command.goal])))
+                c.execute("INSERT INTO work_consents VALUES('attention',?,?,?,?,?,?,?)", (target, user["id"],
+                    text, stamp(command.until) if command.until else None, command.end_condition,
+                    json.dumps(sources), frequency))
             summary = "沿用已有关注" if reused else "已建立关注"
         else:
             target = command.id
@@ -188,6 +226,11 @@ class AttentionRepository:
             if not attention_visible(c, target, lambda _, key: key in context.visible_source_ids):
                 raise FollowupAccessDenied("关注依据已不可见")
             if isinstance(command, AttentionUpdate):
+                if c.execute("SELECT 1 FROM work_controls WHERE attention_id=? AND state!='assistant'", (target,)).fetchone():
+                    raise ValueError("接管期间请通过单项进度操作")
+                if (command.patch.model_fields_set & {"source_ids", "end_condition", "status", "goal", "next_check_at", "report_at"}
+                        and c.execute("SELECT 1 FROM work_consents WHERE kind='attention' AND target=?", (target,)).fetchone()):
+                    raise ValueError("持续范围变动须停止原安排后重新明确授权")
                 change_watch(c, row, command.patch, now=now, input_message_id=message_id, event_id=event_id)
                 summary = "已更新 " + "、".join(sorted(command.patch.model_fields_set))
             elif message_id:

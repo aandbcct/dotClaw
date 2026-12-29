@@ -70,7 +70,8 @@ def _candidates(c: sqlite3.Connection, event: sqlite3.Row, visible: set[str]) ->
                                       (event["source_id"],))}
     rows = c.execute("""SELECT a.*,e.source_id AS basis_source FROM attentions a
         LEFT JOIN awareness_events e ON e.id=a.latest_basis
-        WHERE a.owner='personal' ORDER BY a.updated_at DESC,a.id""").fetchall()
+        WHERE a.owner='personal' AND NOT EXISTS (SELECT 1 FROM work_controls w
+            WHERE w.attention_id=a.id AND w.state!='assistant') ORDER BY a.updated_at DESC,a.id""").fetchall()
     same_task = set()
     scores = []
     for row in rows:
@@ -200,7 +201,8 @@ def freeze(c: sqlite3.Connection, reader: AwarenessReader, timezone: ZoneInfo, c
         event_ids = [event_id, event["previous_event_id"]]
     else:
         assert attention_id is not None and due is not None
-        row = c.execute("SELECT * FROM attentions WHERE id=? AND kind='watch' AND status='active'",
+        row = c.execute("""SELECT * FROM attentions WHERE id=? AND kind='watch' AND status='active'
+            AND NOT EXISTS (SELECT 1 FROM work_controls w WHERE w.attention_id=attentions.id AND w.state!='assistant')""",
                         (attention_id,)).fetchone()
         if not row or due > now or stamp(due) not in (row["report_at"], row["next_check_at"]):
             return None

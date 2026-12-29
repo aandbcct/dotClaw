@@ -281,6 +281,8 @@ rbac:
         - builtin.assistant.followups.stop
         - builtin.assistant.followups.preferences.get
         - builtin.assistant.followups.preferences.update
+        - builtin.background.work.get
+        - builtin.background.work.control
         - builtin.background.jobs.create
         - builtin.background.jobs.update
         - builtin.background.jobs.stop_schedule

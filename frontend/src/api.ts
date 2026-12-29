@@ -574,3 +574,16 @@ export function changeWork(kind: "sources" | "attentions" | "checks", id: string
     body: JSON.stringify({ request_id: requestId, [kind === "checks" ? "expected_attempt" : "expected_version"]: expected }),
   });
 }
+
+export function getWork(key: import("./types").WorkKey, signal?: AbortSignal): Promise<import("./types").WorkDetail> {
+  return requestJson(`${API_ROOT}/background/work/${key.kind}/${encodeURIComponent(key.target)}`, { signal });
+}
+
+export function controlWork(body: import("./types").WorkKey & {
+  action: "take" | "progress" | "return" | "verify"; request_id: string; version: number;
+  progress_version: number; done: string[]; retain: string[]; remaining: string[]; note: string;
+}): Promise<{ current: import("./types").WorkDetail }> {
+  return requestJson(`${API_ROOT}/background/work/control`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}

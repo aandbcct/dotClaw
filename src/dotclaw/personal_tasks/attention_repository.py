@@ -34,6 +34,10 @@ def _save(c: sqlite3.Connection, row: sqlite3.Row, fields: dict, now: datetime,
         WHERE id=? AND version=?""", (*fields.values(), stamp(now), target, row["version"]))
     if changed.rowcount != 1:
         raise AttentionConflict(target)
+    if row["kind"] == "watch" and c.execute("PRAGMA user_version").fetchone()[0] >= 14:
+        c.execute("""UPDATE work_controls SET version=version+1,progress_version=progress_version+1,
+            state=CASE WHEN ?='stopped' THEN 'completed' ELSE state END WHERE attention_id=?""",
+            (fields.get("status"), target))
     # 事件检查可能覆盖多个目标，须在提交时重验整个候选集，不能在此丢弃领取的事件。
     c.execute("""UPDATE followup_checks SET state='stale',updated_at=?,
         error_code=coalesce(error_code,'attention_changed')
@@ -226,6 +230,16 @@ def apply_watch_review(c: sqlite3.Connection, target: str, version: int, evidenc
     result = fields.get("fulfilled_event_id", row["fulfilled_event_id"])
     if not evidence.event_id and row["next_check_at"] and row["next_check_at"] <= stamp(evidence.now):
         fields.setdefault("next_check_at", None)
+    consent = c.execute("""SELECT frequency,end_at FROM work_consents
+        WHERE kind='attention' AND target=?""", (target,)).fetchone()
+    if consent and consent["frequency"] in ("daily", "weekly"):
+        # 普通事件不改变已约定的复查节奏。恢复时直接跨过错过的检查点。
+        fields.pop("next_check_at", None)
+        if row["next_check_at"] and row["next_check_at"] <= stamp(evidence.now):
+            interval = timedelta(days=1 if consent["frequency"] == "daily" else 7)
+            due = datetime.fromisoformat(row["next_check_at"])
+            due += ((evidence.now - due) // interval + 1) * interval
+            fields["next_check_at"] = stamp(due) if not consent["end_at"] or stamp(due) < consent["end_at"] else None
     if result:
         fields["next_check_at"] = None
     if (report_notification_id is None and row["report_at"] and row["report_at"] <= stamp(evidence.now)

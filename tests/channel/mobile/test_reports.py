@@ -89,8 +89,7 @@ async def test_revocation_hides_linked_work_and_notification_before_count_and_re
     service, key = reports
     history = SqliteAssistantHistoryRepository(db._db_path)
     case = entry_case(history)
-    accepted = await case.entry.accept("登记委托", "computer")
-    await case.entry.drive(accepted.run_id)
+    accepted = await case.entry.accept("请登记委托检查回信", "computer")
     mobile.host.assistant_history_service = AssistantHistoryService(history, clock=lambda: case.clock.now)
     mobile.host.assistant_history_service.source_visible = service.visible
     tasks = PersonalTaskService(db, timezone=ZONE)
@@ -102,10 +101,11 @@ async def test_revocation_hides_linked_work_and_notification_before_count_and_re
         check_id = c.execute("SELECT followup_check_id FROM notifications WHERE id=?", (key,)).fetchone()[0]
     call = uuid4().hex
     job = await jobs.create_job(CreateJobInput.model_validate({
-        "title": "检查回信", "objective": "检查", "instructions": "核对", "task_id": task.id,
+        "title": "检查回信", "part": "检查回信", "objective": "检查", "instructions": "核对", "task_id": task.id,
         "schedule": {"kind": "immediate"}, "notification_mode": "each",
         "origin_check_id": check_id if job_link else None,
     }), SourceRef(SourceEntry.ASSISTANT, None, accepted.run_id, call), call, actor="assistant")
+    await case.entry.drive(accepted.run_id)
     now = datetime.now(UTC) + timedelta(seconds=1)
     await repo.enqueue_due_job(job.id, now, False)
     run = await repo.claim_execution(job.id, now)

@@ -104,7 +104,27 @@ class ReviewStore:
             await self._collector.ensure_coverage((source,), due)
         return check
 
+    def _expire_watches(self, c, now):
+        # 只终止本人的明确安排，不改变其他目标共享的采集授权。
+        for row in c.execute("""SELECT a.id,a.status,a.goal,x.end_at,x.sources,t.seq FROM work_consents x
+                JOIN attentions a ON a.id=x.target JOIN assistant_turns t ON t.id=x.turn_id
+                WHERE x.kind='attention' AND a.status='active'""").fetchall():
+            expired = row["end_at"] and row["end_at"] <= stamp(now)
+            revoked = any(not self.visible(c, s) or not c.execute(
+                "SELECT 1 FROM awareness_sources WHERE id=? AND status='active'", (s,)).fetchone()
+                for s in json.loads(row["sources"]))
+            cancelled = c.execute("""SELECT id FROM assistant_turns WHERE assistant_id='personal' AND seq>?
+                AND (instr(user_text,?) OR instr(user_text,?)) AND (instr(user_text,'别盯') OR instr(user_text,'不再')
+                OR instr(user_text,'不用') OR instr(user_text,'取消') OR instr(user_text,'停止'))""",
+                (row["seq"], row["goal"], row["id"])).fetchone()
+            if expired or revoked or cancelled:
+                c.execute("""UPDATE attentions SET status='stopped',stop_reason=?,stop_basis=?,version=version+1,
+                    next_check_at=NULL,report_at=NULL,updated_at=? WHERE id=?""",
+                    ("user_stopped" if cancelled else "expired", cancelled[0] if cancelled else row["id"], stamp(now), row["id"]))
+                c.execute("""UPDATE work_controls SET state='completed',version=version+1 WHERE attention_id=?""", (row["id"],))
+
     def _prepare(self, c, now):
+        self._expire_watches(c, now)
         waiting = {}
         for row in c.execute("""SELECT * FROM followup_checks WHERE strategy='awareness'
             AND (state IN ('running','pending') OR (state='failed' AND retry_at<=? AND attempt<3))
@@ -133,6 +153,7 @@ class ReviewStore:
                 CASE WHEN report_at IS NULL OR next_check_at<report_at THEN next_check_at ELSE report_at END AS due,
                 CASE WHEN report_at<=:now AND next_check_at<=:now THEN max(report_at,next_check_at) END AS through_at
             FROM attentions WHERE kind='watch' AND owner='personal' AND status='active'
+                AND NOT EXISTS (SELECT 1 FROM work_controls w WHERE w.attention_id=attentions.id AND w.state!='assistant')
                 AND (report_at<=:now OR next_check_at<=:now)
             UNION ALL
             SELECT NULL,e.id,e.source_id,e.rowid,b.finished,NULL FROM awareness_events e
@@ -189,7 +210,12 @@ class ReviewStore:
         return None if large else _load(c, key)
 
     def _valid(self, c, check: AwarenessCheck, now: datetime) -> bool:
+        self._expire_watches(c, now)
         saved = check.input
+        for target in saved.attentions.values():
+            if c.execute("""SELECT 1 FROM work_consents WHERE kind='attention' AND target=?
+                    AND end_at<=?""", (target["id"], stamp(now))).fetchone():
+                return False
         if check.attention_id:
             target = saved.attentions["a1"]
             if any(t and stamp(saved.now) < t <= stamp(now) for t in (target["report_at"], target["next_check_at"])):

@@ -9,6 +9,10 @@ from enum import StrEnum
 from typing import Mapping
 
 
+class WorkFrozen(ValueError):
+    """持久的工作归属或代次已不允许启动新操作。"""
+
+
 class RunScopeKind(StrEnum):
     """运行所属的业务范围类别。"""
 

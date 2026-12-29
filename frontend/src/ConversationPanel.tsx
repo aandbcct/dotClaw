@@ -109,7 +109,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
   const resultsButtonRef = useRef<HTMLButtonElement>(null);
   const [sidebar, setSidebar] = useState<"followups" | "results" | null>(null);
-  const { conversationRef, onScroll, scrollToBottom, awayFromBottom, hasNewContent } = useConversationScroll(conversationKey, messages, desktop ? active && !loading : undefined);
+  const { conversationRef, onScroll, scrollToBottom, awayFromBottom, hasNewContent, readingError } = useConversationScroll(conversationKey, messages, desktop ? active && !loading : undefined);
   useEffect(() => { if (active && ready && !conversationKey) inputRef.current?.focus(); }, [active, conversationKey, ready]);
   useEffect(() => {
     if (!active || !props.wakeRevision || props.wakeRevision === handledWake.current || modalOpen) return;
@@ -199,6 +199,7 @@ export function ConversationPanel(props: ConversationPanelProps) {
         <button ref={resultsButtonRef} className="assistant-details-toggle" type="button" aria-label="事务结果" title="事务结果" aria-expanded={sidebar === "results"} aria-controls="assistant-sidebar" onClick={() => toggleSidebar("results")}>事务结果</button>
       </>}
     </header>
+    {readingError && <p role="status">{readingError}</p>}
     <section className="conversation" aria-label={assistantMode ? "助理对话内容" : "对话内容"} ref={conversationRef} onScroll={onScroll}>
       {statusMessage && <p className="assistant-entry-status" role={ready ? "status" : "alert"}>{statusMessage}{showRetryEntry && onRetryEntry && <button type="button" onClick={onRetryEntry}>重试加载</button>}</p>}
       {loading ? <p className="empty-note muted">正在读取会话…</p> : <div className="message-column">

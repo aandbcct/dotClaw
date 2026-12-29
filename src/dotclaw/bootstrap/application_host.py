@@ -323,6 +323,8 @@ class ApplicationHost:
             ),
             on_fail=CRITICAL,
         )
+        self._tool_executor.background_service = background_service
+        await asyncio.to_thread(background_service.handoff.recover)
         assistant_service.calendar_tools.executor = self._tool_executor
         assistant_tool_names = {
             name for name in self._tool_executor.registry.all_names()

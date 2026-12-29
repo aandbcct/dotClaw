@@ -58,7 +58,7 @@ async def test_v9_upgrade_rolls_back_on_failure_and_reopens(tmp_path, monkeypatc
     await repository.initialize()
     await repository.initialize()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 14
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 

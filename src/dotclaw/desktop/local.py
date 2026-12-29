@@ -125,8 +125,14 @@ async def start_local(profile: Profile, root: Path, resources: Path, version: st
         raise ProfileError("本机工作区已绑定原工作目录，请使用原目录。")
     raw = yaml.safe_load((resources / "config.example.yaml").read_text(encoding="utf-8"))
     raw.pop("llm")
-    raw["tools"]["policy"]["workspace_root"] = str(workspace)
-    raw["background"] = {"workspace_root": str(workspace / ARTIFACTS)}
+    # Tauri 传入的本机盘符带扩展前缀。只转换宿主已绑定的本地盘符，工具输入仍走原路径策略。
+    policy_root = workspace
+    if workspace.drive.startswith("\\\\?\\") and len(workspace.drive) == 6 and workspace.drive.endswith(":"):
+        policy_root = Path(str(workspace)[4:])
+        if "\\\\?\\" + str(policy_root.resolve()) != str(workspace):
+            raise ProfileError("工作目录无法映射到原本机路径。")
+    raw["tools"]["policy"]["workspace_root"] = str(policy_root)
+    raw["background"] = {"workspace_root": str(policy_root / ARTIFACTS)}
     raw["session"]["directory"] = str(root / "data" / "sessions")
     raw["personal_tasks"]["native_notifications_enabled"] = settings.notifications
     host = ApplicationHost(

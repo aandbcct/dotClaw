@@ -44,7 +44,15 @@ async def business(mobile, tmp_path):
                           valid_until=(now + timedelta(days=3)).isoformat())
         source = SourceRef(entry) if entry is SourceEntry.WEB else SourceRef(
             entry, "workbench" if entry is SourceEntry.WORKBENCH else None, run_id, call)
-        return (await service.create_job(CreateJobInput.model_validate(fields), source, call)).id
+        # 构造升级前的历史归属，包括缺少真实轮次的旧记录。新建助理委托必须在活跃轮次内完成。
+        job = await service.create_job(CreateJobInput.model_validate(fields),
+            SourceRef(SourceEntry.WEB) if entry is SourceEntry.ASSISTANT else source, call)
+        if entry is SourceEntry.ASSISTANT:
+            with mobile.db._connection_scope(write=True) as c:
+                c.execute("""UPDATE background_jobs SET source_json=json_set(source_json,
+                    '$.value.entry','assistant','$.value.run_id',?,'$.value.call_id',?) WHERE id=?""",
+                    (run_id, call, job.id))
+        return job.id
 
     return SimpleNamespace(tasks=tasks, jobs=jobs, create=create, now=now,
                            later=now + timedelta(seconds=10), episode=accepted.episode_id, turn=accepted.turn_id)

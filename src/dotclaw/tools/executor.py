@@ -74,6 +74,8 @@ logger = logging.getLogger("dotclaw.tools.executor")
 class ToolExecutor:
     """工具执行调度器 — 固定安全链路编排。"""
 
+    background_service = None
+
     def __init__(
         self,
         registry: ToolRegistry,
@@ -818,6 +820,8 @@ class ToolExecutor:
         *, read_handler: McpToolAdapter | None = None,
     ) -> ToolResult:
         """执行已通过策略/审批的工具，含超时控制与异常归一化。"""
+        from ..runtime.domain.scope import RunScopeKind
+
         definition = handler.definition()
         timeout: float = definition.timeout
         ctx = self._build_context(timeout, execution_context, journal, name)
@@ -827,8 +831,22 @@ class ToolExecutor:
                 if handler is not read_handler:
                     return ToolResult(is_error=True, error_code="POLICY_DENIED")
                 return await asyncio.wait_for(read_handler.read_structured(validated, ctx), timeout=timeout)
-            result = await asyncio.wait_for(handler.execute(validated, ctx), timeout=timeout)
-            return result
+            if self.background_service and ctx.scope and ctx.scope.kind is RunScopeKind.BACKGROUND:
+                service = self.background_service
+                args = (await service.execution_scope(ctx.scope), ctx.agentrun_id, ctx.tool_call_id)
+                async with service.job_lock(ctx.scope.owner_id):
+                    if not await asyncio.to_thread(service.handoff.admit, *args, name, definition.side_effect != "none"):
+                        return ToolResult.from_error(code=ToolErrorCode.POLICY_DENIED, message="工作已冻结、已结束或调用已登记",
+                                                     execution_evidence=ToolExecutionEvidence.NOT_STARTED)
+                    task = asyncio.create_task(handler.execute(validated, ctx))
+                status = "unknown"
+                try:
+                    result = await asyncio.wait_for(task, timeout=timeout)
+                    status = result.execution_evidence or ("unknown" if result.is_error else "returned")
+                    return result
+                finally:
+                    await asyncio.to_thread(service.handoff.finish, *args, status)
+            return await asyncio.wait_for(handler.execute(validated, ctx), timeout=timeout)
         except asyncio.TimeoutError:
             logger.warning("工具 %s 执行超时（%ss）", name, timeout)
             return ToolResult.from_error(

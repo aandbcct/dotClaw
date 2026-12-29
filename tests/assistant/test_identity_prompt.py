@@ -46,7 +46,9 @@ def test_assistant_and_background_resident_tools_and_permissions():
             | set(register_background_tools(ToolRegistry(), None)) | operations | discovery | shared
         )
         assert operations | discovery | shared <= set(roles.role_for("default").tools)
-        assert set(roles.role_for("background-default").tools) == discovery | operations | {
+        sandbox = {"builtin.sandbox.execute", "builtin.sandbox.inspect", "builtin.sandbox.import",
+                   "builtin.sandbox.export"} if config_path == root / "config.example.yaml" else set()
+        assert set(roles.role_for("background-default").tools) == discovery | operations | sandbox | {
             "builtin.background.save_artifact", "delegate", "builtin.memory.lookup",
         }
     assert identity.context_slot_ids == ("identity", "tools")

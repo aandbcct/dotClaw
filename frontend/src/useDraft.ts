@@ -15,7 +15,7 @@ function readDrafts(): Record<string, string> | null {
 }
 
 /** 草稿按会话隔离，切换会话时不通过异步加载覆盖当前输入。 */
-export function useDraft(sessionId: string | undefined) {
+export function useDraft(sessionId: string | undefined, migrateFrom?: string) {
   const [drafts, setDrafts] = useState(readDrafts);
   const [storageFailed, setStorageFailed] = useState(drafts === null);
   const changed = useRef(new Set<string>());
@@ -47,5 +47,13 @@ export function useDraft(sessionId: string | undefined) {
     });
   }
 
-  return { draft: drafts?.[sessionId || "new"] || "", setDraft, storageFailed };
+  useEffect(() => {
+    if (sessionId && migrateFrom && drafts?.[migrateFrom] && !drafts[sessionId]) {
+      setDraft(drafts[migrateFrom], sessionId);
+      setDraft("", migrateFrom);
+    }
+  }, [sessionId, migrateFrom]);
+  return { draft: drafts?.[sessionId || "new"] || "", setDraft, storageFailed,
+    legacy: sessionId?.startsWith("assistant:personal:") ? drafts?.["assistant:personal"] : undefined };
+
 }

@@ -5,18 +5,21 @@ from __future__ import annotations
 import hashlib
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from ..runtime.domain.scope import WorkFrozen
 from ..scheduler.calendar_rules import next_after, validate_schedule
 from .models import BackgroundJob, BackgroundNotFound, BackgroundInvalidTransition, JobLifecycle, Continuity, NotificationMode, InputRefKind, InputRef, SourceRef, JobQuery, JobReceipt, JobDetail, JobPage, ExecutionSummary, ExecutionDetail, ExecutionPage, CancelExecutionReceipt, schedule_from_dict, schedule_to_dict
 from .schemas import LinkExecutionInput, LinkExecutionReceipt, CreateJobInput, UpdateJobInput, InputRefInput
 from .repository import BackgroundRepository
 from .models import BackgroundConflict, ControlReceipt, ControlRequest, ExecutionState, SourceEntry
 from .work_links import BackgroundAccessDenied
+from .handoff import HandoffInput, WorkHandoff
 
 if TYPE_CHECKING:
     from .runtime_adapter import BackgroundRuntimeAdapter
@@ -25,11 +28,39 @@ if TYPE_CHECKING:
 class BackgroundService:
     def __init__(self, repository: BackgroundRepository, *, workspace_root: Path | None = None, enabled: bool = True):
         self._repository = repository
+        self.handoff = WorkHandoff(repository)
         self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self._enabled = enabled
         self._job_locks: dict[str, asyncio.Lock] = {}
         self._runtime: BackgroundRuntimeAdapter | None = None
         self.drivers: dict[str, asyncio.Task[None]] = {}
+
+    async def execution_scope(self, scope):
+        if not scope.context_id.startswith("delegation:"):
+            return scope
+        # 子运行保留独立上下文。只从持久父子关系回到原执行，不能按当前活跃工作推断代次。
+        child = await self._runtime.find_run(scope.context_id.removeprefix("delegation:"))
+        if not child or child.scope != scope or not child.root_run_id:
+            raise WorkFrozen("子运行缺少原执行关联")
+        root = await self._runtime.find_run(child.root_run_id)
+        if not root or root.scope.kind != scope.kind or root.scope.owner_id != scope.owner_id:
+            raise WorkFrozen("子运行与后台工作不匹配")
+        return root.scope
+
+    @asynccontextmanager
+    async def release_guard(self, scope):
+        scope = await self.execution_scope(scope)
+        async with self.job_lock(scope.owner_id):
+            if not await asyncio.to_thread(self.handoff.permitted, scope):
+                raise WorkFrozen("后台工作已冻结或执行代次已失效")
+            yield
+
+    async def control_work(self, command: HandoffInput, run_id: str | None = None):
+        if not self._enabled and command.kind == "job" and command.action == "return":
+            raise BackgroundInvalidTransition("后台任务功能已关闭")
+        async with self.job_lock(command.target):
+            grants = self._runtime.current_grants() if self._runtime and command.action == "return" and command.kind == "job" else None
+            return await asyncio.to_thread(self.handoff.apply, command, run_id, grants)
 
     def bind_runtime(self, runtime: BackgroundRuntimeAdapter) -> None:
         self._runtime = runtime
@@ -70,10 +101,14 @@ class BackgroundService:
             raise BackgroundInvalidTransition("后台任务功能已关闭")
         body = command.model_dump(mode="json")
         # 仅剔除新增空字段，旧任务的其他空值仍参与原摘要。
-        for key in ("attention_ids", "origin_check_id"):
+        for key in ("attention_ids", "origin_check_id", "part"):
             if not body[key]:
                 del body[key]
-        links = command if command.attention_ids or command.origin_check_id else None
+        if source.entry == SourceEntry.ASSISTANT:
+            if not command.part or not command.part.strip():
+                raise BackgroundAccessDenied("助理委托须注明本轮分项原话")
+            operation_key = f"assistant-job:{source.run_id}:{command.part}"
+        links = command if command.attention_ids or command.origin_check_id or command.part else None
         if links and source.entry == SourceEntry.WEB:
             raise BackgroundAccessDenied("网页创建不接受工作关联")
         digest = self._canonical_hash("create", None, None, body)
@@ -193,7 +228,7 @@ class BackgroundService:
                 target_version, approved, payload_hash, datetime.now(UTC),
             ))
 
-    async def update_job(self, job_id: str, command: UpdateJobInput, expected_version: int, operation_key: str) -> JobReceipt:
+    async def update_job(self, job_id: str, command: UpdateJobInput, expected_version: int, operation_key: str, *, consent_run: str | None = None) -> JobReceipt:
         if not self._enabled:
             raise BackgroundInvalidTransition("后台任务功能已关闭")
         digest = self._canonical_hash("update", job_id, expected_version, command.model_dump(mode="json", exclude_unset=True))
@@ -245,7 +280,7 @@ class BackgroundService:
             values["next_fire_at"] = next_fire
         updated = replace(current, **values)
         async with self.job_lock(job_id):
-            stored, replay = await self._repository.update_job(updated, expected_version, operation_key, digest, "update")
+            stored, replay = await self._repository.update_job(updated, expected_version, operation_key, digest, "update", consent_run)
         return stored
 
     async def stop_schedule(self, job_id: str, expected_version: int, operation_key: str) -> JobReceipt:

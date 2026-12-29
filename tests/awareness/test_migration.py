@@ -52,7 +52,7 @@ async def test_upgrade_maps_all_legacy_columns_and_indexes(v10_history):
     await repository.initialize()
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (14,)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_followups'").fetchone()

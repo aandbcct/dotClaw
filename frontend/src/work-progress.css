@@ -1,0 +1,24 @@
+.work-progress {
+  display: grid;
+  gap: 8px;
+  margin-block: 10px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+.work-progress header, .work-progress footer, .work-progress label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.work-progress header span, .work-progress small { font-size: 12px; opacity: .8; }
+.work-progress label span { flex: 1 1 170px; }
+.work-progress :is(input, select) { min-width: 0; padding: 6px 8px; }
+.work-progress footer { justify-content: flex-end; }
+.work-progress p { margin: 0; font-size: 13px; white-space: pre-wrap; }
+.work-progress-list > summary { cursor: pointer; font-size: 14px; padding-block: 8px; }
+.work-progress-list { min-width: 0; width: 100%; }

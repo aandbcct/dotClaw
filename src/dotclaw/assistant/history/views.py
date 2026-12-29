@@ -9,6 +9,7 @@ import sqlite3
 from .models import HistorySourceRef, HistoryTarget, TopicCursor, TopicSummary, episode_idle_deadline
 from .repository import HistoryConflict, HistoryNotFound
 from .service import AssistantHistoryService, decode_cursor, encode_cursor
+from ...background.work_links import attention_visible, check_visible
 from ...personal_tasks.notification_access import followup_visible, historical_body, withdrawn
 
 
@@ -49,6 +50,13 @@ class AssistantHistoryViews:
                 topic = self._repository._owned(connection, "topics", state["focus_topic_id"], self._assistant_id)
                 focus = {"topic_id": topic["id"], "focus_version": state["focus_version"], "title": topic["title"],
                          "summary_state": topic["summary_state"], "read_target": {"kind": "topic", "id": topic["id"]}}
+                if current:
+                    topics = connection.execute("""SELECT DISTINCT s.topic_id FROM assistant_topic_sources s
+                        JOIN assistant_history_fragments f ON s.fragment_id=f.id JOIN assistant_turns t ON t.id=f.turn_id
+                        WHERE t.episode_id=? AND t.assistant_id=? AND t.raw_revision=f.raw_revision LIMIT 2""",
+                        (current["id"], self._assistant_id)).fetchall()
+                    if len(topics) == 1 and topics[0][0] == topic["id"]:
+                        focus["unique_episode_id"] = current["id"]
             return {"current_episode": current, "episode_idle_remaining_ms": remaining_ms,
                     "active_turn": self._active_turn(turn) if turn else None,
                     "focus": focus, "model_id": state["model_id"] or default_model}
@@ -110,6 +118,42 @@ class AssistantHistoryViews:
                                                 "body": historical_body(reason, notification["body"])}
         result["reply_to_notification"] = {"notification_id": notification["id"], "title": notification["title"], "body": notification["body"]} if notification else None
         result["work_refs"] = self._work_links(connection, self._turn_refs(connection, row["id"]))
+        related = connection.execute("""WITH topic_turn(topic_id,turn_id) AS (
+            SELECT x.topic_id,f.turn_id FROM assistant_topic_sources x
+            JOIN assistant_history_fragments f ON f.id=x.fragment_id JOIN assistant_turns t ON t.id=f.turn_id
+            WHERE t.assistant_id=:owner AND t.raw_revision=f.raw_revision
+            UNION SELECT json_extract(continue_ref_json,'$.id'),id FROM assistant_turns
+            WHERE assistant_id=:owner AND json_extract(continue_ref_json,'$.kind')='topic'
+        ), linked(turn_id) AS (
+            SELECT :turn UNION SELECT t.id FROM assistant_turns t WHERE t.assistant_id=:owner
+            AND json_extract(t.continue_ref_json,'$.kind')='turn'
+            AND json_extract(t.continue_ref_json,'$.id')=:turn
+            UNION SELECT json_extract(t.continue_ref_json,'$.id') FROM assistant_turns t WHERE t.id=:turn
+            AND json_extract(t.continue_ref_json,'$.kind')='turn'
+            UNION SELECT b.turn_id FROM topic_turn a JOIN topic_turn b USING(topic_id) WHERE a.turn_id=:turn
+            UNION SELECT CASE WHEN a.id=:turn THEN b.id ELSE a.id END FROM assistant_turns a
+            JOIN assistant_turns b ON json_extract(a.continue_ref_json,'$.id')=b.episode_id
+            WHERE json_extract(a.continue_ref_json,'$.kind')='episode' AND a.assistant_id=:owner
+            AND b.assistant_id=:owner AND (a.id=:turn OR b.id=:turn))
+            SELECT DISTINCT 'job' AS kind,w.entity_id AS target FROM linked l JOIN assistant_turn_work_refs w
+                ON w.turn_id=l.turn_id WHERE w.kind='background_job' AND w.relation IN ('created','updated')
+            UNION SELECT 'attention',a.attention_id FROM linked l JOIN assistant_turns t ON t.id=l.turn_id
+                JOIN attention_inputs a ON a.input_message_id=t.user_message_id
+            UNION SELECT r.kind,r.target FROM work_receipts r JOIN linked l ON l.turn_id=r.turn_id""",
+            {"turn": row["id"], "owner": self._assistant_id}).fetchall()
+        visible = self._history.source_visible or (lambda _c, _key: False)
+        work = []
+        for kind, target in related:
+            if kind == "attention":
+                if not attention_visible(connection, target, visible):
+                    continue
+            elif any(not (attention_visible(connection, a, visible) if a else check_visible(connection, f, visible))
+                    for a, f in connection.execute("""SELECT attention_id,check_id FROM awareness_job_links
+                        WHERE job_id=? AND execution_id IS NULL""", (target,))):
+                continue
+            work.append({"kind": kind, "target": target})
+        if work:
+            result["related_work"] = work
         if execution_id := self._unique_execution(result["work_refs"]):
             result["background_execution_id"] = execution_id
         return result

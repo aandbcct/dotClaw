@@ -76,6 +76,10 @@ def test_secret_bound_to_origin_and_profile() -> None:
     saved = Profile.configure(request(endpoint, "alpha"), None)
     assert Profile.configure(request(endpoint, reuse=True), saved).scope == saved.scope
     assert Profile.configure(request(endpoint, "beta"), saved).scope != saved.scope
+    other = Profile.configure(request("https://elsewhere.invalid", "alpha"), saved)
+    assert other.scope != saved.scope
+    assert Profile.configure(request(endpoint, "alpha"), other).scope == saved.scope
+    assert Profile.configure(request(endpoint, "beta"), other).scope != saved.scope
     with pytest.raises(ProfileError):
         Profile.configure(request("https://elsewhere.invalid", reuse=True), saved)
 

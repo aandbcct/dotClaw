@@ -68,10 +68,14 @@ async def test_create_hash_and_job_level_links(work):
     with pytest.raises(ValidationError) as invalid:
         CreateJobRequest.model_validate(CREATE | {"request_id": "web", "attention_ids": ids})
     assert [(e["loc"], e["type"]) for e in invalid.value.errors()] == [(("attention_ids",), "extra_forbidden")]
+    from tests.connectors.test_exploration import turn
+    key = turn(db, "请整理材料并核对回信", NOW)
+    with db._connection_scope(write=True) as c:
+        c.execute("UPDATE assistant_turns SET run_id='r',phase='active',finished_at=NULL,outcome=NULL WHERE id=?", (key,))
     tool = registry.get("builtin.background.jobs.create")
     context = ToolExecutionContext(agentrun_id="r", tool_call_id="create", agent_id=ACTOR,
                                    scope=RunScope(RunScopeKind.ASSISTANT, "personal", "foreground"))
-    args = dict(**CREATE, attention_ids=ids + ids, origin_check_id=check_id)
+    args = dict(**CREATE, part="整理材料", attention_ids=ids + ids, origin_check_id=check_id)
     first = await tool.execute(args, context)
     receipt = json.loads(first.output)
     assert set(receipt) == {"id", "version", "lifecycle", "next_fire_at", "href"}
@@ -80,7 +84,7 @@ async def test_create_hash_and_job_level_links(work):
         assert {tuple(r) for r in c.execute("SELECT * FROM awareness_job_links")} == {
             (receipt["id"], None, ids[0], None), (receipt["id"], None, ids[1], None),
             (receipt["id"], None, None, check_id)}
-    standalone = CreateJobInput.model_validate(CREATE | {"origin_check_id": check_id})
+    standalone = CreateJobInput.model_validate(CREATE | {"origin_check_id": check_id, "part": "核对回信"})
     await service.create_job(standalone, SourceRef(SourceEntry.ASSISTANT, None, "r", "check"), "r:check", actor=ACTOR)
     repo.bind_visibility(lambda *_: False)
     assert (await tool.execute(args, context)).error_code == ToolErrorCode.POLICY_DENIED.value
@@ -128,7 +132,7 @@ async def test_final_insert_aborts_entire_operation(work, tmp_path):
             WHEN NEW.check_id IS NOT NULL BEGIN SELECT RAISE(ABORT, '拒绝最后一项'); END""")
     links = dict(attention_ids=ids, origin_check_id=check_id)
     with pytest.raises(sqlite3.IntegrityError, match="拒绝最后一项"):
-        await service.create_job(CreateJobInput.model_validate(CREATE | links), SourceRef(SourceEntry.ASSISTANT, None, "r", "create"),
+        await service.create_job(CreateJobInput.model_validate(CREATE | links | {"part": "整理材料"}), SourceRef(SourceEntry.ASSISTANT, None, "r", "create"),
                                  "r:create", actor=ACTOR)
     with pytest.raises(sqlite3.IntegrityError, match="拒绝最后一项"):
         await service.link_execution(LinkExecutionInput.model_validate(links | {"job_id": job, "execution_id": second}),

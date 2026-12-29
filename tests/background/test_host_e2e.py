@@ -66,7 +66,7 @@ class ScriptedModel:
                                "artifact_ids": [receipt["artifact_id"]], "made_progress": True}, ensure_ascii=False)
         elif not results:
             yield ChatChunk(tool_calls=(ToolCall("create-job", "builtin.background.jobs.create", json.dumps({
-                "title": "入口委托报告", "objective": "生成报告", "instructions": "保存报告产物",
+                "title": "入口委托报告", "part": "报告", "objective": "生成报告", "instructions": "保存报告产物",
                 "schedule": {"kind": "immediate"}, "notification_mode": "each",
             })),), finish_reason="tool_calls")
             return
@@ -310,7 +310,7 @@ async def test_find_previous_report_across_topics_and_deliver_new_artifact(live_
         if len(outputs) == 4:
             return call("builtin.background.executions.get", execution_id=json.loads(outputs[-1])["latest_execution"]["id"])
         if len(outputs) == 5:
-            return call("builtin.background.jobs.create", title="补充报告", objective="补充结论", instructions="交付第二版",
+            return call("builtin.background.jobs.create", title="补充报告", part="补充结论", objective="补充结论", instructions="交付第二版",
                         input_refs=[{"kind": "artifact", "value": json.loads(outputs[-1])["result"]["artifact_ids"][0]}],
                         schedule={"kind": "immediate"})
         return answer("已登记补充报告")

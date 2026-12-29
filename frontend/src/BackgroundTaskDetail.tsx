@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { desktopConnected } from "./desktop/transport";
 import { ApiError, archiveBackgroundJob, getBackgroundExecution, getBackgroundJob, getSession, listBackgroundExecutions, listWorkHistory, stopBackgroundJob, updateBackgroundJob } from "./api";
+import { WorkProgress } from "./WorkProgress";
 import { WorkReferences } from "./WorkDetail";
 import { BackgroundExecutionControls, executionStatus } from "./BackgroundExecutionControls";
 import type { BackgroundExecution, BackgroundJobDetail as JobDetail, WorkTarget, WorkRecord } from "./types";
@@ -234,6 +235,7 @@ export function BackgroundTaskDetail({ jobId, executionId, backLabel, onBack, on
     </div>;
   const schedule = <p>{!desktop && "安排："}{scheduleLabel(job.schedule)}{job.next_fire_at ? ` · 下次：${new Date(job.next_fire_at).toLocaleString("zh-CN")}` : ""}</p>;
   const description = <>
+    <WorkProgress key={job.id} item={{ kind: "job", target: job.id }} onChange={() => void refresh(undefined, true)} />
     <section><h2>工作内容</h2><p>{job.objective}</p>{!desktop && schedule}{job.instructions && <div><h3>执行说明</h3><p className="background-detail__pre-wrap">{job.instructions}</p></div>}{job.expected_output && <p><strong>交付要求：</strong>{job.expected_output}</p>}{job.constraints.length > 0 && <div><h3>约束</h3><ul>{job.constraints.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
       {job.input_refs.length > 0 && <div><h3>资料</h3><ul>{job.input_refs.map((item, index) => <li key={`${item.kind}:${item.value}:${index}`}>{item.label || item.value} <small>({item.kind})</small></li>)}</ul></div>}
     </section>

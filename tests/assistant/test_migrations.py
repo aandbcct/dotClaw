@@ -92,7 +92,7 @@ async def test_fresh_database_migrates_zero_to_eleven_and_creates_assistant_tabl
     await repository.initialize()
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"personal_tasks", "task_reminders", "assistant_requests", "assistant_operations",
                 "assistant_result_sets", "task_progress", "attentions", "followup_checks"} <= tables
@@ -115,7 +115,7 @@ async def test_v2_to_v8_migration_preserves_existing_task_data(tmp_path):
     assert persisted.version == 3
     assert persisted.planning.kind.value == "task"
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
         assert connection.execute("SELECT id FROM assistant_requests").fetchall() == []
 
 
@@ -144,7 +144,7 @@ async def test_v3_to_v8_migration_preserves_requests_and_operation_receipts(tmp_
     assert persisted is not None and persisted.title == "已有回执事务"
     assert persisted.planning.kind.value == "task"
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
         assert connection.execute("SELECT id,summary,payload_json,version FROM assistant_requests").fetchone() == (
             "request-1", "保留未结请求", "{}", 2)
         assert connection.execute("SELECT operation_key,result_json FROM assistant_operations").fetchone() == (

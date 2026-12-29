@@ -7,6 +7,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from ..awareness.intention import invalid_reason
+from .attention_repository import stamp
 from .followup_models import FollowupContactPreferenceSnapshot
 from .followup_rules import earliest_contact_at
 
@@ -139,6 +140,10 @@ def can_deliver_followup(c: sqlite3.Connection, notification: sqlite3.Row, now: 
     for target in targets:
         row = c.execute("SELECT * FROM attentions WHERE id=? AND owner='personal'",
                         (target["attention_id"],)).fetchone()
+        if c.execute("""SELECT 1 FROM work_controls w LEFT JOIN work_consents a
+                ON a.target=w.target AND a.kind=w.kind WHERE w.attention_id=?
+                AND (w.state!='assistant' OR a.end_at<=?)""", (target["attention_id"], stamp(now))).fetchone():
+            return False
         if not row or row["stop_reason"] == "user_stopped" or (question and row["status"] != "active"):
             return False
         if row["contact_after"] and datetime.fromisoformat(row["contact_after"]) > now:

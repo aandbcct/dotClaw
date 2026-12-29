@@ -1,6 +1,7 @@
 """从严格业务回执和持久后台来源提取工作引用，不从自然语言猜ID。"""
 
 import asyncio
+import json
 from typing import Literal
 
 from pydantic import TypeAdapter
@@ -71,6 +72,11 @@ class AssistantHistoryWorkRefs:
                         if execution.result:
                             for artifact_id in execution.result.artifact_ids:
                                 add("artifact", artifact_id)
+                elif name in ("builtin.background.work.get", "builtin.background.work.control"):
+                    data = json.loads(record.result.output)
+                    work = data.get("current", data)
+                    if work["kind"] == "job":
+                        add("background_job", work["target"], "updated" if "current" in data else "read")
                 elif name == "builtin.background.executions.link":
                     receipt = LinkExecutionReceipt.model_validate_json(record.result.output)
                     add("background_execution", receipt.execution_id, "updated")

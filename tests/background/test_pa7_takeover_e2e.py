@@ -354,3 +354,33 @@ async def test_restart_with_revoked_write_and_disabled_artifact_preapproval(live
         finished = await wait_execution(web, job)
         assert finished["outcome"] == "completed" and len(finished["artifacts"]) == 1, finished
         assert draft.read_bytes() == ORIGINAL.encode()
+
+
+async def test_takeover_invalidates_visible_approval_and_requires_fresh_decision(live_client, draft):
+    web, host = live_client
+    host._llm_proxy.scenario = _scenario
+    job = await _create(web, "接管原稿")
+    detail, card = await _wait_card(web, job)
+    url = f"/api/v1/background/executions/{detail['id']}/approvals/{card['approval_id']}"
+    read = f"/api/v1/background/work/job/{job}"
+    view = (await web.get(read)).json()
+    command = dict(kind="job", target=job, action="take", request_id="freeze",
+                   version=view["version"], progress_version=view["progress_version"])
+    taken = await web.post("/api/v1/background/work/control", json=command)
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["current"]["state"] == "pausing"
+    stale = dict(request_id="stale", approved=True, target_version=card["target_version"])
+    assert (await web.post(url, json=stale)).status_code == 409
+    settled = await wait_execution(web, job)
+    view = (await web.get(read)).json()
+    assert view["state"] == "user", (settled, view)
+    assert draft.read_bytes() == ORIGINAL.encode()
+    back = dict(command, request_id="back", action="return", version=view["version"],
+                progress_version=view["progress_version"], remaining=view["steps"])
+    response = await web.post("/api/v1/background/work/control", json=back)
+    assert response.status_code == 200, response.text
+    assert response.json()["current"]["generation"] == 2
+    retry, next_card = await _wait_card(web, job)
+    assert retry["id"] != detail["id"] and next_card["approval_id"] != card["approval_id"]
+    assert (await web.post(url, json=stale)).status_code == 409
+    assert draft.read_bytes() == ORIGINAL.encode()

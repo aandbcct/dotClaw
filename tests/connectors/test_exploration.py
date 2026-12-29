@@ -186,6 +186,7 @@ async def test_reauthorization_and_pre_dispatch_cancellation(scene, manager):
 async def test_visibility_after_changed_intention_and_revocation(scene, manager):
     flow, read, now, store, reports = scene
     original, key = await share(scene)
+    turn(flow.db, "只整理接驳提示，不要外查，不要预订。", now)
     turn(flow.db, "今天不想买奶茶", now)
     assert reports.resolve_report(key)["withdrawn_reason"] is None
     assert not reports.context("今天要买什么奶茶", now, None)["recent"]

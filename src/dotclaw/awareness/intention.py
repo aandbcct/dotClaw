@@ -67,6 +67,8 @@ def original(c: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
 
 def changed(text: str, subject: str) -> bool:
     """明确指向其他事情的否定不撤销本次计划，省略对象的撤回仍立即生效。"""
+    # 只整理原分享时，限制追加动作不等于放弃原计划。
+    text = re.sub(r"(?:不要|不用|无需|不必|别)(?:再)?(?:外查|上网|预订|下单|写文件)(?=[，。；、,;！!\s]|$)", "", text)
     match = _CHANGED.search(text)
     if not match:
         return False

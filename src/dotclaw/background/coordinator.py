@@ -18,6 +18,7 @@ from ..runtime.domain.state import Created, RunOutcome
 from ..runtime.domain.tool_recovery import ToolCallState
 from ..runtime.application.dto import RunRequest
 from ..runtime.application.run_coordinator import SessionBusyError
+from .work_links import BackgroundAccessDenied
 from .models import (
     BackgroundExecution,
     ControlRequest,
@@ -130,7 +131,10 @@ class BackgroundCoordinator:
             return False
         inspections = await self._runtime.inspect_tree(execution.run_id)
         if not inspections:
-            await self._repository.settle_execution(execution.id, ExecutionOutcome.INTERRUPTED, None, "run_missing", "已派发运行缺少 Runtime 记录", now, False)
+            blocked = execution.cancel_requested_at is not None
+            await self._repository.settle_execution(execution.id,
+                ExecutionOutcome.NEEDS_ATTENTION if blocked else ExecutionOutcome.INTERRUPTED,
+                None, "run_missing", "已派发运行缺少 Runtime 记录", now, blocked)
             return False
         root = inspections[0]
         if any(pending_commit(item) for item in inspections):
@@ -200,7 +204,16 @@ class BackgroundCoordinator:
                     StopReason.USER: CancellationOrigin.USER,
                     None: CancellationOrigin.USER,
                 }[current.stop_reason]
-                await self._runtime.cancel(execution.run_id, "后台任务已请求停止", origin)
+                if current.stop_reason == StopReason.USER and await asyncio.to_thread(
+                        self._service.handoff.awaiting_confirmation, current.job_id):
+                    return False
+                try:
+                    await self._runtime.cancel(execution.run_id, "后台任务已请求停止", origin)
+                except (OSError, RuntimeError, LookupError, ValueError) as error:
+                    if not await asyncio.to_thread(self._service.handoff.failed_stop, current.job_id,
+                                                   current.run_id, type(error).__name__):
+                        raise
+                    logger.exception("接管停止未确认，执行 %s", current.id)
             return False
         if await self._cancel_if_due(current, now):
             return False
@@ -504,9 +517,14 @@ class BackgroundCoordinator:
                         "artifact_unavailable", "后台输入产物不存在或内容已变化", now, False)
                     return False
                 try:
+                    prepared = await asyncio.to_thread(self._service.handoff.prepare_input, execution)
                     request = self._runtime.build_request(
-                        execution, latest_failure, previous.result if previous else None, tuple(artifact_locations),
+                        prepared, latest_failure, previous.result if previous else None, tuple(artifact_locations),
                     )
+                except BackgroundAccessDenied:
+                    await self._repository.settle_execution(execution.id, ExecutionOutcome.FAILED, None,
+                        "source_revoked", "原依据已失效，未启动执行", now, False)
+                    return False
                 except (TypeError, ValueError) as error:
                     if type(error) not in {TypeError, ValueError}:
                         raise

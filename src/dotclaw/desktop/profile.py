@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import sys
 from enum import StrEnum
@@ -79,6 +80,8 @@ class Profile(BaseModel):
     settings: Settings
     secret: str = Field(repr=False)
     scope: str
+    # 分区名独立随机生成。仅在本机加密配置内核对相同服务及身份，不保留旧连接的明文令牌。
+    previous_scopes: dict[str, tuple[str, str]] = Field(default_factory=dict, repr=False)
 
     @classmethod
     def configure(cls, request: Connection, previous: Self | None) -> Self:
@@ -95,13 +98,16 @@ class Profile(BaseModel):
             raise ProfileError("密钥包含无效字符。")
         if not secret and httpx.URL(settings.endpoint).host not in {"127.0.0.1", "localhost", "::1"}:
             raise ProfileError("非本机服务需要填写密钥或访问令牌。")
+        scopes = dict(previous.previous_scopes) if previous else {}
+        if previous and previous.settings.mode == ConnectionMode.EXTERNAL:
+            scopes[previous.scope] = (previous.settings.endpoint, hashlib.sha256(previous.secret.encode()).hexdigest())
         if settings.mode == ConnectionMode.LOCAL:
             scope = "local"
-        elif same and previous is not None and previous.secret == secret:
-            scope = previous.scope
         else:
-            scope = secrets.token_hex(16)
-        return cls(settings=settings, secret=secret, scope=scope)
+            identity = (settings.endpoint, hashlib.sha256(secret.encode()).hexdigest())
+            scope = next((key for key, value in scopes.items() if value == identity), None) or secrets.token_hex(16)
+            scopes.pop(scope, None)
+        return cls(settings=settings, secret=secret, scope=scope, previous_scopes=scopes)
 
     @classmethod
     def load(cls, path: Path) -> Self | None:

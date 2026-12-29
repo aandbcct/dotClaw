@@ -179,3 +179,46 @@ async def test_progress_and_two_independent_goals(store):
     for ref in (first, second):
         item = repo.get(ref.id)
         assert item["status"] == "active" and item["task_id"] is None and item["report_at"] == stamp(DUE)
+
+
+@pytest.mark.parametrize("end", ["expired", "revoked", "withdrawn"])
+async def test_watch_requires_current_scope_deadline_and_stops(store, end):
+    from dotclaw.awareness.review_store import ReviewStore
+
+    tasks, repo, _ = store
+    command = REQUEST.model_copy(update={
+        "basis": AttentionBasis(quote="线路"), "goal": "蓝桥线路公告", "end_condition": "到周五晚",
+        "until": DUE + timedelta(hours=2), "report_at": None,
+    })
+    text = "每天看蓝桥线路公告，到周五晚上8点，变更才告诉我"
+    with tasks._connection_scope(write=True) as c:
+        c.execute("UPDATE calendar_preferences SET timezone='Asia/Shanghai'")
+        c.execute("UPDATE assistant_turns SET user_text='蓝桥线路有多远？'")
+    with pytest.raises(ValueError):
+        await repo.create(command, CONTEXT)
+    with tasks._connection_scope(write=True) as c:
+        c.execute("UPDATE assistant_turns SET user_text=?", (text,))
+    for patch in [{"until": DUE + timedelta(days=7, hours=2)}, {"source_ids": []}, {"until": None}]:
+        with pytest.raises(ValueError):
+            await repo.create(command.model_copy(update=patch), CONTEXT)
+    with tasks._connection_scope(write=True) as c:
+        c.execute("UPDATE assistant_turns SET user_text=?", (text.replace("晚上8点", "晚"),))
+    with pytest.raises(ValueError, match="钟点"):
+        await repo.create(command, CONTEXT)
+    with tasks._connection_scope(write=True) as c:
+        c.execute("UPDATE assistant_turns SET user_text=?", (text,))
+    receipt = await repo.create(command, CONTEXT)
+    assert (await repo.create(command, CONTEXT)).id == receipt.id
+    with tasks._connection_scope(write=True) as c:
+        assert tuple(c.execute("SELECT quote,frequency,end_at FROM work_consents").fetchone()) == (
+            text, "daily", stamp(command.until))
+        if end == "withdrawn":
+            c.execute("""INSERT INTO assistant_turns(id,assistant_id,episode_id,client_request_id,request_hash,
+                user_message_id,run_id,user_text,accepted_at,phase,raw_revision,tokenizer_encoding,fragment_state,
+                context_manifest_json) VALUES('stop','personal','e','stop','hash','msg2','run2',
+                '取消蓝桥线路公告',?,'active',1,'o200k_base','pending','{}')""", (stamp(NOW),))
+        review = ReviewStore(tasks._db_path, None, None)
+        review.visible = lambda connection, source: end != "revoked"
+        review._expire_watches(c, command.until if end == "expired" else NOW)
+        assert c.execute("SELECT status FROM attentions WHERE id=?", (receipt.id,)).fetchone()[0] == "stopped"
+        assert c.execute("SELECT state FROM work_controls").fetchone()[0] == "completed"

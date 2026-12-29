@@ -132,7 +132,7 @@ from ..domain.tool_recovery import (
     ToolOutcomeStatus,
     ToolRecoveryAction,
 )
-from ..domain.scope import RunScope, RunScopeKind
+from ..domain.scope import RunScope, RunScopeKind, WorkFrozen
 from .tool_correction import ConsecutiveFailurePolicy, ToolRepeatPolicy, ToolGuardDecision, build_correction_context, canonical_call_key
 from .history_compaction import ConversationBatch, HistoryCompactorUnavailable, compact_in_batches, select_oldest_conversations
 from .ports import CheckpointRepository, ContextPort, DelegationPort, HistoryCompactorPort, InvalidLLMResponseError, LLMPort, LLMOutputPort, LLMUnavailableError, RunPersistenceError, RunPolicyPort, RunRepository, TokenCounterPort, ToolPort
@@ -181,6 +181,7 @@ class RuntimeEngine:
         confirm_sandbox: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         sandbox_commit_guard: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
         recovered_sandboxes: frozenset[tuple[str, str]] = frozenset(),
+        background_guard: Callable[[RunScope], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         """绑定执行所需 Ports；不保存任何单次运行的状态。"""
         self._run_repository: RunRepository = run_repository
@@ -188,6 +189,7 @@ class RuntimeEngine:
         self._context_port: ContextPort = context_port
         self._llm_port: LLMPort = llm_port
         self._tool_port: ToolPort = tool_port
+        self._background_guard = background_guard
         self._release_run_tools = release_run_tools
         self._confirm_run_tools = confirm_run_tools
         self._policy_port: RunPolicyPort = policy_port
@@ -206,6 +208,11 @@ class RuntimeEngine:
         self._budget_planner: ContextBudgetPlanner = ContextBudgetPlanner(token_counter)
         self._token_counter: TokenCounterPort = token_counter
         self._history_compactor: HistoryCompactorPort = history_compactor
+
+    def _work_guard(self, scope: RunScope):
+        if self._background_guard and scope.kind is RunScopeKind.BACKGROUND:
+            return self._background_guard(scope)
+        return nullcontext()
 
     async def list_runs(self) -> tuple[AgentRun, ...]:
         """读取稳定运行事实，不以驱动 Task 的结果替代仓储。"""
@@ -305,10 +312,12 @@ class RuntimeEngine:
 
     async def start_prepared(self, run_id: str, output_port: LLMOutputPort | None = None) -> RunResult:
         """启动已准备运行；登记、取消检查和首次迁移共享 gate。"""
+        scope = await self.get_run_scope(run_id) if self._background_guard else None
         execution = None
         registered = False
         committing_result: RunResult | None = None
-        async with self._cancellation_service.gate(run_id):
+        guard = self._work_guard(scope) if scope else nullcontext()
+        async with guard, self._cancellation_service.gate(run_id):
             async def start():
                 nonlocal registered, committing_result
                 run = await self._run_repository.find_run(run_id)
@@ -588,7 +597,7 @@ class RuntimeEngine:
         if run is None:
             raise RunPersistenceError("审批关联运行不存在")
         cancellation = None
-        async with self._cancellation_service.gate(run.run_id):
+        async with self._work_guard(run.scope), self._cancellation_service.gate(run.run_id):
             await self._tool_recovery.recover_projection(run.scope, run.run_id)
             run = await self._run_repository.find_run(run.run_id)
             if run is None:
@@ -1080,6 +1089,8 @@ class RuntimeEngine:
             run = await self._run_repository.find_run(run_id)
             if run is None:
                 raise LookupError("Run 不存在，无法恢复")
+            async with self._work_guard(run.scope):
+                pass
             if isinstance(run.state.mode, Created):
                 if frozen_request is not None:
                     checkpoint = await self._checkpoint_repository.load(run.scope, run_id)
@@ -1971,7 +1982,8 @@ class RuntimeEngine:
                         return RunResult(run.run_id, run.scope, latest.state, control_status="cancelling")
                     if record.state is ToolCallState.PENDING:
                         await self._tool_recovery.begin_attempt(latest, record.call.call_id, current_checkpoint)
-                submission = await self._delegation_port.prepare(request)
+                async with self._work_guard(run.scope):
+                    submission = await self._delegation_port.prepare(request)
                 async with self._cancellation_service.gate(run.run_id):
                     latest = await self._run_repository.load_run(run.scope, run.run_id)
                     current_checkpoint = await self._checkpoint_repository.load(run.scope, run.run_id)
@@ -2329,7 +2341,12 @@ class RuntimeEngine:
         )
         await self._checkpoint_repository.save(replace(checkpoint, event_sequence=event_number))
         try:
+            # 只在派发前核对归属，不跨模型等待持有工作锁。
+            async with self._work_guard(run.scope):
+                pass
             response = await self._cancellation_service.run_operation(execution.run_id, RunOperationKind.LLM, lambda: self._llm_port.complete(context, execution.view(), output_port))
+        except WorkFrozen as error:
+            return run, sequence, event_number, (), await self._finish_cancelled(run, str(error))
         except RunOperationCancelled:
             return run, sequence, event_number, (), await self._finish_cancelled(run, execution.cancellation.reason)
         except RunOperationCleanupError as error:
@@ -2672,7 +2689,7 @@ class RuntimeEngine:
             event_number = await self._tool_completed_event(run, event_sequence, tool_call, None, ToolAuditStatus.FAILED, "未装配 DelegationPort")
             return await self._fail(execution, run, tuple(messages), event_number, "当前 Runtime 未装配 DelegationPort", RunErrorCode.INVALID_STATE)
         try:
-            async with self._cancellation_service.gate(run.run_id):
+            async with self._work_guard(run.scope), self._cancellation_service.gate(run.run_id):
                 current = await self._run_repository.find_run(run.run_id)
                 if current is None:
                     raise ValueError("委派父运行不存在")

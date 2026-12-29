@@ -25,6 +25,7 @@ class AttentionBasis(_Input):
 
 
 class AttentionCreate(_Input):
+    until: AwareDatetime | None = Field(default=None, description="用户明确的持续观察截止时刻，保留用户当地时区偏移")
     goal: Text
     end_condition: Text
     task_id: Text | None = None

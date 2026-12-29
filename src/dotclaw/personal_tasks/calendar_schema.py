@@ -30,7 +30,7 @@ def migrate_v12(db: sqlite3.Connection, timezone: ZoneInfo) -> None:
     db.execute("BEGIN IMMEDIATE")
     try:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (11, 12, 13):
+        if version not in (11, 12, 13, 14):
             raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
         validate_v11(db)
         if version == 11:

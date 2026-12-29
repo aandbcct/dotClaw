@@ -302,7 +302,16 @@ export interface AssistantProposalPreview {
   items: AssistantProposalItem[];
 }
 
+export type WorkKey = { kind: "job" | "attention"; target: string };
+export interface WorkDetail extends WorkKey {
+  title: string; state: "assistant" | "pausing" | "verify" | "user" | "completed";
+  version: number; progress_version: number; generation: number; steps: string[]; done: string[]; retained: string[];
+  reason: string | null; note: string | null; result: string | null; next_at: string | null;
+  calls: { call_id: string; run_id: string; tool: string; status: string; context_epoch: number }[];
+  executions: { id: string; outcome: string | null; state: string; context_epoch: number; error_message: string | null }[];
+}
 export interface DisplayMessage extends SessionMessage {
+  related_work?: WorkKey[];
   background_execution_id?: string;
   reasoning?: string;
   pending?: boolean;
@@ -467,13 +476,13 @@ export type RunPhase =
 export interface AssistantEpisode { id: string; title: string; title_kind: "fallback" | "generated"; started_at: string; last_finished_at: string | null; closed_at: string | null; revision: number; turn_count: number; }
 export type AssistantHistoryTarget = { kind: "episode" | "turn" | "topic"; id: string };
 export interface AssistantWorkRef { kind: "personal_task" | "reminder" | "background_job" | "background_execution" | "artifact"; entity_id: string; task_id?: string | null; }
-export interface AssistantTurn { requires_recheck?: boolean; background_execution_id?: string; id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
+export interface AssistantTurn { related_work?: WorkKey[]; requires_recheck?: boolean; background_execution_id?: string; id: string; seq: number; episode_id: string; user_message_id: string; user_text: string; assistant_text: string | null; accepted_at: string; finished_at: string | null; run_id: string; phase: "preparing" | "active" | "ended"; outcome: "completed" | "failed" | "cancelled" | "abandoned" | null; error_code: string | null; error_message: string | null; reply_to_notification: SessionMessage["reply_to_notification"]; work_refs: AssistantWorkRef[]; fragment_state: "pending" | "ready" | "failed"; }
 export type AssistantActiveTurn = Omit<AssistantTurn, "user_text" | "assistant_text" | "reply_to_notification" | "work_refs"> & {
   can_retry_mobile?: boolean;
   mobile_continue?: AssistantHistoryTarget & { label?: string; at?: string };
 };
 export interface AssistantOrganizing { failed_batch_ids: string[]; pending: number; failed: number; running_batch_id: string | null; index_failed_turn_ids: string[]; index_failed_count: number; blocked_batch_id: string | null; blocked_reason: string | null; }
-export interface AssistantState { current_episode: AssistantEpisode | null; episode_idle_remaining_ms: number | null; active_turn: AssistantActiveTurn | null; focus: { topic_id: string; focus_version: number; title: string; summary_state: "missing" | "ready" | "dirty"; read_target: AssistantHistoryTarget } | null; model_id: string; organizing: AssistantOrganizing; }
+export interface AssistantState { current_episode: AssistantEpisode | null; episode_idle_remaining_ms: number | null; active_turn: AssistantActiveTurn | null; focus: { topic_id: string; unique_episode_id?: string; focus_version: number; title: string; summary_state: "missing" | "ready" | "dirty"; read_target: AssistantHistoryTarget } | null; model_id: string; organizing: AssistantOrganizing; }
 export interface AssistantAccepted { episode_id: string; turn_id: string; user_message_id: string; run_id: string; duplicate: boolean; phase: AssistantTurn["phase"]; }
 export interface AssistantMessageRequest { client_request_id: string; content: string; reply_to_notification_id?: number; continue_ref?: AssistantHistoryTarget; }
 export interface AssistantPage<T> { items: T[]; next_cursor: string | null; }

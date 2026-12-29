@@ -19,7 +19,8 @@ from ..runtime.domain.scope import RunScope, RunScopeKind
 from ..runtime.domain.state import RunOutcome
 from ..runtime.domain.facts import RunOriginKind
 from ..scheduler.calendar_rules import due_range, next_after, validate_schedule
-from .work_links import ActorVisibility, authorize_links, insert_work_links
+from .handoff import frozen, settle_pause, register_delegation, authorize_schedule, steps_for, consent_revoked
+from .work_links import BackgroundAccessDenied, ActorVisibility, check_visible, authorize_links, insert_work_links
 from .schemas import LinkExecutionInput, LinkExecutionReceipt, WorkLinks
 from .models import ControlRequest, ControlReceipt, BackgroundJob, BackgroundJobSnapshot, BackgroundNotFound, BackgroundConflict, BackgroundInvalidTransition, JobLifecycle, ScheduleKind, Continuity, NotificationMode, InputRefKind, SourceEntry, ResultCompletion, ExecutionState, ExecutionOutcome, TriggerKind, StopReason, CancelStatus, InputRef, SourceRef, JobQuery, JobPage, JobListItem, ExecutionSummary, JobReceipt, CancelExecutionReceipt, BackgroundExecution, BackgroundArtifact, ExecutionDetail, ExecutionPage, ResultEnvelope, schedule_from_dict, schedule_to_dict
 
@@ -170,6 +171,8 @@ class SqliteBackgroundRepository:
             connection.execute("INSERT INTO background_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", self._encode_job(job))
             if links is not None:
                 insert_work_links(connection, job.id, None, links)
+            if job.source.entry is SourceEntry.ASSISTANT:
+                register_delegation(connection, job, links)
             receipt = self._receipt(job)
             response = {"id": receipt.id, "version": receipt.version, "lifecycle": receipt.lifecycle.value, "next_fire_at": self._stamp(receipt.next_fire_at), "href": receipt.href}
             connection.execute("INSERT INTO background_operations VALUES(?,?,?,?,?)", (operation_key, "create", payload_hash, self._json("value", response), self._stamp(now)))
@@ -203,10 +206,18 @@ class SqliteBackgroundRepository:
     async def get_job(self, job_id: str) -> BackgroundJob | None:
         return await asyncio.to_thread(self._get_job, job_id)
 
+    def _hidden_jobs(self, c: sqlite3.Connection) -> set[str]:
+        if c.execute("PRAGMA user_version").fetchone()[0] < 14:
+            return set()
+        links = c.execute("""SELECT DISTINCT l.job_id,l.check_id FROM awareness_job_links l
+            JOIN followup_checks f ON f.id=l.check_id WHERE l.execution_id IS NULL AND f.exploration_id IS NOT NULL""")
+        return {job for job, check in links if not check_visible(c, check,
+            lambda db, key: self._visible is not None and self._visible(db, "personal-assistant", key))}
+
     def _get_job(self, job_id: str) -> BackgroundJob | None:
         with self._tasks._connection_scope(snapshot=True) as connection:
             row = connection.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
-            return self._decode_job(row) if row else None
+            return self._decode_job(row) if row and job_id not in self._hidden_jobs(connection) else None
 
     async def get_task_title(self, task_id: str | None) -> str | None:
         if task_id is None:
@@ -249,7 +260,11 @@ class SqliteBackgroundRepository:
     def _get_artifact(self, artifact_id: str) -> BackgroundArtifact | None:
         with self._tasks._connection_scope(snapshot=True) as connection:
             row = connection.execute("SELECT * FROM background_artifacts WHERE id=?", (artifact_id,)).fetchone()
-            return self._decode_artifact(row) if row else None
+            if row:
+                job = connection.execute("SELECT job_id FROM background_executions WHERE id=?", (row["execution_id"],)).fetchone()
+                if job[0] not in self._hidden_jobs(connection):
+                    return self._decode_artifact(row)
+            return None
 
     async def register_artifact(self, artifact: BackgroundArtifact) -> BackgroundArtifact:
         return await asyncio.to_thread(self._register_artifact, artifact)
@@ -299,6 +314,10 @@ class SqliteBackgroundRepository:
     def _list_jobs(self, query: JobQuery) -> JobPage:
         with self._tasks._connection_scope(snapshot=True) as connection:
             clauses, params = [], []
+            hidden = self._hidden_jobs(connection)
+            if hidden:
+                clauses.append("j.id NOT IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(sorted(hidden)))
             if query.lifecycle is not None:
                 clauses.append("j.lifecycle=?"); params.append(query.lifecycle.value)
             else:
@@ -329,10 +348,10 @@ class SqliteBackgroundRepository:
                 items.append(JobListItem(**job.__dict__, latest_execution=latest))
             return JobPage(tuple(items), page[-1]["id"] if len(rows) > query.limit else None)
 
-    async def update_job(self, job: BackgroundJob, expected_version: int, operation_key: str, payload_hash: str, action: Literal["update", "stop_schedule", "archive"]) -> tuple[JobReceipt, bool]:
-        return await asyncio.to_thread(self._update_job, job, expected_version, operation_key, payload_hash, action)
+    async def update_job(self, job: BackgroundJob, expected_version: int, operation_key: str, payload_hash: str, action: Literal["update", "stop_schedule", "archive"], consent_run: str | None = None) -> tuple[JobReceipt, bool]:
+        return await asyncio.to_thread(self._update_job, job, expected_version, operation_key, payload_hash, action, consent_run)
 
-    def _update_job(self, job: BackgroundJob, expected_version: int, operation_key: str, payload_hash: str, action: Literal["update", "stop_schedule", "archive"]) -> tuple[JobReceipt, bool]:
+    def _update_job(self, job: BackgroundJob, expected_version: int, operation_key: str, payload_hash: str, action: Literal["update", "stop_schedule", "archive"], consent_run: str | None = None) -> tuple[JobReceipt, bool]:
         with self._tasks._connection_scope(write=True) as connection:
             old = connection.execute("SELECT action,payload_hash,response_json FROM background_operations WHERE operation_key=?", (operation_key,)).fetchone()
             if old:
@@ -342,6 +361,8 @@ class SqliteBackgroundRepository:
             current = connection.execute("SELECT * FROM background_jobs WHERE id=?", (job.id,)).fetchone()
             if current is None:
                 raise BackgroundNotFound(job.id)
+            if frozen(connection, "job", job.id):
+                raise BackgroundConflict("该工作已冻结")
             if current["version"] != expected_version:
                 raise BackgroundConflict("任务版本冲突")
             prior = self._decode_job(current)
@@ -356,6 +377,18 @@ class SqliteBackgroundRepository:
                     raise BackgroundConflict("仍有排队或活动执行，不能归档")
             time_changed = (job.schedule != prior.schedule or job.valid_until != prior.valid_until or job.occurrence_ttl_seconds != prior.occurrence_ttl_seconds)
             content_changed = job.context_epoch != prior.context_epoch
+            if action == "update" and job.source.entry is SourceEntry.ASSISTANT and (time_changed or content_changed):
+                if job.schedule.kind.value not in ("immediate", "at"):
+                    turn = connection.execute("""SELECT * FROM assistant_turns
+                        WHERE run_id=? AND assistant_id='personal' AND phase='active'""", (consent_run,)).fetchone()
+                    if not turn or prior.title not in turn["user_text"]:
+                        raise BackgroundAccessDenied("变更周期安排需要本轮点名确认目标、范围和终点")
+                    authorize_schedule(connection, job, turn)
+                elif prior.schedule.kind.value not in ("immediate", "at"):
+                    raise BackgroundConflict("请停止周期安排后另行委托本次工作")
+            if action == "update" and (time_changed or content_changed):
+                connection.execute("""UPDATE work_controls SET version=version+1,progress_version=progress_version+1,
+                    generation=?,steps=? WHERE job_id=?""", (job.context_epoch, json.dumps(steps_for(job.instructions)), job.id))
             active_execution = connection.execute("SELECT 1 FROM background_executions WHERE job_id=? AND state IN ('preparing','dispatched') LIMIT 1", (job.id,)).fetchone()
             if action == "update" and active_execution and prior.schedule.kind.value in {"immediate", "at"} and (content_changed or time_changed):
                 raise BackgroundConflict("单次执行已领取；请新建任务以更改目标或安排")
@@ -436,7 +469,7 @@ class SqliteBackgroundRepository:
 
     def _list_executions(self, job_id: str, before_id: str | None, limit: int) -> ExecutionPage:
         with self._tasks._connection_scope(snapshot=True) as connection:
-            if connection.execute("SELECT 1 FROM background_jobs WHERE id=?", (job_id,)).fetchone() is None:
+            if job_id in self._hidden_jobs(connection) or connection.execute("SELECT 1 FROM background_jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise BackgroundNotFound(job_id)
             clauses, params = ["job_id=?"], [job_id]
             if before_id:
@@ -455,7 +488,7 @@ class SqliteBackgroundRepository:
     def _get_execution(self, execution_id: str) -> ExecutionDetail | None:
         with self._tasks._connection_scope(snapshot=True) as connection:
             row = connection.execute("SELECT * FROM background_executions WHERE id=?", (execution_id,)).fetchone()
-            if row is None:
+            if row is None or row["job_id"] in self._hidden_jobs(connection):
                 return None
             detail = self._execution_detail(self._decode_execution(row), self._artifacts(connection, execution_id))
             latest = connection.execute(
@@ -578,6 +611,7 @@ class SqliteBackgroundRepository:
                                                deliver=(mode is not NotificationMode.SILENT
                                                         and not (outcome is ExecutionOutcome.CANCELLED
                                                                 and (stop_reason or current.stop_reason) is StopReason.USER)))
+        settle_pause(connection, current.job_id)
         settled = connection.execute("SELECT * FROM background_executions WHERE id=?", (current.id,)).fetchone()
         return self._decode_execution(settled)
 
@@ -604,7 +638,7 @@ class SqliteBackgroundRepository:
         stamp = self._stamp(now)
         with self._tasks._connection_scope(snapshot=True) as connection:
             rows = connection.execute(
-                "SELECT id FROM background_jobs WHERE lifecycle='active' AND ((next_fire_at IS NOT NULL AND next_fire_at<=?) OR (valid_until IS NOT NULL AND valid_until<=?)) ORDER BY next_fire_at,id",
+                "SELECT id FROM background_jobs WHERE lifecycle='active' AND NOT EXISTS (SELECT 1 FROM work_controls w WHERE w.job_id=background_jobs.id AND w.state!='assistant') AND ((next_fire_at IS NOT NULL AND next_fire_at<=?) OR (valid_until IS NOT NULL AND valid_until<=?)) ORDER BY next_fire_at,id",
                 (stamp, stamp),
             ).fetchall()
             return tuple(row[0] for row in rows)
@@ -629,10 +663,13 @@ class SqliteBackgroundRepository:
         stamp = self._stamp(now)
         with self._tasks._connection_scope(write=True) as connection:
             job_row = connection.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
-            if job_row is None:
+            if job_row is None or frozen(connection, "job", job_id):
                 return None
             job = self._decode_job(job_row)
             if job.lifecycle is not JobLifecycle.ACTIVE:
+                return None
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 14 and consent_revoked(connection, job_id):
+                connection.execute("UPDATE background_jobs SET lifecycle='stopped',next_fire_at=NULL,version=version+1 WHERE id=?", (job_id,))
                 return None
             if job.valid_until is not None and job.valid_until <= now:
                 connection.execute("UPDATE background_jobs SET lifecycle='expired',next_fire_at=NULL,updated_at=? WHERE id=? AND lifecycle='active'", (stamp, job_id))
@@ -707,14 +744,14 @@ class SqliteBackgroundRepository:
         with self._tasks._connection_scope(write=True) as connection:
             job_row = connection.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
             queued = connection.execute("SELECT * FROM background_executions WHERE job_id=? AND state='queued'", (job_id,)).fetchone()
-            if job_row is None or queued is None:
+            if job_row is None or queued is None or frozen(connection, "job", job_id):
                 return None
             job = self._decode_job(job_row)
             active = connection.execute("SELECT 1 FROM background_executions WHERE job_id=? AND state IN ('preparing','dispatched') LIMIT 1", (job_id,)).fetchone()
             if active is not None or job.blocked_execution_id is not None:
                 return None
             state_reason: tuple[ExecutionOutcome, str, StopReason | None] | None = None
-            if job.lifecycle is JobLifecycle.STOPPED:
+            if job.lifecycle is JobLifecycle.STOPPED or (connection.execute("PRAGMA user_version").fetchone()[0] >= 14 and consent_revoked(connection, job_id)):
                 state_reason = (ExecutionOutcome.CANCELLED, "schedule_stopped", StopReason.USER)
             elif job.lifecycle is JobLifecycle.EXPIRED or (job.valid_until is not None and job.valid_until <= now):
                 state_reason = (ExecutionOutcome.EXPIRED, "valid_until", StopReason.EXPIRED)
@@ -776,6 +813,8 @@ class SqliteBackgroundRepository:
                 if current.request_json == request_json and current.request_hash == request_hash:
                     return current
                 raise BackgroundConflict("执行已保存不同的冻结请求")
+            if frozen(connection, "job", current.job_id):
+                raise BackgroundConflict("已接管的工作不能准备或派发")
             if current.state is not ExecutionState.PREPARING or current.job_snapshot is None:
                 raise BackgroundInvalidTransition("仅准备中的执行可以保存冻结请求")
             connection.execute(
@@ -797,6 +836,8 @@ class SqliteBackgroundRepository:
                 if current.started_at == started_at and current.timeout_at == timeout_at:
                     return current
                 raise BackgroundConflict("执行已使用不同时间完成派发提交")
+            if frozen(connection, "job", current.job_id):
+                raise BackgroundConflict("已接管的工作不能准备或派发")
             if current.state is not ExecutionState.PREPARING or current.request_json is None or current.request_hash is None:
                 raise BackgroundInvalidTransition("派发前必须存在准备态冻结请求")
             stamp = self._stamp(started_at)
@@ -989,6 +1030,7 @@ class SqliteBackgroundRepository:
                     "UPDATE background_jobs SET blocked_execution_id=NULL,updated_at=? WHERE id=? AND blocked_execution_id=?",
                     (self._stamp(now), job_id, execution_id),
                 )
+                settle_pause(connection, job_id)
         await asyncio.to_thread(write)
 
     def _artifacts(self, connection: sqlite3.Connection, execution_id: str) -> tuple[BackgroundArtifact, ...]:

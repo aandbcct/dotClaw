@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Literal
 from urllib.parse import quote
@@ -24,6 +25,8 @@ from ...background.models import (
 )
 from ...common.logging_setup import exception_diagnostic
 from ...background.schemas import CreateJobInput, UpdateJobInput
+from ...background.handoff import HandoffInput
+from ...background.work_links import BackgroundAccessDenied
 from ...personal_tasks.repository import PersonalTaskStorageError
 from ...runtime.application.ports import RunPersistenceError
 from ...runtime.domain.events import RunEventType
@@ -341,3 +344,27 @@ async def download_artifact(request: Request, artifact_id: str):
         return _storage_error(error)
     except (OSError, PersonalTaskStorageError, RunPersistenceError) as error:
         return _storage_error(error)
+
+
+@router.get("/work/{kind}/{target}")
+async def get_work(request: Request, kind: Literal["job", "attention"], target: str):
+    try:
+        return await asyncio.to_thread(request.app.state.host.background_service.handoff.detail, kind, target)
+    except BackgroundNotFound as error:
+        return _error(404, "not_found", str(error))
+    except BackgroundAccessDenied as error:
+        return _error(403, "access_denied", str(error))
+
+
+@router.post("/work/control")
+async def control_work(request: Request, body: HandoffInput):
+    try:
+        return await request.app.state.host.background_service.control_work(body)
+    except BackgroundInvalidTransition as error:
+        return _error(409, "invalid_transition", str(error))
+    except BackgroundNotFound as error:
+        return _error(404, "not_found", str(error))
+    except BackgroundAccessDenied as error:
+        return _error(403, "access_denied", str(error))
+    except BackgroundConflict as error:
+        return _error(409, _conflict_code(error), str(error))

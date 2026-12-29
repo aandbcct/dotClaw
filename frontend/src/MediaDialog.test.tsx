@@ -71,7 +71,7 @@ it("助理粘贴后显式临时发送，追问重传原件与问答，引用前�
   ask("几点"); click("发送追问");
   await screen.findByText("三点");
   expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({ ...body, question: "几点", history: first.turns });
-  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ "assistant:personal": "原草稿" });
+  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ "assistant:personal:episode:new": "原草稿" });
   fireEvent.click(screen.getAllByRole("button", { name: "引用回答到普通草稿" })[1]);
   expect(draft.value).toBe("原草稿\n\n三点");
   expect(screen.queryByText("<img src=x> 周五")).toBeNull();
@@ -113,7 +113,7 @@ it("附件回答引用到助理草稿后，手机原轮恢复失败与重试均�
     expect.objectContaining({ method: "POST", body: JSON.stringify({ run_id: "run-4" }) }),
   ]));
   expect(send).not.toHaveBeenCalled();
-  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ chat: "普通会话保留", "assistant:personal": "周五" });
+  expect(JSON.parse(localStorage.getItem("dotclaw.drafts")!)).toEqual({ chat: "普通会话保留", "assistant:personal:episode:new": "周五" });
 });
 
 it.each([["删除原件", "/file"], ["删除整组", ""]])("桌面%s必须显式确认，取消保留材料且不发送删除请求", async (action, suffix) => {

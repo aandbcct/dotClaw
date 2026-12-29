@@ -77,6 +77,9 @@ def tree_blocked(tree: tuple[RunInspection, ...]) -> bool:
             continue
         decisions = {decision.call_id: decision.action for decision in item.recovery}
         for call in item.ledger.calls:
+            # 已取消的只读调用可能没有结果快照，但不会留下待核实的写入。
+            if call.state is ToolCallState.CANCELLED and call.side_effect.value == "none":
+                continue
             if call.state is ToolCallState.UNCERTAIN or (
                 call.result is not None and call.result.effect_certainty.value == "unknown"
             ):
@@ -146,6 +149,9 @@ class BackgroundRuntimeAdapter:
         self._workspace_root = workspace_root.resolve()
         self._memory_config = shared_memory_config
 
+    def current_grants(self) -> frozenset[str]:
+        return frozenset(self._granted_tool_names(self._identity.agent_id))
+
     def build_request(
         self,
         execution: BackgroundExecution,
@@ -158,7 +164,8 @@ class BackgroundRuntimeAdapter:
         prompt = build_background_prompt(job, snapshot.task_title, latest_failure, previous_progress, artifact_locations)
         scope = RunScope(RunScopeKind.BACKGROUND, job.id, execution.id)
         slots = ["identity", "tools", "conversation", "run_messages"]
-        if self._identity.context_slot_ids is not None and "tools" not in self._identity.context_slot_ids:
+        if ("仅用原分享，禁止调用工具" in job.constraints
+                or self._identity.context_slot_ids is not None and "tools" not in self._identity.context_slot_ids):
             slots.remove("tools")
         grants = self._granted_tool_names(self._identity.agent_id) if "tools" in slots else ()
         grants = tuple(name for name in grants if name != "builtin.memory.change")

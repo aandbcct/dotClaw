@@ -225,6 +225,7 @@ class SqlitePersonalTaskRepository:
 
     def _initialize_sync(self) -> None:
         from ..awareness.schema import migrate_v11, migrate_v13
+        from ..background.handoff_schema import migrate_v14
 
         self._initialize_to_v10_sync()
         connection = self._connect()
@@ -233,6 +234,7 @@ class SqlitePersonalTaskRepository:
                 migrate_v11(connection, self._db_path)
             migrate_v12(connection, self._timezone)
             migrate_v13(connection)
+            migrate_v14(connection)
         except sqlite3.Error as error:
             raise PersonalTaskStorageError(f"初始化个人事务数据库失败：{error}") from error
         finally:
@@ -381,7 +383,7 @@ class SqlitePersonalTaskRepository:
                     raise PersonalTaskStorageError("版本 7 数据库索引不完整")
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise PersonalTaskStorageError("版本 7 数据库存在外键错误")
-            elif version not in (8, 9, 10, 11, 12, 13):
+            elif version not in (8, 9, 10, 11, 12, 13, 14):
                 raise PersonalTaskStorageError(f"不支持的数据库版本：{version}")
             if version == 7:
                 from ..assistant.history.schema import migrate_history_v8
@@ -410,7 +412,7 @@ class SqlitePersonalTaskRepository:
                 connection.execute("CREATE INDEX idx_background_control_execution ON background_control_requests(execution_id,created_at)")
                 connection.execute("PRAGMA user_version=10")
                 version = 10
-            if version in (10, 11, 12, 13):
+            if version in (10, 11, 12, 13, 14):
                 connection.execute("SELECT approval_wait_started_at,auto_resume_version FROM background_executions LIMIT 0")
                 connection.execute("SELECT background_event_key FROM notifications LIMIT 0")
                 connection.execute("SELECT request_id,execution_id,run_id,action,approval_id,target_version,approved,payload_hash,status,reason,created_at,updated_at FROM background_control_requests LIMIT 0")

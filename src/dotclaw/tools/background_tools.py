@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -14,6 +15,7 @@ from ..background.models import BackgroundConflict, BackgroundInvalidTransition,
 from ..background.work_links import BackgroundAccessDenied
 from ..background.schemas import LinkExecutionInput, CreateJobInput, UpdateJobInput, JobListInput, JobIdInput, VersionedJobInput, ExecutionIdInput, ExecutionListInput
 from ..background.service import BackgroundService
+from ..background.handoff import HandoffInput
 from ..personal_tasks.repository import PersonalTaskStorageError
 from ..runtime.domain.scope import RunScopeKind
 from ..common.tool_replay import ToolExecutionEvidence, ToolReplayPolicy, ToolSideEffect
@@ -90,11 +92,20 @@ class _BackgroundToolHandler(ToolHandler):
             evidence = ToolExecutionEvidence.UNKNOWN
             if isinstance(args, CreateJobInput):
                 result: JobReceipt | JobDetail | JobPage | CancelExecutionReceipt | ControlReceipt | ExecutionPage | ExecutionDetail | dict = await self._service.create_job(args, source, operation_key, actor=context.agent_id)
+            elif self._operation in ("work", "handoff"):
+                if (context.agent_id != "personal-assistant" or context.scope.kind is not RunScopeKind.ASSISTANT
+                        or context.scope.owner_id != "personal" or context.scope.context_id != "foreground"):
+                    raise BackgroundAccessDenied("只有本人前台助理可管理工作")
+                if self._operation == "work":
+                    result = await asyncio.to_thread(self._service.handoff.detail, args.kind, args.target)
+                else:
+                    result = await self._service.control_work(args, context.agentrun_id)
             elif isinstance(args, LinkExecutionInput):
                 receipt = await self._service.link_execution(args, operation_key, actor=context.agent_id)
                 result = receipt.model_dump(mode="json")
             elif self._operation == "update":
-                result = await self._service.update_job(args.job_id, command, args.expected_version, operation_key)
+                result = await self._service.update_job(args.job_id, command, args.expected_version, operation_key,
+                    consent_run=context.agentrun_id if context.scope.kind is RunScopeKind.ASSISTANT else None)
             elif self._operation == "stop":
                 result = await self._service.stop_schedule(args.job_id, args.expected_version, operation_key)
             elif self._operation == "archive":
@@ -135,6 +146,11 @@ class _BackgroundToolHandler(ToolHandler):
             return ToolResult.from_error(execution_evidence=evidence, code=ToolErrorCode.EXECUTION_ERROR, message=str(error))
 
 
+class WorkQuery(BaseModel):
+    kind: Literal["job", "attention"]
+    target: str = Field(min_length=1)
+
+
 class ResumeExecutionArgs(ExecutionIdInput):
     target_version: str = Field(min_length=1, description="本次执行详情中继续操作的目标版本。")
 
@@ -147,6 +163,8 @@ class UpdateJobArgs(UpdateJobInput):
 def register_background_tools(registry: ToolRegistry, service: BackgroundService) -> tuple[str, ...]:
     """注册共享业务工具；后台 scope 在执行边界被拒绝。"""
     tools = (
+        ("builtin.background.work.get", "读取单项经办人、步骤与控制和进度版本。", WorkQuery, ToolPolicy.ASSISTANT_READ, "work", False),
+        ("builtin.background.work.control", "仅在用户明确点名接管、更新进度或交还时使用。先读取 work.get，按原文填写步骤及两个版本。停止本次或以后不使用本工具。", HandoffInput, ToolPolicy.ASSISTANT_WRITE, "handoff", True),
         ("builtin.background.jobs.create", "创建一次性或周期后台任务。保留委托的完整目标和审批条件，需审批的操作由后台提交审批。登记不代表已经执行。", CreateJobInput, ToolPolicy.ASSISTANT_WRITE, "create", True),
         ("builtin.background.jobs.update", "按当前版本局部修改后台任务。改期只影响未来执行，显式 null 清除可空字段。", UpdateJobArgs, ToolPolicy.ASSISTANT_WRITE, "update", True),
         ("builtin.background.jobs.stop_schedule", "停止后续调度，保留已领取的执行。", VersionedJobInput, ToolPolicy.ASSISTANT_WRITE, "stop", True),

@@ -137,6 +137,8 @@ class CreateJobFields(StrictModel):
 class CreateJobInput(CreateJobFields, WorkLinks):
     """只有前台工具可以在创建时指定工作归属。"""
 
+    part: Annotated[str, Field(min_length=1, max_length=200, description="个人助理必填该分项对应的本轮原文，如查车。重试沿用同一原文。")] | None = None
+
     @field_validator("attention_ids", "origin_check_id", mode="before")
     @classmethod
     def empty_link(cls, value, info):
